@@ -27,8 +27,9 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_platforms::{create_private_folder, remove_tree_awaited};
+use sidekicks_platforms::create_private_folder;
 use sidekicks_std::error_description::describe_error;
+use sidekicks_std::file::remove_tree_awaited;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_store::database::connection::read_pool::{
@@ -652,17 +653,17 @@ impl TurnSnapshotService {
         git_common_dir: &Path,
     ) -> TurnSnapshotPruneOutcome {
         // Opened, never made: a folder no capture made holds no ref.
-        let capture_folder = match CaptureFolder::open_existing(owner_folder, git_common_dir).await
-        {
-            Ok(Some(capture_folder)) => capture_folder,
-            Ok(None) => return skipped(TurnSnapshotRetentionSkipReason::GitDirAbsent, None),
-            Err(failure) => {
-                return skipped(
-                    TurnSnapshotRetentionSkipReason::GitDirUnusable,
-                    Some(TurnSnapshotPruneFailure::CaptureFolder(failure)),
-                );
-            }
-        };
+        let capture_folder =
+            match CaptureFolder::open_existing(&self.packing, owner_folder, git_common_dir).await {
+                Ok(Some(capture_folder)) => capture_folder,
+                Ok(None) => return skipped(TurnSnapshotRetentionSkipReason::GitDirAbsent, None),
+                Err(failure) => {
+                    return skipped(
+                        TurnSnapshotRetentionSkipReason::GitDirUnusable,
+                        Some(TurnSnapshotPruneFailure::CaptureFolder(failure)),
+                    );
+                }
+            };
         let ref_prefix = build_run_snapshot_ref_prefix(run_key);
         let git_dir_argument = git_folder_argument(capture_folder.folder());
 

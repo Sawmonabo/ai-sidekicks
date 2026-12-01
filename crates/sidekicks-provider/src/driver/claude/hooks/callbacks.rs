@@ -1,33 +1,33 @@
 //! Routes each request a live Claude Code process sends: the daemon's own pause, helper-start,
-//! message-target, helper-limit, helper-wake and background-work hooks are answered here, the
+//! message-target, helper-limit, helper-wake, send and background-work hooks are answered here, the
 //! pre-tool hook of a call that changes a file only once its file's copy is kept, that of a command
 //! that runs with no wrapper only once its window is open and that of a shell call the wrapper runs
 //! once the call is noted, the post-tool hooks of a command with no wrapper close its window, and
 //! every other request (tool asks, dialogs, the question hook, a reviewer's block) goes on to the
 //! event side, which answers it or leaves it pending at the provider.
 
-use std::sync::{Arc, Mutex};
+pub(crate) mod helper_calls;
+
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-use sidekicks_contracts::run::control::StopTrigger;
-use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_std::error_description::describe_error;
-use sidekicks_std::mutex_lock::lock;
 
 use crate::background_work::{BackgroundWorkForms, refuse_background_work};
 use crate::driver::claude::DESCRIPTOR;
+use crate::driver::claude::hooks::callbacks::helper_calls::helper_limit_route;
 use crate::driver::claude::hooks::command_capture::{
     ClaudeCommandEnd, ClaudeCommandTarget, ClaudeCommandWindows, read_claude_command_target,
 };
 use crate::driver::claude::hooks::edit_checkpoint::{keep_copy_then_answer, read_claude_edit};
-use crate::driver::claude::hooks::helper_limit::{ClaudeHelperLimit, ClaudeHelperStartAnswer};
+use crate::driver::claude::hooks::helper_limit::{ClaudeCountedProcess, ClaudeHelperLimit};
 use crate::driver::claude::hooks::helper_steers::ClaudeHelperSteers;
 use crate::driver::claude::hooks::pause::{
     ClaudeHookAnswer, ClaudePauseAnswer, ClaudeReleasedCallback, ClaudeRunPauses,
@@ -45,13 +45,9 @@ use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use crate::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
-use crate::driver::hook_pauses::target_unread_reason;
-use crate::driver::run_control::HelperStopReason;
 use crate::lenient_json::{lenient_object, read_lenient};
-use crate::port::agent_tree_lookup::{AgentTreeHelper, AgentTreeLookup};
 use crate::port::edit_checkpoint::{EditCheckpoint, EditCheckpointRequest};
 use crate::process_identity::ProviderProcessIdentity;
-use crate::run::posture::resolve_posture;
 
 /// Where one request a process sent goes.
 #[derive(Debug)]
@@ -100,17 +96,18 @@ pub(crate) enum ClaudeRequestRoute {
         /// The calling helper's id, `None` on the lead.
         agent_id: Option<String>,
     },
-    /// Answer or hold it through [`route_helper_start`], which checks the session's posture before
+    /// Answer or hold it through [`route_helper_start`](helper_calls::route_helper_start), which checks the session's posture before
     /// the pause decides: a call of the helper tool, by the lead or a helper.
     CheckHelperStart {
         /// The request's id.
         request_id: String,
         /// The calling helper's id, `None` on the lead.
         agent_id: Option<String>,
-        /// What the call asked for, where it names a model or an effort its helper starts on.
+        /// What the call asked for, where it names an ask, a model or an effort its helper starts
+        /// with.
         helper_call: Option<ClaudeHelperCall>,
     },
-    /// Answer or hold it through [`route_message_target`], which checks the helper a message call
+    /// Answer or hold it through [`route_message_target`](helper_calls::route_message_target), which checks the helper a message call
     /// aims at before the pause decides: a call of the message tool that names a recipient.
     CheckMessageTarget {
         /// The request's id.
@@ -120,7 +117,7 @@ pub(crate) enum ClaudeRequestRoute {
         /// The recipient the call names.
         to: String,
     },
-    /// Answer or hold it through [`route_helper_wake`], which reads whether the helper a message
+    /// Answer or hold it through [`route_helper_wake`](helper_calls::route_helper_wake), which reads whether the helper a message
     /// call aims at has ended before the helper limit decides: a message call that names a
     /// recipient, seen by the helper-limit hook.
     CheckHelperWake {
@@ -133,6 +130,16 @@ pub(crate) enum ClaudeRequestRoute {
         /// The recipient the call names.
         to: String,
     },
+    /// Answer it through [`answer_peer_send`], which reads whether the recipient a message call
+    /// names is another session: a message call that names a recipient, seen by the send hook.
+    ///
+    /// [`answer_peer_send`]: crate::driver::claude::hooks::peer_send::answer_peer_send
+    CheckPeerSend {
+        /// The request's id.
+        request_id: String,
+        /// The recipient the call names.
+        to: String,
+    },
     /// Answer it with no decision once the helper call it names is forgotten: a failed call of the
     /// helper tool, which starts no helper.
     ForgetHelperCall {
@@ -140,6 +147,12 @@ pub(crate) enum ClaudeRequestRoute {
         request_id: String,
         /// The failed call's id, `None` where the hook names none.
         call_id: Option<String>,
+    },
+    /// Answer it with no decision, then read the settings Claude Code dropped again: a settings
+    /// file's change.
+    ReadSettingsAgain {
+        /// The request's id.
+        request_id: String,
     },
     /// Forget what the withdrawn request's helper call asked for, then hand the withdrawal on to
     /// the event side.
@@ -172,9 +185,9 @@ pub(crate) struct ClaudeHeldHelper {
     pub(crate) has_taken_effect: bool,
 }
 
-// The members of a hook's input the daemon's hooks read.
+/// The members of a hook's input the daemon's hooks read.
 #[derive(Deserialize)]
-struct HookInput {
+pub(in crate::driver::claude::hooks) struct HookInput {
     #[serde(default, deserialize_with = "read_lenient")]
     agent_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -206,8 +219,8 @@ struct HookToolResponse {
 }
 
 // The members of a hooked tool call's input the daemon's hooks read: a shell call's, the recipient
-// of a message call, the file a file-changing call names, and the type, model and effort a helper
-// call asks for.
+// of a message call, the file a file-changing call names, and the type, prompt, model and effort a
+// helper call asks for.
 #[derive(Deserialize)]
 struct HookToolInput {
     #[serde(default, deserialize_with = "read_lenient")]
@@ -226,13 +239,15 @@ struct HookToolInput {
     #[serde(default, deserialize_with = "read_lenient")]
     subagent_type: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
+    prompt: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
     model: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     effort: Option<String>,
 }
 
-/// What a helper's `Agent` call asked for, read from its pre-tool hook: the model and effort it
-/// names, by its call id.
+/// What a helper's `Agent` call asked for, read from its pre-tool hook: the ask it hands the
+/// helper, and the model and effort it names, by its call id.
 #[derive(Debug)]
 pub(crate) struct ClaudeHelperCall {
     /// The call's id, which its helper's start names.
@@ -241,6 +256,8 @@ pub(crate) struct ClaudeHelperCall {
     pub(crate) request_id: String,
     /// The calling helper's agent id, `None` on the lead's call.
     pub(crate) caller_agent_id: Option<String>,
+    /// The ask the call hands its helper, its `prompt`, whole.
+    pub(crate) ask: Option<MessageContent>,
     /// The model the call names.
     pub(crate) model_id: Option<ProviderToken>,
     /// The effort the call names, in Claude Code's word.
@@ -251,8 +268,9 @@ pub(crate) struct ClaudeHelperCall {
 // names.
 const CLAUDE_FORK_SUBAGENT_TYPE: &str = "fork";
 
-// What the helper call `call_id` asks for: `None` where it names no call id, is a fork, or names no
-// model or effort the contract holds.
+// What the helper call `call_id` asks for: `None` where it names no call id, or names no ask and no
+// model or effort the contract holds. A fork runs on its caller's model and effort, so only its
+// ask is read.
 fn read_helper_call(
     call_id: Option<String>,
     input: Option<&HookInput>,
@@ -261,19 +279,25 @@ fn read_helper_call(
 ) -> Option<ClaudeHelperCall> {
     let call_id = call_id?;
     let tool_input = input?.tool_input.as_ref()?;
-    if tool_input.subagent_type.as_deref() == Some(CLAUDE_FORK_SUBAGENT_TYPE) {
-        return None;
-    }
+    let ask = tool_input
+        .prompt
+        .clone()
+        .and_then(|prompt| MessageContent::new(prompt).ok());
     let token = |text: &Option<String>| text.clone().and_then(|text| ProviderToken::new(text).ok());
-    let model_id = token(&tool_input.model);
-    let effort = token(&tool_input.effort);
-    if model_id.is_none() && effort.is_none() {
+    let (model_id, effort) =
+        if tool_input.subagent_type.as_deref() == Some(CLAUDE_FORK_SUBAGENT_TYPE) {
+            (None, None)
+        } else {
+            (token(&tool_input.model), token(&tool_input.effort))
+        };
+    if ask.is_none() && model_id.is_none() && effort.is_none() {
         return None;
     }
     Some(ClaudeHelperCall {
         call_id,
         request_id: request_id.to_owned(),
         caller_agent_id: caller_agent_id.map(str::to_owned),
+        ask,
         model_id,
         effort,
     })
@@ -314,11 +338,13 @@ lenient_object!(HookInput, HookToolInput, HookToolResponse);
 /// names a recipient to the message-target check, before the pause decides; a pause callback, and a
 /// helper-limit callback on the helper tool, is answered or held here, while one on the message
 /// tool that names a recipient goes to the helper-wake check and any other passes; a failed helper
-/// call's callback forgets what the call asked for; a helper's post-tool and stop callbacks carry
-/// its waiting words; a command's post-tool and failure callbacks close its window, or pass where
-/// they name no call; the background-work callback is checked; the question hook goes on only at
-/// Sandboxed and the denial hook only at Reviewed, both registered at every level since a live
-/// process can move, and pass with no decision off them; anything else goes on.
+/// call's callback forgets what the call asked for; the send hook's callback on a message call that
+/// names a recipient goes to the send check, and any other passes; a helper's post-tool and stop
+/// callbacks carry its waiting words; a settings file's change reads the dropped settings again; a
+/// command's post-tool and failure callbacks close its window, or pass where they name no call; the
+/// background-work callback is checked; the question hook goes on only at Sandboxed and the denial
+/// hook only at Reviewed, both registered at every level since a live process can move, and pass
+/// with no decision off them; anything else goes on.
 pub(crate) fn route_claude_request(
     event: ClaudeInboundRequestEvent,
     session_id: &SessionId,
@@ -330,7 +356,8 @@ pub(crate) fn route_claude_request(
     let request = match event {
         ClaudeInboundRequestEvent::Cancel { request_id } => {
             pauses.withdraw_callback(session_id, &request_id);
-            let held_call_id = helpers.withdraw_start(session_id, &request_id);
+            let held_call_id =
+                helpers.withdraw_start(session_id, ClaudeCountedProcess::Session, &request_id);
             return ClaudeRequestRoute::Withdrawn {
                 request_id,
                 held_call_id,
@@ -345,23 +372,10 @@ pub(crate) fn route_claude_request(
         return ClaudeRequestRoute::Forward(ClaudeInboundRequestEvent::Request(request));
     };
     let input = read_hook_input(callback);
-    let agent_id = input
-        .as_ref()
-        .and_then(|input| input.agent_id.clone())
-        .filter(|id| !id.is_empty());
-    let is_helper_start = input.as_ref().and_then(|input| input.tool_name.as_deref())
-        == Some(CLAUDE_HELPER_TOOL_NAME);
-    let message_to = input
-        .as_ref()
-        .filter(|input| input.tool_name.as_deref() == Some(CLAUDE_MESSAGE_TOOL_NAME))
-        .and_then(|input| input.tool_input.as_ref()?.to.clone())
-        .filter(|to| !to.is_empty());
-    // The call's id: the callback's, else its input's, never empty.
-    let call_id = callback
-        .tool_use_id
-        .clone()
-        .or_else(|| input.as_ref()?.tool_use_id.clone())
-        .filter(|id| !id.is_empty());
+    let agent_id = hook_agent_id(input.as_ref());
+    let is_helper_start = is_helper_tool_call(input.as_ref());
+    let message_to = message_recipient(input.as_ref());
+    let call_id = hooked_call_id(callback, input.as_ref());
     let request_id = request.request_id.clone();
     let pass_off_level = |at: PermissionLevel, request| {
         if level == Some(at) {
@@ -422,7 +436,9 @@ pub(crate) fn route_claude_request(
         RegisteredHook::HelperLimit => {
             let tool_use_id = call_id.unwrap_or_else(|| request.request_id.clone());
             if is_helper_start {
-                let answer = helpers.answer_start(session_id, &request.request_id, &tool_use_id);
+                let own = ClaudeCountedProcess::Session;
+                let answer =
+                    helpers.answer_start(session_id, own, &request.request_id, &tool_use_id);
                 return helper_limit_route(answer, request.request_id);
             }
             match message_to {
@@ -446,6 +462,16 @@ pub(crate) fn route_claude_request(
             answer: helper_steers.answer_at_stop(*session_id, agent_id.as_deref()),
             request_id: request.request_id,
         },
+        RegisteredHook::PeerSend => match message_to {
+            Some(to) => ClaudeRequestRoute::CheckPeerSend {
+                request_id: request.request_id,
+                to,
+            },
+            None => ClaudeRequestRoute::Answer {
+                request_id: request.request_id,
+                answer: ClaudeHookAnswer::Pass,
+            },
+        },
         RegisteredHook::CaptureAfterTool => {
             let response = input
                 .as_ref()
@@ -464,6 +490,9 @@ pub(crate) fn route_claude_request(
         }
         RegisteredHook::HelperCallFailed => ClaudeRequestRoute::ForgetHelperCall {
             call_id,
+            request_id: request.request_id,
+        },
+        RegisteredHook::SettingsChanged => ClaudeRequestRoute::ReadSettingsAgain {
             request_id: request.request_id,
         },
         RegisteredHook::QuestionBridge => pass_off_level(PermissionLevel::Sandboxed, request),
@@ -501,158 +530,6 @@ pub(crate) async fn answer_background_work_check(
     refusal.map_or(untimed_answer, |reason| ClaudeHookAnswer::Deny {
         reason: reason.to_owned(),
     })
-}
-
-/// The route of a helper start, the call `request_id` of the helper tool by the helper `agent_id`
-/// or the lead, once the session's `posture` is checked: denied, with the refusal's cause in the
-/// reason the agent reads, where the posture no longer resolves; otherwise, or where the session
-/// holds no posture, answered or held as the pause says. Only a writable root costs a path read,
-/// so only Sandboxed reads any; `pauses` is locked only after the read.
-pub(crate) async fn route_helper_start(
-    posture: Option<&ExecutionPosture>,
-    pauses: &Mutex<ClaudeRunPauses>,
-    session_id: &SessionId,
-    request_id: String,
-    agent_id: Option<String>,
-) -> ClaudeRequestRoute {
-    if let Some(posture) = posture
-        && let Err(rejection) = resolve_posture(posture).await
-    {
-        return ClaudeRequestRoute::Answer {
-            request_id,
-            answer: ClaudeHookAnswer::Deny {
-                reason: helper_start_refused_reason(&describe_error(&rejection)),
-            },
-        };
-    }
-    route_before_tool(&mut lock(pauses), session_id, request_id, agent_id, None)
-}
-
-// The reason a refused helper start gives the agent, `cause` saying why the level cannot run.
-fn helper_start_refused_reason(cause: &str) -> String {
-    format!(
-        "Not started: this session's permission level cannot run right now, because {cause}. \
-         Continue without a helper, or tell the person."
-    )
-}
-
-/// The route of a message call `request_id` by the helper `agent_id` or the lead, aimed at the
-/// helper `to`: a stopped caller is denied with its own stop's sentence; a call aimed at a helper
-/// stopped with every other agent, in memory or, once its process or the daemon restarted, by the
-/// stop its newest own run stored through `lookup`, is denied with that stop's sentence; one aimed
-/// at a helper a pause or an interrupt holds is denied with [`HELD_TARGET_REASON`]; a failed read
-/// is denied with its cause; any other is answered or held as the pause says. A `to` naming the
-/// lead or no helper finds none. `pauses` is never locked across the read.
-///
-/// [`HELD_TARGET_REASON`]: crate::driver::hook_pauses::HELD_TARGET_REASON
-pub(crate) async fn route_message_target(
-    lookup: Option<Arc<dyn AgentTreeLookup>>,
-    pauses: &Mutex<ClaudeRunPauses>,
-    session_id: &SessionId,
-    request_id: String,
-    agent_id: Option<String>,
-    to: String,
-) -> ClaudeRequestRoute {
-    let aimed = lock(pauses).answer_aimed_call(session_id, agent_id.as_deref(), &to);
-    if let Some(answer) = aimed {
-        return ClaudeRequestRoute::Answer { request_id, answer };
-    }
-    if let Some(lookup) = lookup {
-        let stored = lookup
-            .helper_by_subagent_id(*session_id, DESCRIPTOR.provider_id(), to)
-            .await;
-        let denial = match stored {
-            Ok(Some(helper)) => {
-                is_stopped_with_all(&helper).then(|| HelperStopReason::StopAll.sentence())
-            }
-            Ok(None) => None,
-            Err(error) => Some(target_unread_reason(&describe_error(&*error))),
-        };
-        if let Some(reason) = denial {
-            return ClaudeRequestRoute::Answer {
-                request_id,
-                answer: ClaudeHookAnswer::Deny { reason },
-            };
-        }
-    }
-    route_before_tool(&mut lock(pauses), session_id, request_id, agent_id, None)
-}
-
-/// The route of a message call `request_id`, the tool call `tool_use_id` by the helper `agent_id`
-/// or the lead, aimed at the helper `to`, which wakes it when it has ended: a helper the tree
-/// holds whose newest own run ended counts against the session's helper limit as a new start
-/// does, admitted while the session has room and held otherwise. A call the message-target check
-/// denies passes uncounted, since it wakes nothing: a stopped caller's, and one aimed at a helper
-/// stopped with every other agent, in memory or by its stored stop, or at a helper a pause or an
-/// interrupt holds, whose interrupted run has not ended. A running helper, an id the tree does not
-/// hold or a tree not yet registered passes; a failed read is denied with its cause. Neither lock
-/// is held across the read, and `pauses` is taken before `helpers`, as every route takes them.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the call's ids and the stores it reads, each a separate input"
-)]
-pub(crate) async fn route_helper_wake(
-    lookup: Option<Arc<dyn AgentTreeLookup>>,
-    pauses: &Mutex<ClaudeRunPauses>,
-    helpers: &Mutex<ClaudeHelperLimit>,
-    session_id: &SessionId,
-    request_id: String,
-    agent_id: Option<&str>,
-    tool_use_id: &str,
-    to: &str,
-) -> ClaudeRequestRoute {
-    let pass = |request_id| ClaudeRequestRoute::Answer {
-        request_id,
-        answer: ClaudeHookAnswer::Pass,
-    };
-    let is_target_denied = lock(pauses)
-        .answer_aimed_call(session_id, agent_id, to)
-        .is_some();
-    if is_target_denied {
-        return pass(request_id);
-    }
-    let Some(lookup) = lookup else {
-        return pass(request_id);
-    };
-    let stored = lookup
-        .helper_by_subagent_id(*session_id, DESCRIPTOR.provider_id(), to.to_owned())
-        .await;
-    match stored {
-        Ok(Some(helper)) if helper.own_run_state.is_terminal() && !is_stopped_with_all(&helper) => {
-            let pauses = lock(pauses);
-            if helper.own_run_state == RunState::Interrupted
-                && pauses.is_helper_held(session_id, to)
-            {
-                return pass(request_id);
-            }
-            let answer = lock(helpers).answer_start(session_id, &request_id, tool_use_id);
-            helper_limit_route(answer, request_id)
-        }
-        Ok(Some(_) | None) => pass(request_id),
-        Err(error) => ClaudeRequestRoute::Answer {
-            request_id,
-            answer: ClaudeHookAnswer::Deny {
-                reason: target_unread_reason(&describe_error(&*error)),
-            },
-        },
-    }
-}
-
-// Whether the stored helper was stopped with every other agent, by the stop its newest own run
-// stored, which no message wakes.
-fn is_stopped_with_all(helper: &AgentTreeHelper) -> bool {
-    matches!(helper.own_run_stop_trigger, Some(StopTrigger::StopAll))
-}
-
-// The helper limit's route for a start or a wake: a pass now, or a hold the limit releases.
-fn helper_limit_route(answer: ClaudeHelperStartAnswer, request_id: String) -> ClaudeRequestRoute {
-    match answer {
-        ClaudeHelperStartAnswer::Admit => ClaudeRequestRoute::Answer {
-            request_id,
-            answer: ClaudeHookAnswer::Pass,
-        },
-        ClaudeHelperStartAnswer::Hold => ClaudeRequestRoute::Held { helper: None },
-    }
 }
 
 // The pause's route for a pre-tool callback taking `capture`: the pause decides first, so a
@@ -833,11 +710,48 @@ fn read_hooked_capture(
     .map(ClaudeToolCapture::Command)
 }
 
-fn read_hook_input(callback: &ClaudeHookCallback) -> Option<HookInput> {
+/// The hook's input, `None` where it carries none or none the hooks read.
+pub(in crate::driver::claude::hooks) fn read_hook_input(
+    callback: &ClaudeHookCallback,
+) -> Option<HookInput> {
     callback
         .input
         .as_deref()
         .and_then(|input: &RawValue| serde_json::from_str(input.get()).ok())
+}
+
+/// The calling helper's id, never empty; `None` on the lead.
+pub(in crate::driver::claude::hooks) fn hook_agent_id(input: Option<&HookInput>) -> Option<String> {
+    input
+        .and_then(|input| input.agent_id.clone())
+        .filter(|id| !id.is_empty())
+}
+
+/// Whether the hooked call is one of the helper tool.
+pub(in crate::driver::claude::hooks) fn is_helper_tool_call(input: Option<&HookInput>) -> bool {
+    input.and_then(|input| input.tool_name.as_deref()) == Some(CLAUDE_HELPER_TOOL_NAME)
+}
+
+/// The recipient a call of the message tool names, never empty; `None` for any other call.
+pub(in crate::driver::claude::hooks) fn message_recipient(
+    input: Option<&HookInput>,
+) -> Option<String> {
+    input
+        .filter(|input| input.tool_name.as_deref() == Some(CLAUDE_MESSAGE_TOOL_NAME))
+        .and_then(|input| input.tool_input.as_ref()?.to.clone())
+        .filter(|to| !to.is_empty())
+}
+
+/// The hooked call's id: the callback's, else its input's, never empty.
+pub(in crate::driver::claude::hooks) fn hooked_call_id(
+    callback: &ClaudeHookCallback,
+    input: Option<&HookInput>,
+) -> Option<String> {
+    callback
+        .tool_use_id
+        .clone()
+        .or_else(|| input?.tool_use_id.clone())
+        .filter(|id| !id.is_empty())
 }
 
 #[cfg(test)]

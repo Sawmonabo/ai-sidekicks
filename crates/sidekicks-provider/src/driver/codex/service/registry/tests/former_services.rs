@@ -26,8 +26,10 @@ use crate::driver::codex::service::supervisor::test_service::{
 use crate::driver::daemon_stop::{DaemonStopIntent, daemon_stop_deadline};
 use crate::runtime_binding::test_store::test_provider_account_id;
 
-// The start bound of the daemon whose join of a stopped former service must run out.
-const JOIN_START_BOUND: Duration = Duration::from_secs(3);
+// The start bound of the daemon whose join of a stopped former service must run out: shorter than
+// the product's, and long enough that the launch after it, which the same bound holds, answers
+// within it on a loaded machine.
+const JOIN_START_BOUND: Duration = Duration::from_secs(10);
 
 // The bound of the daemon's stop of a service that ignores its stop.
 const STOP_BOUND: Duration = Duration::from_millis(300);
@@ -187,7 +189,8 @@ async fn a_former_service_that_never_answers_its_join_is_stopped_and_the_next_st
     let joined = service.ensure_started(startup_timeout * 3).await;
     let is_first_retired =
         wait_for_end_and_record_removal(first_process, &services, CRASH_WAIT).await;
-    let launched = service.ensure_started(startup_timeout).await;
+    // The wait spans the failed start's teardown and the launch, each bounded by the start bound.
+    let launched = service.ensure_started(startup_timeout * 3).await;
     let launched_process = service.process_id();
     daemon
         .shutdown(DaemonStopIntent::Stop, daemon_stop_deadline())
@@ -482,8 +485,8 @@ async fn a_daemon_stop_kills_a_service_that_ignores_its_stop_at_the_deadline() {
 }
 
 // Fails when the erase leaves a draining service to a drain whose record it deletes, leaves a
-// record behind, only logs a failure, signals a recorded id a later process took, or when Codex's
-// entry in the table ends no recorded service.
+// record behind, only logs a failure, such as a record whose file cannot be read, signals a
+// recorded id a later process took, or when Codex's entry in the table ends no recorded service.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_erase_ends_every_recorded_service_a_draining_one_too_and_answers_each_failure() {
     if !CAN_LINK_A_SOCKET || !CAN_BIND_A_SOCKET_LISTENER {
@@ -529,7 +532,9 @@ async fn the_erase_ends_every_recorded_service_a_draining_one_too_and_answers_ea
             .lock()
             .expect("the records' folder is made"),
     );
-    std::fs::write(unreadable_record.path(), b"not a record").expect("the file is written");
+    // A folder where the record's file belongs fails every read, unlike a file that only does not
+    // parse, which the read removes.
+    std::fs::create_dir(unreadable_record.path()).expect("the folder is made");
     let stop_recorded_services = PROVIDER_REGISTRATIONS
         .iter()
         .find(|registration| registration.descriptor.id == DESCRIPTOR.id)

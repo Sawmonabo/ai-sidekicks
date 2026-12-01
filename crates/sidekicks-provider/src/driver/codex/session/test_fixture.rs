@@ -39,6 +39,8 @@ use crate::driver::codex::delivery::frames::{
     CodexFrameDelivery, CodexFrameDeliveryDependencies, CodexFrameEffects,
 };
 use crate::driver::codex::delivery::rows::CodexRowRun;
+use crate::driver::codex::hooks::tools::CodexHookTools;
+use crate::driver::codex::lifecycle::account_move::CodexBindingMove;
 use crate::driver::codex::lifecycle::intake::observe_codex_session_frame;
 use crate::driver::codex::lifecycle::intake::routed_frames::{
     CodexRoutedFramesIntake, apply_codex_routed_frames,
@@ -87,6 +89,7 @@ use crate::driver::codex::session::inbound::{
     CodexSessionInboundSender, codex_session_inbound, drain_codex_session_inbound,
 };
 use crate::driver::codex::session::lifecycle_call::CodexLifecycleCall;
+use crate::driver::codex::session::peer_delivery::CodexPeerMessages;
 use crate::driver::codex::session::recovery::{
     CodexServiceRecovery, CodexServiceRecoveryDependencies,
 };
@@ -170,6 +173,8 @@ pub(crate) struct TestCodexTask {
     pub(crate) let_go_exits: Vec<CodexRecordExit>,
     /// The live pricing over `ports` that its reroutes mark and its copies price through.
     pub(crate) pricing: Arc<LivePricing>,
+    /// The daemon's own messages the session was handed, which its intake settles.
+    pub(crate) peer_messages: Arc<CodexPeerMessages>,
     items: mpsc::UnboundedReceiver<CodexSessionInbound>,
     context_readings: CodexSessionContextReadings,
 }
@@ -202,10 +207,11 @@ impl TestCodexSession {
             provider_accounts: Arc::new(PortRegistration::new("provider accounts")),
             pricing: Arc::clone(&pricing),
             tool_traces: Arc::new(PortRegistration::new("tool traces")),
+            line_shells: Arc::from(Vec::new()),
         }));
         let session_id = new_session_id();
         let lead_agent_id = new_agent_id();
-        let (inbound, receiver) = codex_session_inbound(session_id);
+        let (inbound, items) = test_session_queue(session_id);
         let slots = Arc::new(CodexSessionSlots::new());
         slots
             .claim_establishing(session_id)
@@ -221,16 +227,6 @@ impl TestCodexSession {
             pending_compactions.clone(),
         )
         .await;
-        let (items_sender, items) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            drain_codex_session_inbound(
-                receiver,
-                &mut ItemsToTest {
-                    items: items_sender,
-                },
-            )
-            .await;
-        });
         let config_forks = Arc::new(CodexConfigForks::new(
             Arc::clone(&slots),
             TaskTracker::new(),
@@ -242,6 +238,8 @@ impl TestCodexSession {
                 bindings: Arc::clone(&bindings) as Arc<dyn RuntimeBindingWriter>,
                 services: CodexServiceRegistry::holding(&scripted),
                 tool_server_route: Arc::new(PortRegistration::new("tool server route")),
+                callback_tool_host: Arc::new(PortRegistration::new("callback tool host")),
+                hook_tools: Arc::new(CodexHookTools::new(Vec::new())),
                 reviewer_denials: Arc::new(PortRegistration::new("reviewer denial")),
                 pending_compactions,
                 session_relaunched: Arc::new(PortRegistration::new("session relaunched")),
@@ -309,6 +307,7 @@ impl TestCodexSession {
                 run_control,
                 let_go_exits: Vec::new(),
                 pricing,
+                peer_messages: Arc::default(),
                 items,
                 context_readings,
             },
@@ -321,6 +320,16 @@ impl TestCodexSession {
             processes: Arc::new(ProviderProcessRegistry::default()),
             queue,
         }
+    }
+
+    /// The payload of every session-wide event the session's frames appended, in order.
+    pub(crate) fn session_event_payloads(&self) -> Vec<Value> {
+        self.engine
+            .deliveries()
+            .into_iter()
+            .filter(|delivery| delivery.kind == "sessionEvent")
+            .filter_map(|delivery| delivery.payload)
+            .collect()
     }
 
     /// Records a binding on conversation `conversation-1` and answers its id.
@@ -351,8 +360,17 @@ impl TestCodexSession {
     /// An establishment on the session's service and delivery, every conversation it composes
     /// running in `folder`'s `work` on the test's account, its command channels under `folder`.
     pub(crate) fn establishment(&self, folder: &Path) -> CodexSessionEstablishment {
+        self.establishment_on(folder, CodexServiceRegistry::holding(&self.scripted))
+    }
+
+    /// An establishment as [`Self::establishment`] makes it, its services `services`'.
+    pub(crate) fn establishment_on(
+        &self,
+        folder: &Path,
+        services: Arc<CodexServiceRegistry>,
+    ) -> CodexSessionEstablishment {
         CodexSessionEstablishment::new(CodexSessionEstablishmentDependencies {
-            services: CodexServiceRegistry::holding(&self.scripted),
+            services,
             spawn_contexts: one_folder::one_folder_spawn_contexts(folder.join("work")),
             execution_postures: Arc::new(ExecutionPostureService::new(
                 folder,
@@ -362,6 +380,8 @@ impl TestCodexSession {
             reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),
             helper_roles_folder: folder.join("roles"),
             tool_server_route: Arc::new(PortRegistration::new("tool server route")),
+            callback_tool_host: Arc::new(PortRegistration::new("callback tool host")),
+            hook_tools: Arc::new(CodexHookTools::new(Vec::new())),
             delivery: Arc::clone(&self.task.calls.forks.delivery),
             run_routes: Arc::clone(&self.task.run_routes),
             pending_compactions: self.task.calls.forks.pending_compactions.clone(),
@@ -476,7 +496,22 @@ impl TestCodexTask {
             }
             CodexSessionInbound::HeldThread { .. }
             | CodexSessionInbound::SideQuestionReleased { .. }
-            | CodexSessionInbound::ExportedResponses(..) => {}
+            | CodexSessionInbound::ExportedResponses(..)
+            | CodexSessionInbound::SettingsReadingBegan => {}
+            // The test's task meters no spend, so the bindings move at once.
+            CodexSessionInbound::AccountMoved(account_move) => {
+                let record = &mut self.record;
+                CodexBindingMove::plan(
+                    record.session_id,
+                    Some((&mut record.provider_account_id, record.binding_id.as_ref())),
+                    account_move,
+                )
+                .land(
+                    &*self.calls.runs.bindings,
+                    &self.ports.session_account_moves,
+                )
+                .await;
+            }
             // A let-go is kept and answered; the record stays for the test to read.
             CodexSessionInbound::Lifecycle(CodexLifecycleCall::LetGo { exit, reply }) => {
                 self.let_go_exits.push(exit);
@@ -484,8 +519,7 @@ impl TestCodexTask {
             }
             CodexSessionInbound::Ask { .. }
             | CodexSessionInbound::AsksWithdrawn { .. }
-            | CodexSessionInbound::Lifecycle(_)
-            | CodexSessionInbound::AccountMoved(_) => {
+            | CodexSessionInbound::Lifecycle(_) => {
                 panic!(
                     "the test's service asks nothing and its driver calls nothing else of its own"
                 )
@@ -504,6 +538,7 @@ impl TestCodexTask {
                 run_control: &self.run_control,
                 config_forks: &self.calls.runs.config_forks,
                 delivery: &self.calls.forks.delivery,
+                peer_messages: &self.peer_messages,
             },
             &mut self.record,
             routed,
@@ -525,6 +560,27 @@ impl TestCodexTask {
             }
         }
     }
+}
+
+/// The queue of `session_id`, with each item it takes handed to the test as it comes.
+pub(crate) fn test_session_queue(
+    session_id: SessionId,
+) -> (
+    CodexSessionInboundSender,
+    mpsc::UnboundedReceiver<CodexSessionInbound>,
+) {
+    let (inbound, receiver) = codex_session_inbound(session_id);
+    let (items_sender, items) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        drain_codex_session_inbound(
+            receiver,
+            &mut ItemsToTest {
+                items: items_sender,
+            },
+        )
+        .await;
+    });
+    (inbound, items)
 }
 
 /// The record of `session_id`'s conversation [`TEST_THREAD`] at Ask on `scripted`'s service, led
@@ -552,13 +608,14 @@ pub(crate) async fn open_test_record(
         binding_id: None,
         provider_account_id: test_provider_account_id(),
         turn_boundaries: Vec::new(),
-        thread_settings: test_thread_settings(session_id),
+        thread_settings: test_thread_settings(),
         execution_posture: test_record_posture(),
         session_mode: SessionMode::Build,
         output_speed_request: None,
         declared_output_speed: None,
         reasoning_effort: None,
         on_mcp_server_status: None,
+        daemon_tool_servers: None,
     });
     routing
         .bind_session_thread(
@@ -580,9 +637,8 @@ fn test_record_posture() -> ExecutionPosture {
 }
 
 /// The settings of a test session's conversation at Ask.
-pub(crate) fn test_thread_settings(session_id: SessionId) -> CodexThreadSettings {
+pub(crate) fn test_thread_settings() -> CodexThreadSettings {
     CodexThreadSettings {
-        session_id,
         working_directory: PathBuf::from("/work/repository"),
         model: "gpt-5".to_owned(),
         model_context_window: None,
@@ -785,6 +841,11 @@ impl CodexSessionInboundHandler for ItemsToTest {
         async {}.boxed()
     }
 
+    // The test's session posts no notice, so the queue's tests read only what the service sent.
+    fn settings_reading_began(&mut self) -> BoxFuture<'_, ()> {
+        async {}.boxed()
+    }
+
     fn next_deadline(&self) -> Option<Instant> {
         None
     }
@@ -812,6 +873,8 @@ impl CodexFrameEffects for NoEffects {
     fn cut_oversized_turn(&self, _session_id: SessionId, _thread_id: &str, _turn_id: &str) {}
 
     fn on_tool_boundary(&self, _boundary: RunToolBoundary) {}
+
+    fn on_turn_paused(&self, _session_id: SessionId) {}
 
     fn plan_proposed(&self, _run: &CodexRowRun, _text: &str, _turn_id: &str, _item_id: &str) {}
 

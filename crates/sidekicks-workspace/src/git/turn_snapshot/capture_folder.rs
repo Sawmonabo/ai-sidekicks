@@ -3,6 +3,8 @@
 //! `.git` as it was. The repository is attached to each call by `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
 //! never by an `objects/info/alternates` file, so the folder packs alone with nothing attached.
 
+pub(crate) mod carry;
+
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,15 +13,18 @@ use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::place::Place;
 use sidekicks_platforms::{
     create_new_private_folder, create_private_folder, os_text_bytes, os_text_stable_bytes,
-    path_from_program_output, remove_tree_awaited, rename_replacing,
+    path_from_program_output, rename_replacing,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::file::remove_tree_awaited;
 use sidekicks_std::random_hex::random_hex;
 
+use self::carry::PendingCarry;
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::{GitCall, GitError, GitRunner};
 use crate::git::turn_snapshot::capture::{ObjectFormat, UnrecognizedObjectFormat};
 use crate::git::turn_snapshot::capture_steps::{INDEX_LOCK_SUFFIX, joined};
+use crate::git::turn_snapshot::repack::CapturePacking;
 
 /// The folder under an owner's folder that holds its capture folders.
 pub const CAPTURES_SEGMENT: &str = "captures";
@@ -36,8 +41,8 @@ const OBJECT_FOLDER_VARIABLE: &str = "GIT_OBJECT_DIRECTORY";
 /// The variable listing the object folders a git call also reads.
 const ALTERNATE_OBJECT_FOLDERS_VARIABLE: &str = "GIT_ALTERNATE_OBJECT_DIRECTORIES";
 
-/// The hex digits of a capture folder's name, the sha256 of its repository's real path.
-const CAPTURE_FOLDER_NAME_LENGTH: usize = 64;
+/// The hex digits of a real path's name, its sha256: a capture folder's and a kept index's.
+const REAL_PATH_NAME_LENGTH: usize = 64;
 
 /// The random bytes in the name of a capture folder still being made, so two makers never meet.
 const PARTIAL_NAME_BYTES: usize = 8;
@@ -97,43 +102,96 @@ impl CaptureFolder {
     /// owner whose folder is `owner`: `<owner>/captures/<sha256 hex of the real path>/`, made once
     /// as a bare repository in the repository's object format, with automatic gc and maintenance
     /// off, and reused when present; one made here answers so from
-    /// [`is_made_in_this_run`](Self::is_made_in_this_run). Fails as git or the file system does.
+    /// [`is_made_in_this_run`](Self::is_made_in_this_run). A repository whose move `packing` still
+    /// carries opens at its new folder's name, once the owner's folder is carried there. Fails as
+    /// git or the file system does, and with `AlreadyExists` when that carry finds both names
+    /// taken.
     pub(crate) async fn open_or_create(
         git: &GitRunner,
         place: Option<&Place>,
+        packing: &CapturePacking,
         owner: &Path,
         repository: &Path,
     ) -> Result<Self, CaptureFolderError> {
-        let (mut capture_folder, name) = Self::locate(owner, repository)
+        let mut located = Self::locate(packing, owner, repository)
             .await
             .map_err(CaptureFolderError::Io)?;
-        let is_present = tokio::fs::try_exists(&capture_folder.folder)
+        let is_present = tokio::fs::try_exists(&located.capture_folder.folder)
             .await
             .map_err(CaptureFolderError::Io)?;
         if !is_present {
             let captures = owner.join(CAPTURES_SEGMENT);
-            capture_folder
-                .create(git, place, repository, &captures, &name)
+            located
+                .capture_folder
+                .create(git, place, &located.repository, &captures, &located.name)
                 .await?;
-            capture_folder.is_made_in_this_run = true;
+            located.capture_folder.is_made_in_this_run = true;
         }
-        Ok(capture_folder)
+        Ok(located.capture_folder)
     }
 
     /// The capture folder [`open_or_create`](Self::open_or_create) would open for `owner` and the
-    /// repository whose common git folder is `repository`, or `None` when it was never made;
-    /// nothing is made and no git runs. Fails as the file system does.
-    pub(crate) async fn open_existing(owner: &Path, repository: &Path) -> io::Result<Option<Self>> {
-        let (capture_folder, _) = Self::locate(owner, repository).await?;
-        let is_present = tokio::fs::try_exists(&capture_folder.folder).await?;
-        Ok(is_present.then_some(capture_folder))
+    /// repository whose common git folder is `repository`, carried as it would carry it, or `None`
+    /// when it was never made; nothing is made and no git runs. Fails as the file system does.
+    pub(crate) async fn open_existing(
+        packing: &CapturePacking,
+        owner: &Path,
+        repository: &Path,
+    ) -> io::Result<Option<Self>> {
+        let located = Self::locate(packing, owner, repository).await?;
+        let is_present = tokio::fs::try_exists(&located.capture_folder.folder).await?;
+        Ok(is_present.then_some(located.capture_folder))
     }
 
-    // Where the capture folder of `owner` and `repository` is, made or not, and its name.
-    async fn locate(owner: &Path, repository: &Path) -> io::Result<(Self, String)> {
+    // Where the capture folder of `owner` and `repository` is, made or not. A name on a carry
+    // `packing` holds is carried first, from each old name oldest first, so no folder opens at the
+    // new name while an old one holds the repository's captures, and a stored old common folder
+    // reads the newest one's objects. A name on a carry whose move's write is out waits for it, so
+    // nothing is renamed for a move that is then refused. A folder or name on a carry that could
+    // not be made is refused with its cause unless this ask makes it, so no folder opens at a name
+    // the carry would rename onto.
+    async fn locate(
+        packing: &CapturePacking,
+        owner: &Path,
+        repository: &Path,
+    ) -> io::Result<LocatedCaptureFolder> {
+        let carries = packing.carries();
+        // Asked by its path before it resolves, since the path may resolve only once the carry can
+        // be made.
+        while let Some(unmade) = carries.unmade_at(repository) {
+            carries.ask(&unmade).await?;
+        }
         let name = real_path_name(repository).await?;
-        let folder = owner.join(CAPTURES_SEGMENT).join(&name);
-        Ok((Self::new(folder, &repository.join(OBJECTS_SEGMENT))?, name))
+        let captures = owner.join(CAPTURES_SEGMENT);
+        loop {
+            match carries.pending(&name) {
+                None => {
+                    return Ok(LocatedCaptureFolder {
+                        capture_folder: Self::new(
+                            captures.join(&name),
+                            &repository.join(OBJECTS_SEGMENT),
+                        )?,
+                        repository: repository.to_path_buf(),
+                        name,
+                    });
+                }
+                Some(PendingCarry::Awaited(write)) => drop(write.lock().await),
+                Some(PendingCarry::Unmade(unmade)) => carries.ask(&unmade).await?,
+                Some(PendingCarry::Written(carry)) => {
+                    let to = captures.join(carry.new_name());
+                    for old_name in carry.old_names() {
+                        packing
+                            .move_capture_folder(&captures.join(old_name), &to)
+                            .await?;
+                    }
+                    return Ok(LocatedCaptureFolder {
+                        capture_folder: Self::new(to, &carry.moved_to().join(OBJECTS_SEGMENT))?,
+                        repository: carry.moved_to().to_path_buf(),
+                        name: carry.new_name().to_owned(),
+                    });
+                }
+            }
+        }
     }
 
     // The capture folder at the git folder `folder`, attaching the object folder
@@ -288,6 +346,13 @@ impl CaptureFolder {
     }
 }
 
+// A capture folder found, the common git folder it reads objects from and its name.
+struct LocatedCaptureFolder {
+    capture_folder: CaptureFolder,
+    repository: PathBuf,
+    name: String,
+}
+
 /// Whether `folder` is a capture folder by its path: its name is 64 lowercase hex digits and its
 /// parent is an owner's captures folder, so a copy, a large file's folder and a folder still being
 /// made are not.
@@ -299,13 +364,16 @@ pub fn is_capture_folder(folder: &Path) -> bool {
     let is_capture_name = folder
         .file_name()
         .and_then(OsStr::to_str)
-        .is_some_and(|name| {
-            name.len() == CAPTURE_FOLDER_NAME_LENGTH
-                && name
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        });
+        .is_some_and(is_real_path_name);
     is_captures_parent && is_capture_name
+}
+
+/// Whether `name` is one [`real_path_name`] gives: 64 lowercase hex digits.
+pub(crate) fn is_real_path_name(name: &str) -> bool {
+    name.len() == REAL_PATH_NAME_LENGTH
+        && name
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Whether `name`, an entry of an owner's captures folder, names a capture folder still being made:

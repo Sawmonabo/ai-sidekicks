@@ -209,10 +209,7 @@ async fn a_before_capture_in_a_sparse_root_keeps_the_paths_outside_its_cone() {
     let service = CommandCaptureService::new(
         git.clone(),
         Arc::new(KeyedLock::new()),
-        Arc::new(CapturePacking::new(
-            git.clone(),
-            Arc::new(GitFloorReports::default()),
-        )),
+        Arc::new(CapturePacking::new(git.clone(), Arc::default())),
         Arc::new(GitFloorReports::default()),
     );
 
@@ -250,10 +247,7 @@ async fn a_capture_names_its_checkouts_real_path_and_its_repository() {
     let service = CommandCaptureService::new(
         git.clone(),
         Arc::new(KeyedLock::new()),
-        Arc::new(CapturePacking::new(
-            git.clone(),
-            Arc::new(GitFloorReports::default()),
-        )),
+        Arc::new(CapturePacking::new(git.clone(), Arc::default())),
         Arc::new(GitFloorReports::default()),
     );
 
@@ -292,10 +286,7 @@ async fn an_after_capture_reads_a_path_past_the_size_bound_as_deleted() {
     let service = CommandCaptureService::new(
         git.clone(),
         Arc::new(KeyedLock::new()),
-        Arc::new(CapturePacking::new(
-            git.clone(),
-            Arc::new(GitFloorReports::default()),
-        )),
+        Arc::new(CapturePacking::new(git.clone(), Arc::default())),
         Arc::new(GitFloorReports::default()),
     );
     let input = command_in(&repository, &owner);

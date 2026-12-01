@@ -1,15 +1,16 @@
 //! Where a daemon keeps the record of each lasting Codex service on a Codex folder, the person's
 //! own or an account's home, so a later daemon finds the same processes again: one JSON file per
 //! service, named for the socket it listens on, holding its process, the home's own socket, where
-//! its socket really is, whether it was asked to drain and the token, tag and port it exports its
-//! telemetry under, readable by the user alone, in a folder per Codex folder under the daemon's
-//! data folder, never in the Codex folder itself; each is replaced whole through a temporary file
-//! and read or written only under the one lock of its Codex folder's records, so two daemons never
-//! start two services on one socket. The lock's file is never removed: a lock follows
-//! the open file, so removing a file someone waits on would hand the next taker a lock on another
-//! file. A record that does not read, damaged, cut short or of another shape, is told apart by its
-//! error, which names where and how the read failed and never the text, since it holds a live
-//! token; what can still be read of it is the process and sockets it named.
+//! its socket really is, whether it was asked to drain, whether a service started beside it took
+//! its place and the token, tag and port it exports its telemetry under, readable by the user
+//! alone, in a folder per Codex folder under the daemon's data folder, never in the Codex folder
+//! itself; each is replaced whole through a temporary file and read or written only under the one
+//! lock of its Codex folder's records, so two daemons never start two services on one socket. The
+//! lock's file is never removed: a lock follows the open file, so removing a file someone waits on
+//! would hand the next taker a lock on another file. A record that does not read, damaged, cut
+//! short or of another shape, is told apart by its error, which names where and how the read
+//! failed and never the text, since it holds a live token; what can still be read of it is the
+//! process and sockets it named.
 
 use std::error::Error;
 use std::fs::{File, OpenOptions};
@@ -54,6 +55,9 @@ pub(crate) struct LastingServiceRecord {
     /// Whether the service was asked to drain, so it ends by itself once its running replies
     /// finish; such a service is never joined, nor is the home's link pointed at it.
     pub(crate) is_draining: bool,
+    /// Whether a service started beside it on an account's home took its place, so a later
+    /// daemon's start joins that one, never this one, which it drains.
+    pub(crate) is_replaced: bool,
     /// The token, tag and port the service exports its telemetry to the daemon under, which a
     /// later daemon that joins it admits; `None` for a service that exports nowhere.
     pub(crate) telemetry: Option<KeptLaunchTelemetry>,
@@ -98,6 +102,7 @@ impl LastingServiceRecord {
             home_socket,
             physical_socket: None,
             is_draining: false,
+            is_replaced: false,
             telemetry,
         }
     }
@@ -234,6 +239,21 @@ impl LastingServiceRecordFile {
             file: self.clone(),
             hold: Arc::new(lock),
         })
+    }
+
+    /// Takes the lock of the Codex folder's records as [`Self::lock`] does where that folder is
+    /// there; `None` where no record was ever kept for the folder, which a read leaves unmade.
+    /// Blocking. Fails as [`Self::lock`] does, and as the folder's read does.
+    pub(crate) fn lock_existing(&self) -> io::Result<Option<LockedServiceRecord>> {
+        let folder = self
+            .lock
+            .parent()
+            .expect("a record file sits in its folder");
+        match std::fs::symlink_metadata(folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+            Ok(_folder) => self.lock().map(Some),
+        }
     }
 }
 
@@ -411,6 +431,7 @@ mod tests {
             home_socket: data_folder.path().join("app-server-control.sock"),
             physical_socket: Some(data_folder.path().join("real.sock")),
             is_draining: true,
+            is_replaced: true,
             telemetry: Some(KeptLaunchTelemetry {
                 token: "a".repeat(64),
                 resource_tag: 7,

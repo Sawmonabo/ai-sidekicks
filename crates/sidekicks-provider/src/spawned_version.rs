@@ -105,16 +105,18 @@ pub(crate) fn parse_cli_version_report(raw: &str) -> DriverCliVersionReport {
 /// Resolves the configured command to the build to spawn and how the system starts it, in
 /// `spawn_environment`, the provider's own: a command holding a separator is taken as a path, a
 /// bare one is searched along the environment's `PATH` (never the daemon's), then through
-/// `command_search` in `search_folders`; the build found is resolved to its real path. Fails with
-/// [`DriverError::ExecutableUnresolvable`] naming the command as configured when it is blank, names
-/// no build, or names one the system cannot start, and with [`DriverError::Internal`] when a
-/// blocking task ends before it answers.
+/// `command_search` in `search_folders`, each build there read for its version with
+/// `version_arguments`, the driver's, before `--version`; the build found is resolved to its real
+/// path. Fails with [`DriverError::ExecutableUnresolvable`] naming the command as configured when
+/// it is blank, names no build, or names one the system cannot start, and with
+/// [`DriverError::Internal`] when a blocking task ends before it answers.
 pub(crate) async fn resolve_provider_executable(
     command_search: &ProviderCommandSearch,
     provider: &ProviderId,
     requested_command: String,
     spawn_environment: Vec<(String, String)>,
     search_folders: Vec<ProgramFolder>,
+    version_arguments: &[String],
 ) -> Result<ResolvedProviderExecutable, DriverError> {
     if requested_command.chars().all(is_ecmascript_whitespace) {
         let cause = io::Error::new(
@@ -139,7 +141,12 @@ pub(crate) async fn resolve_provider_executable(
             is_build_found,
         }) => {
             let found = command_search
-                .find(&requested_command, search_folders, &spawn_environment)
+                .find(
+                    &requested_command,
+                    search_folders,
+                    &spawn_environment,
+                    version_arguments,
+                )
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
             let Some(hit) = found else {
@@ -280,13 +287,12 @@ fn unresolvable(
 mod tests {
     use rstest::rstest;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-    use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_platforms::Spawner;
 
     use super::resolve_provider_executable;
     use crate::command_search::ProviderCommandSearch;
-    use crate::driver::PROVIDERS;
     use crate::driver::contract::error::DriverError;
+    use crate::driver::test_registry::first_provider;
 
     // A typed command path that names nothing is refused as a path the person typed, never as a
     // provider not installed, and a bare name no search finds is not installed. Killed by reading
@@ -303,7 +309,7 @@ mod tests {
         let search = ProviderCommandSearch::new(
             Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts"),
         );
-        let provider = ProviderId::new(PROVIDERS[0].id.to_owned()).expect("a provider id");
+        let provider = first_provider();
         let environment = vec![(
             "PATH".to_owned(),
             empty_search_path.path().to_string_lossy().into_owned(),
@@ -315,6 +321,7 @@ mod tests {
             command.to_owned(),
             environment,
             Vec::new(),
+            &[],
         )
         .await;
 

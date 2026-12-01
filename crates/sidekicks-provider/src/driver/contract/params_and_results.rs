@@ -18,7 +18,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::ProviderToolMetadata;
 use sidekicks_contracts::question::QuestionAnswer;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
+use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::controls::methods::{
     PermissionLevel, SessionMode, SessionReviewTarget,
 };
@@ -147,8 +147,8 @@ pub struct RunOpening {
 pub enum RunOpeningItem {
     /// A message.
     Message {
-        /// The message's words.
-        content: MessageContent,
+        /// The message's words; blank on a message of files alone.
+        content: MessageText,
         /// The message's files, in staging order.
         attachments: Vec<ArtifactId>,
         /// The skills picked for the message, in the order picked.
@@ -265,10 +265,12 @@ pub struct ListProviderCommandsParams {
 /// to read it against, `None` for the provider's current account, which the driver resolves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListModelsParams {
-    /// The session, only where this is the session's own provider; `None` for any other.
+    /// The session, only where this is the session's own provider; `None` for any other, and for
+    /// a list no session asks for.
     pub session_id: Option<SessionId>,
-    /// The account: the session's own bound account for its own provider; `None` for the
-    /// provider's current account, refused as no account is registered or none is current.
+    /// The account: the session's own bound account for its own provider, or each registered
+    /// account in turn for a list no session asks for; `None` for the provider's current account,
+    /// refused as no account is registered or none is current.
     pub provider_account_id: Option<ProviderAccountId>,
 }
 
@@ -295,4 +297,29 @@ pub struct LeadBindingCheckParams {
     pub effort: Option<ProviderToken>,
     /// The session options, where the binding sets any.
     pub options: Option<ProviderOptionSettings>,
+}
+
+/// One session a person typed in a terminal that runs on its own, outside any service the daemon
+/// runs, as the provider's own record of its running sessions names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandaloneTerminalSession {
+    /// The provider's id for the session.
+    pub id: String,
+    /// The name other sessions address it by, where the record gives one.
+    pub name: Option<String>,
+    /// The folder it runs in, where the record gives one.
+    pub folder: Option<PathBuf>,
+    /// What it is doing, as the record says.
+    pub activity: StandaloneTerminalActivity,
+}
+
+/// What a session that runs on its own is doing, as its provider's record of it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StandaloneTerminalActivity {
+    /// A turn is running.
+    Working,
+    /// It waits on the person's answer.
+    WaitingOnPerson,
+    /// No turn is running, or the record does not say.
+    Idle,
 }

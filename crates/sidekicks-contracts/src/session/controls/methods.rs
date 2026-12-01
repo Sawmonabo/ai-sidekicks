@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
+use crate::free_form_string::FilesystemPath;
 use crate::internal::branded::branded_uuid_id;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::mcp::server::{McpServerName, McpServerStatus};
@@ -181,7 +182,8 @@ pub struct SessionAutoCompactUpdateResponse {
     pub session_override: bool,
 }
 
-/// One tool server this session was started with. `enabled` is the session's own switch;
+/// One tool server this session was started with. `enabled` is the session's own switch, off
+/// too where every live leg reporting the server had its provider switch it off;
 /// `pendingUntilNextTurn` says a switch flipped mid-turn waits for the next turn. `reason` is
 /// the failure or sign-in reason, carried for a server that is not working.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -199,7 +201,8 @@ pub struct SessionMcpServer {
     )]
     #[schemars(with = "ComposedText")]
     pub reason: Option<ComposedText>,
-    /// The session's own switch.
+    /// Whether the server is on: the session's own switch, unless every live leg reporting it
+    /// had its provider switch it off.
     pub enabled: bool,
     /// Whether a switch flipped mid-turn waits for the next turn.
     pub pending_until_next_turn: bool,
@@ -491,12 +494,32 @@ pub enum TerminalProviderSessionState {
 pub struct TerminalProviderSession {
     /// The provider.
     pub provider: ProviderId,
-    /// The session's name.
+    /// The session's name, else the start of its first message, else its thread id.
     pub name: ComposedText,
+    /// Whether `name` is the session's own name, which a model may name it by, rather than the
+    /// start of its first message or its thread id.
+    pub is_named: bool,
     /// The provider's thread id.
     pub thread_id: ComposedText,
     /// Where it stands.
     pub state: TerminalProviderSessionState,
+    /// The folder it runs in; absent where the provider names none, as for a session whose read
+    /// failed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FilesystemPath")]
+    pub folder: Option<FilesystemPath>,
+    /// The model it runs on; absent where the provider names none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ComposedText")]
+    pub model: Option<ComposedText>,
 }
 
 /// The words a person reads for one provider that has sessions typed in a terminal.

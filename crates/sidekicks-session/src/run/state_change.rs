@@ -27,7 +27,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::account::usage_turns::sightings::release_ended_run_sightings_statement;
-use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
+use sidekicks_provider::run::state_entry::{ProviderProcessExit, RunStateEntry, RunStateReport};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
 use sidekicks_store::database::schema::RUN_TERMINAL_EVENT_TYPES_SQL;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
@@ -214,16 +214,26 @@ impl RunStateChange {
                 failure_cause,
                 provider_failure_detail,
                 process_exit,
-            } => SessionEvent::AgentRunFailed(state_change_payload!(
-                transition,
-                AgentRunFailedPayload,
-                AgentRunFailedNewState {
-                    intended_close,
-                    failure_cause,
-                    provider_failure_detail,
-                    process_exit
-                }
-            )),
+            } => {
+                let (provider, process_exit) = match process_exit {
+                    Some(ended) => {
+                        let ProviderProcessExit { provider, exit } = *ended;
+                        (Some(provider), exit)
+                    }
+                    None => (None, None),
+                };
+                SessionEvent::AgentRunFailed(state_change_payload!(
+                    transition,
+                    AgentRunFailedPayload,
+                    AgentRunFailedNewState {
+                        intended_close,
+                        failure_cause,
+                        provider_failure_detail,
+                        process_exit,
+                        provider
+                    }
+                ))
+            }
         }
     }
 }

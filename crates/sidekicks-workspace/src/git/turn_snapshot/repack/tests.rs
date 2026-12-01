@@ -9,7 +9,6 @@ use rstest::rstest;
 use sidekicks_platforms::{is_superuser, make_unwritable};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::scheduler::budget::ProcessorMeter;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
 use super::{CaptureFolderSweep, CapturePacking, is_fold_due};
@@ -208,7 +207,8 @@ async fn folder_with_eleven_packs(git: &GitRunner, root: &Path) -> (PathBuf, Pat
         .await
         .expect("the repository's git folder is read");
     let owner = root.join("owner");
-    let capture_folder = CaptureFolder::open_or_create(git, None, &owner, &common)
+    let packing = CapturePacking::new(git.clone(), Arc::default());
+    let capture_folder = CaptureFolder::open_or_create(git, None, &packing, &owner, &common)
         .await
         .expect("the capture folder is made");
     let folder = capture_folder.folder().to_path_buf();
@@ -373,17 +373,7 @@ async fn a_sweep_pass_clears_what_a_cut_git_or_a_crash_left_and_keeps_the_rest()
     let folder = capture_folder.folder();
     let settled = SystemTime::now() + SETTLED_READ_DELAY;
     let first = packing
-        .sweep_capture_folder(
-            None,
-            &owner,
-            &common,
-            None,
-            &[],
-            &[],
-            &[],
-            settled,
-            &ProcessorMeter::default(),
-        )
+        .sweep_capture_folder(None, &owner, &common, None, &[], &[], &[], settled)
         .await;
     let Ok(CaptureFolderSweep::Swept(pass)) = first else {
         panic!("the folder is swept, got {first:?}");
@@ -440,17 +430,7 @@ async fn a_sweep_pass_clears_what_a_cut_git_or_a_crash_left_and_keeps_the_rest()
     }
 
     let second = packing
-        .sweep_capture_folder(
-            None,
-            &owner,
-            &common,
-            Some(&pass),
-            &[],
-            &[],
-            &[],
-            settled,
-            &ProcessorMeter::default(),
-        )
+        .sweep_capture_folder(None, &owner, &common, Some(&pass), &[], &[], &[], settled)
         .await;
 
     assert!(
@@ -507,7 +487,6 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
             &[],
             &[],
             SystemTime::now(),
-            &ProcessorMeter::default(),
         )
         .await;
     assert!(
@@ -553,33 +532,13 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
 
     let settled = SystemTime::now() + SETTLED_READ_DELAY;
     let first = packing
-        .sweep_capture_folder(
-            None,
-            &owner,
-            &common,
-            None,
-            &[],
-            &[],
-            &[],
-            settled,
-            &ProcessorMeter::default(),
-        )
+        .sweep_capture_folder(None, &owner, &common, None, &[], &[], &[], settled)
         .await;
     let Ok(CaptureFolderSweep::Swept(pass)) = first else {
         panic!("the folder is swept, got {first:?}");
     };
     let second = packing
-        .sweep_capture_folder(
-            None,
-            &owner,
-            &common,
-            Some(&pass),
-            &[],
-            &[],
-            &[],
-            settled,
-            &ProcessorMeter::default(),
-        )
+        .sweep_capture_folder(None, &owner, &common, Some(&pass), &[], &[], &[], settled)
         .await;
     let Ok(CaptureFolderSweep::Skipped(idle)) = second else {
         panic!("the idle folder is skipped, got {second:?}");
@@ -589,17 +548,7 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
     let kept_config = std::fs::read(&config).expect("the folder's config is read");
     std::fs::write(&config, "[broken\n").expect("the folder's config is written");
     let third = packing
-        .sweep_capture_folder(
-            None,
-            &owner,
-            &common,
-            Some(&idle),
-            &[],
-            &[],
-            &[],
-            settled,
-            &ProcessorMeter::default(),
-        )
+        .sweep_capture_folder(None, &owner, &common, Some(&idle), &[], &[], &[], settled)
         .await;
     assert!(
         matches!(third, Ok(CaptureFolderSweep::Skipped(_))),
@@ -656,7 +605,6 @@ async fn a_sweep_of_a_deleted_repository_answers_its_absence_and_keeps_its_folde
             &[],
             &[],
             SystemTime::now(),
-            &ProcessorMeter::default(),
         )
         .await;
 

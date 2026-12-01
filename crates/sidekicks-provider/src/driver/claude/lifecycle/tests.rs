@@ -1,10 +1,9 @@
 use std::time::Duration;
 
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::text::FreeFormText;
 
 use crate::driver::claude::session::scripted::binding_id;
 use crate::driver::contract::params_and_results::{RunOpening, RunOpeningItem, StartRunParams};
@@ -24,6 +23,7 @@ mod resting_commands;
 mod resumed_runs;
 mod session_controls;
 mod settings_reads;
+mod side_question;
 mod staged_reviews;
 
 /// Longer than every restart's wait, so a restart that would come has come.
@@ -39,7 +39,7 @@ fn start_params(session_id: SessionId, run_id: RunId) -> StartRunParams {
             message_id: QueueItemId::new(&mint_uuid_v7().to_string())
                 .expect("a minted UUID is an item id"),
             item: RunOpeningItem::Message {
-                content: FreeFormText::new("go".to_owned()).expect("the words fit"),
+                content: MessageText::new("go".to_owned()).expect("the words fit"),
                 attachments: Vec::new(),
                 skills: Vec::new(),
             },

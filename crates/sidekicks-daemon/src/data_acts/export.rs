@@ -7,8 +7,11 @@
 //! `README.txt` a line for each part. Sessions are read a page of bounded text at a time and
 //! written as they are read, and a body too long for a page is written a frame at a time, so
 //! memory stays bounded whatever the store holds. The export writes one line to the service log,
-//! when it begins, naming its folder, which is how an export a restart cut short is found. A failed
-//! export removes its folder, so trying again into the same folder starts clean.
+//! when it begins, naming its folder. A failed export removes its folder, so trying again into the
+//! same folder starts clean. While it runs, a marker file in its folder and a record in the data
+//! folder naming that folder say it has not ended, and both go when it ends; the next start removes
+//! the folder of an export a restart cut short, but only while the marker is still in it, so a
+//! folder the person moved or reused keeps every file in it.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -32,6 +35,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::error_description::describe_error;
+use sidekicks_std::file::atomic_write::AtomicWriteError;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::connection::read_pool::{
@@ -49,6 +53,11 @@ use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
+
+pub(crate) use unfinished::set_aside_cut_short_export;
+use unfinished::{
+    UNFINISHED_MARKER_FILE_NAME, forget_running_export, record_running_export, remove_failed_export,
+};
 
 const SESSIONS_FOLDER_NAME: &str = "sessions";
 
@@ -110,6 +119,8 @@ pub(crate) struct DataExportDeps {
     pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
     /// The artifact store, whose payloads `files/` copies.
     pub(crate) payloads: Arc<PayloadStore>,
+    /// The service's data folder, which holds the running export's record.
+    pub(crate) data_folder: PathBuf,
 }
 
 /// Why an export could not start.
@@ -148,6 +159,10 @@ enum ExportError {
     Measure(#[source] io::Error),
     #[error("a write into the export's folder ended before it finished")]
     Interrupted(#[source] JoinError),
+    #[error("the running export could not be recorded")]
+    Record(#[from] AtomicWriteError),
+    #[error("the export's marker could not be removed from its folder")]
+    Marker(#[source] io::Error),
 }
 
 // The running export's hold on the one export slot: dropped, it frees the slot before the export's
@@ -256,7 +271,7 @@ impl DataExports {
             ended: None,
         };
         tokio::spawn(async move {
-            let ended = run_export(&deps, &destination, &progress, &stop).await;
+            let ended = run_export(&deps, &destination, job_id, &progress, &stop).await;
             running.end(ended);
         });
         Ok(job_id)
@@ -288,49 +303,68 @@ pub(crate) fn is_finished(progress: &DataExportProgress) -> bool {
     !matches!(progress, DataExportProgress::Running { .. })
 }
 
-// The export into `destination`, answering how it ended.
+// The export of `job_id` into `destination`, recorded as running until it ends, answering how it
+// ended. A failed export whose folder could not be removed keeps its record, so the next start
+// removes the folder.
 async fn run_export(
     deps: &DataExportDeps,
     destination: &Path,
+    job_id: DataExportJobId,
     progress: &watch::Sender<Option<DataExportProgress>>,
     stop: &CancellationToken,
 ) -> DataExportProgress {
-    let written = match write_export(deps, destination, progress, stop).await {
-        Ok(_) if stop.is_cancelled() => {
-            return DataExportProgress::Canceled {
-                path: folder_path(destination),
-            };
-        }
-        Ok(sessions_exported) => folder_bytes(destination.to_path_buf())
-            .await
-            .map(|total_bytes| (sessions_exported, total_bytes)),
-        Err(failure) => Err(failure),
-    };
-    match written {
-        Ok((sessions_exported, total_bytes)) => DataExportProgress::Completed {
+    let ended = match write_recorded_export(deps, destination, job_id, progress, stop).await {
+        Ok(None) => DataExportProgress::Canceled {
+            path: folder_path(destination),
+        },
+        Ok(Some((sessions_exported, total_bytes))) => DataExportProgress::Completed {
             path: folder_path(destination),
             sessions_exported,
             total_bytes: SafeInt::new(total_bytes).expect("an export's bytes are a safe integer"),
         },
         Err(failure) => {
-            if let Err(removal_failure) =
-                sidekicks_platforms::remove_tree_awaited(destination).await
-            {
-                tracing::warn!(
-                    folder = %destination.display(),
-                    error = &removal_failure as &(dyn Error + 'static),
-                    "the failed export's folder could not be removed"
-                );
-            }
             let message = describe_error(&failure);
-            DataExportProgress::Failed {
+            let failed = DataExportProgress::Failed {
                 message: FreeFormText::new(
                     cut_to_code_points(&message, ERROR_MESSAGE_MAX_LEN).to_owned(),
                 )
                 .expect("a failure's description is text without NUL"),
+            };
+            if let Err(removal_failure) = remove_failed_export(destination, job_id).await {
+                tracing::warn!(
+                    folder = %destination.display(),
+                    error = &removal_failure as &(dyn Error + 'static),
+                    "the failed export's folder could not be removed; the next start tries again"
+                );
+                return failed;
             }
+            failed
         }
+    };
+    forget_running_export(&deps.data_folder).await;
+    ended
+}
+
+// Records the export as running, writes it and takes its marker out, answering the sessions it
+// holds and its bytes, or `None` when it was canceled.
+async fn write_recorded_export(
+    deps: &DataExportDeps,
+    destination: &Path,
+    job_id: DataExportJobId,
+    progress: &watch::Sender<Option<DataExportProgress>>,
+    stop: &CancellationToken,
+) -> Result<Option<(SafeInt<0>, u64)>, ExportError> {
+    record_running_export(&deps.data_folder, destination, job_id).await?;
+    let sessions_exported = write_export(deps, destination, progress, stop).await?;
+    // Gone before the folder is measured, so a finished export neither counts nor holds it.
+    tokio::fs::remove_file(destination.join(UNFINISHED_MARKER_FILE_NAME))
+        .await
+        .map_err(ExportError::Marker)?;
+    if stop.is_cancelled() {
+        return Ok(None);
     }
+    let total_bytes = folder_bytes(destination.to_path_buf()).await?;
+    Ok(Some((sessions_exported, total_bytes)))
 }
 
 // Writes every session, the accounts and the README into `destination`, answering how many
@@ -677,6 +711,8 @@ async fn folder_bytes(folder: PathBuf) -> Result<u64, ExportError> {
     .map_err(|failure| ExportError::Measure(io::Error::other(failure)))?
     .map_err(|failure| ExportError::Measure(failure.into()))
 }
+
+mod unfinished;
 
 #[cfg(test)]
 mod tests;

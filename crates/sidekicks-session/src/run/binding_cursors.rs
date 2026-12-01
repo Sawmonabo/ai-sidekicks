@@ -9,7 +9,7 @@
 //! written is forgotten, and an open whose session closes while it reads opens none. An undo's
 //! confirmed cut is fenced here, where a fork's binding joins its run's cursors. The drivers write
 //! their bindings through the cursors, so a binding moved onto another account moves its cursor
-//! too.
+//! too, with the bindings its session's helpers ride in the same write.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -32,7 +32,7 @@ use sidekicks_provider::account::observer::AccountLiveTurns;
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, RuntimeBinding, RuntimeBindingRebind, RuntimeBindingRelaunch,
-    RuntimeBindingStore, RuntimeBindingStoreError,
+    RuntimeBindingStore, RuntimeBindingStoreError, read_binding, read_bindings_of_runs,
 };
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::cleanup_failures::CleanupFailures;
@@ -43,6 +43,10 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::events::session::followers::CommittedEvent;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 
+use crate::agent_tree::read::AgentTreeReadError;
+use crate::agent_tree::sweep::{
+    AGENT_TREE_SWEEP_STATEMENT_CAPACITY, DescendantStop, SweepRoot, read_descendants,
+};
 use crate::run::epochs::{ConfirmedCut, EpochBinding, EpochCursorError, ExecutionEpochs};
 use crate::run::read::{RunRead, RunStateReader};
 use crate::run::stored_leg::read_session_leg;
@@ -50,9 +54,11 @@ use crate::run::stored_state_change::read_stored_run_state_change;
 use crate::transcript::turn_attribution::{RunTurnReads, TurnAttributionError};
 
 /// The statements the cursors prepare on a pooled connection: a run's row, a session's run ids and
-/// their bindings for its leg, and the run's rollbacks and its turn starts and steers its standing
-/// is read from.
-pub const RUN_BINDING_CURSORS_STATEMENT_CAPACITY: usize = 3 + 2;
+/// their bindings for its leg, the run's rollbacks and its turn starts and steers its standing is
+/// read from, and a moved binding's row with the session's agents, the runs above them and the
+/// bindings they ride.
+pub const RUN_BINDING_CURSORS_STATEMENT_CAPACITY: usize =
+    3 + 2 + 2 + 1 + AGENT_TREE_SWEEP_STATEMENT_CAPACITY;
 
 /// Why a binding was not recorded or its cursor not opened; a binding whose cursor did not open
 /// is not recorded, and one whose row was not written keeps no cursor.
@@ -79,6 +85,9 @@ pub enum RunBindingCursorError {
     /// Where the run stands could not be read from its log.
     #[error("where the run stands could not be read from its log")]
     Standing(#[from] TurnAttributionError),
+    /// The agents of a moved binding's session could not be read.
+    #[error("the agents of a moved binding's session could not be read")]
+    AgentTree(#[from] AgentTreeReadError),
     /// The session closed while the open read, so no cursor opens for it.
     #[error("session {session_id} closed while its cursor opened, so none opens")]
     SessionClosed {
@@ -171,6 +180,25 @@ impl Drop for InFlightOperation<'_> {
     }
 }
 
+/// A throwaway copy of a session's conversation in flight on one of its bindings, such as a side
+/// question's, which an account move of the session's lead carries with it; it ends when this
+/// drops.
+pub struct CopyInFlight<'cursors> {
+    copies: &'cursors Mutex<HashMap<(SessionId, RuntimeBindingId), usize>>,
+    key: (SessionId, RuntimeBindingId),
+}
+
+impl Drop for CopyInFlight<'_> {
+    fn drop(&mut self) {
+        if let Entry::Occupied(mut entry) = lock(self.copies).entry(self.key.clone()) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
 /// Records each run's binding with its epoch cursor open, and drops the cursors runs left. The
 /// sessions' lock is taken before the cursors' and neither is held across an await.
 pub struct RunBindingCursors {
@@ -179,6 +207,8 @@ pub struct RunBindingCursors {
     store: Arc<RuntimeBindingStore>,
     epochs: Arc<Mutex<ExecutionEpochs>>,
     sessions: Mutex<HeldSessions>,
+    // How many copies of each session's conversation are in flight on each binding.
+    copies: Mutex<HashMap<(SessionId, RuntimeBindingId), usize>>,
     /// Holds an open once its run is read, before its cursor opens.
     #[cfg(test)]
     held_run_read_pause: sidekicks_std::pause_point::PausePoint,
@@ -200,8 +230,25 @@ impl RunBindingCursors {
             store,
             epochs,
             sessions: Mutex::new(HeldSessions::default()),
+            copies: Mutex::new(HashMap::new()),
             #[cfg(test)]
             held_run_read_pause: sidekicks_std::pause_point::PausePoint::default(),
+        }
+    }
+
+    /// Marks a copy of `session_id`'s conversation in flight on `binding_id` until the answer
+    /// drops, so an account move of the session's lead moves that binding with it, as it moves a
+    /// binding a helper rides.
+    pub fn hold_copy(
+        &self,
+        session_id: SessionId,
+        binding_id: RuntimeBindingId,
+    ) -> CopyInFlight<'_> {
+        let key = (session_id, binding_id);
+        *lock(&self.copies).entry(key.clone()).or_insert(0) += 1;
+        CopyInFlight {
+            copies: &self.copies,
+            key,
         }
     }
 
@@ -555,6 +602,84 @@ impl RunBindingCursors {
         Ok(held)
     }
 
+    // The bindings of `binding_id`'s provider on the account it leaves, other than `binding_id`,
+    // that its session's agents ride: each binding of its own run, which a copy asked on an older
+    // binding of it rides, and each binding of the run a live or interrupted agent below the lead
+    // runs under or of any run above that one, so a helper whose parent helper ended still finds
+    // the lead's, and each binding a copy of the session's conversation is in flight on. A run
+    // whose account was chosen for it keeps its binding there, the account the binding leaves
+    // included, and so does a run on another account. None for a binding with no row or a run no
+    // session holds.
+    async fn read_riders(
+        &self,
+        binding_id: RuntimeBindingId,
+    ) -> Result<Vec<RuntimeBindingId>, RunBindingCursorError> {
+        let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
+        let copies: Vec<(SessionId, RuntimeBindingId)> =
+            lock(&self.copies).keys().cloned().collect();
+        self.pool
+            .read(ReadLength::Long, move |reader| {
+                let Some(moved) = read_binding(reader, &binding_id)? else {
+                    return Ok::<_, RunBindingCursorError>(Vec::new());
+                };
+                let runs = RunStateReader::new(reader);
+                let Some(run) = runs.read_run(&moved.run_id)? else {
+                    return Ok(Vec::new());
+                };
+                let read_bound =
+                    session_read_bound(&*read_damaged_from_sequence, &run.session_id, None);
+                let mut ridden = HashSet::from([moved.run_id]);
+                for descendant in read_descendants(
+                    reader,
+                    &run.session_id,
+                    &SweepRoot::Session,
+                    None,
+                    read_bound,
+                )? {
+                    // A bridged or workflow run rides its own binding; a helper the one its
+                    // nearest bound ancestor holds, found by the walk up.
+                    let mut walked = match descendant.stop {
+                        DescendantStop::Run { run_id } => {
+                            ridden.insert(run_id);
+                            None
+                        }
+                        DescendantStop::Helper {
+                            carrying_run_id, ..
+                        } => Some(carrying_run_id),
+                    };
+                    while let Some(run_id) = walked
+                        && ridden.insert(run_id)
+                    {
+                        walked = runs
+                            .read_run_parentage(&run_id)?
+                            .and_then(|parentage| parentage.parent_run_id);
+                    }
+                }
+                let ridden: Vec<RunId> = ridden.into_iter().collect();
+                let mut riders = read_bindings_of_runs(reader, &ridden)?;
+                for (session_id, copy_binding_id) in copies {
+                    if session_id == run.session_id
+                        && !riders.iter().any(|rider| rider.id == copy_binding_id)
+                        && let Some(copy_binding) = read_binding(reader, &copy_binding_id)?
+                    {
+                        riders.push(copy_binding);
+                    }
+                }
+                let left = &moved.spawn_config.provider_account_id;
+                Ok(riders
+                    .into_iter()
+                    .filter(|rider| {
+                        rider.id != binding_id
+                            && rider.provider_name == moved.provider_name
+                            && rider.spawn_config.provider_account_id == *left
+                            && !rider.spawn_config.is_account_pinned
+                    })
+                    .map(|rider| rider.id)
+                    .collect())
+            })
+            .await
+    }
+
     // Opens `binding`'s cursor at `standing`, where its run stands, in `session_id`'s cursors,
     // first dropping the cursors of the session's runs that have ended; refused for a session that
     // closed meanwhile.
@@ -606,8 +731,9 @@ impl AccountLiveTurns for RunBindingCursors {
     }
 }
 
-/// The store's writes, the account move also moving the binding's open cursor, so the sessions
-/// with a live turn on an account are the ones running on it now.
+/// The store's writes, the account move also moving the bindings its session's helpers ride and
+/// every moved binding's open cursor, so the sessions with a live turn on an account are the ones
+/// running on it now.
 impl RuntimeBindingWriter for RunBindingCursors {
     fn rebind(
         &self,
@@ -624,20 +750,31 @@ impl RuntimeBindingWriter for RunBindingCursors {
         self.store.keep_recovery_data(binding_id, runtime_metadata)
     }
 
-    /// Fails as the store's move fails, the cursor then left on the account it was on.
+    /// Moves the binding and the bindings its session's agents ride on the account it leaves in
+    /// one write, then their cursors under one hold, so no usage is charged to the account the
+    /// binding left between the two. Fails with [`RuntimeBindingStoreError::NoRowToWrite`] when
+    /// the binding has no row, any rider found before its row went moving all the same, row and
+    /// cursor; fails as the riders' read or the store's move fails, every row and cursor then
+    /// left where it was.
     fn move_account(
         &self,
         binding_id: RuntimeBindingId,
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
-            RuntimeBindingWriter::move_account(
-                &*self.store,
-                binding_id.clone(),
-                provider_account_id.clone(),
-            )
-            .await?;
-            lock(&self.epochs).move_account(&binding_id, provider_account_id);
+            let riders = self.read_riders(binding_id.clone()).await?;
+            let had_row = self
+                .store
+                .move_account(&binding_id, &riders, &provider_account_id)
+                .await?;
+            let mut epochs = lock(&self.epochs);
+            for rider in &riders {
+                epochs.move_account(rider, provider_account_id.clone());
+            }
+            if !had_row {
+                return Err(RuntimeBindingStoreError::NoRowToWrite { binding_id }.into());
+            }
+            epochs.move_account(&binding_id, provider_account_id);
             Ok(())
         }
         .boxed()

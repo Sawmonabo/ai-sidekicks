@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use futures::future::BoxFuture;
+use secrecy::SecretString;
+use serde_json::{Map, Value};
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
@@ -27,20 +29,24 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use tokio::time::Instant;
 
 use crate::command::channel::stop::StoppedCommandParties;
+use crate::command::helper_background::HelperBackgroundParams;
+use crate::driver::agent_tools::AgentToolCaller;
 use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use crate::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams,
     ListModelsParams, ListModesParams, ListProviderCommandsParams, ProviderCommandsSubscription,
-    ProviderReportedLevel, RespondToRequestParams, SessionProcessState, StartRunParams,
+    ProviderReportedLevel, RespondToRequestParams, SessionProcessState, StandaloneTerminalSession,
+    StartRunParams,
 };
 use crate::driver::contract::plan_verdict::{AnswerPlanParams, PlanVerdictAnswer};
 use crate::driver::contract::sign_in::{
-    McpServerAddressRead, McpServerAddressReading, ProviderSignInTakeover,
+    McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, ProviderSignInTakeover,
     ProviderSignInTakeoverRequest,
 };
 use crate::driver::daemon_stop::DaemonStopIntent;
@@ -62,15 +68,19 @@ use crate::driver::run_control::{
     OverrideDenialParams, PauseRunParams, PickedSkill, ReattachHelpersParams, ResumeRunOutcome,
     ResumeRunParams, TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
+use crate::driver::session_control::auth_probe::DriverAuthProbeResult;
 use crate::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, ClearSessionGoalParams, CloseSessionParams,
-    CreateSessionParams, DriverAuthProbeResult, DriverGoalResult, DriverHandoverBriefResult,
-    DriverResumeResult, EndKeptTurnsParams, ExportHandoverBriefParams, KeptTurnsEnding,
-    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
-    ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams,
-    RevokeRuleParams, SessionCommandAnswer, SessionToolServer, SetSessionGoalParams,
-    SettleHeldToolCallsParams, StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
+    CreateSessionParams, DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult,
+    EndKeptTurnsParams, ExportHandoverBriefParams, KeptTurnsEnding, MoveSessionToForkParams,
+    MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
+    ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
+    SessionCommandAnswer, SessionToolServer, SetSessionGoalParams, SettleHeldToolCallsParams,
+    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
     UpdatePermissionLevelParams, UpdateSessionModeParams,
+};
+use crate::driver::session_messages::{
+    SessionMessageDelivery, SessionMessageSent, SessionWaitWording,
 };
 use crate::driver::task_list::{TaskListChange, ToolCallRecord};
 use crate::port::running_command_publisher::{
@@ -380,9 +390,9 @@ pub trait ProviderDriver: Send + Sync {
     /// Settles the tool calls a session held in the background. At rest after a restart or the
     /// person's Stop of the daemon, while no process of it runs: each ends as the provider kept it
     /// or as the restart or Stop ended it, one its record keeps under a Stop waits for the next
-    /// resume, and every one of a closed session ends. For an undo, the calls it names end
-    /// stopped on the session's live process, each close recorded before the settle answers;
-    /// fails `NoLiveSession` for an undo with no live process.
+    /// resume, and every one of a closed session ends, a task still running on its server stopped
+    /// first. For an undo, the calls it names end stopped on the session's live process, each close
+    /// recorded before the settle answers; fails `NoLiveSession` for an undo with no live process.
     fn settle_held_tool_calls(
         &self,
         params: SettleHeldToolCallsParams,
@@ -501,9 +511,10 @@ pub trait ProviderDriver: Send + Sync {
 
     /// Switches `session_id`'s tool servers to `tool_servers`, the whole set with each server's
     /// switch: written first to the stored set of run `run_id`'s leg, which a relaunch reads, then
-    /// carried to the live conversation, answering when the provider takes it. Fails only as the
-    /// stored write fails, with nothing applied; once the set is stored, a live apply that cannot
-    /// land now answers that the switch waits for the next turn, or the next start once closed.
+    /// carried to the live conversation, answering when the provider takes it; nothing another
+    /// session reads changes. Fails only as the stored write fails, with nothing applied; once the
+    /// set is stored, a live apply that cannot land now answers that the switch waits for the next
+    /// turn, or the next start once closed.
     fn switch_session_mcp_servers(
         &self,
         session_id: SessionId,
@@ -555,6 +566,14 @@ pub trait ProviderDriver: Send + Sync {
     fn move_command_to_background(
         &self,
         params: RunningCommandParams,
+    ) -> BoxFuture<'_, Result<bool, DriverError>>;
+
+    /// Moves a helper of the provider's own that a thread of the session waits on to the
+    /// background, answering whether the provider moved it, `false` when no thread waited on it;
+    /// refused `provider.capability.unsupported` where the provider moves no helper.
+    fn move_helper_to_background(
+        &self,
+        params: HelperBackgroundParams,
     ) -> BoxFuture<'_, Result<bool, DriverError>>;
 
     /// Writes the person's input to the agent's running command, then ends its input where asked;
@@ -694,13 +713,14 @@ pub trait ProviderDriver: Send + Sync {
         params: AnswerSessionCommandParams,
     ) -> BoxFuture<'_, Result<SessionCommandAnswer, DriverError>>;
 
-    /// Asks a side question on a throwaway copy of the conversation; resolves once it is answered,
-    /// is refused `session.sideQuestion.refused` when the model refuses it, and fails as the
+    /// Asks a side question on a throwaway copy of the conversation; resolves to the copy's answer
+    /// once it is answered, or `None` once a close or the daemon's stop let the copy go first. Is
+    /// refused `session.sideQuestion.refused` when the model refuses it, and fails as the
     /// question's turn fails.
     fn ask_side_question(
         &self,
         params: AskSideQuestionParams,
-    ) -> BoxFuture<'_, Result<(), DriverError>>;
+    ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>>;
 
     /// Takes the session's summary for a hand-over brief on a throwaway copy of its conversation,
     /// the session's own conversation left as it was and starting no turn; the copy's one turn is
@@ -728,6 +748,22 @@ pub trait ProviderDriver: Send + Sync {
     /// The inbox addresses the daemon holds for every session, where this provider's sessions
     /// must answer them; `None` for a provider whose sessions answer no inbox.
     fn session_inbox_addresser(&self) -> Option<Arc<dyn SessionInboxAddresser>>;
+
+    /// Delivers another session's message, a wait's wake-up or a reminder into the delivery's
+    /// target, the way the provider takes one: answers `Sent` once it is with the provider or held
+    /// by the daemon for the receiver's next chance, and `Refused` with the provider's words where
+    /// the receiver's reach refused it. What becomes of it afterwards reaches the session message
+    /// readings, keyed by its id. Fails when the target is no session the driver can reach, for a
+    /// kind its provider is never sent, and as the provider's requests fail.
+    fn deliver_session_message(
+        &self,
+        delivery: SessionMessageDelivery,
+    ) -> BoxFuture<'_, Result<SessionMessageSent, DriverError>>;
+
+    /// The words the wait tool answers with in `wording`'s case, worded by how the provider waits
+    /// on another session; `None` for a case the provider's wait never meets, such as a held call's
+    /// end on a provider that answers the call at once.
+    fn compose_session_wait_text(&self, wording: SessionWaitWording) -> Option<String>;
 
     /// The provider's own acts on one account's home, one object built with the driver, which
     /// the account plane runs every provider's account acts through.
@@ -769,6 +805,16 @@ pub trait ProviderDriver: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    /// The sessions a person typed in a terminal that run on their own, outside any service the
+    /// daemon runs, read as they are now; the sessions the daemon hosts are never among them.
+    /// Empty for a provider whose terminal sessions run only inside its shared service. Fails when
+    /// the provider's record of them cannot be read.
+    fn list_standalone_terminal_sessions(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<StandaloneTerminalSession>, DriverError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// Signs in to an MCP server through the provider's own client, in a folder of the daemon's
     /// own deleted after, and answers the credentials the provider saved there. Fails with
     /// [`DriverError::NoPersonServerEntry`] for a binding with no entry of the person's at the
@@ -806,4 +852,38 @@ pub trait ProviderDriver: Send + Sync {
         &self,
         requests: Vec<McpServerAddressRead>,
     ) -> BoxFuture<'_, Vec<Result<McpServerAddressReading, DriverError>>>;
+
+    /// The secret of the client the server's owner issued, read for `request`'s entry where the
+    /// provider's own client reads it at a sign-in; `None` where the entry names no client id or
+    /// the provider keeps no secret for it. The secret is held only in memory. Fails with
+    /// [`DriverError::NoPersonServerEntry`] as the address read does, and as the entry, the
+    /// provider's credential store or the program that prints the secret fails, so an unreadable
+    /// secret never reads as none.
+    fn read_mcp_owner_client_secret(
+        &self,
+        request: McpServerAddressRead,
+    ) -> BoxFuture<'_, Result<Option<SecretString>, DriverError>>;
+
+    /// What a sign-in to `request`'s server reads from its entry, each config the reads share read
+    /// once: the whole address, as [`ProviderDriver::read_mcp_server_addresses`] reads it; the
+    /// redirect the provider's own client sends, where the provider's rule sets one an owner may
+    /// have registered, `None` where the entry's declared callback is the whole of it or the
+    /// provider listens on a free port at a path it registers itself; and, where
+    /// `is_owner_client_secret_read`, the secret as
+    /// [`ProviderDriver::read_mcp_owner_client_secret`] reads it. Fails as those reads fail, the
+    /// address's `NoPersonServerEntry` included.
+    fn read_mcp_sign_in_entry(
+        &self,
+        request: McpServerAddressRead,
+        is_owner_client_secret_read: bool,
+    ) -> BoxFuture<'_, Result<McpSignInEntryReading, DriverError>>;
+
+    /// The run behind a call of the daemon's tools on `session_id`, read from the call's `_meta` as
+    /// the provider sends it: the lead's running run, or the child run of the helper that made the
+    /// call. `None` when the `_meta` names no run the session holds, which the tool server refuses.
+    fn calling_run(
+        &self,
+        session_id: SessionId,
+        call_meta: Map<String, Value>,
+    ) -> BoxFuture<'_, Option<AgentToolCaller>>;
 }

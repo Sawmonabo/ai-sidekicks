@@ -12,7 +12,7 @@ use std::convert::Infallible;
 use std::future::pending;
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -44,6 +44,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::TerminalId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_platforms::{ChildEnd, daemon_run_folder, pin_identified_process, process_identity};
+use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
 /// How long a connect waits for the daemon's answer to its handshake, in milliseconds; a start
@@ -818,10 +819,4 @@ fn wire_reply(reply: RawReply) -> WireReply {
             .map(|attachment| Buffer::from(attachment.to_vec()))
             .collect(),
     }
-}
-
-/// The mutex's guard, a poisoned one included: the maps hold only cancel tokens, and a shell's
-/// input is whole between calls.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

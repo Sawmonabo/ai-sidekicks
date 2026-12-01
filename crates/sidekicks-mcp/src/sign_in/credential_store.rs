@@ -1,9 +1,11 @@
 //! The keychain custody of each MCP server's sign-in: one item per server, filed under the
 //! server's keyed digest, never its address, holding the server's address as its binding declared
 //! it, rmcp's stored credentials, access token included, for a `DPoP` sign-in the proof key's
-//! scalar, for a confidential client its secret, and the authorization server metadata address
-//! the sign-in read in place of discovery, written whole by one verified write, so a token is never
-//! kept beside another sign-in's key, secret or metadata address.
+//! scalar, for a confidential client the server issued its secret, for a client the server's
+//! owner issued the binding its secret is read through again at each renewal and revocation, never
+//! the secret itself, and the authorization server metadata address the sign-in read in place of
+//! discovery, written whole by one verified write, so a token is never kept beside another
+//! sign-in's key, secret or metadata address.
 //!
 //! A server's item is read from the keychain at most once per daemon life: every later read, from
 //! any store over the same custody, is served from memory, so a request to the server costs no
@@ -34,6 +36,7 @@ use rmcp::transport::auth::{
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret as _, SecretBox, SecretString};
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
@@ -44,7 +47,7 @@ use url::Url;
 
 use crate::sign_in::address_digest::{
     ADDRESS_KEY_ACCOUNT, ServerAddressDigest, ServerAddressKey, ServerAddressKeyError,
-    ServerAddressKeys,
+    ServerAddressKeys, ServerDigestRows,
 };
 
 /// A `DPoP` proof key's 32-byte P-256 scalar, wiped when it drops.
@@ -66,14 +69,19 @@ pub(crate) struct HeldSignIn {
         with = "dpop_key_text"
     )]
     pub(crate) dpop_key: Option<Arc<DpopKeyScalar>>,
-    /// The secret of the confidential client the tokens were issued to, which every renewal
-    /// sends; `None` for a public client.
+    /// The secret the server issued the confidential client the tokens were issued to, which
+    /// every renewal sends; `None` for a public client and for a client its owner issued.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "client_secret_text"
     )]
     pub(crate) client_secret: Option<SecretString>,
+    /// The binding whose entry names the client the server's owner issued, where the tokens were
+    /// issued to that client: its secret is read again through the binding's provider at each
+    /// renewal and revocation, so a rotated secret is sent and none is kept here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_client_binding: Option<McpServerBindingRef>,
     /// The address of the authorization server's metadata the sign-in read in place of
     /// discovery, which its revocation reads again; `None` where the sign-in discovered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +97,7 @@ impl fmt::Debug for HeldSignIn {
             .field("credentials", &self.credentials)
             .field("dpop_key", &self.dpop_key)
             .field("client_secret", &self.client_secret)
+            .field("owner_client_binding", &self.owner_client_binding)
             .field(
                 "has_authorization_server_metadata_url",
                 &self.authorization_server_metadata_url.is_some(),
@@ -192,8 +201,10 @@ enum SecretsOnSave {
         server_address: McpServerAddress,
         // Its proof key, or none for a bearer sign-in.
         dpop_key: Option<Arc<DpopKeyScalar>>,
-        // The secret the server issued its client, or none for a public client.
+        // The secret the server issued its client, or none for a public client and an owner's.
         client_secret: Option<SecretString>,
+        // The binding naming the owner's client the attempt signs in as, or none for any other.
+        owner_client_binding: Option<McpServerBindingRef>,
         // The metadata address the attempt read in place of discovery, or none where it
         // discovered.
         authorization_server_metadata_url: Option<String>,
@@ -201,7 +212,8 @@ enum SecretsOnSave {
 }
 
 impl SignInCustody {
-    /// The custody of sign-ins kept in `keychain`, the `ai-sidekicks-mcp-sign-ins` service.
+    /// The custody of sign-ins kept in `keychain`, the `ai-sidekicks-mcp-sign-ins` service, which
+    /// the operating system's store files under that word and the install's mark.
     pub fn new(keychain: Arc<dyn SecretKeychain>) -> Arc<Self> {
         Arc::new(Self {
             keys: ServerAddressKeys::new(Arc::clone(&keychain)),
@@ -230,6 +242,12 @@ impl SignInCustody {
         self.keys.digest(address).await
     }
 
+    /// Has `rows` rewritten whenever a lost address key's replacement moves the sign-ins to new
+    /// digests; only the first rows given are kept.
+    pub(crate) fn follow_moves_with(&self, rows: Arc<dyn ServerDigestRows>) {
+        self.keys.follow_moves_with(rows);
+    }
+
     /// The address key every server's digest is made with, for a caller that digests many
     /// addresses at once. Fails with [`ServerAddressKeyError`] when the keychain cannot give it.
     pub(crate) async fn address_key(&self) -> Result<Arc<ServerAddressKey>, ServerAddressKeyError> {
@@ -238,11 +256,19 @@ impl SignInCustody {
 
     /// Marks signed in every server the keychain files a sign-in for, reading no item: each
     /// server this daemon life has not read or written yet, under its custody's lock, so a seed
-    /// that ends after a sign-in, a sign-out or a refused renewal there never undoes it. Fails with
-    /// the [`KeychainRefusal`] when the keychain refuses to list its items.
-    pub async fn seed_signed_in(&self) -> Result<(), KeychainRefusal> {
+    /// that ends after a sign-in, a sign-out or a refused renewal there never undoes it. Where a
+    /// sign-in is filed the address key is read first and the items listed again, so a lost key's
+    /// sign-ins are listed once filed under the new one; where none is, no key is read or made.
+    /// Fails with [`SignInCustodyError`] when the address key cannot be read or the keychain
+    /// refuses to list its items.
+    pub(crate) async fn seed_signed_in(&self) -> Result<(), SignInCustodyError> {
+        let is_sign_in = |account: &String| account != ADDRESS_KEY_ACCOUNT;
+        if !self.keychain.accounts().await?.iter().any(is_sign_in) {
+            return Ok(());
+        }
+        self.keys.read().await?;
         for account in self.keychain.accounts().await? {
-            if account == ADDRESS_KEY_ACCOUNT {
+            if !is_sign_in(&account) {
                 continue;
             }
             let server = self.server(&ServerAddressDigest::from_stored(account));
@@ -312,6 +338,7 @@ impl SignInCustody {
                 server_address: address.clone(),
                 dpop_key,
                 client_secret,
+                owner_client_binding: None,
                 authorization_server_metadata_url: None,
             },
         )
@@ -421,15 +448,7 @@ impl SignInCustody {
         }
         let held = match self.keychain.read(server.account.as_str()).await? {
             None => None,
-            Some(item) => Some(Arc::new(
-                serde_json::from_str::<HeldSignIn>(item.expose_secret()).map_err(|error| {
-                    SignInCustodyError::Unreadable {
-                        category: error.classify(),
-                        line: error.line(),
-                        column: error.column(),
-                    }
-                })?,
-            )),
+            Some(item) => Some(Arc::new(read_held_sign_in(&item)?)),
         };
         *state = HeldState::Read(held.clone());
         Ok(held)
@@ -473,6 +492,29 @@ impl McpCredentialStore {
         } = &mut self.secrets_on_save
         {
             *authorization_server_metadata_url = metadata_address.map(Url::to_string);
+        }
+        self
+    }
+
+    /// This store, recording beside the sign-in an attempt's save keeps that its client is the
+    /// one the server's owner issued, which `binding`'s entry names, where one is given: the
+    /// secret is then read again through the binding's provider at each renewal and revocation,
+    /// so the attempt's copy of it is not kept. A held sign-in's store is left as it is.
+    pub(crate) fn signing_in_as_owner_client(
+        mut self,
+        binding: Option<&McpServerBindingRef>,
+    ) -> Self {
+        if let (
+            SecretsOnSave::Attempt {
+                client_secret,
+                owner_client_binding,
+                ..
+            },
+            Some(binding),
+        ) = (&mut self.secrets_on_save, binding)
+        {
+            *client_secret = None;
+            *owner_client_binding = Some(binding.clone());
         }
         self
     }
@@ -550,76 +592,88 @@ impl CredentialStore for McpCredentialStore {
     // attempt began, and a kept save marks the server signed in, all under the custody's lock.
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
         let mut state = self.server.held.lock().await;
-        let (server_address, dpop_key, client_secret, authorization_server_metadata_url) =
-            match &self.secrets_on_save {
-                SecretsOnSave::Held { renewal } => {
-                    let held = self
-                        .read_through(&mut state)
-                        .await
-                        .map_err(|error| store_error(&error))?;
-                    let began_from = lock(renewal).began_from.clone();
-                    let Some(held) = held.filter(|held| {
-                        began_from
-                            .as_ref()
-                            .is_some_and(|began_from| Arc::ptr_eq(began_from, held))
-                    }) else {
-                        let (
-                            server_address,
-                            dpop_key,
-                            client_secret,
-                            authorization_server_metadata_url,
-                        ) = began_from.map_or(
-                            (self.address.clone(), None, None, None),
-                            |began_from| {
-                                (
-                                    began_from.server_address.clone(),
-                                    began_from.dpop_key.clone(),
-                                    began_from.client_secret.clone(),
-                                    began_from.authorization_server_metadata_url.clone(),
-                                )
-                            },
-                        );
-                        *lock(&self.server.refused_renewal) = Some(Arc::new(HeldSignIn {
-                            server_address,
-                            credentials,
-                            dpop_key,
-                            client_secret,
-                            authorization_server_metadata_url,
-                        }));
-                        return Err(AuthError::CredentialStoreError(
-                            RenewedSignInGone.to_string(),
-                        ));
-                    };
-                    (
-                        held.server_address.clone(),
-                        held.dpop_key.clone(),
-                        held.client_secret.clone(),
-                        held.authorization_server_metadata_url.clone(),
-                    )
+        let (
+            server_address,
+            dpop_key,
+            client_secret,
+            owner_client_binding,
+            authorization_server_metadata_url,
+        ) = match &self.secrets_on_save {
+            SecretsOnSave::Held { renewal } => {
+                let held = self
+                    .read_through(&mut state)
+                    .await
+                    .map_err(|error| store_error(&error))?;
+                let began_from = lock(renewal).began_from.clone();
+                let Some(held) = held.filter(|held| {
+                    began_from
+                        .as_ref()
+                        .is_some_and(|began_from| Arc::ptr_eq(began_from, held))
+                }) else {
+                    let (
+                        server_address,
+                        dpop_key,
+                        client_secret,
+                        owner_client_binding,
+                        authorization_server_metadata_url,
+                    ) = began_from.map_or(
+                        (self.address.clone(), None, None, None, None),
+                        |began_from| {
+                            (
+                                began_from.server_address.clone(),
+                                began_from.dpop_key.clone(),
+                                began_from.client_secret.clone(),
+                                began_from.owner_client_binding.clone(),
+                                began_from.authorization_server_metadata_url.clone(),
+                            )
+                        },
+                    );
+                    *lock(&self.server.refused_renewal) = Some(Arc::new(HeldSignIn {
+                        server_address,
+                        credentials,
+                        dpop_key,
+                        client_secret,
+                        owner_client_binding,
+                        authorization_server_metadata_url,
+                    }));
+                    return Err(AuthError::CredentialStoreError(
+                        RenewedSignInGone.to_string(),
+                    ));
+                };
+                (
+                    held.server_address.clone(),
+                    held.dpop_key.clone(),
+                    held.client_secret.clone(),
+                    held.owner_client_binding.clone(),
+                    held.authorization_server_metadata_url.clone(),
+                )
+            }
+            SecretsOnSave::Attempt {
+                since,
+                server_address,
+                dpop_key,
+                client_secret,
+                owner_client_binding,
+                authorization_server_metadata_url,
+            } => {
+                if self.server.sign_outs.load(Ordering::Acquire) != since.0 {
+                    return Err(AuthError::CredentialStoreError(SignedOutSince.to_string()));
                 }
-                SecretsOnSave::Attempt {
-                    since,
-                    server_address,
-                    dpop_key,
-                    client_secret,
-                    authorization_server_metadata_url,
-                } => {
-                    if self.server.sign_outs.load(Ordering::Acquire) != since.0 {
-                        return Err(AuthError::CredentialStoreError(SignedOutSince.to_string()));
-                    }
-                    (
-                        server_address.clone(),
-                        dpop_key.clone(),
-                        client_secret.clone(),
-                        authorization_server_metadata_url.clone(),
-                    )
-                }
-            };
+                (
+                    server_address.clone(),
+                    dpop_key.clone(),
+                    client_secret.clone(),
+                    owner_client_binding.clone(),
+                    authorization_server_metadata_url.clone(),
+                )
+            }
+        };
         let sign_in = HeldSignIn {
             server_address,
             credentials,
             dpop_key,
             client_secret,
+            owner_client_binding,
             authorization_server_metadata_url,
         };
         let item =
@@ -688,6 +742,18 @@ impl Drop for RenewalGuard {
     fn drop(&mut self) {
         *lock(&self.0) = RenewalState::default();
     }
+}
+
+/// The sign-in a keychain item holds. Fails with [`SignInCustodyError::Unreadable`], naming no
+/// value it read, when the item is not a sign-in.
+pub(crate) fn read_held_sign_in(item: &SecretString) -> Result<HeldSignIn, SignInCustodyError> {
+    serde_json::from_str(item.expose_secret()).map_err(|error: serde_json::Error| {
+        SignInCustodyError::Unreadable {
+            category: error.classify(),
+            line: error.line(),
+            column: error.column(),
+        }
+    })
 }
 
 // rmcp's store error, which carries text alone: the refusal's words, which name no value.

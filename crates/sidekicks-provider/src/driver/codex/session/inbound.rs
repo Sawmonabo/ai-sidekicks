@@ -41,7 +41,7 @@ use crate::driver::codex::session::calls::CodexSessionReading;
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::session::establishment::CodexInPlaceOutcome;
 use crate::driver::codex::session::lifecycle_call::CodexLifecycleCall;
-use crate::driver::codex::session::recovery::CodexDroppedTurns;
+use crate::driver::codex::session::recovery::dropped_turns::CodexDroppedTurns;
 use crate::driver::codex::session::recovery::in_place_resume::CodexInPlaceResumeCall;
 use crate::driver::codex::session::rewind::CodexMessageTurn;
 use crate::driver::codex::telemetry::exported_response::CodexExportedResponse;
@@ -103,6 +103,9 @@ pub(crate) enum CodexSessionInbound {
     /// The completed responses one hand-over stated on the session's threads: an export's, or a
     /// rollout file's one read, priced together.
     ExportedResponses(Vec<CodexExportedResponse>),
+    /// The service began a new reading of its settings for the session, ahead of the config
+    /// warnings that reading sends, so every earlier ignored-settings notice ends.
+    SettingsReadingBegan,
 }
 
 /// A session's move onto another account, queued at the place among its frames where the service
@@ -332,6 +335,14 @@ pub(crate) struct CodexSessionInboundReceiver {
     depth: Arc<QueueDepth>,
 }
 
+#[cfg(test)]
+impl CodexSessionInboundReceiver {
+    /// The next item already queued, `None` while none is.
+    pub(crate) fn try_next(&mut self) -> Option<CodexSessionInbound> {
+        self.receiver.try_recv().ok()
+    }
+}
+
 /// How deep a queue is, and the depth at which it is next logged.
 #[derive(Debug)]
 struct QueueDepth {
@@ -426,6 +437,9 @@ pub(crate) trait CodexSessionInboundHandler: Send {
     /// Moves the session onto another account at its place among the frames.
     fn account_moved(&mut self, account_move: CodexAccountMove) -> BoxFuture<'_, ()>;
 
+    /// Ends the session's earlier ignored-settings notices, ahead of a new reading's warnings.
+    fn settings_reading_began(&mut self) -> BoxFuture<'_, ()>;
+
     /// Takes the completed responses one hand-over stated, each passed over where another source
     /// priced its request first, and prices the rest together; what the session cannot file is
     /// charged as its account's spend outside any session.
@@ -481,6 +495,7 @@ pub(crate) async fn drain_codex_session_inbound(
             CodexSessionInbound::ExportedResponses(responses) => {
                 handler.exported_responses(responses).await;
             }
+            CodexSessionInbound::SettingsReadingBegan => handler.settings_reading_began().await,
         }
     }
 }

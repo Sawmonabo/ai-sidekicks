@@ -12,6 +12,7 @@ use sidekicks_contracts::run::events::{CutGroupStart, RunStateChangeState, TurnE
 use sidekicks_contracts::session::controls::events::RunSafetyBufferingUpdatedPayload;
 use sidekicks_contracts::turn::{ProviderTurnId, TurnTasksUpdate};
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::redaction::scrub_credentials;
 
 use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::delivery::failure_cause::{
@@ -23,7 +24,7 @@ use crate::driver::codex::delivery::frames::{
     CodexTurnMove, CodexTurnRun, read_turn_ending, report_unattributed,
 };
 use crate::driver::codex::delivery::memory::{CodexTurnErrorReading, read_codex_error_kind};
-use crate::driver::codex::delivery::notices::{provider_words, release_reroute};
+use crate::driver::codex::delivery::notices::release_reroute;
 use crate::driver::codex::delivery::reviewer::end_codex_review_turn;
 use crate::driver::codex::delivery::rows::{CodexRow, CodexRowDelivery, CodexRowRun};
 use crate::driver::codex::run::routes::CodexRunBinding;
@@ -33,6 +34,7 @@ use crate::driver::codex::transport::diagnostics::{CodexDeliveryPort, CodexTrans
 use crate::driver::codex::turn_evidence::{
     CodexTurnStatus, CodexTurnTerminalInput, compose_codex_turn_terminal,
 };
+use crate::driver::contract::error::read_provider_words;
 use crate::driver::run_control::SteerTurnEndedError;
 use crate::record_readers::read_non_empty_string;
 use crate::run::delivery::{
@@ -330,6 +332,9 @@ impl CodexFrameDelivery {
                         .started
                         .send(Err(SteerTurnEndedError { run_id }.into()));
                 }
+                if turn_run.ending == CodexTurnEnding::Paused {
+                    self.dependencies.effects.on_turn_paused(record.session_id);
+                }
                 dispatch.turns_ended.push(CodexTurnMove {
                     turn_id: turn_id.clone(),
                     run_id: turn_run.run_id,
@@ -471,7 +476,7 @@ impl CodexFrameDelivery {
                 &self.dependencies.provider_accounts,
             )
             .await,
-            fallback_detail: final_error.and_then(|error| provider_words(&error.message)),
+            fallback_detail: final_error.and_then(|error| read_provider_words(&error.message)),
         };
         let Some(terminal) = compose_codex_turn_terminal(input, gate, &mut self.lock_diagnostics())
         else {
@@ -683,8 +688,8 @@ pub(crate) fn codex_compaction_wait_key(record: &CodexSessionRecord, thread_id: 
     format!("{}\u{0}{thread_id}", record.session_id)
 }
 
-// An error Codex retries marks the turn retried; one it will not retry is the turn's final error.
-// Answers whether Codex retries the request.
+// An error Codex retries marks the turn retried; one it will not retry is the turn's final error,
+// its message kept with any credential it quotes masked. Answers whether Codex retries the request.
 fn note_turn_error(record: &mut CodexSessionRecord, members: &Map<String, Value>) -> bool {
     let Some(turn_id) = read_non_empty_string(members, "turnId") else {
         return false;
@@ -701,7 +706,7 @@ fn note_turn_error(record: &mut CodexSessionRecord, members: &Map<String, Value>
     record.delivery.final_error_by_turn_id.insert(
         turn_id.to_owned(),
         CodexTurnErrorReading {
-            message: message.to_owned(),
+            message: scrub_credentials(message),
             error_kind: read_codex_error_kind(error),
         },
     );

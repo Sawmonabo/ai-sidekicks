@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::error::Error;
 use std::future::Future;
 use std::mem;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
@@ -25,6 +25,7 @@ use sidekicks_contracts::terminal::{
     TerminalId, TerminalWrite, TerminalWriteRequest,
 };
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_std::mutex_lock::lock;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -633,9 +634,4 @@ fn mint_paste_id() -> ClientUuid {
     )]
     let id = Uuid::now_v7();
     ClientUuid::new(id.to_string()).expect("a version 7 UUID is a client UUID")
-}
-
-/// The mutex's guard, a poisoned one included: each holder leaves the state whole.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

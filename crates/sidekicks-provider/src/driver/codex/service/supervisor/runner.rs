@@ -357,8 +357,9 @@ impl ServiceRunner {
                 .report();
             }
             SupervisorAction::Publish(availability) => {
-                service.availability.send_replace(availability);
+                service.publish_availability(availability);
             }
+            SupervisorAction::ReportUnanswered => service.publish_unanswered(),
         }
     }
 

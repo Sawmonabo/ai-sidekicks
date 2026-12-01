@@ -8,6 +8,7 @@ use std::error::Error;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
@@ -54,7 +55,7 @@ pub(crate) const CODEX_DRAINING_REASON: &str = "serverShuttingDown";
 const CODEX_DRAINING_MESSAGE: &str = "Server is draining";
 
 /// The words of Codex's refusal to resume a conversation another runtime still writes.
-const CODEX_ACTIVE_WRITER_MESSAGE: &str = "active writer";
+pub(crate) const CODEX_ACTIVE_WRITER_MESSAGE: &str = "active writer";
 
 /// The words of Codex's refusal to resume a loaded conversation it is closing.
 const CODEX_CLOSING_MESSAGE: &str = "is closing; retry thread/resume";
@@ -317,6 +318,17 @@ impl CodexError {
         self.is_invalid_request_saying(CODEX_CLOSING_MESSAGE)
     }
 
+    /// Whether this request's deadline passed before its answer came.
+    pub(crate) fn is_past_deadline(&self) -> bool {
+        matches!(
+            self,
+            Self::Unanswered {
+                cause: CodexUnansweredCause::Deadline { .. },
+                ..
+            }
+        )
+    }
+
     /// Whether the connection closed before this request's answer came.
     pub(crate) fn is_connection_closed(&self) -> bool {
         matches!(
@@ -379,15 +391,48 @@ impl CodexError {
         )
     }
 
+    /// Whether this is the service's answer that its queue of incoming requests is full, which
+    /// asks for the request to be sent again later.
+    pub(crate) fn is_service_overloaded(&self) -> bool {
+        matches!(
+            self,
+            Self::ProviderRequest {
+                code: CODEX_OVERLOADED_CODE,
+                ..
+            }
+        )
+    }
+
+    /// Codex's own words where this is its JSON-RPC error answer and the service neither
+    /// overloaded nor draining toward its exit; `None` for every other failure, a connection's
+    /// among them.
+    pub(crate) fn provider_refusal_words(&self) -> Option<&str> {
+        if let Self::ProviderRequest { message, .. } = self
+            && !self.is_service_overloaded()
+            && !self.is_service_draining()
+        {
+            return Some(message.as_str());
+        }
+        None
+    }
+
+    /// Whether this is a refusal that asking again cannot change: Codex's JSON-RPC error answer
+    /// other than the overloaded, the draining and the internal-error one, which carries a store's
+    /// read or write that failed and may pass.
+    pub(crate) fn is_standing_refusal(&self) -> bool {
+        if let Self::ProviderRequest { code, .. } = self
+            && *code == i64::from(JsonRpcErrorCode::InternalError.code())
+        {
+            return false;
+        }
+        self.provider_refusal_words().is_some()
+    }
+
     /// Codex's own refusal of a request, the service neither overloaded nor draining, as the
     /// refusal `code` in `message` with Codex's words bounded as its failure detail; any other
     /// error is returned unchanged.
     pub(crate) fn refused_as(self, code: RefusalCode, message: &str) -> Self {
-        let is_refusal = matches!(
-            &self,
-            Self::ProviderRequest { code: answer_code, .. } if *answer_code != CODEX_OVERLOADED_CODE
-        ) && !self.is_service_draining();
-        if !is_refusal {
+        if self.provider_refusal_words().is_none() {
             return self;
         }
         Self::Driver(DriverError::from(provider_failure_refusal(

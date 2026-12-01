@@ -7,6 +7,7 @@
 //! once sent. Beside the read sit the observe, compose, guarded edit and write of one server's
 //! entry in the person's own config, which keep values only in memory.
 
+mod account_switch_offs;
 mod compose;
 mod edit;
 mod entry;
@@ -17,6 +18,7 @@ mod policy;
 mod project_key;
 mod write;
 
+pub(crate) use self::account_switch_offs::add_claude_switch_offs;
 pub(crate) use self::compose::compose_claude_mcp_entry;
 pub(crate) use self::entry::{ClaudeDeclaredEntry, ClaudePluginFolders, ClaudeServerEntryReader};
 
@@ -117,7 +119,6 @@ impl ClaudeOAuthMember {
                 .read()
                 .filter(|port| **port > 0)
                 .map(|port| format!("http://localhost:{port}/callback")),
-            callback_port: None,
             authorization_server_metadata_url: oauth.auth_server_metadata_url.read().cloned(),
             asks_offline_access_where_listed: true,
         };
@@ -260,14 +261,15 @@ pub(crate) struct ClaudeMcpRootConfig {
     pub(crate) project_servers: Vec<ClaudeMcpServer>,
     /// The names of `.mcp.json` servers the root's sessions refuse: `disabledMcpjsonServers`
     /// across the user, project, project-local and managed settings and the root's entry in
-    /// `.claude.json`. Every other `.mcp.json` server loads, approved or not, since every process
-    /// the daemon starts runs non-interactively with the project settings source on.
+    /// `.claude.json`. Every other `.mcp.json` server loads, approved or not, since a session's
+    /// processes run non-interactively with the project settings source on.
     pub(crate) kept_out_server_names: Vec<McpServerName>,
     /// The names Claude Code's own per-project switch turns off at the root.
     pub(crate) switched_off_server_names: Vec<McpServerName>,
-    /// Whether the key `.claude.json` files the root under could not be worked out, so its entry
-    /// there, with its `local` servers and its lists of names, was not read.
-    pub(crate) is_project_key_unread: bool,
+    /// The key `.claude.json` files the root under, as [`resolve_claude_config_project_key`] finds
+    /// it; `None` where it could not be worked out, so no entry there, with its `local` servers and
+    /// its lists of names, is read for the root.
+    pub(crate) project_key: Option<String>,
 }
 
 /// Whether `kept_out_server_names` names `server_name`, matched as Claude Code matches them: a
@@ -358,11 +360,11 @@ pub(crate) async fn read_claude_mcp_config(
                     "a root's key in the Claude Code config could not be worked out, so its \
                      entry there is not read"
                 );
-            });
-        let is_project_key_unread = project_key.is_err();
-        let project_entry = project_key.ok().and_then(|project_key| {
+            })
+            .ok();
+        let project_entry = project_key.as_deref().and_then(|project_key| {
             projects
-                .and_then(|projects| projects.get(&project_key))
+                .and_then(|projects| projects.get(project_key))
                 .and_then(Tolerated::read)
         });
         let project_file: ClaudeMcpServersFile = read_json_file(&root.folder.join(SERVERS_FILE))
@@ -375,9 +377,10 @@ pub(crate) async fn read_claude_mcp_config(
         // Claude Code's approval of a `.mcp.json` server rejects one the merged settings'
         // `disabledMcpjsonServers` name, and otherwise approves it by the settings or leaves it
         // pending. A pending one is approved `non_interactive` when the process is not interactive
-        // and the project settings source is on. Every process the daemon starts runs `-p` and
-        // passes no `--setting-sources`, so every source is on: a server loads unless it is
-        // rejected, whatever trust or approval the folder holds.
+        // and the project settings source is on. A session's processes run `-p` with every
+        // settings source on, so a server loads unless it is rejected, whatever trust or approval
+        // the folder holds. A side question's locked-down copy turns every source off and loads
+        // none of the person's MCP files, so this list does not reach it.
         let mut kept_out_server_names = person_wide_kept_out.clone();
         for name in project_settings
             .iter()
@@ -425,7 +428,7 @@ pub(crate) async fn read_claude_mcp_config(
             switched_off_server_names: project_entry
                 .map(|entry| read_names(&entry.disabled_mcp_servers))
                 .unwrap_or_default(),
-            is_project_key_unread,
+            project_key,
         });
     }
 

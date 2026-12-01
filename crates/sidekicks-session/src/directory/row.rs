@@ -24,7 +24,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionShape, SessionState};
 use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
 use sidekicks_contracts::wire::id::UuidText;
-use sidekicks_contracts::wire::text::{FreeFormText, is_ecmascript_whitespace};
+use sidekicks_contracts::wire::text::{FreeFormText, is_blank, is_ecmascript_whitespace};
 use sidekicks_contracts::worktree::events::SessionBranchChangedPayload;
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::statement::{
@@ -268,9 +268,13 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         }
         SessionEventType::UserMessageSent => {
             let sent: UserMessageSentPayload = payload_as(event_type, event.payload)?;
-            keep_first_column(ColumnValue::FirstMessagePreview(Some(
-                first_message_preview_of(sent.message.as_str()),
-            )))
+            // A message of files alone previews as what it carries.
+            let preview = if is_blank(sent.message.as_str()) {
+                sent.first_words.into_string()
+            } else {
+                first_message_preview_of(sent.message.as_str())
+            };
+            keep_first_column(ColumnValue::FirstMessagePreview(Some(preview)))
         }
         SessionEventType::AgentRunCompleted
         | SessionEventType::AgentRunFailed
@@ -313,6 +317,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::AgentSubagentStarted
         | SessionEventType::AgentSubagentCompleted
         | SessionEventType::AgentSubagentStopped
+        | SessionEventType::AgentSubagentBackgrounded
         | SessionEventType::AgentCommandEnded
         | SessionEventType::AgentQueueItemCreated
         | SessionEventType::AgentQueueItemAdmitted
@@ -356,6 +361,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::WorktreeRetired
         | SessionEventType::RepoMountHealthChanged
         | SessionEventType::SessionSweptToCheckout
+        | SessionEventType::SessionPendingWorkingFolderChanged
         | SessionEventType::TerminalControlChanged
         | SessionEventType::CloudTaskUpdated
         | SessionEventType::ApprovalRequested
@@ -442,8 +448,8 @@ fn mark_time_of(
         .map_err(DirectoryRowError::MarkTime)
 }
 
-// The row's preview of a message: its opening, leading whitespace dropped, cut to the session
-// name's bound in code points. A message is never blank, so the preview is never empty.
+// The row's preview of a message with words: its opening, leading whitespace dropped, cut to the
+// session name's bound in code points, so the preview is never empty.
 fn first_message_preview_of(message: &str) -> String {
     let opening = message.trim_start_matches(is_ecmascript_whitespace);
     cut_to_code_points(opening, SESSION_NAME_MAX_LEN).to_owned()
@@ -460,7 +466,8 @@ struct DirectoryUpdate {
 // Maintenance events are the log's own bookkeeping, so they never say when the session was last
 // active. A reasoning update arrives many times within one turn, and each move of last activity
 // would re-order the list, change its shown time and make the search index re-read the session's
-// tag rows, so it does not move it either.
+// tag rows, so it does not move it either. A working-folder move held, replaced or canceled is no
+// work done in the session, so its change moves the record's time alone.
 fn describe_directory_update(
     event: &DirectoryEvent<'_>,
 ) -> Result<DirectoryUpdate, DirectoryRowError> {
@@ -471,7 +478,8 @@ fn describe_directory_update(
             .as_str()
             .to_owned(),
         moves_last_activity: event.category != EventCategory::EventMaintenance
-            && event.event_type != SessionEventType::AgentThinkingUpdated.as_str(),
+            && event.event_type != SessionEventType::AgentThinkingUpdated.as_str()
+            && event.event_type != SessionEventType::SessionPendingWorkingFolderChanged.as_str(),
         moves_updated_at: event.category == EventCategory::SessionLifecycle,
     })
 }

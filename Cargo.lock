@@ -287,17 +287,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
-name = "apple-native-keyring-store"
-version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b350bfd03649e07aa05c0a81b3e15934374e585c98204a57e20b9d49f49bb9a"
-dependencies = [
- "keyring-core",
- "log",
- "security-framework",
-]
-
-[[package]]
 name = "ar_archive_writer"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8515,16 +8504,30 @@ dependencies = [
 name = "sidekicks-agent"
 version = "0.0.0"
 dependencies = [
+ "axum",
+ "blake3",
+ "futures",
  "garde",
+ "getrandom 0.4.3",
+ "http",
  "jiff",
  "jsonschema",
+ "reqwest",
+ "rmcp",
  "rstest",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "sidekicks-contracts",
+ "sidekicks-platforms",
  "sidekicks-provider",
+ "sidekicks-std",
+ "sidekicks-store",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -8537,6 +8540,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sidekicks-agent",
  "sidekicks-contracts",
  "sidekicks-ipc",
  "sidekicks-platforms",
@@ -8652,6 +8656,7 @@ dependencies = [
  "serde_json",
  "sidekicks-contracts",
  "sidekicks-platforms",
+ "sidekicks-std",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -8674,6 +8679,7 @@ dependencies = [
  "sidekicks-client",
  "sidekicks-contracts",
  "sidekicks-platforms",
+ "sidekicks-std",
  "tokio",
  "tokio-util",
 ]
@@ -8810,6 +8816,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "sha3 0.12.0",
+ "sidekicks-agent",
  "sidekicks-approval",
  "sidekicks-artifact",
  "sidekicks-client",
@@ -8927,7 +8934,6 @@ name = "sidekicks-platforms"
 version = "0.0.0"
 dependencies = [
  "alacritty_terminal",
- "apple-native-keyring-store",
  "async-io",
  "base16ct 1.0.0",
  "base64 0.23.1",
@@ -8961,7 +8967,6 @@ dependencies = [
  "rstest",
  "rustix-openpty",
  "secrecy",
- "security-framework",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -8995,7 +9000,6 @@ dependencies = [
  "serde_json",
  "shlex",
  "sidekicks-contracts",
- "strum 0.28.0",
  "thiserror 2.0.21",
  "tokio",
  "tree-sitter",
@@ -9069,9 +9073,9 @@ dependencies = [
  "tracing-subscriber",
  "typify",
  "unicode-normalization",
+ "unicode-properties",
  "url",
  "uuid",
- "vte",
  "zeroize",
  "zstd",
 ]
@@ -9258,6 +9262,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "unicode-segmentation",
+ "vte",
  "yaml-edit",
 ]
 

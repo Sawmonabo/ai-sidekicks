@@ -13,13 +13,18 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use bytes::Bytes;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::command::ExitCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::terminal::{TerminalColors, TerminalId, TerminalShellStatus};
+use sidekicks_contracts::terminal::{
+    TerminalColors, TerminalCommandEnd, TerminalId, TerminalShellStatus,
+};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::registry::TransportId;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_terminal::{
     OutputFilter, ScrollbackRead, TerminalAnswers, TerminalError, TerminalHandle, TerminalScreen,
     TerminalWriteError, Terminals,
@@ -77,11 +82,12 @@ pub(crate) struct ShellMarksSeen {
 }
 
 /// Whether a shell reports its marks, whether something was typed into it since its last prompt
-/// mark, and the marks it reported; the read loop's mark filter sets them.
+/// mark, the marks it reported and its last command's end; the read loop's mark filter sets them.
 #[derive(Default)]
 pub(crate) struct ShellMarkState {
     is_reporting: AtomicBool,
     has_input_since_prompt: AtomicBool,
+    last_command_end: Mutex<Option<TerminalCommandEnd>>,
     seen: watch::Sender<ShellMarksSeen>,
 }
 
@@ -103,27 +109,40 @@ impl ShellMarkState {
         self.has_input_since_prompt.store(true, Ordering::SeqCst);
     }
 
+    /// The end of the last command the shell ran, once one has ended.
+    pub(crate) fn last_command_end(&self) -> Option<TerminalCommandEnd> {
+        lock(&self.last_command_end).clone()
+    }
+
     /// The marks the shell has reported, changed once for each read that took one out.
     pub(crate) fn subscribe(&self) -> watch::Receiver<ShellMarksSeen> {
         self.seen.subscribe()
     }
 
-    /// The mark filter the terminal's read loop takes the shell's marks out with, by `nonce`.
-    pub(crate) fn mark_filter(self: &Arc<Self>, nonce: &str) -> ShellMarkFilter {
+    /// The mark filter the terminal's read loop takes the shell's marks out with, by `nonce`;
+    /// `list` is the shell's session's list, sent again once per read that ended a command.
+    pub(crate) fn mark_filter(
+        self: &Arc<Self>,
+        nonce: &str,
+        list: ShellListFollowers,
+    ) -> ShellMarkFilter {
         ShellMarkFilter {
             reader: ShellMarkReader::new(nonce),
             marks: Vec::new(),
             state: Arc::clone(self),
+            list,
         }
     }
 }
 
 /// The read loop's filter that takes a shell's marks out of its output before the screen copy and
-/// the scrollback see it, noting each in the shell's mark state.
+/// the scrollback see it, noting each in the shell's mark state and sending the session's list
+/// again once per read that ended a command.
 pub(crate) struct ShellMarkFilter {
     reader: ShellMarkReader,
     marks: Vec<ShellMark>,
     state: Arc<ShellMarkState>,
+    list: ShellListFollowers,
 }
 
 impl OutputFilter for ShellMarkFilter {
@@ -142,6 +161,26 @@ impl OutputFilter for ShellMarkFilter {
                 .has_input_since_prompt
                 .store(false, Ordering::SeqCst);
             self.state.is_reporting.store(true, Ordering::SeqCst);
+        }
+        // An end mark with no exit code follows a prompt at which no command ran, so it ends none.
+        let last_exit_code = self.marks.iter().rev().find_map(|mark| match mark {
+            ShellMark::CommandEnd {
+                exit_code: Some(exit_code),
+                ..
+            } => Some(*exit_code),
+            ShellMark::Prompt { .. }
+            | ShellMark::CommandStart { .. }
+            | ShellMark::CommandEnd {
+                exit_code: None, ..
+            } => None,
+        });
+        if let Some(exit_code) = last_exit_code {
+            *lock(&self.state.last_command_end) = Some(TerminalCommandEnd {
+                exit_code: ExitCode::new(exit_code)
+                    .expect("a mark's exit code has at most ten digits, far inside 2^53"),
+                ended_at: WireInstant::now(),
+            });
+            self.list.mark_changed();
         }
         let marks = &self.marks;
         self.state.seen.send_modify(|seen| {
@@ -410,10 +449,54 @@ impl ShellRecord {
             .collect()
     }
 
+    /// Ends the open output subscriptions of the ended connection `transport_id` as their own ends
+    /// would, but for their bindings, before they end, so those ends find nothing left; answers
+    /// whether the connection had any.
+    pub(crate) fn end_connection_streams(&self, transport_id: TransportId) -> bool {
+        !self.end_streams(transport_id, |_| true).is_empty()
+    }
+
     /// The output offset the shell's output has reached, its exit's cursor.
     pub(crate) fn output_offset(&self) -> u64 {
         let screen = self.lock_state().screen.clone();
         screen.map_or(0, |screen| lock_screen(&screen).scrollback().output_offset)
+    }
+
+    // Takes out the open output subscriptions of `transport_id` that `is_ended` picks, stops
+    // counting the connection as a watcher once none of its own is left, and closes the pastes
+    // those panes left open; answers the subscriptions it took out.
+    fn end_streams(
+        &self,
+        transport_id: TransportId,
+        is_ended: impl Fn(SubscriptionId) -> bool,
+    ) -> Vec<SubscriptionId> {
+        let (ended, is_last_of_connection) = {
+            let mut state = self.lock_state();
+            let ended: Vec<SubscriptionId> = state
+                .streams
+                .iter()
+                .filter(|&(subscription_id, bound)| {
+                    *bound == transport_id && is_ended(*subscription_id)
+                })
+                .map(|(subscription_id, _)| *subscription_id)
+                .collect();
+            for subscription_id in &ended {
+                state.streams.remove(subscription_id);
+            }
+            let is_last_of_connection = !state.streams.values().any(|other| *other == transport_id);
+            (ended, is_last_of_connection)
+        };
+        if ended.is_empty() {
+            return ended;
+        }
+        if is_last_of_connection {
+            let change = self.lock_flow_control().remove_watcher(transport_id);
+            self.apply_read_change(change);
+        }
+        for subscription_id in &ended {
+            self.input.close_paste_of(*subscription_id);
+        }
+        ended
     }
 
     fn apply_read_change(&self, change: Option<ReadChange>) {
@@ -488,16 +571,11 @@ impl ShellOutputSource for ShellRecord {
     }
 
     fn end_output_subscription(&self, subscription_id: SubscriptionId, transport_id: TransportId) {
-        let is_last_of_connection = {
-            let mut state = self.lock_state();
-            if state.streams.remove(&subscription_id).is_none() {
-                return;
-            }
-            !state.streams.values().any(|other| *other == transport_id)
-        };
-        if is_last_of_connection {
-            let change = self.lock_flow_control().remove_watcher(transport_id);
-            self.apply_read_change(change);
+        if self
+            .end_streams(transport_id, |ended| ended == subscription_id)
+            .is_empty()
+        {
+            return;
         }
         // Before the release, whose change of holder closes every paste not left open.
         self.input.leave_paste_of(subscription_id);

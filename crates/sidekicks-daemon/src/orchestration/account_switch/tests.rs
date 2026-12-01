@@ -38,6 +38,7 @@ use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::account::{
     FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionToMove,
+    SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
@@ -59,6 +60,9 @@ use tokio::sync::oneshot;
 
 use super::{AccountSwitch, AccountSwitchDeps, SessionAccountMoveRecord, SessionLevelMoves};
 use crate::daemon::schema::schema_parts;
+
+mod landing;
+mod replaced;
 
 // The statements the tests' read pool prepares, every reader's together.
 const READ_STATEMENT_CAPACITY: usize = 64;
@@ -136,12 +140,15 @@ impl ProviderSwitchLegs for RecordedSwitchLegs {
         to: ProviderAccountId,
         sessions: Vec<SessionToMove>,
         _actor: DeviceId,
+        accepted: SwitchMovesAccepted,
     ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
         lock(&self.is_target_in_flight).push(self.accounts_in_flight.is_in_flight(&to));
-        lock(&self.calls).push((from, to, sessions.clone()));
+        lock(&self.calls).push((from, to.clone(), sessions.clone()));
         let script = lock(&self.script).clone();
         let gate = lock(&self.gate).take();
         async move {
+            // Told only as the moves land, as a driver whose moves never wait.
+            let _accepted = accepted;
             if let Some(gate) = gate {
                 gate.await.expect("the test opens the gate");
             }
@@ -162,10 +169,11 @@ impl ProviderSwitchLegs for RecordedSwitchLegs {
                             return Err((session.session_id, refused_login()));
                         }
                     };
-                    Ok(SessionAccountMove {
-                        session_id: session.session_id,
+                    Ok(SessionAccountMove::landed(
+                        session.session_id,
+                        to.clone(),
                         first_request,
-                    })
+                    ))
                 })
                 .collect()
         }
@@ -193,7 +201,7 @@ struct Fixture {
     _log: TestLog,
     _data_folder: TempDir,
     accounts: Arc<ProviderAccountRegistry>,
-    bindings: RuntimeBindingStore,
+    bindings: Arc<RuntimeBindingStore>,
     legs: Arc<RecordedSwitchLegs>,
     level_moves: Arc<RecordedLevelMoves>,
     accounts_in_flight: Arc<AccountsInFlight>,
@@ -204,6 +212,11 @@ struct Fixture {
 
 // Over a driver whose level list for any account and model leaves out `reviewed`.
 async fn fixture() -> Fixture {
+    fixture_switching_through(None).await
+}
+
+// As `fixture`, the first provider's sessions moved through `switch_legs` where given.
+async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLegs>>) -> Fixture {
     let database = TestDatabase::new(schema_parts());
     let log = open_log(&database, None).await;
     let data_folder = tempfile::tempdir().expect("the test makes a data folder");
@@ -236,6 +249,10 @@ async fn fixture() -> Fixture {
         SESSION_EVENT_VERSION.clone(),
     ));
     let machine_device_id = actor();
+    let bindings = Arc::new(RuntimeBindingStore::new(
+        Arc::clone(&reads),
+        Arc::clone(&log.writer),
+    ));
     let switch = Arc::new(AccountSwitch::new(AccountSwitchDeps {
         accounts: Arc::clone(&accounts),
         accounts_in_flight: Arc::clone(&accounts_in_flight),
@@ -246,7 +263,7 @@ async fn fixture() -> Fixture {
         )),
         switch_legs: HashMap::from([(
             first_provider(),
-            Arc::clone(&legs) as Arc<dyn ProviderSwitchLegs>,
+            switch_legs.unwrap_or_else(|| Arc::clone(&legs) as Arc<dyn ProviderSwitchLegs>),
         )]),
         providers: Arc::new(registry_of_first_provider(Arc::new(driver))),
         level_moves: Arc::clone(&level_moves) as Arc<dyn SessionLevelMoves>,
@@ -255,7 +272,6 @@ async fn fixture() -> Fixture {
         read_damaged_from_sequence: Arc::new(|_: &SessionId| None::<i64>),
     }));
     let move_record = SessionAccountMoveRecord::new(&switch, machine_device_id.clone());
-    let bindings = RuntimeBindingStore::new(reads, Arc::clone(&log.writer));
     Fixture {
         database,
         _log: log,
@@ -794,101 +810,5 @@ async fn a_switch_holds_its_account_in_flight_until_every_move_has_landed() {
     assert_eq!(
         refusal_code(error),
         RefusalCode::ProviderAccountSignInInFlight
-    );
-}
-
-// Fails when a session a driver moved with no switch waiting on the move does not land as a
-// switch's lead lands: `changed` in place by the person whose switch moved it, else by this
-// machine's own device, its level the new account cannot run moved to `ask` with one notice, and
-// its first request's hand-back recorded; or when a session whose log names no lead records
-// anything; or when a move reported once the switch is gone lands, as one through a switch the
-// record held strongly would.
-#[tokio::test]
-async fn a_move_no_switch_waits_on_lands_as_a_switch_lead_does() {
-    let fixture = fixture().await;
-    let left = fixture
-        .register(ProviderAccountHealthState::Authenticated)
-        .await;
-    let to = fixture
-        .register(ProviderAccountHealthState::Authenticated)
-        .await;
-    let reviewed = fixture
-        .session(
-            PROVIDERS[0].id,
-            &left,
-            None,
-            PermissionLevel::Reviewed,
-            true,
-        )
-        .await;
-    let by_machine = fixture
-        .session(PROVIDERS[0].id, &left, None, PermissionLevel::Ask, true)
-        .await;
-    let no_lead = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
-    insert_session_row(
-        &fixture.database.reader(),
-        no_lead.text().as_str(),
-        None,
-        None,
-    );
-    let person = actor();
-    let handed_back = SessionAccountMove {
-        session_id: reviewed,
-        first_request: futures::future::ready(Ok(FirstRequestAfterMove::HandedBack)).boxed(),
-    };
-
-    for (moved, moved_by) in [
-        (handed_back, Some(person.clone())),
-        (SessionAccountMove::unobserved(by_machine), None),
-    ] {
-        fixture
-            .move_record
-            .land(moved, to.clone(), moved_by)
-            .await
-            .expect("the lead reads")
-            .await
-            .expect("the landing ends");
-    }
-    let unled = fixture
-        .move_record
-        .land(SessionAccountMove::unobserved(no_lead), to.clone(), None)
-        .await;
-
-    let events = fixture.appended(reviewed);
-    let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
-    assert_eq!(
-        kinds,
-        [
-            "agent.providerBinding.changed",
-            "session.notice.posted",
-            "agent.providerBinding.changeFailed"
-        ]
-    );
-    assert_eq!(events[0].1["landedProviderAccountId"], to.as_str());
-    assert_eq!(events[0].1["continuity"], "inPlace");
-    assert_eq!(events[0].1["actor"], person.as_str());
-    assert_eq!(events[1].1["kind"], "levelUnavailable");
-    assert_eq!(events[2].1["accountState"], "reauthRequired");
-    assert_eq!(events[2].1["actor"], person.as_str());
-    assert_eq!(
-        *lock(&fixture.level_moves.0),
-        [(reviewed, PermissionLevel::Ask)]
-    );
-    let by_machine_events = fixture.appended(by_machine);
-    assert_eq!(by_machine_events.len(), 1);
-    assert_eq!(
-        by_machine_events[0].1["actor"],
-        fixture.machine_device_id.as_str()
-    );
-    assert!(unled.is_none(), "a session with no lead lands nothing");
-    assert_eq!(fixture.appended(no_lead), []);
-    drop(fixture.switch);
-    let unswitched = fixture
-        .move_record
-        .land(SessionAccountMove::unobserved(by_machine), to, None)
-        .await;
-    assert!(
-        unswitched.is_none(),
-        "a move once the switch is gone lands nothing"
     );
 }

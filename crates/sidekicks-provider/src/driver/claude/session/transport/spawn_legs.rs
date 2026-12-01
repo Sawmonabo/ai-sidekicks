@@ -26,7 +26,8 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     pub(crate) model: String,
     /// How the session may touch the machine; left out, a process would start unsandboxed.
     pub(crate) execution_posture: Option<ExecutionPosture>,
-    /// The folder the process runs in; a resume from any other folder starts a new conversation.
+    /// The folder the process runs in; a resume by id from any other folder continues the same
+    /// conversation, whose file stays under the folder it started in.
     pub(crate) working_directory: PathBuf,
     /// The daemon's callback tools.
     #[expect(
@@ -63,4 +64,7 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     /// The command channel the session process's commands reach the daemon through; `None` for
     /// a process that runs no session's commands, or where none opened.
     pub(crate) command_channel: Option<Arc<ClaudeCommandChannel>>,
+    /// Whether the process's git and ssh may ask for a credential, through the command channel
+    /// where one opened; a side question's copy asks no one, so such a question fails at once.
+    pub(crate) can_ask_for_credentials: bool,
 }

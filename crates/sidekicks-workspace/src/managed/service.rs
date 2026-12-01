@@ -292,7 +292,7 @@ impl ManagedWorkspaceService {
         &self,
         founding_session_id: SessionId,
     ) -> Result<(), ManagedWorkspaceError> {
-        sidekicks_platforms::remove_tree_awaited(&self.workspace_path_of(founding_session_id))
+        sidekicks_std::file::remove_tree_awaited(&self.workspace_path_of(founding_session_id))
             .await
             .map_err(ManagedWorkspaceError::Removal)
     }
@@ -353,7 +353,7 @@ impl ManagedWorkspaceService {
         workspace_path: &Path,
         repo_mount_id: Option<RepoMountId>,
     ) -> Result<(), ManagedWorkspaceError> {
-        sidekicks_platforms::remove_tree_awaited(workspace_path)
+        sidekicks_std::file::remove_tree_awaited(workspace_path)
             .await
             .map_err(ManagedWorkspaceError::Removal)?;
         if let Some(repo_mount_id) = repo_mount_id {

@@ -7,6 +7,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +22,8 @@ use crate::driver::codex::session::inbound::CodexSessionInbound;
 use crate::driver::codex::session::test_fixture::{TEST_THREAD, TestCodexSession, turn_completed};
 use crate::driver::registry::test_token;
 use crate::driver::run_control::HelperStopReason;
+use crate::port::reviewer_denial::ReviewerDenialPort;
+use crate::port::reviewer_denial::recording::RecordingReviewerDenials;
 use crate::port::run_host::test_host::RecordedDelivery;
 use crate::run::delivery::{ChildRunSubagent, LateAppendableRow, RunSetupRefusal};
 use crate::run::state_entry::RunStateEntry;
@@ -62,6 +65,7 @@ async fn a_refused_helpers_running_turn_is_interrupted() {
                 name: None,
                 role: None,
                 provider_path: None,
+                ask: None,
                 model_id: None,
                 effort: None,
             },
@@ -290,6 +294,7 @@ async fn a_v2_spawn_starts_its_helpers_child_run_as_codex_names_it() {
             name: handle("Scout"),
             role: handle("explorer"),
             provider_path: handle("/root/scout"),
+            ask: Some(MessageContent::new("Scout".to_owned()).expect("a task name is an ask")),
             model_id: Some(test_token(HELPER_MODEL)),
             effort: Some(test_token("low")),
             start_call_id: None,
@@ -311,9 +316,10 @@ async fn a_v2_spawn_starts_its_helpers_child_run_as_codex_names_it() {
 
 // Each v1 spawn's helper starts beneath the run of its own call and its row names that call, though
 // the later call completes first, and a helper whose `thread/read` fails starts all the same, with
-// no name or role but the model and effort its completed item names. Kills: the oldest noted call
-// taken (`helper-b` beneath the first call's run), a failed read starting no run, and the v1 item's
-// `reasoningEffort` or model never read (the read fails, so the item is their only source).
+// no name or role but the ask, model and effort its completed item names. Kills: the oldest noted
+// call taken (`helper-b` beneath the first call's run), a failed read starting no run, and the v1
+// item's `prompt`, `reasoningEffort` or model never read (the read fails, so the item is their only
+// source).
 #[tokio::test]
 async fn each_v1_spawn_starts_its_helper_beneath_its_own_call() {
     let mut session = TestCodexSession::start().await;
@@ -327,6 +333,7 @@ async fn each_v1_spawn_starts_its_helper_beneath_its_own_call() {
             "agentsStates": {},
         });
         if call_id == "call-1" && !receivers.is_empty() {
+            item["prompt"] = json!("Map the auth module.");
             item["model"] = json!("gpt-5.4");
             item["reasoningEffort"] = json!("high");
         }
@@ -374,6 +381,10 @@ async fn each_v1_spawn_starts_its_helper_beneath_its_own_call() {
         .as_ref()
         .expect("a child run names its helper");
     assert_eq!((&helper_a.name, &helper_a.role), (&None, &None));
+    assert_eq!(
+        helper_a.ask.as_ref().map(MessageContent::as_str),
+        Some("Map the auth module.")
+    );
     assert_eq!(
         (&helper_a.model_id, &helper_a.effort),
         (&Some(test_token("gpt-5.4")), &Some(test_token("high")))
@@ -466,6 +477,7 @@ async fn start_helper(session: &mut TestCodexSession, helper_thread: &str) -> Ru
                 name: None,
                 role: None,
                 provider_path: None,
+                ask: None,
                 model_id: None,
                 effort: None,
             },
@@ -569,4 +581,93 @@ async fn a_daemon_interrupted_helpers_end_is_marked_and_its_route_retired() {
             "an ended helper's route is gone"
         );
     }
+}
+
+/// The `thread/read` answer of a loaded helper spawned at `agent_path`, with Codex's own answer.
+fn helper_thread_answer(agent_path: &Value, can_accept_direct_input: bool) -> Value {
+    json!({"result": {"thread": {
+        "id": HELPER_THREAD,
+        "source": {"subAgent": {"thread_spawn": {
+            "parent_thread_id": TEST_THREAD, "depth": 1, "agent_path": agent_path,
+            "agent_nickname": null, "agent_role": null,
+        }}},
+        "canAcceptDirectInput": can_accept_direct_input,
+    }}})
+}
+
+// A reviewer's denial on a helper's thread may be allowed once only when the read of its
+// conversation says Codex takes direct input to it, and the lead's is never read. Kills: the block
+// handed over unread, every helper's block made not overridable, a failed read answering `true`,
+// and the lead's block read (its read waits out the bound and answers `false`) or narrowed.
+#[rstest]
+#[case::a_v2_helper(
+    HELPER_THREAD,
+    HELPER_TURN,
+    Some(helper_thread_answer(&json!("/root/scout"), false)),
+    false
+)]
+#[case::a_v1_helper(
+    HELPER_THREAD,
+    HELPER_TURN,
+    Some(helper_thread_answer(&Value::Null, true)),
+    true
+)]
+#[case::a_helper_whose_read_fails(
+    HELPER_THREAD,
+    HELPER_TURN,
+    Some(json!({"error": {"code": -32600, "message": "the thread is not loaded"}})),
+    false
+)]
+#[case::the_lead(TEST_THREAD, LEAD_TURN, None, true)]
+#[tokio::test]
+async fn a_block_inside_a_v2_helper_may_not_be_allowed_once(
+    #[case] thread_id: &str,
+    #[case] turn_id: &str,
+    #[case] read_answer: Option<Value>,
+    #[case] is_overridable: bool,
+) {
+    let mut session = TestCodexSession::start().await;
+    open_live_turn(&mut session, LEAD_TURN);
+    let spawned = json!({
+        "type": "subAgentActivity", "id": "call-1", "kind": "started",
+        "agentThreadId": HELPER_THREAD, "agentPath": "/root/scout",
+    });
+    session
+        .task
+        .handle(item_frame("item/started", LEAD_TURN, &spawned))
+        .await;
+    handle_answering_read(
+        &mut session,
+        item_frame("item/completed", LEAD_TURN, &spawned),
+        HELPER_THREAD,
+        json!({"result": {"thread": {"id": HELPER_THREAD}}}),
+    )
+    .await;
+    let denials = Arc::new(RecordingReviewerDenials::new(|_released| {}));
+    session
+        .task
+        .calls
+        .forks
+        .delivery
+        .dependencies
+        .reviewer_denials
+        .register(Arc::clone(&denials) as Arc<dyn ReviewerDenialPort>)
+        .expect("the port registers once");
+    let review = notification(
+        "item/autoApprovalReview/completed",
+        &json!({
+            "threadId": thread_id, "turnId": turn_id, "startedAtMs": 10, "completedAtMs": 20,
+            "reviewId": "review-1", "targetItemId": "item-1", "decisionSource": "agent",
+            "review": {"status": "denied", "rationale": "deletes the build"},
+            "action": {"type": "command", "source": "unifiedExec", "command": "rm -rf build",
+                "cwd": "/work"},
+        }),
+    );
+
+    match read_answer {
+        Some(answer) => handle_answering_read(&mut session, review, thread_id, answer).await,
+        None => session.task.handle(review).await,
+    }
+
+    assert_eq!(denials.overridable(), [is_overridable]);
 }

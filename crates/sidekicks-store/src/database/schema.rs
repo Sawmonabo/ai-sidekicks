@@ -35,6 +35,10 @@ pub const SESSION_EVENTS_TYPE_INDEX: &str = "idx_session_events_type";
 /// and the reads that name it use.
 pub const SESSION_EVENTS_RUN_INDEX: &str = "idx_session_events_run";
 
+/// The index of a tool call's completions in log order, by the name the schema creates it under
+/// and the reads that name it use.
+pub const SESSION_EVENTS_TOOL_CALL_INDEX: &str = "idx_session_events_tool_call";
+
 /// The event types that enter a terminal run state, as a SQL list of quoted words in the order the
 /// unique index on terminal records spells its predicate, so a read spelled the same way uses it.
 pub static RUN_TERMINAL_EVENT_TYPES_SQL: LazyLock<String> = LazyLock::new(|| {

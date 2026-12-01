@@ -1,7 +1,9 @@
 //! The re-attach: the recovery for a mount whose folder holds another repository than the one
 //! attached there. The old row turns `detached` and a new `attached` row takes its root under the
 //! same project, anchored on the repository git finds there now; no detach cascade runs, so the
-//! project, its sessions and the folder are untouched.
+//! project, its sessions and the folder are untouched. A lost mount's move to a picked folder
+//! holding its repository commits through the same write, the new row taking the picked root (see
+//! `moved_folder`).
 //!
 //! - The refusals are decided before the write and tested again inside it, so a refusal writes
 //!   nothing.
@@ -15,7 +17,17 @@
 //!   lists its folder; any other is retired and stamped cleaned there, so its folder stays on disk
 //!   as it is and no sweep removes it. Its `worktree.retired` follows the commit. A tree's kept
 //!   copies stay on the old mount.
+//! - A move carries each owner's captures of the repository to the new folder's name (see
+//!   `moved_captures`).
+//! - Once the write commits, the project attach notice is raised, as an attach raises it, so what
+//!   reads the projects' folders reads them again.
+//! - Each session on the new mount hears its first health naming the mount it replaced, so what
+//!   the session drew for the ended mount ends on that fact. The write records it owed and the
+//!   health re-probe's pass of the new mount sends it, so a send that fails or that a stop cuts
+//!   off is sent by a later pass.
 
+pub mod moved_captures;
+mod moved_folder;
 mod moved_workspace;
 #[cfg(test)]
 mod tests;
@@ -50,28 +62,38 @@ use sidekicks_store::database::stored_column::{optional_text_column, text_column
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::appender::{SessionEventEmitError, SessionEventLinkage};
 
+use self::moved_captures::{CaptureCarryError, CommonFolderColumn, RUN_CONTEXT_COMMON_FOLDER};
 use self::write::{
     DETACH_OLD_MOUNT_STATEMENT, IDENTITY_HOLDER_STATEMENT, RUNNING_RUN_STATEMENT, ReattachBindings,
-    ReattachWritten, SELECT_IDENTITY_HOLDER_SQL, read_written, reattach_statements,
+    ReattachWritten, RebasedWorkspace, SELECT_IDENTITY_HOLDER_SQL, read_written,
+    reattach_statements,
 };
 use crate::event_emitter::WorkspaceEventEmitter;
 use crate::execution_root::{ExecutionRootError, ExecutionRootService};
 use crate::folder::canonical_path::canonical_folder_path;
+use crate::git::turn_snapshot::capture_folder::carry::{CaptureCarry, WrittenCarry};
+use crate::git::turn_snapshot::capture_folder::real_path_name;
+use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::worktree::event_emitter::{EmitWorktreeEventInput, WorktreeEventEmitter};
 use crate::git::worktree::rows::LIVE_WORKTREE_STATE_PREDICATE;
 use crate::projector::{HealthProjectionError, RepoMountHealthRow};
 use crate::repo::errors::RepoRefusal;
+use crate::repo::mount::attach_notice::ProjectAttachNotice;
 use crate::repo::mount::health::{
-    MountHealthProbeError, MountHealthReadError, probe_repo_mount_health, read_sessions_on_mount,
+    MountHealthProbeError, MountPassFailure, RepoMountHealthReprobe, probe_repo_mount_health,
 };
 use crate::repo::mount::service::detach::read_running_run;
 use crate::repo::mount::service::new_repo_mount_id;
 use crate::repo::root_resolver::RepoRootResolver;
 use crate::service::{AttachedMount, WorkspaceService, WorkspaceServiceError, root_mismatch};
+use crate::trust_envelope::components_equal;
 
 /// The statements the re-attach's reads keep prepared on each read connection: the running run,
-/// the holder of the repository, the mount's live trees and the sessions on the new mount.
-pub const REPO_MOUNT_REATTACH_SERVICE_STATEMENT_CAPACITY: usize = 4;
+/// the holder of the repository, the mount's live trees, a move's recorded first commit and
+/// workspace paths, the mounts whose captures are still to be carried, a carry's record, whether a
+/// mount ended, and the stored common folders of the run contexts and the command windows a carry
+/// rewrites.
+pub const REPO_MOUNT_REATTACH_SERVICE_STATEMENT_CAPACITY: usize = 10;
 
 // What a log line names a failed follow-up's group as.
 const FOLLOW_UP_OPERATION: &str = "a re-attach's follow-ups";
@@ -109,8 +131,7 @@ pub enum RepoMountReattachFollowUpFailure {
     /// A workspace or tree the write moved could not be read into its typed facts.
     #[error("a row the re-attach moved could not be read")]
     Rows(#[source] rusqlite::Error),
-    /// A retired tree's `worktree.retired`, or a session's `repoMount.health.changed`, was not
-    /// appended.
+    /// A retired tree's `worktree.retired` was not appended.
     #[error("an event the re-attach owed was not appended")]
     Announcement(#[source] SessionEventEmitError),
     /// A moved workspace could not be admitted again.
@@ -122,9 +143,13 @@ pub enum RepoMountReattachFollowUpFailure {
         #[source]
         source: ExecutionRootError,
     },
-    /// The new mount's health, or the sessions on it, could not be read.
-    #[error("the new mount's health could not be read")]
-    Health(#[source] Box<dyn Error + Send + Sync>),
+    /// The new mount's first health did not reach every session on it; its record keeps it owed
+    /// and the next health pass sends it.
+    #[error("the new mount's first health did not reach every session on it")]
+    FirstVerdict(#[source] Arc<MountPassFailure>),
+    /// A move's captures were not carried to the new folder; the next start's carry finishes it.
+    #[error("a move's captures were not carried to the new folder")]
+    Captures(#[source] CaptureCarryError),
 }
 
 /// Why a re-attach failed: a refusal the wire carries, a failure inside the daemon before the
@@ -149,8 +174,10 @@ pub enum RepoMountReattachError {
     /// The mount's health probe and its row did not belong together.
     #[error(transparent)]
     HealthProjection(#[from] HealthProjectionError),
-    /// A tree's folder could not be resolved to compare it with the ones git lists.
-    #[error("a worktree's folder could not be resolved to compare it with git's list")]
+    /// A folder could not be resolved: the new root, to hold it against the cleanup, a tree's, to
+    /// compare it with the ones git lists, or a moved repository's old or new common folder, to
+    /// name its captures.
+    #[error("the new root, a worktree's or a moved repository's folder could not be resolved")]
     Folder(#[source] io::Error),
     /// The run that holds the folder could not be read.
     #[error(transparent)]
@@ -187,7 +214,8 @@ impl From<WorkspaceServiceError> for RepoMountReattachError {
             | WorkspaceServiceError::Read(_)
             | WorkspaceServiceError::Row(_)
             | WorkspaceServiceError::HealthProjection(_)
-            | WorkspaceServiceError::Append(_)) => Self::Workspace(fault),
+            | WorkspaceServiceError::Append(_)
+            | WorkspaceServiceError::Folder(_)) => Self::Workspace(fault),
         }
     }
 }
@@ -220,7 +248,7 @@ pub struct RepoMountReattachServiceDeps<W = RecommendedWatcher> {
     pub workspaces: Arc<WorkspaceService>,
     /// The owner of every workspace's preparation hold.
     pub execution_roots: Arc<ExecutionRootService<W>>,
-    /// Where a moved workspace's `workspace.preparing` and the new mount's health go.
+    /// Where a moved workspace's `workspace.preparing` goes.
     pub events: Arc<WorkspaceEventEmitter>,
     /// Where each tree the re-attach retired is announced, as a removal announces it.
     pub worktree_events: Arc<WorktreeEventEmitter>,
@@ -228,10 +256,22 @@ pub struct RepoMountReattachServiceDeps<W = RecommendedWatcher> {
     pub resolver: RepoRootResolver,
     /// Reads what a running run is.
     pub holders: Arc<dyn RunningHolderLookup>,
+    /// The capture folders' packing, through which a move renames each owner's capture folder.
+    pub packing: Arc<CapturePacking>,
+    /// The daemon's data folder, which holds each owner's folder.
+    pub data_folder: PathBuf,
+    /// Every stored common folder of a capture's repository outside this crate's tables, which a
+    /// move rewrites beside the run contexts' own.
+    pub common_folder_columns: Vec<CommonFolderColumn>,
+    /// Raised once a re-attach or a move commits, since the project's folder is a new mount's.
+    pub attach_notice: Arc<ProjectAttachNotice>,
+    /// The mounts' health re-probe, whose pass of the new mount sends its first verdict.
+    pub health: Arc<RepoMountHealthReprobe>,
 }
 
-/// Re-attaches a mount whose folder holds another repository now, keeping the project's sessions
-/// and every workspace id. See the module doc.
+/// Re-attaches a mount whose folder holds another repository now, or moves a lost one to a picked
+/// folder holding its repository, keeping the project's sessions and every workspace id. See the
+/// module doc.
 pub struct RepoMountReattachService<W = RecommendedWatcher> {
     writer: Arc<DatabaseWriter>,
     reads: Arc<DatabaseReadPool>,
@@ -241,9 +281,21 @@ pub struct RepoMountReattachService<W = RecommendedWatcher> {
     worktree_events: Arc<WorktreeEventEmitter>,
     resolver: RepoRootResolver,
     holders: Arc<dyn RunningHolderLookup>,
+    packing: Arc<CapturePacking>,
+    data_folder: PathBuf,
+    // The run contexts' common folder first, then the deps' columns.
+    common_folder_columns: Vec<CommonFolderColumn>,
+    attach_notice: Arc<ProjectAttachNotice>,
+    health: Arc<RepoMountHealthReprobe>,
     /// Where a test holds a re-attach between its checks and its write.
     #[cfg(test)]
     pub(crate) write_pause: PausePoint,
+    /// Where a test holds a carry between its read and its write.
+    #[cfg(test)]
+    pub(crate) carry_write_pause: PausePoint,
+    /// Where a test holds a re-attach between its committed write and its carry's end of wait.
+    #[cfg(test)]
+    pub(crate) written_pause: PausePoint,
 }
 
 impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
@@ -258,8 +310,20 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             worktree_events: deps.worktree_events,
             resolver: deps.resolver,
             holders: deps.holders,
+            packing: deps.packing,
+            data_folder: deps.data_folder,
+            common_folder_columns: [RUN_CONTEXT_COMMON_FOLDER]
+                .into_iter()
+                .chain(deps.common_folder_columns)
+                .collect(),
+            attach_notice: deps.attach_notice,
+            health: deps.health,
             #[cfg(test)]
             write_pause: PausePoint::default(),
+            #[cfg(test)]
+            carry_write_pause: PausePoint::default(),
+            #[cfg(test)]
+            written_pause: PausePoint::default(),
         }
     }
 
@@ -278,17 +342,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         request: &RepoMountRequest,
     ) -> Result<RepoMountReattachResponse, RepoMountReattachError> {
         let repo_mount_id = request.repo_mount_id;
-        let mount = self
-            .workspaces
-            .require_attached_mount(repo_mount_id)
-            .await?;
-        if mount.managed_session_id.is_some() {
-            return Err(RepoRefusal::MountManaged { repo_mount_id }.into());
-        }
-        // A mount with no anchor has no identity to mismatch.
-        let Some(old_anchor) = mount.common_folder_anchor.clone() else {
-            return Err(RepoRefusal::ReattachRefused { repo_mount_id }.into());
-        };
+        let (mount, old_anchor) = self.require_project_mount(repo_mount_id).await?;
         match self.probe_health(&mount, &old_anchor).await? {
             RepoMountHealth::IdentityMismatch {
                 is_repository: true,
@@ -316,24 +370,126 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         if resolution.canonical_root != mount.canonical_root {
             return Err(root_mismatch().into());
         }
+        let root_commit = self
+            .resolver
+            .read_root_commit(&resolution.canonical_root)
+            .await?;
+        let target = ReattachTarget {
+            local_path: mount.local_path.clone(),
+            canonical_root: resolution.canonical_root,
+            common_folder: resolution.common_folder,
+            root_commit,
+            rebased_workspaces: Vec::new(),
+        };
+        self.commit(&mount, &old_anchor, target).await
+    }
 
+    // The project's mount `repo_mount_id` with its identity anchor, refusing a chat's managed
+    // mount and a mount with no anchor, which has no identity to lose.
+    async fn require_project_mount(
+        &self,
+        repo_mount_id: RepoMountId,
+    ) -> Result<(AttachedMount, PathBuf), RepoMountReattachError> {
+        let mount = self
+            .workspaces
+            .require_attached_mount(repo_mount_id)
+            .await?;
+        if mount.managed_session_id.is_some() {
+            return Err(RepoRefusal::MountManaged { repo_mount_id }.into());
+        }
+        let Some(anchor) = mount.common_folder_anchor.clone() else {
+            return Err(RepoRefusal::ReattachRefused { repo_mount_id }.into());
+        };
+        Ok((mount, anchor))
+    }
+
+    // Ends `mount` and attaches `target` under its project in one write once no run holds the
+    // project and no other mount holds the repository or the root, then owes each follow-up.
+    async fn commit(
+        &self,
+        mount: &AttachedMount,
+        old_anchor: &Path,
+        target: ReattachTarget,
+    ) -> Result<RepoMountReattachResponse, RepoMountReattachError> {
+        let repo_mount_id = mount.id;
+        // The new root stands for the mount the write attaches there and for every folder inside
+        // it the write moves a workspace into, so its one hold, kept until the write commits,
+        // keeps the cleanup from deleting any of them. Taken before every check below, so a
+        // folder the cleanup deleted while the hold waited is decided by those checks and by
+        // each moved workspace's admission after the commit.
+        let _written = self
+            .workspaces
+            .occupancy()
+            .hold_root_for_write(&target.canonical_root)
+            .await
+            .map_err(RepoMountReattachError::Folder)?;
+        let canonical_root = target.canonical_root.to_string_lossy().into_owned();
+        let common_dir = target.common_folder.to_string_lossy().into_owned();
+        self.refuse_running_run(repo_mount_id).await?;
+        self.refuse_identity_holder(repo_mount_id, &common_dir, &canonical_root)
+            .await?;
+        let is_moved = !components_equal(&target.canonical_root, &mount.canonical_root);
+        if is_moved {
+            // A repair that did not finish refuses the move before its write, so no tree is
+            // retired over a failure that would pass; a tree the new folder's repository never
+            // held stays unlisted and is retired below.
+            self.resolver
+                .repair_working_trees(&target.canonical_root)
+                .await?;
+        }
+        let old_common_dir = old_anchor.to_string_lossy().into_owned();
         let bindings = ReattachBindings {
             repo_mount_id,
             new_repo_mount_id: new_repo_mount_id(),
-            old_common_dir: old_anchor.to_string_lossy().into_owned(),
-            common_dir: resolution.common_folder.to_string_lossy().into_owned(),
-            listed_worktree_ids: self.read_listed_worktree_ids(&mount).await?,
+            is_moved,
+            old_common_dir,
+            common_dir,
+            local_path: target.local_path.to_string_lossy().into_owned(),
+            canonical_root,
+            root_commit: target.root_commit,
+            listed_worktree_ids: self
+                .read_listed_worktree_ids(repo_mount_id, &target.canonical_root)
+                .await?,
+            rebased_workspaces: target.rebased_workspaces,
             now: WireInstant::now(),
         };
-        self.refuse_running_run(repo_mount_id).await?;
-        self.refuse_identity_holder(&bindings).await?;
+        // Pending from before the write, so a capture folder of any name the move carries waits
+        // for the write and opens only once it is carried, whatever runs between the write and
+        // the carry. Nothing between here and the write's end takes a checkout lock or opens a
+        // capture folder, so an opener waiting on it holds up nothing the write needs.
+        let moved_from = if is_moved {
+            vec![old_anchor.to_path_buf()]
+        } else {
+            Vec::new()
+        };
+        let move_carry = CaptureCarry::new(&moved_from, &target.common_folder)
+            .await
+            .map_err(|unresolved| RepoMountReattachError::Folder(unresolved.into()))?;
+        let replaced_name = real_path_name(old_anchor)
+            .await
+            .map_err(RepoMountReattachError::Folder)?;
+        let carry_write = self.packing.carries().expect_write(
+            repo_mount_id,
+            old_anchor.to_path_buf(),
+            replaced_name,
+            bindings.new_repo_mount_id,
+            move_carry,
+        );
         #[cfg(test)]
         self.write_pause.pass().await;
 
         let results = match self.writer.write(reattach_statements(&bindings)).await {
             Ok(results) => results,
-            Err(error) => return Err(self.refusal_of_write(error, &bindings).await),
+            Err(error) => {
+                // A refused move renames nothing: its carry goes before any opener looks again.
+                drop(carry_write);
+                return Err(self.refusal_of_write(error, &bindings).await);
+            }
         };
+        #[cfg(test)]
+        self.written_pause.pass().await;
+        let carry = carry_write.written();
+        self.attach_notice.raise();
         let new_repo_mount_id = bindings.new_repo_mount_id;
         let mut failures = Vec::new();
         let written = match read_written(&results) {
@@ -355,6 +511,29 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         );
 
         // The re-attach is committed: every follow-up is tried, and the failures answered together.
+        // The captures go first, so a run admitted on the new mount finds them at the new name. A
+        // chain the ended mount could not make is tried again now, with this move's folders; one
+        // still unmade is held, which the new mount's health tells, until an opener's ask makes it.
+        let carry = match carry {
+            WrittenCarry::Made(carry) => (is_moved || carry.is_rename()).then_some(carry),
+            WrittenCarry::Unmade(unmade) => match self.packing.carries().make(&unmade).await {
+                Ok(carry) => carry,
+                Err(still_unmade) => {
+                    tracing::warn!(
+                        %new_repo_mount_id,
+                        error = &still_unmade as &(dyn Error + 'static),
+                        "a moved project's captures still cannot be carried; its capture folders \
+                         open for no one until they can"
+                    );
+                    None
+                }
+            },
+        };
+        if let Some(carry) = &carry
+            && let Err(failure) = self.carry_captures(new_repo_mount_id, carry).await
+        {
+            failures.push(RepoMountReattachFollowUpFailure::Captures(failure));
+        }
         for (worktree_id, session_id) in written.retired_worktrees {
             let retired = self
                 .worktree_events
@@ -384,15 +563,11 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                 });
             }
         }
-        let new_mount = AttachedMount {
-            id: new_repo_mount_id,
-            common_folder_anchor: Some(resolution.common_folder.clone()),
-            ..mount
-        };
-        failures.extend(
-            self.announce_health(&new_mount, &resolution.common_folder)
-                .await,
-        );
+        // The health pass is the one sender of the owed first verdict, so no other pass of the new
+        // mount can send it beside this one.
+        if let Err(failure) = self.health.reprobe_mount(new_repo_mount_id).await {
+            failures.push(RepoMountReattachFollowUpFailure::FirstVerdict(failure));
+        }
 
         let outcomes: Vec<Result<(), RepoMountReattachFollowUpFailure>> =
             failures.into_iter().map(Err).collect();
@@ -428,24 +603,20 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
     }
 
     // The ids of the daemon's live trees on the mount whose folders git lists for the repository
-    // there now, as the JSON array the move binds.
+    // at `root` now, as the JSON array the move binds.
     async fn read_listed_worktree_ids(
         &self,
-        mount: &AttachedMount,
+        repo_mount_id: RepoMountId,
+        root: &Path,
     ) -> Result<String, RepoMountReattachError> {
         let mut listed = HashSet::new();
-        for root in self
-            .resolver
-            .list_working_trees(&mount.canonical_root)
-            .await?
-        {
+        for root in self.resolver.list_working_trees(root).await? {
             listed.insert(
                 canonical_folder_path(&root)
                     .await
                     .map_err(RepoMountReattachError::Folder)?,
             );
         }
-        let repo_mount_id = mount.id;
         let live = self
             .reads
             .read(ReadLength::Short, move |connection| {
@@ -489,17 +660,20 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         .into())
     }
 
-    // Refuses `alreadyAttached` naming another attached mount of the folder's repository.
+    // Refuses `alreadyAttached` naming another attached mount of the folder's repository or of
+    // its root, a chat's own workspace among them.
     async fn refuse_identity_holder(
         &self,
-        bindings: &ReattachBindings,
+        repo_mount_id: RepoMountId,
+        common_dir: &str,
+        canonical_root: &str,
     ) -> Result<(), RepoMountReattachError> {
-        let repo_mount_id = bindings.repo_mount_id;
-        let common_dir = bindings.common_dir.clone();
+        let common_dir = common_dir.to_owned();
+        let canonical_root = canonical_root.to_owned();
         let holder = self
             .reads
             .read(ReadLength::Short, move |connection| {
-                read_identity_holder(connection, repo_mount_id, &common_dir)
+                read_identity_holder(connection, repo_mount_id, &common_dir, &canonical_root)
             })
             .await?;
         match holder {
@@ -523,7 +697,14 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
     ) -> RepoMountReattachError {
         let refusal = match error.refused_statement_index() {
             Some(RUNNING_RUN_STATEMENT) => self.refuse_running_run(bindings.repo_mount_id).await,
-            Some(IDENTITY_HOLDER_STATEMENT) => self.refuse_identity_holder(bindings).await,
+            Some(IDENTITY_HOLDER_STATEMENT) => {
+                self.refuse_identity_holder(
+                    bindings.repo_mount_id,
+                    &bindings.common_dir,
+                    &bindings.canonical_root,
+                )
+                .await
+            }
             // A detach or re-attach moved the mount since it was read.
             Some(DETACH_OLD_MOUNT_STATEMENT) => self
                 .workspaces
@@ -538,50 +719,16 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             Ok(()) => error.into(),
         }
     }
+}
 
-    // Sends the new mount's verdict to every session on it, which takes the mismatch banner away;
-    // answers each failure.
-    async fn announce_health(
-        &self,
-        mount: &AttachedMount,
-        anchor: &Path,
-    ) -> Vec<RepoMountReattachFollowUpFailure> {
-        let health = match self.probe_health(mount, anchor).await {
-            Ok(health) => health,
-            Err(failure) => {
-                return vec![RepoMountReattachFollowUpFailure::Health(Box::new(failure))];
-            }
-        };
-        let repo_mount_id = mount.id;
-        let sessions: Result<_, MountHealthReadError> = self
-            .reads
-            .read(ReadLength::Short, move |connection| {
-                read_sessions_on_mount(connection, repo_mount_id)
-            })
-            .await;
-        let sessions = match sessions {
-            Ok(sessions) => sessions,
-            Err(failure) => {
-                return vec![RepoMountReattachFollowUpFailure::Health(Box::new(failure))];
-            }
-        };
-        let mut failures = Vec::new();
-        for session_id in sessions {
-            if let Err(failure) = self
-                .events
-                .emit_mount_health_changed(
-                    session_id,
-                    repo_mount_id,
-                    health.clone(),
-                    SessionEventLinkage::default(),
-                )
-                .await
-            {
-                failures.push(RepoMountReattachFollowUpFailure::Announcement(failure));
-            }
-        }
-        failures
-    }
+// Where a re-attach's new mount goes: the old root for a re-attach in place, the picked one for a
+// move, with the repository's anchor and first commit there and the workspace paths that follow.
+struct ReattachTarget {
+    local_path: PathBuf,
+    canonical_root: PathBuf,
+    common_folder: PathBuf,
+    root_commit: Option<String>,
+    rebased_workspaces: Vec<RebasedWorkspace>,
 }
 
 fn read_live_worktrees(
@@ -606,6 +753,7 @@ fn read_identity_holder(
     connection: &Connection,
     repo_mount_id: RepoMountId,
     common_dir: &str,
+    canonical_root: &str,
 ) -> Result<Option<(RepoMountId, Option<ProjectId>)>, RepoMountReattachError> {
     Ok(connection
         .prepare_cached(&SELECT_IDENTITY_HOLDER_SQL)?
@@ -613,6 +761,7 @@ fn read_identity_holder(
             named_params! {
                 "@repo_mount_id": repo_mount_id.text().as_str(),
                 "@common_dir": common_dir,
+                "@canonical_root": canonical_root,
             },
             |row| {
                 Ok((

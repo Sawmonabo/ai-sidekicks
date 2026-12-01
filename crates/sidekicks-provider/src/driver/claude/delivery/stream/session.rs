@@ -26,6 +26,7 @@ use crate::driver::claude::delivery::turn_end::{
 };
 use crate::driver::claude::delivery::turn_readings::ClaudeTurnReadings;
 use crate::driver::claude::goals::file::ClaudeProcessGoal;
+use crate::driver::claude::hooks::peer_send::ClaudeTurnSenders;
 use crate::driver::claude::pricing::ClaudeResultPricing;
 use crate::driver::claude::run::prompts::ClaudeSentPrompts;
 use crate::driver::claude::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
@@ -73,8 +74,7 @@ impl Drop for ClaudeContinueFramesHold {
 /// an await, and its queue.
 pub(crate) struct ClaudeSessionStream {
     pub(super) session_id: SessionId,
-    // The account the process runs on, shared with its readers and moved where it acknowledged a
-    // switch among its frames.
+    // The account the process runs on, shared with its readers.
     account: ClaudeProcessAccount,
     pub(super) step_bound: Option<SafeInt<1>>,
     // The lead whose goal the process carries, and the conversation file its outcomes are read
@@ -240,6 +240,11 @@ impl ClaudeSessionStream {
         MAX_SAFE_INTEGER + 1 + self.unnumbered_turns.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Who sent the open turn's messages from other sessions.
+    pub(crate) fn turn_senders(&self) -> ClaudeTurnSenders {
+        self.lock().turn_senders.clone()
+    }
+
     /// The session.
     pub(crate) fn session_id(&self) -> SessionId {
         self.session_id
@@ -267,12 +272,6 @@ impl ClaudeSessionStream {
     /// names the account the stream is on.
     pub(crate) fn account(&self) -> ClaudeProcessAccount {
         self.account.clone()
-    }
-
-    // Moves the stream and the process's readers onto `provider_account_id`'s account, where the
-    // process acknowledged the switch, so every frame read after it is that account's.
-    pub(super) fn move_account(&self, provider_account_id: ProviderAccountId) {
-        self.account.move_to(provider_account_id);
     }
 
     /// Answers `watch` how the process's next request goes; a watch held before is dropped, which

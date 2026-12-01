@@ -4,7 +4,8 @@
 //! The row holds at most one, so a later request replaces it, and a request for the folder the
 //! session already works in clears it. A removed tree's sessions are swept back to the
 //! repository's own checkout; one with a run still bound in that tree, an agent run or a workflow
-//! run, keeps its folder until that run is released, and is swept at that run's end.
+//! run, keeps its folder until that run is released, and is swept at that run's end. A move that
+//! completes sweeps its session again, so one that landed in a tree removed meanwhile goes home.
 //!
 //! - Each move takes one workspace's preparation hold at a time, and a move at a run's boundary
 //!   runs under the hold the gate gives it, never taking it again.
@@ -12,12 +13,14 @@
 //!   sweep appends on that session goes under that hold, never waiting on it.
 //! - A move ends in `workspace.prepared` and a sweep in `session.sweptToCheckout`, so the session's
 //!   live folder follows either.
+//! - Every change to the pending move appends `session.pendingWorkingFolder.changed` in the same
+//!   write, so every window of the session follows the move that waits.
 
+mod pending;
 mod sweep;
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,8 +37,6 @@ use sidekicks_contracts::session::directory::{
     SessionWorkingFolderUpdateResponse,
 };
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::UuidText;
-use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
@@ -46,41 +47,37 @@ use sidekicks_std::settle_all::SettleFailures;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
-};
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::append_lock::SessionAppendHold;
-use sidekicks_store::events::session::appender::SessionEventEmitError;
+use sidekicks_store::events::session::appender::{SessionEventAppender, SessionEventEmitError};
+use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::execution_root::{
     ExecutionRootError, ExecutionRootService, WorkspacePreparationHold,
 };
 use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
 use sidekicks_workspace::git::worktree::event_emitter::WorktreeEventEmitter;
+use sidekicks_workspace::git::worktree::occupancy::REPOSITORY_STANDING_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::rows::UNRELEASED_RUNS_STATEMENT_CAPACITY;
 use sidekicks_workspace::repo::errors::RepoRefusal;
 use sidekicks_workspace::row_guards::CHECKOUT_ROOT_METADATA_PATH;
 use sidekicks_workspace::run_setup_gates::execution_root::SessionFolderMoves;
 use sidekicks_workspace::schema::MountOrigin;
 
-use crate::directory::lookups::{SessionWriteError, write_while_session_exists};
 use crate::refusals::working_folder_missing;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
+use crate::working_folder::pending::PendingMove;
 
 /// The statements the working folders' reads keep prepared on each read connection: a session's
-/// pending move, every pending move, a session's workspace, a mount's workspaces, a mount's root,
-/// a session's live run, the removed tree it works in, and the unreleased runs a sweep reads, a
-/// read the worktree service shares.
+/// pending move, every pending move, a session's workspace, a session's live run, the removed tree
+/// it works in, the standing reads a sweep makes through the occupancy's statements, and the
+/// unreleased runs a sweep reads, a read the worktree service shares.
 pub const SESSION_WORKING_FOLDERS_STATEMENT_CAPACITY: usize =
-    7 + UNRELEASED_RUNS_STATEMENT_CAPACITY;
+    5 + REPOSITORY_STANDING_STATEMENT_CAPACITY + UNRELEASED_RUNS_STATEMENT_CAPACITY;
 
 // Why a session with no working folder cannot move.
 const CANNOT_MOVE: &str = "The session works in no folder any more, so it cannot move.";
-
-const SELECT_PENDING_SQL: &str =
-    "SELECT pending_working_folder, pending_working_folder_workspace_id
-  FROM sessions WHERE id = @session_id";
 
 // The session's own live workspace by where it works now: its execution root, else the checkout it
 // last had. Only one on a project's mount moves; a chat's managed workspace never does.
@@ -115,22 +112,13 @@ static SELECT_LIVE_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-const SET_PENDING_SQL: &str = "UPDATE sessions
-  SET pending_working_folder = @path, pending_working_folder_workspace_id = @workspace_id
-  WHERE id = @session_id";
-
-// Clears the pending move only while it still names `@path` and `@workspace_id`, so a newer
-// request survives.
-const CLEAR_PENDING_AT_SQL: &str = "UPDATE sessions
-  SET pending_working_folder = NULL, pending_working_folder_workspace_id = NULL
-  WHERE id = @session_id AND pending_working_folder = @path
-    AND pending_working_folder_workspace_id = @workspace_id";
-
 /// What the working folders run with; `W` is the worktree setup card's file watch.
 pub struct SessionWorkingFoldersDeps<W = RecommendedWatcher> {
     /// The read pool, sized with [`SESSION_WORKING_FOLDERS_STATEMENT_CAPACITY`].
     pub reads: Arc<DatabaseReadPool>,
-    /// The writer the pending moves go through.
+    /// The event log each change to a pending move is written to with its event.
+    pub event_log: Arc<EventLogService>,
+    /// The writer of a change to a pending move's workspace alone, which no event carries.
     pub writer: Arc<DatabaseWriter>,
     /// The owner of every workspace's preparation hold, which makes each move.
     pub execution_roots: Arc<ExecutionRootService<W>>,
@@ -142,6 +130,7 @@ pub struct SessionWorkingFoldersDeps<W = RecommendedWatcher> {
 /// one. See the module doc.
 pub struct SessionWorkingFolders<W = RecommendedWatcher> {
     reads: Arc<DatabaseReadPool>,
+    appender: SessionEventAppender,
     writer: Arc<DatabaseWriter>,
     execution_roots: Arc<ExecutionRootService<W>>,
     worktree_events: Arc<WorktreeEventEmitter>,
@@ -166,23 +155,15 @@ pub enum SessionWorkingFolderError {
     /// A stored row could not be read into its typed facts.
     #[error("a session's working-folder row could not be read")]
     Row(#[from] rusqlite::Error),
-    /// The pending move could not be written.
-    #[error("the session's pending move could not be written")]
-    Write(#[from] WriteError),
     /// A folder could not be resolved for comparison.
     #[error("a working folder could not be resolved")]
     Folder(#[source] io::Error),
-    /// A sweep's `session.sweptToCheckout` was not appended.
-    #[error("the session's sweep could not be recorded")]
+    /// A change to the pending move, or a sweep's `session.sweptToCheckout`, was not written.
+    #[error("the session's pending move or sweep could not be written")]
     Append(#[from] SessionEventEmitError),
-    /// The removed tree's mount has no row to sweep its sessions to.
-    #[error("cannot sweep worktree {worktree_id}: its mount {repo_mount_id} has no row")]
-    MountMissing {
-        /// The removed tree.
-        worktree_id: WorktreeId,
-        /// Its mount.
-        repo_mount_id: RepoMountId,
-    },
+    /// The workspace of a move to the folder already waiting was not written.
+    #[error("the workspace of the session's pending move could not be written")]
+    Write(#[from] WriteError),
     /// One or more sessions of a sweep could not be swept; every other session was.
     #[error(transparent)]
     Sweep(#[from] SettleFailures<SessionSweepFailure>),
@@ -199,15 +180,6 @@ pub struct SessionSweepFailure {
     pub failure: Box<SessionWorkingFolderError>,
 }
 
-impl From<SessionWriteError> for SessionWorkingFolderError {
-    fn from(error: SessionWriteError) -> Self {
-        match error {
-            SessionWriteError::Refused(refusal) => Self::Refused(refusal),
-            SessionWriteError::Write(fault) => Self::Write(fault),
-        }
-    }
-}
-
 impl From<SessionWorkingFolderError> for HandlerError {
     /// A refusal answers its code, a move's refusal as the execution roots answer it; anything
     /// else is a fault in the daemon.
@@ -217,10 +189,9 @@ impl From<SessionWorkingFolderError> for HandlerError {
             SessionWorkingFolderError::Root(root) => (*root).into(),
             fault @ (SessionWorkingFolderError::Read(_)
             | SessionWorkingFolderError::Row(_)
-            | SessionWorkingFolderError::Write(_)
             | SessionWorkingFolderError::Folder(_)
             | SessionWorkingFolderError::Append(_)
-            | SessionWorkingFolderError::MountMissing { .. }
+            | SessionWorkingFolderError::Write(_)
             | SessionWorkingFolderError::Sweep(_)) => Self::Internal(Box::new(fault)),
         }
     }
@@ -241,12 +212,6 @@ struct SessionWorkspace {
     folder: Option<PathBuf>,
 }
 
-/// A move held on the session's row: the folder, as stored, and the workspace it was asked for.
-struct PendingMove {
-    path: String,
-    workspace_id: WorkspaceId,
-}
-
 /// What taking a pending move found.
 enum PendingTake {
     /// The move to make: the workspace it was asked for and its folder.
@@ -263,6 +228,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
     pub fn new(deps: SessionWorkingFoldersDeps<W>) -> Self {
         Self {
             reads: deps.reads,
+            appender: SessionEventAppender::new(deps.event_log, SESSION_EVENT_VERSION.clone()),
             writer: deps.writer,
             execution_roots: deps.execution_roots,
             worktree_events: deps.worktree_events,
@@ -302,7 +268,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             path: request.path.clone(),
         };
         if is_working_in(&workspace, folder).await? {
-            self.write_pending(session_id, None).await?;
+            self.store_pending(session_id, None).await?;
             return Ok(response(SessionWorkingFolderDisposition::Applied));
         }
         // Read under the hold, which a run's gate holds while it binds the run, so no run is bound
@@ -313,14 +279,16 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
                 .move_to_folder_held(&hold, folder, None)
                 .await?;
             drop(hold);
-            self.write_pending(session_id, None).await?;
+            self.store_pending(session_id, None).await?;
+            self.sweep_session_from_removed_tree(session_id, None, None)
+                .await?;
             return Ok(response(SessionWorkingFolderDisposition::Applied));
         }
         drop(hold);
         self.execution_roots
             .require_listed_tree(workspace.id, folder)
             .await?;
-        self.write_pending(session_id, Some((request.path.as_str(), workspace.id)))
+        self.store_pending(session_id, Some((&request.path, workspace.id)))
             .await?;
         // A run that ended while the tree was checked found no move to apply, so it is made now.
         Ok(response(self.apply_pending_unheld(session_id, None).await?))
@@ -347,10 +315,15 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             return Ok(SessionWorkingFolderDisposition::Pending);
         }
         // A move replaced since the read is left to the request that replaced it.
-        match self.take_pending(session_id, pending).await? {
+        let append_hold = held_for(append_hold, session_id);
+        match self.take_pending(session_id, pending, append_hold).await? {
             PendingTake::Move(_, folder) => {
                 self.execution_roots
-                    .move_to_folder_held(&hold, &folder, held_for(append_hold, session_id))
+                    .move_to_folder_held(&hold, &folder, append_hold)
+                    .await?;
+                // The sweep takes the hold itself.
+                drop(hold);
+                self.sweep_session_from_removed_tree(session_id, append_hold, None)
                     .await?;
                 Ok(SessionWorkingFolderDisposition::Applied)
             }
@@ -360,20 +333,21 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
     }
 
     // Takes `pending`, the session's pending move as read, clearing it before it is made so a move
-    // that fails surfaces once and never wedges every later run. Only the caller whose clear
-    // removed the row takes it, so two appliers never both make one move.
+    // that fails surfaces once and never wedges every later run; the clear's event goes under
+    // `append_hold` when given. Only the caller whose clear removed the row takes it, so two
+    // appliers never both make one move.
     async fn take_pending(
         &self,
         session_id: SessionId,
         pending: PendingMove,
+        append_hold: Option<&SessionAppendHold>,
     ) -> Result<PendingTake, SessionWorkingFolderError> {
         #[cfg(test)]
         self.pending_take_pause.pass().await;
-        let cleared = self
-            .writer
-            .write(vec![clear_pending_statement(session_id, &pending)])
-            .await?;
-        if cleared.first().is_none_or(|clear| clear.row_count == 0) {
+        if !self
+            .clear_pending(session_id, &pending, append_hold)
+            .await?
+        {
             return Ok(PendingTake::Done);
         }
         let workspace = self.require_project_workspace(session_id).await?;
@@ -412,32 +386,6 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         Ok(workspace)
     }
 
-    // `None` for a session with no row, else its pending move.
-    async fn read_pending(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Option<Option<PendingMove>>, SessionWorkingFolderError> {
-        self.reads
-            .read(ReadLength::Short, move |connection| {
-                Ok(connection
-                    .prepare_cached(SELECT_PENDING_SQL)?
-                    .query_row(
-                        named_params! { "@session_id": session_id.text().as_str() },
-                        |row| {
-                            let Some(path) = row.get::<_, Option<String>>(0)? else {
-                                return Ok(None);
-                            };
-                            Ok(Some(PendingMove {
-                                path,
-                                workspace_id: text_column(row, 1, |text| WorkspaceId::new(&text))?,
-                            }))
-                        },
-                    )
-                    .optional()?)
-            })
-            .await
-    }
-
     async fn is_run_live(&self, session_id: SessionId) -> Result<bool, SessionWorkingFolderError> {
         self.reads
             .read(ReadLength::Short, move |connection| {
@@ -449,34 +397,6 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
                     )?)
             })
             .await
-    }
-
-    // Stores `pending`, a folder and the workspace it was asked for, as the session's pending
-    // move, or clears it with `None`; refuses `session.notFound` for a session purged meanwhile.
-    async fn write_pending(
-        &self,
-        session_id: SessionId,
-        pending: Option<(&str, WorkspaceId)>,
-    ) -> Result<(), SessionWorkingFolderError> {
-        let workspace_text = pending.map(|(_, workspace_id)| workspace_id.text());
-        write_while_session_exists(
-            &self.writer,
-            &session_id,
-            WriteStatement {
-                sql: Cow::Borrowed(SET_PENDING_SQL),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@session_id", session_id.text().as_str()),
-                    nullable_text_binding("@path", pending.map(|(path, _)| path)),
-                    nullable_text_binding(
-                        "@workspace_id",
-                        workspace_text.as_ref().map(UuidText::as_str),
-                    ),
-                ]),
-                expected_row_count: Some(1),
-            },
-        )
-        .await?;
-        Ok(())
     }
 }
 
@@ -494,7 +414,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionFolderMoves for SessionWorkingFo
                 return Ok(());
             };
             let PendingTake::Move(workspace_id, folder) =
-                self.take_pending(*session_id, pending).await?
+                self.take_pending(*session_id, pending, None).await?
             else {
                 return Ok(());
             };
@@ -509,6 +429,8 @@ impl<W: Watcher + Send + Sync + 'static> SessionFolderMoves for SessionWorkingFo
             }
             self.execution_roots
                 .move_to_folder_held(hold, &folder, None)
+                .await?;
+            self.sweep_session_from_removed_tree(*session_id, None, Some(hold))
                 .await?;
             Ok(())
         }
@@ -536,9 +458,8 @@ impl<W: Watcher + Send + Sync + 'static> SessionFolderMoves for SessionWorkingFo
         hold: Option<&'a SessionAppendHold>,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
-            if let Some(sweep) = self.read_removed_tree_of(*session_id).await? {
-                self.sweep(&sweep, hold).await?;
-            }
+            self.sweep_session_from_removed_tree(*session_id, hold, None)
+                .await?;
             Ok(())
         }
         .boxed()
@@ -594,16 +515,4 @@ fn held_for(
     session_id: SessionId,
 ) -> Option<&SessionAppendHold> {
     append_hold.filter(|hold| *hold.key() == session_id)
-}
-
-fn clear_pending_statement(session_id: SessionId, pending: &PendingMove) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed(CLEAR_PENDING_AT_SQL),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@session_id", session_id.text().as_str()),
-            text_binding("@path", &pending.path),
-            text_binding("@workspace_id", pending.workspace_id.text().as_str()),
-        ]),
-        expected_row_count: None,
-    }
 }

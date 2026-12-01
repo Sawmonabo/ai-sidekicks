@@ -11,6 +11,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use strum::VariantArray;
 
 use crate::free_form_string::FilesystemPath;
 use crate::internal::branded::branded_uuid_id;
@@ -24,7 +25,7 @@ use crate::wire::id::UuidTextForm;
 use crate::wire::list::BoundedVec;
 use crate::wire::number::Number;
 use crate::wire::record::JsonRecord;
-use crate::wire::text::{FreeFormText, NonEmptyText};
+use crate::wire::text::{FreeFormText, NonEmptyText, is_ecmascript_whitespace};
 
 branded_uuid_id! {
     /// The daemon-minted id of one question record.
@@ -55,6 +56,116 @@ pub struct QuestionOption {
     pub preview: Option<String>,
 }
 
+/// The kind of answer a question takes, as its provider sent it: a pick among its options, typed
+/// text, a number, a whole number or a yes-or-no. Only a tool server's or a workflow form wait's
+/// field is a whole number or a yes-or-no, where its schema types the field so; a workflow reply
+/// wait's page and a path question are text.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum QuestionKind {
+    /// A pick among the question's options, or typed text beside them.
+    Choice,
+    /// Typed text.
+    Text,
+    /// A number.
+    Number,
+    /// A whole number.
+    Integer,
+    /// Yes or no.
+    Flag,
+}
+
+impl QuestionKind {
+    /// Whether the question takes a number, and so may carry a range, a step and a unit.
+    pub fn is_numeric(self) -> bool {
+        match self {
+            Self::Number | Self::Integer => true,
+            Self::Choice | Self::Text | Self::Flag => false,
+        }
+    }
+}
+
+/// States in the schema that a secret question has no option rows, that a path question has no
+/// option rows, is not secret and is of the text kind, and that a question of a kind
+/// [`QuestionKind::is_numeric`] does not take carries no range, step or unit.
+fn add_question_prompt_rules(schema: &mut schemars::Schema) {
+    let other_kinds: Vec<serde_json::Value> = QuestionKind::VARIANTS
+        .iter()
+        .filter(|kind| !kind.is_numeric())
+        .map(|kind| serde_json::to_value(kind).expect("a kind serializes as its name"))
+        .collect();
+    let text_kind =
+        serde_json::to_value(QuestionKind::Text).expect("a kind serializes as its name");
+    schema.insert(
+        "allOf".into(),
+        serde_json::json!([
+            {
+                "if": {
+                    "type": "object",
+                    "properties": { "secret": { "const": true } },
+                    "required": ["secret"],
+                },
+                "then": {
+                    "type": "object",
+                    "properties": { "options": { "type": "array", "maxItems": 0 } },
+                },
+            },
+            {
+                "if": {
+                    "type": "object",
+                    "properties": { "path": { "const": true } },
+                    "required": ["path"],
+                },
+                "then": {
+                    "type": "object",
+                    "properties": {
+                        "options": { "type": "array", "maxItems": 0 },
+                        "secret": { "const": false },
+                        "kind": { "const": text_kind },
+                    },
+                },
+            },
+            {
+                "if": {
+                    "type": "object",
+                    "properties": { "kind": { "enum": other_kinds } },
+                    "required": ["kind"],
+                },
+                "then": {
+                    "type": "object",
+                    "properties": {
+                        "minimum": false,
+                        "maximum": false,
+                        "step": false,
+                        "unit": false,
+                    },
+                },
+            },
+        ]),
+    );
+}
+
+/// The finite decimal number typed `text` spells around its whitespace, or `None` for blank text,
+/// any other text, and an infinity or `NaN`: what a number question takes as typed text.
+pub fn read_typed_number(text: &str) -> Option<f64> {
+    text.trim_matches(is_ecmascript_whitespace)
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())
+}
+
+/// The yes or no typed `text` spells around its whitespace, `true` or `false`, or `None` for any
+/// other text: what a flag question takes as typed text.
+pub fn read_typed_flag(text: &str) -> Option<bool> {
+    match text.trim_matches(is_ecmascript_whitespace) {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
 /// The answer a form field starts from, as the form declared it: the label of the option it
 /// preselects (several labels on a field of several picks), or a typed field's value in its own
 /// type.
@@ -72,20 +183,14 @@ pub enum QuestionDefault {
 }
 
 /// One question of the record, one page of the card. A secret question takes a masked answer and
-/// has no option rows; a path question takes a folder picked with the platform's chooser and has
-/// no option rows; a numeric field's smallest number is at most its largest; a question with
-/// option rows starts from its own options, which the schema states as `defaultAmongOptions`.
+/// has no option rows; a path question takes a folder picked with the platform's chooser, has no
+/// option rows, is not secret and is of the text kind; only a number question carries a range, a
+/// step or a unit, and its smallest number is at most its largest; a question with option rows
+/// starts from its own options, which the schema states as `defaultAmongOptions`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(extend(
-    "if" = {
-        "type": "object",
-        "properties": { "secret": { "const": true } },
-        "required": ["secret"],
-    },
-    "then" = { "type": "object", "properties": { "options": { "type": "array", "maxItems": 0 } } },
-    "defaultAmongOptions" = true,
-))]
+#[schemars(extend("defaultAmongOptions" = true))]
+#[schemars(transform = add_question_prompt_rules)]
 pub struct QuestionPrompt {
     /// The agent's own short header, a tool server's name, or a workflow's name.
     #[serde(
@@ -97,6 +202,8 @@ pub struct QuestionPrompt {
     pub header: Option<NonEmptyText>,
     /// The question.
     pub text: NonEmptyText,
+    /// The kind of answer the question takes.
+    pub kind: QuestionKind,
     /// The summary line, where the agent sent one.
     #[serde(
         default,
@@ -185,8 +292,10 @@ pub struct QuestionPrompt {
 }
 
 /// Each rule a prompt keeps, reported at the member that breaks it: option rows on a secret or a
-/// path question at `options`, a largest number below the smallest at `maximum`, and a default
-/// that is not one of the prompt's own options at `default`.
+/// path question at `options`, a secret path question at `secret`, a path question of a kind other
+/// than text at `kind`, a range, step or unit on a question that takes no number at that
+/// member, a largest number below the smallest at `maximum`, and a default that is not one of the
+/// prompt's own options at `default`.
 impl garde::Validate for QuestionPrompt {
     type Context = ();
 
@@ -202,10 +311,40 @@ impl garde::Validate for QuestionPrompt {
                 garde::Error::new("a secret question draws a masked field and no option rows"),
             );
         }
+        if !self.kind.is_numeric() {
+            let numeric_members = [
+                ("minimum", self.minimum.is_some()),
+                ("maximum", self.maximum.is_some()),
+                ("step", self.step.is_some()),
+                ("unit", self.unit.is_some()),
+            ];
+            for (member, is_set) in numeric_members {
+                if is_set {
+                    report.append(
+                        parent().join(member),
+                        garde::Error::new(
+                            "only a number question carries a range, a step or a unit",
+                        ),
+                    );
+                }
+            }
+        }
         if self.path && !self.options.is_empty() {
             report.append(
                 parent().join("options"),
                 garde::Error::new("a path question draws the folder chooser and no option rows"),
+            );
+        }
+        if self.path && self.secret {
+            report.append(
+                parent().join("secret"),
+                garde::Error::new("a path question takes a picked folder, never a masked answer"),
+            );
+        }
+        if self.path && self.kind != QuestionKind::Text {
+            report.append(
+                parent().join("kind"),
+                garde::Error::new("a path question is of the text kind"),
             );
         }
         if let (Some(minimum), Some(maximum)) = (self.minimum, self.maximum)
@@ -492,7 +631,8 @@ pub struct QuestionResolveResponse {
 
 /// Why `question.answerInvalid` refused one answer, carried as its `reason`: a secret for a plain
 /// question, a path for a question that takes none, a label the question does not offer, several
-/// labels for a question that takes one, typed text for a question that takes only its options, a
+/// labels for a question that takes one, typed text for a question that takes only its options,
+/// typed text that is not a value of the question's kind (a number, a whole number or a flag), a
 /// skip of a workflow wait's required question, or a value its workflow form field does not take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -509,10 +649,17 @@ pub enum QuestionAnswerInvalidReason {
     SeveralOnSingle,
     /// Typed text for a question that takes only its options.
     TextOnChoice,
+    /// Typed text that is not a number for a question that takes a number.
+    NotANumber,
+    /// Typed text that is a number but not a whole one for a question that takes a whole number.
+    NotAWholeNumber,
+    /// Typed text that is neither `true` nor `false` for a yes-or-no question.
+    NotAFlag,
     /// A skip for a question a workflow wait holds with `required` true.
     SkipOnRequired,
-    /// A value its workflow form field does not take: the wrong type, out of its bounds, or a
-    /// required field left out.
+    /// A value its workflow form field's schema does not take once the kind check passed it: out
+    /// of its bounds or another limit the field sets, or a required field left out. Typed text that
+    /// is no value of the field's kind is refused by the kind first.
     FieldValueInvalid,
 }
 
@@ -542,6 +689,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<QuestionId>(),
         Definition::read::<QuestionOption>(),
+        Definition::read::<QuestionKind>(),
         Definition::read::<QuestionDefault>(),
         Definition::read::<QuestionPrompt>(),
         Definition::read::<QuestionAskedState>(),

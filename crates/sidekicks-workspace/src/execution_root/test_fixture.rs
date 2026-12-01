@@ -30,6 +30,7 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     ExecutionRootError, ExecutionRootService, ExecutionRootServiceDeps, PreparedExecutionRoot,
@@ -38,6 +39,8 @@ use super::{
 use crate::event_emitter::WorkspaceEventEmitter;
 use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::git::process::{GitRunner, test_git_runner};
+use crate::git::turn_snapshot::capture::GitFloorReports;
+use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::worktree::creation::test_sources::{FixedNaming, NoSetupSteps, ScriptedLiveRuns};
 use crate::git::worktree::creation::{WorktreeCreator, WorktreeCreatorDeps};
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
@@ -48,6 +51,7 @@ use crate::git::worktree::service::{WorktreeService, WorktreeServiceDeps};
 use crate::git::worktree::setup::test_runner::test_setup_runner;
 use crate::project::list_feed::ProjectListFeed;
 use crate::project::records::{ProjectRecords, ProjectSessionActivity};
+use crate::repo::mount::health::RepoMountHealthReprobe;
 use crate::repo::mount::reattach::{
     RepoMountReattachService, RepoMountReattachServiceDeps, RunningHolderLookup,
     RunningHolderLookupError,
@@ -117,11 +121,13 @@ impl ExecutionRootFixture {
             database.path(),
             READ_STATEMENT_CAPACITY,
         ));
+        let occupancy = MountOccupancyReader::new(Arc::clone(&reads));
         let workspaces = Arc::new(WorkspaceService::new(WorkspaceServiceDeps {
             reads: Arc::clone(&reads),
             events: Arc::new(WorkspaceEventEmitter::new(Arc::clone(&log.service))),
             resolver: RepoRootResolver::new(git.clone()),
             writer: Arc::clone(&log.writer),
+            occupancy: occupancy.clone(),
         }));
         let events = Arc::new(WorktreeEventEmitter::new(Arc::clone(&log.service)));
         let worktrees_folder = scratch_root.join("worktrees");
@@ -130,7 +136,7 @@ impl ExecutionRootFixture {
             reads: Arc::clone(&reads),
             writer: Arc::clone(&log.writer),
             events: Arc::clone(&events),
-            occupancy: MountOccupancyReader::new(Arc::clone(&reads)),
+            occupancy,
             worktrees_folder: worktrees_folder.clone(),
         }));
         let setup = Arc::new(test_setup_runner(
@@ -285,6 +291,10 @@ impl ExecutionRootFixture {
                 params![self.repository.join(".git").to_string_lossy(), MOUNT_ID],
             )
             .expect("the mount records its anchor");
+        let packing = Arc::new(CapturePacking::new(
+            test_git_runner(),
+            Arc::new(GitFloorReports::default()),
+        ));
         let reattach = Arc::new(RepoMountReattachService::new(
             RepoMountReattachServiceDeps {
                 writer: Arc::clone(&self.log.writer),
@@ -297,6 +307,14 @@ impl ExecutionRootFixture {
                 holders: Arc::new(RunsTableHolders {
                     reads: Arc::clone(&self.reads),
                 }),
+                packing: Arc::clone(&packing),
+                data_folder: self.scratch.path().join("data"),
+                common_folder_columns: Vec::new(),
+                attach_notice: Arc::default(),
+                health: self.mount_health(
+                    Arc::new(WorkspaceEventEmitter::new(Arc::clone(&self.log.service))),
+                    packing,
+                ),
             },
         ));
         let records = Arc::new(ProjectRecords::new(Arc::clone(&self.reads), sessions));
@@ -311,6 +329,23 @@ impl ExecutionRootFixture {
             checkout_lock: Arc::new(KeyedLock::new()),
             list_feed: Arc::new(ProjectListFeed::new(records, &self.log.followers)),
         })
+    }
+
+    /// The mounts' health re-probe over these rows, reading the captures `packing` holds and
+    /// sending each verdict through `events`.
+    pub fn mount_health(
+        &self,
+        events: Arc<WorkspaceEventEmitter>,
+        packing: Arc<CapturePacking>,
+    ) -> Arc<RepoMountHealthReprobe> {
+        Arc::new(RepoMountHealthReprobe::new(
+            Arc::clone(&self.reads),
+            Arc::clone(&self.log.writer),
+            events,
+            RepoRootResolver::new(test_git_runner()),
+            packing,
+            CancellationToken::new(),
+        ))
     }
 
     /// Moves `workspace_id` into `folder` under its own hold.

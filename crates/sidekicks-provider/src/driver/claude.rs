@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
+use secrecy::SecretString;
+use serde_json::{Map, Value};
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
@@ -16,21 +18,30 @@ use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, Provider
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::AgentRunContextCompactResponse;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
+use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 
 use crate::command::channel::stop::StoppedCommandParties;
+use crate::command::helper_background::HelperBackgroundParams;
 use crate::command::running_set::takes_no_input;
+use crate::driver::agent_tools::AgentToolCaller;
 use crate::driver::claude::attachments::CLAUDE_PICTURE_BASE64_LIMIT;
 use crate::driver::claude::delivery::turn_readings::read_claude_task_list_change;
+use crate::driver::claude::inbox::deliver::deliver_claude_session_message;
+use crate::driver::claude::inbox::held_wait::compose_claude_wait_end_text;
 use crate::driver::claude::lifecycle::ClaudeDriver;
+use crate::driver::claude::live_sessions::{
+    read_claude_registry_folders, read_standalone_sessions,
+};
 use crate::driver::claude::mcp::config::compose_claude_mcp_entry;
 use crate::driver::claude::mcp::{read_claude_mcp_servers, reread_claude_live_mcp_statuses};
 use crate::driver::claude::session::establishment::context::{
     CLAUDE_ADVISOR_ROW_ID, read_claude_row_choice,
 };
+use crate::driver::claude::session::state::ClaudeToolCallThread;
 use crate::driver::claude::spawn::settings::private_file::{
     compose_claude_settings_folder, remove_left_claude_settings_files,
 };
@@ -41,11 +52,12 @@ use crate::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames}
 use crate::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams,
     ListModelsParams, ListModesParams, ListProviderCommandsParams, ProviderCommandsSubscription,
-    ProviderReportedLevel, RespondToRequestParams, SessionProcessState, StartRunParams,
+    ProviderReportedLevel, RespondToRequestParams, SessionProcessState, StandaloneTerminalSession,
+    StartRunParams,
 };
 use crate::driver::contract::plan_verdict::{AnswerPlanParams, PlanVerdictAnswer};
 use crate::driver::contract::sign_in::{
-    McpServerAddressRead, McpServerAddressReading, ProviderSignInTakeover,
+    McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, ProviderSignInTakeover,
     ProviderSignInTakeoverRequest,
 };
 use crate::driver::daemon_stop::DaemonStopIntent;
@@ -68,15 +80,19 @@ use crate::driver::run_control::{
     OverrideDenialParams, PauseRunParams, PickedSkill, ResumeRunOutcome, ResumeRunParams,
     TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
+use crate::driver::session_control::auth_probe::DriverAuthProbeResult;
 use crate::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, ClearSessionGoalParams, CloseSessionParams,
-    CreateSessionParams, DriverAuthProbeResult, DriverGoalResult, DriverHandoverBriefResult,
-    DriverResumeResult, EndKeptTurnsParams, ExportHandoverBriefParams, KeptTurnsEnding,
-    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
-    ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams,
-    RevokeRuleParams, SessionCommandAnswer, SessionToolServer, SetSessionGoalParams,
-    SettleHeldToolCallsParams, StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
+    CreateSessionParams, DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult,
+    EndKeptTurnsParams, ExportHandoverBriefParams, KeptTurnsEnding, MoveSessionToForkParams,
+    MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
+    ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
+    SessionCommandAnswer, SessionToolServer, SetSessionGoalParams, SettleHeldToolCallsParams,
+    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
     UpdatePermissionLevelParams, UpdateSessionModeParams,
+};
+use crate::driver::session_messages::{
+    SessionMessageDelivery, SessionMessageSent, SessionWaitWording, compose_waiting_on_text,
 };
 use crate::driver::task_list::{TaskListChange, ToolCallRecord};
 use crate::driver::{DriverServices, HelperModeServices};
@@ -146,6 +162,9 @@ const CLAUDE_MESSAGE_HANDING: MessageHanding = MessageHanding {
     kept_by_process: true,
     reads_priority_message: true,
 };
+
+/// The member of a tool call's `_meta` naming the tool use Claude Code's stream made it as.
+const CLAUDE_TOOL_USE_ID_META_KEY: &str = "claudecode/toolUseId";
 
 /// What a retry on a faster model answers on Claude Code, which holds no turn for a safety check.
 const NO_HELD_TURN_REASON: &str = "Claude Code holds no turn for a safety check.";
@@ -496,11 +515,11 @@ impl ProviderDriver for ClaudeDriver {
 
     fn switch_session_mcp_servers(
         &self,
-        session_id: SessionId,
+        _session_id: SessionId,
         run_id: RunId,
         tool_servers: Vec<SessionToolServer>,
     ) -> BoxFuture<'_, Result<McpSessionSwitch, DriverError>> {
-        self.switch_session_mcp_servers(session_id, run_id, tool_servers)
+        self.switch_session_mcp_servers(run_id, tool_servers)
             .boxed()
     }
 
@@ -537,6 +556,13 @@ impl ProviderDriver for ClaudeDriver {
         params: RunningCommandParams,
     ) -> BoxFuture<'_, Result<bool, DriverError>> {
         self.move_command_to_background(params).boxed()
+    }
+
+    fn move_helper_to_background(
+        &self,
+        params: HelperBackgroundParams,
+    ) -> BoxFuture<'_, Result<bool, DriverError>> {
+        self.move_helper_to_background(params).boxed()
     }
 
     fn write_command_input(
@@ -646,7 +672,7 @@ impl ProviderDriver for ClaudeDriver {
     fn ask_side_question(
         &self,
         params: AskSideQuestionParams,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
+    ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>> {
         self.ask_side_question(params).boxed()
     }
 
@@ -675,6 +701,32 @@ impl ProviderDriver for ClaudeDriver {
 
     fn session_inbox_addresser(&self) -> Option<Arc<dyn SessionInboxAddresser>> {
         self.session_inbox_addresser()
+    }
+
+    fn deliver_session_message(
+        &self,
+        delivery: SessionMessageDelivery,
+    ) -> BoxFuture<'_, Result<SessionMessageSent, DriverError>> {
+        async move {
+            let inboxes = &self.parts()?.establishment.task_services.inboxes;
+            deliver_claude_session_message(inboxes, read_registry_folders(self).boxed(), &delivery)
+                .await
+        }
+        .boxed()
+    }
+
+    // Claude Code holds a wait's call open, so it words the call's end and the listing, never a
+    // line ending the caller's turn.
+    fn compose_session_wait_text(&self, wording: SessionWaitWording) -> Option<String> {
+        match wording {
+            SessionWaitWording::Called { .. } => None,
+            SessionWaitWording::Ended { name, end } => {
+                Some(compose_claude_wait_end_text(&name, &end))
+            }
+            SessionWaitWording::Pending { awaited, now } => {
+                Some(compose_waiting_on_text(&awaited, now))
+            }
+        }
     }
 
     fn account_legs(&self) -> Arc<dyn ProviderAccountLegs> {
@@ -715,6 +767,74 @@ impl ProviderDriver for ClaudeDriver {
     ) -> BoxFuture<'_, Vec<Result<McpServerAddressReading, DriverError>>> {
         self.read_mcp_server_addresses(requests).boxed()
     }
+
+    fn read_mcp_owner_client_secret(
+        &self,
+        request: McpServerAddressRead,
+    ) -> BoxFuture<'_, Result<Option<SecretString>, DriverError>> {
+        self.read_mcp_owner_client_secret(request).boxed()
+    }
+
+    fn read_mcp_sign_in_entry(
+        &self,
+        request: McpServerAddressRead,
+        is_owner_client_secret_read: bool,
+    ) -> BoxFuture<'_, Result<McpSignInEntryReading, DriverError>> {
+        self.read_mcp_sign_in_entry(request, is_owner_client_secret_read)
+            .boxed()
+    }
+
+    // The call's tool use, as the session's stream made it: the session's own thread's gives the
+    // lead's running run, a helper's gives the helper's child run once it is bound.
+    fn calling_run(
+        &self,
+        session_id: SessionId,
+        call_meta: Map<String, Value>,
+    ) -> BoxFuture<'_, Option<AgentToolCaller>> {
+        async move {
+            let tool_use_id = call_meta.get(CLAUDE_TOOL_USE_ID_META_KEY)?.as_str()?;
+            let parts = self.parts().ok()?;
+            let routes = &parts.run_start.routes;
+            let run_id = match parts
+                .interventions
+                .daemon_tool_call_thread(session_id, tool_use_id)?
+            {
+                ClaudeToolCallThread::Session => routes.lead_run_on(session_id)?.run_id,
+                ClaudeToolCallThread::Helper(agent_id) => {
+                    routes.bound_child_run_for(session_id, &agent_id).await
+                }
+            };
+            Some(AgentToolCaller {
+                run_id,
+                tool_call_id: ToolCallId::new(tool_use_id.to_owned()).ok(),
+            })
+        }
+        .boxed()
+    }
+
+    fn list_standalone_terminal_sessions(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<StandaloneTerminalSession>, DriverError>> {
+        async move {
+            let folders = read_registry_folders(self).await?;
+            Ok(read_standalone_sessions(&folders).await)
+        }
+        .boxed()
+    }
+}
+
+// Every folder Claude Code's live-session registry is kept in: the person's config folder and each
+// account's home. Fails while the account registry is unregistered and as the read fails.
+async fn read_registry_folders(driver: &ClaudeDriver) -> Result<Vec<PathBuf>, DriverError> {
+    let accounts = driver
+        .sources
+        .ports
+        .provider_account_registry
+        .require_port()
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    read_claude_registry_folders(&driver.sources.base_environment, accounts)
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
 /// A pick as Claude Code takes it: the name and folder `skill.list` gave, both checked non-empty.

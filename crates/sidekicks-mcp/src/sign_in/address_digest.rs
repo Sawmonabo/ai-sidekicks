@@ -9,13 +9,26 @@
 //! system's random source the first time it is needed, read once per daemon life and wiped when it
 //! drops. It is never logged. A keychain that cannot give the key refuses the call that needed it,
 //! and nothing is read or written under a digest no key made.
+//!
+//! - A key item that holds no key is refused and left as it is, never replaced, since every item
+//!   filed under its digests would be lost with it.
+//! - A key that is gone while sign-ins are filed is made again, and each sign-in is filed under
+//!   the new key's digest of the address its secret holds before the new key is written, so a stop
+//!   part-way leaves the key gone and the next life finishes the move. In the same step, before
+//!   the key is written, every row naming a server by its digest follows it: a moved sign-in's to
+//!   its new digest, a binding's to the new key's digest of the address it declares now, and any
+//!   other is cleared, so no row is left under a digest no key makes.
 
-use std::sync::Arc;
+use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use futures::future::BoxFuture;
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use secrecy::{ExposeSecret as _, SecretBox};
 use sha2::Sha256;
-use sidekicks_contracts::mcp::governance::McpBindingStoreUnavailableCause;
+use sidekicks_contracts::mcp::governance::{McpAddressKeyCause, McpBindingStoreUnavailableCause};
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_provider::driver::mcp_server::address::fold_server_address;
 use sidekicks_store::credential_store::seed_item::{
@@ -24,6 +37,7 @@ use sidekicks_store::credential_store::seed_item::{
 use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
 
 use crate::errors::McpRefusal;
+use crate::sign_in::credential_store::read_held_sign_in;
 
 /// The address key's one account in the sign-ins' keychain service, which files no sign-in.
 pub(crate) const ADDRESS_KEY_ACCOUNT: &str = "address-key";
@@ -82,6 +96,13 @@ pub(crate) enum ServerAddressKeyError {
     /// The system gave no random bytes for a new key.
     #[error("the system gave no random bytes for the MCP address key")]
     Random(#[from] getrandom::Error),
+    /// The key's item holds no key; it is left as it is, so the sign-ins filed under it stay.
+    #[error("the MCP address key's keychain item holds no key, so it is left as it is")]
+    Damaged,
+    /// The rows naming a server by its old digest were not read or rewritten; the key is not
+    /// written, so the next read moves the sign-ins and the rows again.
+    #[error("the rows naming an MCP server were not rewritten under the new address key")]
+    Rows(#[source] Box<dyn Error + Send + Sync>),
 }
 
 impl From<ServerAddressKeyError> for McpRefusal {
@@ -91,7 +112,10 @@ impl From<ServerAddressKeyError> for McpRefusal {
             ServerAddressKeyError::Keychain(refusal) => {
                 Some(McpBindingStoreUnavailableCause::Keychain(refusal.cause()))
             }
-            ServerAddressKeyError::Random(_) => None,
+            ServerAddressKeyError::Damaged => Some(McpBindingStoreUnavailableCause::AddressKey(
+                McpAddressKeyCause::AddressKeyDamaged,
+            )),
+            ServerAddressKeyError::Random(_) | ServerAddressKeyError::Rows(_) => None,
         };
         Self::BindingStoreUnavailable {
             cause,
@@ -100,11 +124,31 @@ impl From<ServerAddressKeyError> for McpRefusal {
     }
 }
 
+/// A sign-in filed under a new address key: the digest it was filed under and its new one.
+pub(crate) type MovedDigest = (ServerAddressDigest, ServerAddressDigest);
+
+/// The rows that name a server by its digest, which follow it to a new address key.
+pub(crate) trait ServerDigestRows: Send + Sync {
+    /// Rewrites, in one write, each row naming a server under `key`, the new key: a row naming an
+    /// old digest of `moved` to its new one, a binding's last declared digest to `key`'s digest of
+    /// the address it declares now, and every other row cleared. Fails as a read of the rows or
+    /// the writer fails, rewriting none.
+    fn rewrite_digests<'a>(
+        &'a self,
+        key: &'a ServerAddressKey,
+        moved: &'a [MovedDigest],
+    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>>;
+}
+
 /// The address key kept in the sign-ins' keychain service; see the module doc.
 pub(crate) struct ServerAddressKeys {
     keychain: Arc<dyn SecretKeychain>,
     // The key once read or made; only a success is kept.
     key: tokio::sync::Mutex<Option<Arc<ServerAddressKey>>>,
+    // The rows rewritten when a new key moves the sign-ins, once the daemon has given them.
+    rows: OnceLock<Arc<dyn ServerDigestRows>>,
+    // Whether this life has logged the key's item as damaged, which it does once.
+    is_damage_logged: AtomicBool,
 }
 
 impl ServerAddressKeys {
@@ -114,30 +158,90 @@ impl ServerAddressKeys {
         Self {
             keychain,
             key: tokio::sync::Mutex::new(None),
+            rows: OnceLock::new(),
+            is_damage_logged: AtomicBool::new(false),
         }
     }
 
-    /// The address key: the one held, else the keychain's item, else a new one written and read
-    /// back. An item that is no key reads as none. Fails with [`ServerAddressKeyError`] as the
-    /// keychain or the random source fails, holding nothing.
+    /// Has `rows` rewritten whenever a new key moves the sign-ins; only the first rows given are
+    /// kept.
+    pub(crate) fn follow_moves_with(&self, rows: Arc<dyn ServerDigestRows>) {
+        self.rows.get_or_init(|| rows);
+    }
+
+    /// The address key: the one held, else the keychain's item, else a new one, every sign-in
+    /// filed again under it and the rows naming a server rewritten, then written and read back.
+    /// Fails with [`ServerAddressKeyError::Damaged`], writing nothing, when the item holds no key,
+    /// and otherwise as the keychain, the random source or the rows' write fails, holding nothing.
     pub(crate) async fn read(&self) -> Result<Arc<ServerAddressKey>, ServerAddressKeyError> {
         let mut held = self.key.lock().await;
         if let Some(key) = held.as_ref() {
             return Ok(Arc::clone(key));
         }
-        let item = self.keychain.read(ADDRESS_KEY_ACCOUNT).await?;
-        let seed = if let Some(seed) = item.as_ref().and_then(item_seed) {
-            seed
+        let key = if let Some(item) = self.keychain.read(ADDRESS_KEY_ACCOUNT).await? {
+            let Some(seed) = item_seed(&item) else {
+                if !self.is_damage_logged.swap(true, Ordering::Relaxed) {
+                    tracing::error!(
+                        "the MCP address key's keychain item holds no key; it is left as it is, \
+                         and no MCP change is made until it is repaired or removed"
+                    );
+                }
+                return Err(ServerAddressKeyError::Damaged);
+            };
+            ServerAddressKey::of_seed(&seed)
         } else {
             let seed = random_seed()?;
+            let key = ServerAddressKey::of_seed(&seed);
+            let moved = self.file_sign_ins_under(&key).await?;
+            if let Some(rows) = self.rows.get() {
+                rows.rewrite_digests(&key, &moved)
+                    .await
+                    .map_err(ServerAddressKeyError::Rows)?;
+            }
             self.keychain
                 .write_verified(ADDRESS_KEY_ACCOUNT, &encode_seed(&seed))
                 .await?;
-            seed
+            key
         };
-        Ok(Arc::clone(
-            held.insert(Arc::new(ServerAddressKey::of_seed(&seed))),
-        ))
+        Ok(Arc::clone(held.insert(Arc::new(key))))
+    }
+
+    // Files each sign-in under `key`'s digest of the address its secret holds, written there
+    // before its old item is removed, so a stop part-way leaves it under one account or both, and
+    // answers each one moved. An item that does not read as a sign-in names no address and is left
+    // where it is.
+    async fn file_sign_ins_under(
+        &self,
+        key: &ServerAddressKey,
+    ) -> Result<Vec<MovedDigest>, KeychainRefusal> {
+        let mut moved = Vec::new();
+        for account in self.keychain.accounts().await? {
+            if account == ADDRESS_KEY_ACCOUNT {
+                continue;
+            }
+            let Some(item) = self.keychain.read(&account).await? else {
+                continue;
+            };
+            let sign_in = match read_held_sign_in(&item) {
+                Ok(sign_in) => sign_in,
+                Err(error) => {
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "a kept MCP sign-in did not read, so it is not filed under the new \
+                         address key"
+                    );
+                    continue;
+                }
+            };
+            let digest = key.digest(&sign_in.server_address);
+            if digest.as_str() == account {
+                continue;
+            }
+            self.keychain.write_verified(digest.as_str(), &item).await?;
+            self.keychain.remove(&account).await?;
+            moved.push((ServerAddressDigest::from_stored(account), digest));
+        }
+        Ok(moved)
     }
 
     /// The digest of `address` under the address key. Fails as [`Self::read`] fails.

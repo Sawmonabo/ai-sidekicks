@@ -1,13 +1,15 @@
 //! The session's agent tree as a client reads it: every child at any depth with its head, the
 //! badge's figures and the refused creates; and a wire handle resolved to its node.
 
+mod ancestry;
+mod head;
+
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, named_params};
-use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::tree::{AgentTreeMember, ChildHandle};
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -23,11 +25,14 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, closed_word, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::events::session::read::readable_event_sql;
 
+use crate::agent_tree::read::ancestry::AncestryWalk;
+use crate::agent_tree::read::head::{HEAD_LOG_STATEMENT_CAPACITY, HeadLog, run_ids_json};
 use crate::agent_tree::store::{AgentTreeNode, read_node, read_session_nodes};
 use crate::agents::projection::read_agent_row;
 use crate::run::agent::{RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader};
@@ -57,8 +62,9 @@ static SELECT_SESSION_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 // Each readable helper start that names the helper's own run, with the provider and its id for
-// the helper, which pair the run to its node; and each readable stop of a helper already
-// interrupted, which names its own run. The row's type tells the two apart.
+// the helper, which pair the run to its node; each readable stop of a helper already interrupted,
+// and each move of a helper to the background, which name its own run; in log order, so a later
+// start of the same own run ends the move before it. The row's type tells the three apart.
 static SELECT_HELPER_STARTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT json_extract(started.payload, '$.childRunId'),
@@ -67,11 +73,13 @@ static SELECT_HELPER_STARTS_SQL: LazyLock<String> = LazyLock::new(|| {
        started.type
   FROM session_events AS started
   WHERE started.session_id = @session_id
-    AND started.type IN ('{started}', '{stopped}')
+    AND started.type IN ('{started}', '{stopped}', '{backgrounded}')
     AND json_extract(started.payload, '$.childRunId') IS NOT NULL
-    AND {readable}",
+    AND {readable}
+  ORDER BY started.sequence",
         started = SessionEventType::AgentSubagentStarted.as_str(),
         stopped = SessionEventType::AgentSubagentStopped.as_str(),
+        backgrounded = SessionEventType::AgentSubagentBackgrounded.as_str(),
         readable = readable_event_sql("started"),
     )
 });
@@ -131,8 +139,10 @@ static SELECT_HELD_STOP_SQL: LazyLock<String> = LazyLock::new(|| {
 
 /// The statements the tree read and [`resolve_child`] prepare on a read connection: the session's
 /// runs, its nodes, its helper starts, the newest models, the token counts, the refused creates,
-/// one node, one own run and whether a helper stop names it, then the run agent reader's.
-pub const AGENT_TREE_READ_STATEMENT_CAPACITY: usize = 9 + RUN_AGENT_STATEMENT_CAPACITY;
+/// one node, one own run and whether a helper stop names it, the heads' log reads, then the run
+/// agent reader's.
+pub const AGENT_TREE_READ_STATEMENT_CAPACITY: usize =
+    9 + HEAD_LOG_STATEMENT_CAPACITY + RUN_AGENT_STATEMENT_CAPACITY;
 
 /// The SQL test that a stop of a helper already interrupted, an `agent.subagent.stopped` of the
 /// session `session_sql`, names the run `own_run_sql` as the helper's own; each argument is a
@@ -236,10 +246,11 @@ pub fn resolve_child(
 /// a parent run. What the log reports is read from its events before `read_bound` outside its
 /// skipped ranges; each head's binding and name are its agent's row as it stands now, which no
 /// bound limits, except that a provider helper's model and effort are its own where its start named
-/// them, else those of the nearest helper above it whose start did; each head's spend is its
-/// member's own in `agent_spend`, 0 where the list names none. Fails as a run's agent read does,
-/// with [`AgentTreeReadError::RunMissing`] when a run the tree names has no row, and as SQLite or a
-/// stored column does.
+/// them, else those of the nearest helper above it whose start did, and its name and ask are its
+/// node's; each head's spend is its member's own in `agent_spend`, 0 where the list names none; its
+/// tool calls, end, activity, failure and result are its own run's, a node's newest own run's.
+/// Fails as a run's agent read does, with [`AgentTreeReadError::RunMissing`] when a run the tree
+/// names has no row, and as SQLite, a stored column or a stored body does.
 pub fn read_agent_tree(
     reader: &Connection,
     session_id: &SessionId,
@@ -256,6 +267,22 @@ pub fn read_agent_tree(
     let newest_models = read_newest_models(reader, session_id, read_bound, &model_runs)?;
     let head_runs: Vec<RunId> = drafts.iter().map(|draft| draft.head_run).collect();
     let token_counts = read_token_counts(reader, session_id, &head_runs)?;
+    let ended_runs: Vec<RunId> = drafts
+        .iter()
+        .filter(|draft| draft.subject.state().is_terminal())
+        .map(|draft| draft.head_run)
+        .collect();
+    let admitted_runs: Vec<RunId> = drafts
+        .iter()
+        .filter(|draft| matches!(draft.subject, LinkSubject::Run { .. }))
+        .map(|draft| draft.head_run)
+        .collect();
+    let head_log = HeadLog::read(
+        reader,
+        session_id,
+        read_bound,
+        (&head_runs, &ended_runs, &admitted_runs),
+    )?;
 
     let mut ancestry = AncestryWalk {
         tree: &tree,
@@ -287,12 +314,31 @@ pub fn read_agent_tree(
             .lineage(place)
             .find_map(|node| node.effort.clone())
             .or(run_agent.binding.effort);
-        let via_agent_name = match &draft.subject {
-            LinkSubject::Run {
-                reached_by: ChildRunProvenance::BridgeRun,
-                ..
-            } => read_agent_row(reader, &run_agent.agent_id)?.map(|row| row.name),
-            LinkSubject::Run { .. } | LinkSubject::Node { .. } => None,
+        // A run is named by its agent and asked by the send that started it; a helper by its
+        // provider's name for it, else the role it started in, and asked as its start named.
+        let (agent_name, ask, via_agent_name) = match &draft.subject {
+            LinkSubject::Run { reached_by, .. } => {
+                let row_name = read_agent_row(reader, &run_agent.agent_id)?.map(|row| row.name);
+                let via_agent_name = match reached_by {
+                    ChildRunProvenance::BridgeRun => row_name.clone(),
+                    ChildRunProvenance::ProviderSubagent | ChildRunProvenance::WorkflowStep => None,
+                };
+                (
+                    row_name.map(|name| {
+                        FreeFormText::new(name.into_string())
+                            .expect("an agent's name fits a handle's cap")
+                    }),
+                    head_log.admitted_ask(draft.head_run),
+                    via_agent_name,
+                )
+            }
+            LinkSubject::Node { place, .. } => {
+                let node = &tree.nodes[*place];
+                let name = node.name.clone().or_else(|| node.role.clone()).map(|name| {
+                    FreeFormText::new(name).expect("a helper's name was stored from a handle")
+                });
+                (name, node.ask.clone(), None)
+            }
         };
         let (members, spend) = match &draft.subject {
             LinkSubject::Run { parent_run_id, .. } => (
@@ -313,16 +359,29 @@ pub fn read_agent_tree(
                 )
             }
         };
+        // An end is read only for a child at rest: a helper's interrupted own run may continue.
+        let end = if draft.subject.state().is_terminal() {
+            head_log.end(draft.head_run)
+        } else {
+            None
+        };
         let head = ChildRunHead {
+            agent_name,
+            ask,
             model_id,
             effort,
             via_agent_name,
+            tool_count: head_log.tool_count(draft.head_run),
             tokens: token_counts
                 .get(&draft.head_run)
                 .copied()
                 .unwrap_or(SafeInt::ZERO),
             spend_usd_micros: spend,
             started_at: draft.started_at.clone(),
+            ended_at: end.map(|end| end.ended_at.clone()),
+            activity: head_log.activity(draft.head_run),
+            result: head_log.result(draft.head_run),
+            failure_reason: end.and_then(|end| end.failure_reason.clone()),
             ancestry: BoundedVec::new(members)
                 .expect("every ancestry reaches a run with no parent, whose agent it names"),
         };
@@ -350,6 +409,8 @@ pub fn read_agent_tree(
                     child_handle: node.child_handle.clone(),
                     parent_child_handle: node.parent_child_handle.clone(),
                     state,
+                    is_in_background: !state.is_terminal()
+                        && tree.backgrounded_runs.contains(&node.own_run_id),
                     head,
                 }
             }
@@ -419,12 +480,15 @@ pub(crate) struct SessionTree {
     /// Each own run's node by its place in `nodes`: every node's newest own run, and each run a
     /// readable helper start names for it.
     pub(crate) node_of_run: HashMap<RunId, usize>,
+    /// Each own run a readable move to the background names that no later start of it ended.
+    backgrounded_runs: HashSet<RunId>,
 }
 
 impl SessionTree {
     /// `session_id`'s runs and nodes, each own run paired to its node through the helper starts
-    /// readable before `read_bound`, and each interrupted own run that a helper stop readable
-    /// before it names read as `Stopped`, its row keeping `interrupted`. Fails as SQLite or a
+    /// readable before `read_bound`, each interrupted own run that a helper stop readable before
+    /// it names read as `Stopped`, its row keeping `interrupted`, and each own run a move to the
+    /// background readable before it names, unless a later start of it is. Fails as SQLite or a
     /// stored column does.
     pub(crate) fn read(
         reader: &Connection,
@@ -480,16 +544,21 @@ impl SessionTree {
                 ))
             },
         )?;
+        let mut backgrounded_runs = HashSet::new();
         for start in starts {
             let (run_id, provider, subagent_id, event_type) = start?;
             if event_type == SessionEventType::AgentSubagentStopped.as_str() {
                 if let Some(run) = runs.get_mut(&run_id) {
                     run.state = own_run_state_with_held_stop(run.state, true);
                 }
-            } else if let Some(&place) =
-                node_of_helper.get(&(provider.as_str(), subagent_id.as_str()))
-            {
-                node_of_run.insert(run_id, place);
+            } else if event_type == SessionEventType::AgentSubagentBackgrounded.as_str() {
+                backgrounded_runs.insert(run_id);
+            } else {
+                backgrounded_runs.remove(&run_id);
+                if let Some(&place) = node_of_helper.get(&(provider.as_str(), subagent_id.as_str()))
+                {
+                    node_of_run.insert(run_id, place);
+                }
             }
         }
         Ok(Self {
@@ -498,6 +567,7 @@ impl SessionTree {
             nodes,
             node_of_handle,
             node_of_run,
+            backgrounded_runs,
         })
     }
 
@@ -620,85 +690,11 @@ enum LinkSubject {
     },
 }
 
-// Walks a link's ancestry, reading each run's agent once per tree read.
-struct AncestryWalk<'tree> {
-    tree: &'tree SessionTree,
-    agents: RunAgentReader<'tree>,
-    session_id: &'tree SessionId,
-    agent_of_run: HashMap<RunId, AgentId>,
-}
-
-impl AncestryWalk<'_> {
-    // A node's ancestry from the lead down to its parent: up its parent nodes, then up the runs
-    // from the topmost one's carrying run.
-    fn node_ancestry(&mut self, place: usize) -> Result<Vec<AgentTreeMember>, AgentTreeReadError> {
-        let mut seen = HashSet::from([place]);
-        let mut upward = Vec::new();
-        let mut topmost = place;
-        for parent in self.tree.lineage_places(Some(place)).skip(1) {
-            upward.push(self.tree.member(parent)?);
-            seen.insert(parent);
-            topmost = parent;
+impl LinkSubject {
+    fn state(&self) -> RunState {
+        match self {
+            Self::Run { state, .. } | Self::Node { state, .. } => *state,
         }
-        self.walk_runs(self.tree.carrying_run(topmost)?, &mut seen, &mut upward)?;
-        upward.reverse();
-        Ok(upward)
-    }
-
-    // A run link's ancestry from the lead down to its parent run's member.
-    fn run_ancestry(
-        &mut self,
-        parent_run_id: RunId,
-    ) -> Result<Vec<AgentTreeMember>, AgentTreeReadError> {
-        let mut upward = Vec::new();
-        self.walk_runs(parent_run_id, &mut HashSet::new(), &mut upward)?;
-        upward.reverse();
-        Ok(upward)
-    }
-
-    // Adds the members up `parent_run_id` from `run_id` to the root, nearest first. A provider
-    // subagent's run adds its node's member unless that node is the child or already in `seen`:
-    // a helper resumed under a run of its own child hangs under that child's run, so the run
-    // chain can cross the node chain. Each chain only reaches back in time, so the walk ends.
-    fn walk_runs(
-        &mut self,
-        mut run_id: RunId,
-        seen: &mut HashSet<usize>,
-        upward: &mut Vec<AgentTreeMember>,
-    ) -> Result<(), AgentTreeReadError> {
-        loop {
-            let run = self.tree.run(run_id)?;
-            let Some(parent_run_id) = run.parent_run_id else {
-                upward.push(AgentTreeMember::Agent {
-                    agent_id: self.agent(run_id)?,
-                });
-                return Ok(());
-            };
-            match run.reached_by {
-                Some(ChildRunProvenance::BridgeRun | ChildRunProvenance::WorkflowStep) => {
-                    upward.push(AgentTreeMember::Agent {
-                        agent_id: self.agent(run_id)?,
-                    });
-                }
-                Some(ChildRunProvenance::ProviderSubagent) | None => {
-                    if let Some(&place) = self.tree.node_of_run.get(&run_id)
-                        && seen.insert(place)
-                    {
-                        upward.push(self.tree.member(place)?);
-                    }
-                }
-            }
-            run_id = parent_run_id;
-        }
-    }
-
-    fn agent(&mut self, run_id: RunId) -> Result<AgentId, RunAgentReadError> {
-        if let Some(&agent_id) = self.agent_of_run.get(&run_id) {
-            return Ok(agent_id);
-        }
-        let agent_id = self.agents.read_agent(self.session_id, &run_id)?;
-        self.agent_of_run.insert(run_id, agent_id);
-        Ok(agent_id)
     }
 }
 
@@ -788,16 +784,6 @@ fn read_rejected_creates(
         }
     }
     Ok(rejections)
-}
-
-fn run_ids_json(run_ids: &[RunId]) -> String {
-    serde_json::Value::from(
-        run_ids
-            .iter()
-            .map(|run_id| run_id.text().as_str().to_owned())
-            .collect::<Vec<_>>(),
-    )
-    .to_string()
 }
 
 // The own spend of the first entry whose member `is_member` takes, 0 where none is.

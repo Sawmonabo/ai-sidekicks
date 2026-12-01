@@ -1,7 +1,7 @@
 //! The account one Claude Code process runs on, shared by its output reader, its control-frame
-//! reader and its session's stream, so a switch the process acknowledges moves it for all three,
-//! with the credential store an in-place switch pointed the process at and when each move was
-//! made, so a request its export states later is charged to the account it ran on.
+//! reader and its session's stream, so a move onto another account moves it for all three, with
+//! when each move was made, so a request its export states later is charged to the account it ran
+//! on.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -9,8 +9,6 @@ use std::sync::{Arc, Mutex};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::unix_time::read_unix_time_ms;
-
-use crate::driver::claude::account::credentials::SECURE_STORAGE_FOLDER_VARIABLE;
 
 // How many of a process's account moves are kept for the requests its export states after them;
 // past it the oldest folds into the account before every kept move.
@@ -21,14 +19,12 @@ const MOVES_KEPT: usize = 16;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClaudeProcessAccount(Arc<Mutex<ClaudeProcessSignIn>>);
 
-// The account the process launched on, the one it runs on now, the credential store an in-place
-// switch pointed the process at since its start, and its latest moves, each by the Unix
-// millisecond it was made at, after the account it ran on before every kept one.
+// The account the process launched on, the one it runs on now, and its latest moves, each by the
+// Unix millisecond it was made at, after the account it ran on before every kept one.
 #[derive(Debug, Default)]
 struct ClaudeProcessSignIn {
     launch_account: Option<ProviderAccountId>,
     provider_account_id: Option<ProviderAccountId>,
-    moved_store: Option<String>,
     account_before_moves: Option<ProviderAccountId>,
     moves: VecDeque<(u64, ProviderAccountId)>,
 }
@@ -40,7 +36,6 @@ impl ClaudeProcessAccount {
             launch_account: provider_account_id.clone(),
             account_before_moves: provider_account_id.clone(),
             provider_account_id,
-            moved_store: None,
             moves: VecDeque::new(),
         })))
     }
@@ -80,28 +75,5 @@ impl ClaudeProcessAccount {
             .moves
             .push_back((read_unix_time_ms(), provider_account_id.clone()));
         sign_in.provider_account_id = Some(provider_account_id);
-    }
-
-    /// Records that an in-place switch pointed the process at the credential store `store`.
-    pub(crate) fn point_at_store(&self, store: String) {
-        lock(&self.0).moved_store = Some(store);
-    }
-
-    /// `spawn_environment`, the one the process started with, as it signs in now: the credential
-    /// store an in-place switch pointed the process at takes the place of the one it names.
-    pub(crate) fn signed_in_environment(
-        &self,
-        spawn_environment: &[(String, String)],
-    ) -> Vec<(String, String)> {
-        let moved_store = lock(&self.0).moved_store.clone();
-        spawn_environment
-            .iter()
-            .map(|(name, value)| match &moved_store {
-                Some(store) if name == SECURE_STORAGE_FOLDER_VARIABLE => {
-                    (name.clone(), store.clone())
-                }
-                Some(_) | None => (name.clone(), value.clone()),
-            })
-            .collect()
     }
 }

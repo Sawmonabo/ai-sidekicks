@@ -7,6 +7,7 @@
 //! up; a service the daemon started that answers nothing for two minutes is ended as a crash; a
 //! service draining toward its exit refuses new work while its turns run on.
 
+pub(crate) mod away;
 pub(crate) mod connection_events;
 pub(crate) mod drain;
 pub(crate) mod events;
@@ -14,10 +15,11 @@ mod launch;
 mod loaded_threads;
 pub(crate) mod own_record;
 mod rate_limit_readings;
-mod reconnect;
+pub(crate) mod reconnect;
 pub(crate) mod refusals;
 pub(crate) mod routing;
 mod runner;
+pub(crate) mod running_turns;
 pub(crate) mod start;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_service;
@@ -35,7 +37,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::caller_process::provider_services::ProviderServiceProcesses;
-use sidekicks_platforms::Spawner;
+use sidekicks_platforms::{ProcessRecord, Spawner};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -77,6 +79,7 @@ use crate::driver::codex::session::inbound::{CodexSessionInbound, CodexSessionIn
 use crate::driver::codex::session::state::CODEX_THREAD_FRAME_ROUTER_CONFIG;
 use crate::driver::codex::shells::CodexShellKind;
 use crate::driver::codex::telemetry::exports::CodexExports;
+use crate::driver::codex::terminal_session::conversations::CodexTerminalConversations;
 use crate::driver::codex::transport::connection::{
     CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexConnectionEvents,
     CodexConnectionHandlers, open_codex_connection,
@@ -230,6 +233,10 @@ pub(crate) struct CodexService {
     supervision: Mutex<Supervision>,
     inputs: mpsc::UnboundedSender<RunnerInput>,
     availability: watch::Sender<CodexServiceAvailability>,
+    // How many times it was reported answering nothing, for a service the daemon only joined.
+    unanswered: watch::Sender<u64>,
+    // Since when it has been anything but up; `None` while it is up or before its first publish.
+    away_since: Mutex<Option<tokio::time::Instant>>,
     live: Mutex<LiveService>,
     // Where the socket of the process the last start brought up really is, which the home's link
     // is cleared against once that process ends.
@@ -251,6 +258,8 @@ pub(crate) struct CodexService {
     routing: Arc<Mutex<CodexServiceRouting>>,
     // The executor relay its first account start made; a terminal service never has one.
     exec_relay: OnceLock<Arc<CodexExecRelay>>,
+    // What the daemon last saw of the conversations people typed in a terminal on it.
+    terminal_conversations: Arc<CodexTerminalConversations>,
 }
 
 impl CodexService {
@@ -274,6 +283,8 @@ impl CodexService {
             supervision: Mutex::new(Supervision::new(kind)),
             inputs,
             availability: watch::Sender::new(CodexServiceAvailability::Stopped),
+            unanswered: watch::Sender::new(0),
+            away_since: Mutex::default(),
             live: Mutex::default(),
             physical_socket: Mutex::default(),
             process_record_file: Mutex::default(),
@@ -297,6 +308,7 @@ impl CodexService {
             ))),
             routing: Arc::default(),
             exec_relay: OnceLock::new(),
+            terminal_conversations: Arc::default(),
         });
         let held_frame_expiry = service.lock_threads().watch_expiry();
         tokio::spawn(
@@ -337,7 +349,7 @@ impl CodexService {
         self.holds_home_link.store(is_held, Ordering::Release);
     }
 
-    /// Tells the service a planned restart's second service took its place on its home, so it is
+    /// Tells the service a second service started beside it took its place on its home, so it is
     /// never started again and its record goes once its process ends.
     pub(crate) fn mark_replaced(&self) {
         self.send(SupervisorEvent::Replaced);
@@ -671,12 +683,18 @@ impl CodexService {
         }
     }
 
-    /// Sends a session's frames and asks to `sender` from now on, and first the config warnings
-    /// the service sent that the session has not heard.
+    /// Sends a session's frames and asks to `sender` from now on, and first, for a session first
+    /// met since the daemon started, the start of a reading of the service's settings, then the
+    /// config warnings the service sent that the session has not heard.
     pub(crate) fn attach_session(&self, sender: CodexSessionInboundSender) {
         let session_id = sender.session_id();
         let mut routing = self.lock_routing();
-        for warning in routing.config_warnings.take_owed(&session_id) {
+        let (is_owed_start, warnings) = routing.config_warnings.attach(session_id);
+        if is_owed_start {
+            // A queue whose task ended takes nothing more; its session is closing.
+            let _unheard = sender.push(CodexSessionInbound::SettingsReadingBegan);
+        }
+        for warning in warnings {
             // A queue whose task ended takes nothing more; its session is closing.
             let _unheard = sender
                 .push(CodexSessionInbound::Frame {
@@ -686,6 +704,21 @@ impl CodexService {
                 .is_ok();
         }
         routing.attach(sender);
+    }
+
+    /// Marks a notice standing on `session_id` that the next reading's start ends, a crash loop's
+    /// banner.
+    pub(crate) fn mark_notice_standing(&self, session_id: SessionId) {
+        self.lock_routing()
+            .config_warnings
+            .mark_standing(session_id);
+    }
+
+    /// Forgets a closed session's reading, so a later session under its id begins it again.
+    pub(crate) fn forget_session_reading(&self, session_id: &SessionId) {
+        self.lock_routing()
+            .config_warnings
+            .forget_session(session_id);
     }
 
     /// Stops sending a session its frames; the last session the daemon held on a joined service
@@ -773,14 +806,29 @@ impl CodexService {
         }
     }
 
-    /// Starts a new connection's routing: its reports and its config warnings begin again.
-    fn start_connection(&self) {
-        self.lock_routing().start_connection();
+    /// Starts a connection to the service's `process`: a redial of the process the reading is of
+    /// keeps the reading whole, and any other begins its reports and config warnings again, each
+    /// attached session a notice stands on, a conversation registered on it or not, hearing that
+    /// a new reading of the settings began.
+    fn start_connection(&self, process: Option<ProcessRecord>) {
+        let mut routing = self.lock_routing();
+        for session_id in routing.start_connection(process) {
+            if let Some(session) = routing.session(&session_id) {
+                // A queue whose task ended takes nothing more; its session is closing.
+                let _unheard = session.push(CodexSessionInbound::SettingsReadingBegan);
+            }
+        }
     }
 
     /// What the service starts, connects and reports through.
     pub(crate) fn dependencies(&self) -> &CodexServiceDependencies {
         &self.dependencies
+    }
+
+    /// What the daemon last saw of the conversations people typed in a terminal on this service,
+    /// and which of them a seat holds.
+    pub(crate) fn terminal_conversations(&self) -> &Arc<CodexTerminalConversations> {
+        &self.terminal_conversations
     }
 
     /// The service's executor relay, once its first account start made it.

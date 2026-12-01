@@ -16,6 +16,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::command::channel::stop::{COMMAND_STOP_WAIT, StoppedCommandParties};
+use crate::command::helper_background::HelperBackgroundParams;
 use crate::driver::attachments::{compose_message_text, resolve_message_attachments};
 use crate::driver::claude::ClaudeDriver;
 use crate::driver::claude::attachments::compose_claude_attachment_blocks;
@@ -61,6 +62,26 @@ use crate::port::edit_checkpoint::EditCheckpoint;
 use crate::port::running_command_publisher::{
     CommandStopCause, RunningCommandParams, StopCommandParams,
 };
+
+/// Takes back `message_uuid`, a message written onto `live`'s process that Claude Code has not
+/// read yet; answers whether it was taken back, `false` once Claude Code had read it. Fails as the
+/// request fails.
+pub(crate) async fn cancel_written_message(
+    live: &LiveClaudeSession,
+    message_uuid: &str,
+) -> Result<bool, DriverError> {
+    let answer = live
+        .channel
+        .send_control_request(ClaudeControlRequest::CancelAsyncMessage {
+            message_uuid: message_uuid.to_owned(),
+        })
+        .await?;
+    let reply: CancelAsyncMessageReply = answer
+        .response
+        .and_then(|response| serde_json::from_str(response.get()).ok())
+        .unwrap_or_default();
+    Ok(reply.cancelled == Some(true))
+}
 
 #[derive(Default, serde::Deserialize)]
 struct CancelAsyncMessageReply {
@@ -174,7 +195,7 @@ impl ClaudeRunControls {
         let mut pauses = lock(&self.pauses);
         match self.start.routes.route_of(params.run_id) {
             Some(ClaudeRunRoute::Child(route)) => {
-                pauses.pause_helper(&params.session_id, &route.agent_id);
+                pauses.pause_helper(&params.session_id, route.agent_id.as_str());
             }
             Some(ClaudeRunRoute::Lead { .. } | ClaudeRunRoute::Apart) | None => {
                 pauses.pause_lead(&params.session_id, &params.run_id);
@@ -217,8 +238,11 @@ impl ClaudeRunControls {
                 Ok(words) if !words.is_empty() => Some(words.join("\n\n")),
                 Ok(_) | Err(_) => None,
             };
-            let resumed =
-                lock(&self.pauses).resume_helper(&session_id, &route.agent_id, steer.as_deref());
+            let resumed = lock(&self.pauses).resume_helper(
+                &session_id,
+                route.agent_id.as_str(),
+                steer.as_deref(),
+            );
             // A held call denied with the person's words starts no helper.
             if steer.is_some()
                 && let Some(stream) = self.start.streams.get(session_id)
@@ -370,17 +394,7 @@ impl ClaudeRunControls {
         }
         let live = self.start.live_session(params.session_id)?;
         let message_uuid = params.client_idempotency_key.to_string();
-        let answer = live
-            .channel
-            .send_control_request(ClaudeControlRequest::CancelAsyncMessage {
-                message_uuid: message_uuid.clone(),
-            })
-            .await?;
-        let reply: CancelAsyncMessageReply = answer
-            .response
-            .and_then(|response| serde_json::from_str(response.get()).ok())
-            .unwrap_or_default();
-        if reply.cancelled != Some(true) {
+        if !cancel_written_message(&live, &message_uuid).await? {
             return Ok(WithdrawQueuedMessageResult::AlreadyDelivered {});
         }
         let steered_run_id = lock(&self.start.prompts).withdraw(params.session_id, &message_uuid);
@@ -433,7 +447,7 @@ impl ClaudeRunControls {
             })?;
         match self.start.routes.route_of(params.run_id) {
             Some(ClaudeRunRoute::Child(route)) => {
-                lock(&self.helper_steers).push(route.session_id, &route.agent_id, sentence);
+                lock(&self.helper_steers).push(route.session_id, route.agent_id.as_str(), sentence);
                 return Ok(());
             }
             Some(ClaudeRunRoute::Apart) => {
@@ -551,6 +565,24 @@ impl ClaudeRunControls {
             .await?)
     }
 
+    /// Moves a helper a thread of the session waits on to the background through the tool call that
+    /// started it, and answers whether it moved: `false` for a helper no thread waits on, already
+    /// in the background or finished. Fails as `background_task` fails.
+    pub(crate) async fn move_helper_to_background(
+        &self,
+        params: &HelperBackgroundParams,
+    ) -> Result<bool, DriverError> {
+        let Some(tool_use_id) = self
+            .interventions
+            .awaited_helper_call(params.session_id, params.subagent_id.as_str())
+        else {
+            return Ok(false);
+        };
+        Ok(self
+            .background_task(params.session_id, &tool_use_id)
+            .await?)
+    }
+
     // Tells the run that started the stopped `command` that the person stopped it, in the daemon's
     // own words: a helper at its next tool call, a process apart from the session's own (`apart`)
     // in its running turn, and the lead in its running turn or as its own run while no run holds
@@ -571,7 +603,7 @@ impl ClaudeRunControls {
         let sentence = format!("The user stopped `{named}`.");
         if let Some(ClaudeRunRoute::Child(route)) = self.start.routes.route_of(command.start.run_id)
         {
-            lock(&self.helper_steers).push(route.session_id, &route.agent_id, sentence);
+            lock(&self.helper_steers).push(route.session_id, route.agent_id.as_str(), sentence);
             return;
         }
         let text = OutboundText {
@@ -680,6 +712,17 @@ impl ClaudeDriver {
     ) -> Result<bool, DriverError> {
         self.live_run_controls(params.session_id)?
             .move_command_to_background(&params)
+            .await
+    }
+
+    /// Moves a helper the session waits on to the background, answering whether it moved. Fails
+    /// `NoLiveSession` and as the request fails.
+    pub(crate) async fn move_helper_to_background(
+        &self,
+        params: HelperBackgroundParams,
+    ) -> Result<bool, DriverError> {
+        self.live_run_controls(params.session_id)?
+            .move_helper_to_background(&params)
             .await
     }
 

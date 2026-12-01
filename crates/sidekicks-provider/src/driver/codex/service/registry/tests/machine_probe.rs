@@ -18,7 +18,7 @@ use crate::driver::codex::mcp::machine_probe::{
 use crate::driver::codex::mcp::read_codex_mcp_servers;
 use crate::driver::codex::mcp::requirements::CodexRequirementsSources;
 use crate::driver::codex::service::home::{CodexHomeKind, CodexServiceHome};
-use crate::driver::codex::service::registry::personal_folder_read::PersonalFolderRead;
+use crate::driver::codex::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::driver::codex::service::registry::{CodexServiceRegistry, OneHome};
 use crate::driver::codex::service::supervisor::test_service::{
     CONFIG_READ_REPLY_NAME, PROBE_THREAD_ID, PROBE_TOOL_NAME, REQUEST_RECORD_NAME,
@@ -120,6 +120,7 @@ async fn a_probing_read_runs_on_one_service_and_reads_each_server_once() {
     let request = McpServersReadRequest {
         attached_roots: vec![attached],
         provider_account_ids: Vec::new(),
+        config_file_account_ids: Vec::new(),
         is_refresh: true,
         probe: McpProbeScope::EveryBinding,
         emulated_local_bindings: vec![local.clone()],

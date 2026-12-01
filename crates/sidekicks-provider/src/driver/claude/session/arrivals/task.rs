@@ -8,6 +8,7 @@
 //! end: the lead's foreground commands at its turn's end, a helper's at the helper's end, and
 //! every command of the process, background ones too, at the process's end.
 
+use std::error::Error;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
@@ -22,6 +23,7 @@ use sidekicks_std::scheduler::Scheduler;
 use tokio::time::Instant;
 
 use super::{ClaudeRoutedFrame, ClaudeSessionArrival, ClaudeSessionArrivalHandler};
+use crate::account::registry::ProviderAccountRegistry;
 use crate::background_work::BackgroundWorkForms;
 use crate::driver::claude::delivery::claude_delivery_origin;
 use crate::driver::claude::delivery::dialogs::ClaudeProviderDialogs;
@@ -33,18 +35,25 @@ use crate::driver::claude::delivery::stream::{
 };
 use crate::driver::claude::goals::ClaudeGoalCommands;
 use crate::driver::claude::goals::endings::ClaudeGoalEndings;
+use crate::driver::claude::hooks::callbacks::helper_calls::{
+    route_helper_start, route_helper_wake, route_message_target,
+};
 use crate::driver::claude::hooks::callbacks::{
     ClaudeRequestRoute, ClaudeToolCapture, answer_background_work_check, answer_claude_request,
-    route_claude_request, route_helper_start, route_helper_wake, route_message_target,
+    route_claude_request,
 };
 use crate::driver::claude::hooks::command_capture::{ClaudeCommandOwner, ClaudeCommandWindows};
 use crate::driver::claude::hooks::edit_checkpoint::keep_copy_then_answer;
-use crate::driver::claude::hooks::helper_limit::ClaudeHelperLimit;
+use crate::driver::claude::hooks::helper_limit::{
+    ClaudeCountedProcess, ClaudeHelperLimit, answer_admitted_starts,
+};
 use crate::driver::claude::hooks::helper_steers::ClaudeHelperSteers;
 use crate::driver::claude::hooks::hold_renewal::arm_hold_renewal;
 use crate::driver::claude::hooks::pause::{ClaudeHookAnswer, ClaudeRunPauses};
+use crate::driver::claude::hooks::peer_send::{ClaudePeerSendCheck, answer_peer_send};
 use crate::driver::claude::inbox::listener::ClaudeSessionInboxes;
 use crate::driver::claude::intervention::ClaudeInterventions;
+use crate::driver::claude::live_sessions::read_claude_registry_folders;
 use crate::driver::claude::run::controls::claude_dialog_session;
 use crate::driver::claude::run::prompts::ClaudeSentPrompts;
 use crate::driver::claude::run::rewind::ClaudeConversationCuts;
@@ -53,6 +62,7 @@ use crate::driver::claude::run::settlement::ClaudeTurnSettlement;
 use crate::driver::claude::session::context_reading::ClaudeContextReadings;
 use crate::driver::claude::session::controls::ClaudeSessionControls;
 use crate::driver::claude::session::idle_sleep::ClaudeIdleSleep;
+use crate::driver::claude::session::ignored_settings::ClaudeIgnoredSettings;
 use crate::driver::claude::session::inspector_reads::ClaudeInspectorReads;
 use crate::driver::claude::session::process::ClaudeProcessEnd;
 use crate::driver::claude::session::restart::ClaudeSessionRestarts;
@@ -64,7 +74,7 @@ use crate::driver::claude::telemetry::ClaudeExports;
 use crate::driver::delivery_dispatch::dispatch_delivery;
 use crate::port::agent_tree_lookup::AgentTreeLookup;
 use crate::port::edit_checkpoint::EditCheckpoint;
-use crate::port::in_process_tool_servers::InProcessToolServers;
+use crate::port::session_directory_lookup::SessionDirectoryLookup;
 use crate::pricing::receiver::bearers::TelemetryHolderId;
 use crate::process_registry::ProviderProcessRegistry;
 use crate::run::delivery::{DeliveryBinding, InboundDelivery};
@@ -109,11 +119,17 @@ pub(crate) struct ClaudeSessionTaskServices {
     pub(crate) scheduler: Arc<Scheduler>,
     /// Every provider's background work, which the background-work hook refuses.
     pub(crate) background_work: Arc<BackgroundWorkForms>,
-    /// The in-process tool servers, once registered.
-    pub(crate) tool_servers: Arc<PortRegistration<Arc<dyn InProcessToolServers>>>,
     /// The session's agent tree, once registered, which the message-target check reads a
-    /// helper's stored stop from and the helper-wake check whether it has ended.
+    /// helper's stored stop from, the helper-wake check whether it has ended and the send hook
+    /// whether a recipient is a helper.
     pub(crate) agent_tree_lookup: Arc<PortRegistration<Arc<dyn AgentTreeLookup>>>,
+    /// The daemon's session directory, once registered, which the send hook looks another session
+    /// up in.
+    pub(crate) session_directory_lookup: Arc<PortRegistration<Arc<dyn SessionDirectoryLookup>>>,
+    /// The provider accounts, whose homes hold the live-session registries the send hook reads.
+    pub(crate) provider_account_registry: Arc<PortRegistration<Arc<ProviderAccountRegistry>>>,
+    /// The environment the daemon started with, which names the person's own config folder.
+    pub(crate) base_environment: Arc<[(String, String)]>,
     /// The copy kept before each edit a passed pre-tool hook lets run, once registered.
     pub(crate) edit_checkpoint: Arc<PortRegistration<Arc<dyn EditCheckpoint>>>,
     /// The windows of the commands that run with no wrapper, opened at their pre-tool hooks and
@@ -131,6 +147,8 @@ pub(crate) struct ClaudeSessionTaskServices {
     pub(crate) inboxes: Arc<ClaudeSessionInboxes>,
     /// Each session's context reads, asked after the frames that call for one.
     pub(crate) context_readings: Arc<ClaudeContextReadings>,
+    /// Each live process's settings readings, read again after a settings file's change.
+    pub(crate) ignored_settings: Arc<ClaudeIgnoredSettings>,
     /// Each session process's export, which its streamed usage and lead `result`s feed and its
     /// end decides.
     pub(crate) exports: Arc<ClaudeExports>,
@@ -220,9 +238,10 @@ impl ClaudeSessionTask {
             }
         }
         // A helper's end, or a counted call answered with no helper started, frees the starts the
-        // helper limit held behind it.
+        // helper limit held behind it, on this process or a copy of the session.
         let admitted = lock(&services.helpers).observe_lifecycle(
             &session_id,
+            ClaudeCountedProcess::Session,
             &routed.routed.helper_lifecycle,
             &observation.answered_call_ids,
         );
@@ -232,16 +251,7 @@ impl ClaudeSessionTask {
                 self.close_remaining_commands(&helper);
             }
         }
-        for request_id in admitted {
-            answer_claude_request(
-                &*live.channel,
-                &session_id,
-                &live.admitted_provider_account_id(),
-                request_id,
-                &ClaudeHookAnswer::Pass,
-            )
-            .await;
-        }
+        answer_admitted_starts(&session_id, admitted).await;
         let lead_costs = (observation.subagent_id.is_none())
             .then(|| observation.model_costs.clone())
             .flatten();
@@ -302,10 +312,11 @@ impl ClaudeSessionTask {
     }
 
     // Answers, holds or hands on one request as its route says; a helper start's, a message
-    // target's or a helper wake's check settles into an answer or a hold, taken in its turn. An
-    // edit's copy or a command's open, and its answer, are spawned, so the task takes its next
-    // arrival meanwhile; the spawned answer ends at its write, failing as any late answer does. A
-    // post-tool hook takes its window first, then is answered, and the window's close is spawned.
+    // target's or a helper wake's check settles into an answer or a hold, taken in its turn, and a
+    // send check into an answer. An edit's copy or a command's open, and its answer, are spawned,
+    // so the task takes its next arrival meanwhile; the spawned answer ends at its write, failing
+    // as any late answer does. A post-tool hook takes its window first, then is answered, and the
+    // window's close is spawned.
     async fn take_route(&mut self, route: ClaudeRequestRoute, level: Option<PermissionLevel>) {
         let services = Arc::clone(&self.services);
         let live = &self.live;
@@ -377,6 +388,29 @@ impl ClaudeSessionTask {
                 .await;
                 Box::pin(self.take_route(settled, level)).await;
             }
+            ClaudeRequestRoute::CheckPeerSend { request_id, to } => {
+                let daemon_inbox = services.inboxes.daemon_inbox_address();
+                let registry_folders = async {
+                    let accounts = services.provider_account_registry.require_port()?;
+                    let folders =
+                        read_claude_registry_folders(&services.base_environment, accounts).await?;
+                    Ok::<_, Box<dyn Error + Send + Sync>>(folders)
+                }
+                .boxed();
+                let answer = answer_peer_send(ClaudePeerSendCheck {
+                    session_id,
+                    caller_process_id: live.process_identity.process_id,
+                    to: &to,
+                    senders: self.stream.turn_senders(),
+                    daemon_inbox: daemon_inbox.as_str(),
+                    agent_tree: services.agent_tree_lookup.port().cloned(),
+                    directory: services.session_directory_lookup.port().cloned(),
+                    registry_folders,
+                })
+                .await;
+                answer_claude_request(&*live.channel, &session_id, account, request_id, &answer)
+                    .await;
+            }
             ClaudeRequestRoute::ForgetHelperCall {
                 request_id,
                 call_id,
@@ -392,6 +426,17 @@ impl ClaudeSessionTask {
                     &ClaudeHookAnswer::Pass,
                 )
                 .await;
+            }
+            ClaudeRequestRoute::ReadSettingsAgain { request_id } => {
+                answer_claude_request(
+                    &*live.channel,
+                    &session_id,
+                    account,
+                    request_id,
+                    &ClaudeHookAnswer::Pass,
+                )
+                .await;
+                services.ignored_settings.read_again(session_id);
             }
             ClaudeRequestRoute::Answer { request_id, answer } => {
                 answer_claude_request(&*live.channel, &session_id, account, request_id, &answer)
@@ -516,7 +561,7 @@ impl ClaudeSessionTask {
                     channel: Arc::clone(&live.channel),
                     level,
                     tool_server_calls: &self.tool_server_calls,
-                    tool_servers: services.tool_servers.port().cloned(),
+                    tool_servers: live.tool_servers.clone(),
                 };
                 services.requests.take_request(&session, event).await;
             }
@@ -607,6 +652,7 @@ impl ClaudeSessionTask {
             services.delivery.settle_exit(&self.stream, held).await;
         }
         services.idle_sleep.note_process_ended(session_id);
+        services.ignored_settings.forget_process(session_id);
         services.requests.forget_session(session_id);
         services.settlement.handshakes.forget_handshake(session_id);
         services.dialogs.forget_session(session_id);
@@ -617,7 +663,10 @@ impl ClaudeSessionTask {
         services.controls.forget_process(session_id).await;
         lock(&services.prompts).forget_session(session_id);
         lock(&services.pauses).forget_session(&session_id);
-        lock(&services.helpers).forget_session(&session_id);
+        // A copy's start the gone process's helpers held back may start now.
+        let admitted =
+            lock(&services.helpers).forget_process(&session_id, ClaudeCountedProcess::Session);
+        answer_admitted_starts(&session_id, admitted).await;
         if let Some(live) = slots.release_exited(session_id, &self.live.channel) {
             services.restarts.process_exited(live, exit).await;
         }

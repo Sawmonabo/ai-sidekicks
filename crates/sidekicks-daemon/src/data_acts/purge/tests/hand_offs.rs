@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use rusqlite::{Connection, params};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::plan::PlanId;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, PlanMessageKind};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -17,14 +16,13 @@ use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_provider::driver::PROVIDERS;
+use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_session::create::hand_off::{SessionHandOff, record_hand_off_statement};
 use sidekicks_session::queue_store::test_items::test_queue_item;
 use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemExit, QueueItemOutcome, insert_queue_item_statement,
     leave_queued_statement,
 };
-use sidekicks_std::scheduler::budget::ProcessorMeter;
 use sidekicks_store::data_folder::session_storage_folder;
 
 use super::{PurgeFixture, count, only_outcome, purge_fixture, state_of, store_session};
@@ -54,8 +52,7 @@ async fn record_hand_off(
         plan_id,
         planning_session_id: planning,
         lead: SessionLead {
-            provider_name: ProviderId::new(PROVIDERS[0].id.to_owned())
-                .expect("a table id is a provider id"),
+            provider_name: first_provider(),
             model_id: ProviderToken::new("model-a".to_owned()).expect("the model fits"),
             effort: None,
             output_speed: None,
@@ -157,15 +154,10 @@ async fn a_fresh_sessions_purge_takes_its_storage_folder_and_hand_off_row() {
         .expect("a run takes the seed");
     let file = store_file(&fixture, fresh);
 
-    let outcome = only_outcome(
-        fixture
-            .purge
-            .purge(&[fresh], PurgeCaller::Retention, &ProcessorMeter::default())
-            .await,
-    );
+    let outcome = only_outcome(fixture.purge.purge(&[fresh], PurgeCaller::Retention).await);
 
     assert!(
-        matches!(outcome, SessionPurgeOutcome::Removed { .. }),
+        matches!(outcome, SessionPurgeOutcome::Removed),
         "the fresh session is removed, got {outcome:?}"
     );
     assert!(
@@ -201,11 +193,7 @@ async fn a_planning_sessions_purge_waits_for_the_seed_and_takes_only_its_own_row
     let refused = only_outcome(
         fixture
             .purge
-            .purge(
-                &[planning],
-                PurgeCaller::Retention,
-                &ProcessorMeter::default(),
-            )
+            .purge(&[planning], PurgeCaller::Retention)
             .await,
     );
 
@@ -233,16 +221,12 @@ async fn a_planning_sessions_purge_waits_for_the_seed_and_takes_only_its_own_row
     let removed = only_outcome(
         fixture
             .purge
-            .purge(
-                &[planning],
-                PurgeCaller::Retention,
-                &ProcessorMeter::default(),
-            )
+            .purge(&[planning], PurgeCaller::Retention)
             .await,
     );
 
     assert!(
-        matches!(removed, SessionPurgeOutcome::Removed { .. }),
+        matches!(removed, SessionPurgeOutcome::Removed),
         "the planning session is removed once the seed is queued, got {removed:?}"
     );
     assert_eq!(count(&reader, PLANS_OF_SESSION, planning), 0);

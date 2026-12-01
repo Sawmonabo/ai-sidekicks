@@ -329,7 +329,7 @@ async fn a_snapshot_becomes_windows_under_the_home_s_account_and_its_credits_lan
             .iter()
             .map(|window| (window.limit_id.as_str(), window.window_mins))
             .collect::<Vec<_>>(),
-        [("codex", 300), ("codex", 10_080)]
+        [("codex", Some(300)), ("codex", Some(10_080))]
     );
     assert_eq!(
         (
@@ -402,9 +402,12 @@ async fn an_api_key_account_is_not_read() {
 
     assert_eq!(observed, ProviderObservation::OutOfScope);
     assert!(
-        tokio::time::timeout(QUIET_WAIT, fixture.scripted.script.next_sent())
+        fixture
+            .scripted
+            .script
+            .next_sent_within(QUIET_WAIT)
             .await
-            .is_err(),
+            .is_none(),
         "an API-key account's home was sent a request"
     );
     assert_eq!(fixture.reset_credits(), None);

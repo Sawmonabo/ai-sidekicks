@@ -4,7 +4,12 @@
 //!
 //! - A retired tree holding what the person could lose is never deleted: it is kept aside whole
 //!   and listed with the removed worktrees, or, on a mount no longer attached, left where it is.
-//! - A tree a run works in, or a session stands in, is left for a later pass.
+//! - A tree a run works in, or any live workspace of any mount stands at or inside, a session's or
+//!   a workflow run's, or any attached mount's root lies inside, is left for a later pass. The
+//!   folder is held as one being deleted from before that read until it is deleted or kept aside,
+//!   and a write of a workspace or a mount into it meanwhile waits for that to end, so none
+//!   arrives between the read and the delete. A folder the daemon cannot resolve holds back only
+//!   the trees its path lies in, and the pass resolves each folder once for all its trees.
 //! - Before a folder goes, the processes the daemon started in it are ended through their owners,
 //!   and git's built-in file-watch daemon for the tree is stopped, since nothing else would end it
 //!   once its folder is gone.
@@ -12,7 +17,7 @@
 use std::borrow::Cow;
 use std::error::Error;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -22,20 +27,22 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountState;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeState};
+use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::stored_column::place_column;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    RecordRetirementOptions, WORKTREE_ROW_COLUMNS, WorktreeService, WorktreeServiceError, place_of,
+    RecordRetirementOptions, WORKTREE_ROW_COLUMNS, WorktreeService, WorktreeServiceError,
     worktree_row_of,
 };
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::branch_name_pattern::last_fatal_line;
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
 use crate::git::worktree::naming::is_named_worktree_folder;
-use crate::git::worktree::occupancy::OccupancyReadError;
+use crate::git::worktree::occupancy::{FolderKeys, OccupancyReadError};
 use crate::git::worktree::reads::{LinkedTreeRecordError, read_linked_tree_record};
 use crate::git::worktree::removal::{
     FolderProcessHold, FolderProcessOwner, FolderProcessesEndError, end_processes_in_folder,
@@ -44,6 +51,7 @@ use crate::git::worktree::risks::{
     RemovalRiskReadError, has_something_to_lose, read_removal_risk_reading,
 };
 use crate::git::worktree::rows::{WorktreeRow, live_worktree_state_predicate};
+use crate::git::worktree::tree_records::read_index_entry_count;
 
 // The stop's own bound, just past the 30 s git's stop waits for the daemon to exit, so a wedged
 // daemon holds its caller no longer than that.
@@ -84,9 +92,9 @@ static SELECT_SWEEPABLE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Whether a run works in the tree, or a session stands in it, is decided per row by resolved path
-// just before its removal, never here. A live tree at the same folder, one put back there, owns
-// the folder now, so the retired row leaves it alone.
+// Whether a run works in the tree, or a workspace stands in it, is decided per row by resolved
+// path just before its removal, never here. A live tree at the same folder, one put back there,
+// owns the folder now, so the retired row leaves it alone.
 static SELECT_UNCLEANED_RETIRED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {WORKTREE_ROW_COLUMNS}, mount.place, wt.retired_risk_digest,
@@ -111,8 +119,9 @@ const MARK_CLEANUP_STARTED_SQL: &str = "UPDATE worktrees
 pub trait RetiredWorktreeKeeper: Send + Sync {
     /// Moves the retired tree aside whole as a kept copy the removed list shows, its row stamped
     /// cleaned in the write that lists the copy, keeping `process_holds`, the holds of the owners
-    /// whose processes in the folder were ended, until the move lands, even after its caller stops
-    /// waiting. Fails with the move's or the write's failure.
+    /// whose processes in the folder were ended and the cleanup's own hold on the folder, until
+    /// the move lands, even after its caller stops waiting. Fails with the move's or the write's
+    /// failure.
     fn keep_retired_aside<'a>(
         &'a self,
         row: &'a WorktreeRow,
@@ -129,6 +138,12 @@ pub struct WorktreeCleanupReport {
     pub cleaned: Vec<WorktreeId>,
     /// Retired trees whose folder held something new, kept aside or left where they are.
     pub kept: Vec<WorktreeId>,
+    /// Retired trees left for a later pass because a run works in them or a workspace stands in
+    /// them.
+    pub deferred: Vec<WorktreeId>,
+    /// The entries git's index listed across the cleaned trees whose record the pass removed,
+    /// read before each record went: their tracked files, never untracked or ignored ones.
+    pub cleaned_index_entries: u64,
 }
 
 /// Why cleaning one retired tree failed.
@@ -199,7 +214,8 @@ struct RetiredFolderRow {
 
 // What became of one retired folder.
 enum RetiredFolderOutcome {
-    Cleaned,
+    // Removed, with the entries its index listed.
+    Cleaned { index_entries: u64 },
     Kept,
     Deferred,
 }
@@ -207,14 +223,14 @@ enum RetiredFolderOutcome {
 impl WorktreeService {
     /// One sweep: retires live trees on a mount no longer attached, stamping them cleaned so their
     /// folders stay on disk, then empties each retired folder with no `cleaned_at` while no run
-    /// works in it and no session stands in it. A folder whose risk read shows nothing to lose, or
-    /// the same as its retirement recorded, is deleted: the processes `owners` started in it ended,
-    /// then git's record, then the folder, then the stamp. One holding anything more has those
-    /// processes ended and goes to `keeper`, or on a mount no longer attached is left where it is,
-    /// since a detach touches nothing on disk. A row that fails does not stop
-    /// the others; once every row has been tried, every failure is returned together. The pass is
-    /// idempotent and re-entrant, and once `cancel` is canceled it stops between rows, leaving the
-    /// rest to the next pass.
+    /// works in it and no live workspace of any mount stands at or inside it. A folder whose risk
+    /// read shows nothing to lose, or the same as its retirement recorded, is deleted: the
+    /// processes `owners` started in it ended, then git's record, then the folder, then the stamp.
+    /// One holding anything more has those processes ended and goes to `keeper`, or on a mount no
+    /// longer attached is left where it is, since a detach touches nothing on disk. A row that
+    /// fails does not stop the others; once every row has been tried, every failure is returned
+    /// together. The pass is idempotent and re-entrant, and once `cancel` is canceled it stops
+    /// between rows, leaving the rest to the next pass.
     pub async fn cleanup_pass(
         &self,
         keeper: &dyn RetiredWorktreeKeeper,
@@ -257,18 +273,26 @@ impl WorktreeService {
             .await
         {
             Ok(retired) => {
+                // Shared by the pass's trees, so each folder is resolved once.
+                let mut keys = FolderKeys::default();
                 for retired in retired {
                     if cancel.is_cancelled() {
                         break;
                     }
-                    match self.clean_retired_folder(&retired, keeper, owners).await {
-                        Ok(RetiredFolderOutcome::Cleaned) => {
+                    match self
+                        .clean_retired_folder(&retired, keeper, owners, &mut keys)
+                        .await
+                    {
+                        Ok(RetiredFolderOutcome::Cleaned { index_entries }) => {
                             report.cleaned.push(retired.row.id);
+                            report.cleaned_index_entries += index_entries;
                         }
                         Ok(RetiredFolderOutcome::Kept) => {
                             report.kept.push(retired.row.id);
                         }
-                        Ok(RetiredFolderOutcome::Deferred) => {}
+                        Ok(RetiredFolderOutcome::Deferred) => {
+                            report.deferred.push(retired.row.id);
+                        }
                         Err(cause) => outcomes.push(Err(WorktreeCleanupFailure::Tree {
                             worktree_id: retired.row.id,
                             cause,
@@ -287,14 +311,23 @@ impl WorktreeService {
         retired: &RetiredFolderRow,
         keeper: &dyn RetiredWorktreeKeeper,
         owners: &[Arc<dyn FolderProcessOwner>],
+        keys: &mut FolderKeys,
     ) -> Result<RetiredFolderOutcome, WorktreeCleanupError> {
         let row = &retired.row;
         let folder = Path::new(row.fs_root.as_str());
         if !is_named_worktree_folder(&self.deps.worktrees_folder, folder) {
             return Err(WorktreeCleanupError::UnnamedFolder);
         }
+        let folder_key = canonical_folder_path(folder)
+            .await
+            .map_err(WorktreeServiceError::Folder)?;
+        // Handed to the delete or the keep-aside, so it lasts as long as they do; none while a
+        // workspace or a mount is being written there, which the next pass reads.
+        let Some(deletion) = self.deps.occupancy.hold_for_deletion(&folder_key) else {
+            return Ok(RetiredFolderOutcome::Deferred);
+        };
         // Decided per row, right before removal: earlier removals are waits a run can start in.
-        if self.is_folder_in_use(row).await? {
+        if self.is_folder_in_use(row, &folder_key, keys).await? {
             return Ok(RetiredFolderOutcome::Deferred);
         }
         // Read while git still knows the tree, which names the record only from inside it. A pass
@@ -313,7 +346,8 @@ impl WorktreeService {
         if !retired.is_cleanup_started || record_folder.is_some() {
             if is_folder_present && self.holds_something_new(retired).await? {
                 if retired.is_mount_attached {
-                    let process_holds = end_processes_in_folder(owners, folder).await?;
+                    let mut process_holds = end_processes_in_folder(owners, folder).await?;
+                    process_holds.push(Box::new(deletion));
                     keeper
                         .keep_retired_aside(row, process_holds)
                         .await
@@ -327,38 +361,44 @@ impl WorktreeService {
                 self.mark_cleanup_started(&row.id).await?;
             }
         }
-        // Held until the folder is deleted.
-        let _process_holds = if is_folder_present {
+        let mut holds = if is_folder_present {
             end_processes_in_folder(owners, folder).await?
         } else {
             Vec::new()
         };
-        if record_folder.is_some() {
-            stop_file_watch(&self.deps.git, place, folder)
-                .await
-                .map_err(WorktreeCleanupError::FileWatchStop)?;
-        }
-        self.remove_worktree_record(record_folder.as_deref())
-            .await
-            .map_err(WorktreeCleanupError::Removal)?;
-        sidekicks_platforms::remove_tree_awaited(folder)
+        holds.push(Box::new(deletion));
+        let index_entries = match &record_folder {
+            Some(record_folder) => {
+                stop_file_watch(&self.deps.git, place, folder)
+                    .await
+                    .map_err(WorktreeCleanupError::FileWatchStop)?;
+                count_index_entries(record_folder).await
+            }
+            None => 0,
+        };
+        remove_record_and_folder(record_folder, folder, holds)
             .await
             .map_err(WorktreeCleanupError::Removal)?;
         self.stamp_cleaned(&row.id).await?;
-        Ok(RetiredFolderOutcome::Cleaned)
+        Ok(RetiredFolderOutcome::Cleaned { index_entries })
     }
 
-    // A run works in the tree, by the test its removal refuses on, or a session stands in its
-    // folder, by the mount's occupancy read its removal also asks.
-    async fn is_folder_in_use(&self, row: &WorktreeRow) -> Result<bool, WorktreeCleanupError> {
+    // A run works in the tree, by the test its removal refuses on, or any live workspace of any
+    // mount or any attached mount's root lies at or inside its folder, whose key is `folder_key`.
+    async fn is_folder_in_use(
+        &self,
+        row: &WorktreeRow,
+        folder_key: &Path,
+        keys: &mut FolderKeys,
+    ) -> Result<bool, WorktreeCleanupError> {
         if self.running_session_in(row).await?.is_some() {
             return Ok(true);
         }
-        let occupancy = self.deps.occupancy.read(&row.repo_mount_id).await?;
-        let folder = canonical_folder_path(Path::new(row.fs_root.as_str()))
-            .await
-            .map_err(WorktreeServiceError::Folder)?;
-        Ok(occupancy.standing_by_folder.contains_key(&folder))
+        Ok(self
+            .deps
+            .occupancy
+            .is_stood_in(Path::new(row.fs_root.as_str()), folder_key, keys)
+            .await?)
     }
 
     // Git shows something in the tree to lose beyond what its retirement recorded: anything at all
@@ -444,6 +484,38 @@ fn is_nothing_to_stop(stderr: &str) -> bool {
     })
 }
 
+// Removes the tree's record, where git still has one, then its folder, on a blocking thread that
+// keeps `holds` until both are gone, even once its caller stops waiting.
+async fn remove_record_and_folder(
+    record_folder: Option<PathBuf>,
+    folder: &Path,
+    holds: Vec<FolderProcessHold>,
+) -> io::Result<()> {
+    let folder = folder.to_path_buf();
+    run_on_blocking_thread(move || {
+        let _holds = holds;
+        if let Some(record_folder) = &record_folder {
+            sidekicks_platforms::remove_tree(record_folder)?;
+        }
+        sidekicks_platforms::remove_tree(&folder)
+    })
+    .await
+}
+
+// The entries the tree's index in `record_folder` lists, for the pass's budget; an index that
+// cannot be read is logged and counts none, since the count never decides the removal.
+async fn count_index_entries(record_folder: &Path) -> u64 {
+    read_index_entry_count(record_folder)
+        .await
+        .unwrap_or_else(|failure| {
+            tracing::warn!(
+                error = &failure as &(dyn Error + 'static),
+                "a retired tree's index could not be read; its entries are not counted"
+            );
+            0
+        })
+}
+
 fn read_sweepable(connection: &Connection) -> Result<Vec<WorktreeRow>, WorktreeServiceError> {
     Ok(connection
         .prepare_cached(SELECT_SWEEPABLE_SQL.as_str())?
@@ -459,7 +531,7 @@ fn read_uncleaned_retired(
         .query_map([], |row| {
             Ok(RetiredFolderRow {
                 row: worktree_row_of(row)?,
-                place: place_of(row, 7)?,
+                place: place_column(row, 7)?,
                 retired_risk_digest: row.get(8)?,
                 is_cleanup_started: row.get::<_, Option<String>>(9)?.is_some(),
                 is_mount_attached: row.get(10)?,

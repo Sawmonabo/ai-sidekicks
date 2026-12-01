@@ -25,7 +25,7 @@ use sidekicks_session::checkpoints::volume_folders::{
     VolumeFolderState, read_volume_folder_state, restored_clone_folder,
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
-use sidekicks_std::scheduler::budget::ProcessorMeter;
+use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::backup_mirror::{MirrorRoot, MirrorRootError};
 use sidekicks_store::data_folder::{
     agent_memory_folder, data_folder, read_workflow_run_folders, session_storage_root,
@@ -61,20 +61,20 @@ enum VolumeCloneFoldersReadError {
 }
 
 /// Lists, at each run, the places the mirror keeps under `home_folder`, the accounts and the
-/// sessions' folders on other volumes read through `reads` and charged to the run's meter, each
-/// account's conversation folders from its provider's descriptor in `providers`. The listing fails
-/// when the accounts or the folders cannot be read, when the folders' state reads do not finish,
-/// or with [`io::ErrorKind::InvalidData`] naming a place that is not under `home_folder`.
+/// sessions' folders on other volumes read through `reads`, each account's conversation folders
+/// from its provider's descriptor in `providers`. The listing fails when the accounts or the
+/// folders cannot be read, when the folders' state reads do not finish, or with
+/// [`io::ErrorKind::InvalidData`] naming a place that is not under `home_folder`.
 pub(crate) fn mirror_roots_reader(
     home_folder: PathBuf,
     reads: Arc<DatabaseReadPool>,
     providers: Arc<ProviderRegistry>,
 ) -> MirrorRootsReader {
-    Arc::new(move |meter| {
+    Arc::new(move || {
         let home_folder = home_folder.clone();
         let reads = Arc::clone(&reads);
         let providers = Arc::clone(&providers);
-        async move { read_mirror_roots(&home_folder, &reads, &providers, &meter).await }.boxed()
+        async move { read_mirror_roots(&home_folder, &reads, &providers).await }.boxed()
     })
 }
 
@@ -82,7 +82,6 @@ async fn read_mirror_roots(
     home_folder: &Path,
     reads: &DatabaseReadPool,
     providers: &ProviderRegistry,
-    meter: &ProcessorMeter,
 ) -> io::Result<Vec<MirrorRoot>> {
     let data_folder = data_folder(home_folder);
     let mut places = vec![
@@ -101,10 +100,7 @@ async fn read_mirror_roots(
         ),
         ("sessions".to_owned(), session_storage_root(&data_folder)),
     ];
-    for account_home in read_account_homes(reads, meter)
-        .await
-        .map_err(io::Error::other)?
-    {
+    for account_home in read_account_homes(reads).await.map_err(io::Error::other)? {
         for (components, folder) in
             account_home_conversation_folders(providers, &account_home.provider, &account_home.home)
         {
@@ -137,37 +133,30 @@ async fn read_mirror_roots(
                 .map_err(|source| refused(place, source))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let read_meter = meter.clone();
     let volume_folders = reads
-        .read(ReadLength::Short, move |connection| {
-            read_meter
-                .measure(|| every_volume_folder(connection))
-                .map_err(VolumeCloneFoldersReadError::from)
+        .read(ReadLength::Short, |connection| {
+            every_volume_folder(connection).map_err(VolumeCloneFoldersReadError::from)
         })
         .await
         .map_err(io::Error::other)?;
     let read_data_folder = data_folder.clone();
-    let volume_folders = meter
-        .run_blocking(move || {
-            volume_folders
-                .into_iter()
-                .map(|(session_id, volume_folder)| {
-                    let restored = restored_clone_folder(
-                        &read_data_folder,
-                        &session_id,
-                        &volume_folder.volume_id,
-                    );
-                    let state = read_volume_folder_state(&volume_folder).and_then(|state| {
-                        let is_restored_present =
-                            fs::symlink_metadata(&restored).none_if_missing()?.is_some();
-                        Ok((state, is_restored_present))
-                    });
-                    (session_id, volume_folder, restored, state)
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(io::Error::other)?;
+    let volume_folders = run_blocking(move || {
+        volume_folders
+            .into_iter()
+            .map(|(session_id, volume_folder)| {
+                let restored =
+                    restored_clone_folder(&read_data_folder, &session_id, &volume_folder.volume_id);
+                let state = read_volume_folder_state(&volume_folder).and_then(|state| {
+                    let is_restored_present =
+                        fs::symlink_metadata(&restored).none_if_missing()?.is_some();
+                    Ok((state, is_restored_present))
+                });
+                (session_id, volume_folder, restored, state)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(io::Error::other)?;
     for (session_id, volume_folder, restored, state) in volume_folders {
         let (state, is_restored_present) = match state {
             Ok((state, is_restored_present)) => (Some(state), is_restored_present),
@@ -193,10 +182,10 @@ async fn read_mirror_roots(
     }
     let workflows_home = home_folder.to_path_buf();
     let workflows_data_folder = data_folder.clone();
-    let workflow_roots = meter
-        .run_blocking(move || workflow_capture_roots(&workflows_home, &workflows_data_folder))
-        .await
-        .map_err(io::Error::other)??;
+    let workflow_roots =
+        run_blocking(move || workflow_capture_roots(&workflows_home, &workflows_data_folder))
+            .await
+            .map_err(io::Error::other)??;
     roots.extend(workflow_roots);
     Ok(roots)
 }

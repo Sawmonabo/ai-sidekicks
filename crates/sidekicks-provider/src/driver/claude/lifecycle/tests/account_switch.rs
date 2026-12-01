@@ -1,10 +1,10 @@
-//! A session's move onto another account through the switch leg: in place between two store
-//! accounts, by a relaunch between turns where a token account is either side, and the hand-back
-//! after a login refusal.
+//! A session's move onto another account through the switch leg: a relaunch between turns onto a
+//! store or a token account, and the hand-back after a login refusal.
 
 use std::path::Path;
 use std::pin::pin;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures::poll;
 
@@ -14,9 +14,7 @@ use sidekicks_contracts::provider::account::record::{ProviderAccountId, Provider
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::integer::SafeInt;
-use tokio::io::AsyncWriteExt as _;
-use tokio::sync::watch;
+use tokio::sync::oneshot;
 
 use super::start_params;
 use crate::driver::ProviderAccountFolders;
@@ -24,13 +22,12 @@ use crate::driver::claude::account::credentials::{
     OAUTH_TOKEN_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE,
 };
 use crate::driver::claude::account::{ClaudeAccountLegs, test_account_legs};
-use crate::driver::claude::session::control_requests::ClaudeControlRequests;
-use crate::driver::claude::session::controls::one_turn_legs;
 use crate::driver::claude::session::conversation_home::claude_conversation_home_metadata;
-use crate::driver::claude::session::process::ClaudeOutputReader;
 use crate::driver::claude::session::restart::ClaudeSessionStanding;
+use crate::driver::claude::session::restart::account_move::{
+    ClaudeAccountLanding, ClaudeAccountMoveAsker, ClaudeLegBinding,
+};
 use crate::driver::claude::session::scripted::channel::ScriptedChannel;
-use crate::driver::claude::session::scripted::daemon_services::TakenBindingWrite;
 use crate::driver::claude::session::scripted::driver::ScriptedDriver;
 use crate::driver::claude::session::scripted::starts::ScriptedStartRecord;
 use crate::driver::claude::session::scripted::{
@@ -38,16 +35,16 @@ use crate::driver::claude::session::scripted::{
 };
 use crate::driver::claude::spawn::arguments::ClaudeConversationStart;
 use crate::driver::contract::account::{
-    FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionToMove,
+    FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionAccountMoveOutcome,
+    SessionToMove,
 };
-use crate::driver::diagnostics::{DriverDiagnosticKind, RecordedEvents};
-use crate::driver::ports::DriverPorts;
-use crate::driver::session_control::MoveSessionToForkParams;
+use crate::driver::contract::error::DriverError;
 use crate::driver::test_registry::new_run_id;
 use crate::runtime_binding::store::CreateRuntimeBindingInput;
 use crate::runtime_binding::test_store::{
     binding_input, open_store, spawn_config_on, spawned_build, test_provider_account_id,
 };
+use crate::runtime_binding::writer::RuntimeBindingWriter;
 
 // A driver with one session open on the default account's store, the account `to` registered as
 // `to_mode` says, the rows of the session's resting binding and its lead run's binding, each
@@ -118,23 +115,57 @@ impl SwitchFixture {
     }
 
     async fn switch(&self) -> SessionAccountMove {
+        self.switch_to(&self.to).await.expect("the move lands")
+    }
+
+    // The session's move from the default account onto `to`, as the switch leg answers it.
+    async fn switch_to(&self, to: &ProviderAccountId) -> Result<SessionAccountMove, DriverError> {
         let mut moves = self
             .legs
             .move_sessions(
                 test_provider_account_id(),
-                self.to.clone(),
+                to.clone(),
                 vec![SessionToMove {
                     session_id: self.session_id,
                     binding_id: binding_id("resting"),
                 }],
                 switching_person(),
+                oneshot::channel().0,
             )
             .await;
         assert_eq!(moves.len(), 1);
-        match moves.remove(0) {
-            Ok(moved) => moved,
-            Err((_, error)) => panic!("the move lands: {error:?}"),
-        }
+        moves.remove(0).map_err(|(_, error)| error)
+    }
+
+    // Registers a third account, `account-newest`, on its own store.
+    fn register_newest(&self) -> ProviderAccountId {
+        let newest =
+            ProviderAccountId::new("account-newest".to_owned()).expect("an account id fits");
+        self.fixture.accounts.register(
+            newest.clone(),
+            folders(self.fixture.folder.path(), "newest"),
+            None,
+        );
+        newest
+    }
+
+    // Asks the session's restarts its move onto `to` for `asker` under the resting leg's binding,
+    // answering where its landing is told.
+    fn ask_move(
+        &self,
+        to: &ProviderAccountId,
+        asker: ClaudeAccountMoveAsker,
+    ) -> oneshot::Receiver<Result<ClaudeAccountLanding, DriverError>> {
+        let parts = self.fixture.driver.composed_parts().expect("composed");
+        parts.restarts.ask_account_move(
+            self.session_id,
+            to.clone(),
+            ClaudeLegBinding {
+                bindings: Arc::clone(&self.fixture.bindings) as Arc<dyn RuntimeBindingWriter>,
+                binding_id: binding_id("resting"),
+            },
+            asker,
+        )
     }
 
     fn admitted(&self) -> ProviderAccountId {
@@ -202,135 +233,26 @@ fn environment_value<'a>(environment: &'a [(String, String)], name: &str) -> Opt
         .map(|(_, value)| value.as_str())
 }
 
-// Between two store accounts an idle and a mid-turn session each get the new store alone, and
-// move onto the account at the marker among its frames: the session's own account, its resting
-// binding, a running turn's binding and the stream, so a limits report read after the move is the
-// new account's. Every binding moved names the old account's home, which holds the conversation,
-// before it moves, the running turn's too, which a run bound after the resting binding kept the
-// home would otherwise copy without it. Killed by the move sent with a token, by the session's
-// account left behind, by the resting binding left on the old account or moved when the answer
-// is read, ahead of the frames queued before it, by the stream's account left behind, and by the
-// marker moving a run's binding without the home.
+// Every switch, onto a store account or a token account, waits for a busy session's turn, then
+// starts its process again on the new account, resuming its conversation by id on the new
+// account's store, with no token in its environment, which the launcher hands a token account's
+// process on its pipe instead; nothing is sent in place. Its lead's binding moves before the new
+// process starts, so the binding the relaunch records copies the new account. The conversation
+// stays in the home it was written into: the binding records that home before it moves, and the
+// relaunch resumes there on the new account's store. Killed by a store switch sent in place with
+// `apply_flag_settings`, by the token sent on `env`, by a relaunch that ends the running turn or
+// starts before the turn settled, by a relaunch on the old account or a new conversation, by the
+// binding moved only once the relaunch landed, by the home left unrecorded or recorded over the
+// recovery data another writer kept, by a relaunch in the new account's own home, and by a
+// scratch folder that follows the account rather than the home.
 #[rstest]
-#[case::idle(false)]
-#[case::mid_turn(true)]
+#[case::store(None)]
+#[case::token(Some(ProviderAuthMode::OauthToken))]
 #[tokio::test(start_paused = true)]
-async fn a_store_switch_points_the_session_at_the_new_store_in_place(#[case] is_mid_turn: bool) {
-    let switch = SwitchFixture::new(None).await;
-    if is_mid_turn {
-        switch.start_turn().await;
-    }
-    let sent_before = switch.channel.control_requests().len();
-
-    drop(switch.switch().await);
-    assert!(
-        switch.fixture.bindings.moves().is_empty(),
-        "nothing moves before the session's queue reaches the marker"
-    );
-    settle().await;
-
-    assert_eq!(
-        switch.sent_environments(sent_before),
-        [json!({SECURE_STORAGE_FOLDER_VARIABLE: switch.store("to")})]
-    );
-    assert_eq!(switch.admitted(), switch.to);
-    let moves = switch.fixture.bindings.moves();
-    assert!(moves.contains(&(binding_id("resting"), switch.to.clone())));
-    assert_eq!(
-        moves.contains(&(binding_id("lead"), switch.to.clone())),
-        is_mid_turn
-    );
-    let home = folders(switch.fixture.folder.path(), "from").configuration_folder;
-    let writes = switch.fixture.bindings.writes();
-    for (index, write) in writes.iter().enumerate() {
-        if let TakenBindingWrite::Move(moved, _) = write {
-            assert!(
-                writes[..index].contains(&TakenBindingWrite::RecoveryData(
-                    moved.clone(),
-                    kept_with_home(&home)
-                )),
-                "{moved:?} names the home before it moves: {writes:?}"
-            );
-        }
-    }
-    assert!(switch.fixture.starts.take_started().is_empty());
-
-    switch.frame(
-        &switch.start,
-        &json!({
-            "type": "rate_limit_event",
-            "rate_limit_info": {
-                "unifiedWindows": {"five_hour": {"utilization": 0.25, "resetsAt": 1_790_125_200}},
-            },
-            "session_id": SCRIPTED_PROVIDER_SESSION_ID,
-        }),
-    );
-    settle().await;
-    let reported: Vec<ProviderAccountId> = switch
-        .fixture
-        .usage
-        .quota_windows()
-        .into_iter()
-        .map(|(account, _)| account)
-        .collect();
-    assert_eq!(reported, std::slice::from_ref(&switch.to));
-}
-
-// The session process's output reader, made from its launch's account before an in-place switch,
-// names the account the switch moved the process onto in a diagnostic it records after the switch
-// is acknowledged. Killed by the reader keeping a copy of the account it was made with, and by the
-// launch handed an account of its own rather than the stream's.
-#[tokio::test(start_paused = true)]
-async fn the_output_reader_names_the_account_the_switch_moved_onto() {
-    let switch = SwitchFixture::new(None).await;
-    let (mut provider, output) = tokio::io::duplex(4096);
-    let reading = tokio::spawn(
-        ClaudeOutputReader::new(
-            ClaudeControlRequests::new(Arc::new(|_request_id: &str| {})),
-            Arc::clone(&switch.start.listener),
-            None,
-            watch::channel(0).0,
-            Weak::new(),
-            SCRIPTED_PROVIDER_SESSION_ID.to_owned(),
-            switch.start.account.clone(),
-        )
-        .read(output, DriverPorts::new().raw_provider_messages),
-    );
-
-    drop(switch.switch().await);
-    settle().await;
-    let recorded = RecordedEvents::default();
-    let recording = recorded.record_until_dropped();
-    provider
-        .write_all(b"not a frame\n")
-        .await
-        .expect("the pipe takes the line");
-    drop(provider);
-    reading.await.expect("the reader ends with its output");
-    drop(recording);
-
-    assert_eq!(
-        recorded.field_on(
-            DriverDiagnosticKind::UnmappedWireKind.counter_name(),
-            "provider_account_id"
-        ),
-        [switch.to.as_str()]
-    );
-}
-
-// A token target never reaches the process in place: a busy session starts again only once its
-// turn settled, resuming its conversation by id on the new account's store, with no token in its
-// environment, which the launcher hands it on its pipe instead, its lead's binding moved before
-// the new process starts, so the binding the relaunch records copies the new account. The
-// conversation stays in the home it was written into: the binding records that home before it
-// moves, and the relaunch resumes there on the new account's store. Killed by the token sent on
-// `env`, by a relaunch that ends the running turn, by a relaunch on the old account or a new
-// conversation, by the binding moved only once the relaunch landed, by the home left unrecorded
-// or recorded over the recovery data another writer kept, by a relaunch in the new account's own
-// home, and by a scratch folder that follows the account rather than the home.
-#[tokio::test(start_paused = true)]
-async fn a_token_target_relaunches_between_turns_and_resumes_by_id() {
-    let switch = SwitchFixture::new(Some(ProviderAuthMode::OauthToken)).await;
+async fn a_switch_relaunches_between_turns_and_resumes_by_id(
+    #[case] to_mode: Option<ProviderAuthMode>,
+) {
+    let switch = SwitchFixture::new(to_mode).await;
     switch.start_turn().await;
     let ClaudeConversationStart::New {
         provider_session_id: conversation,
@@ -396,19 +318,214 @@ async fn a_token_target_relaunches_between_turns_and_resumes_by_id() {
     );
 }
 
-// A login refusal on the first request after a store switch sends the previous store and moves
-// the session and its bindings back. Killed by no hand-back, and by a hand-back that leaves the
-// session's account or a binding on the refused account.
+// A second switch asked while the session's turn is held replaces the one waiting: once the turn
+// settles the process starts again once, on the second switch's account, the second switch is
+// answered with its landing and the first with that landing as replaced, so only the second's
+// is recorded. Killed by the waiting move's answer dropped when a later move replaces it, by the
+// replaced switch answered with an error (recorded as a failed switch) or as a landing of its own
+// (recorded a second time), by a relaunch for each switch, and by a relaunch on the first
+// switch's account.
+#[tokio::test(start_paused = true)]
+async fn a_second_switch_during_a_held_turn_replaces_the_waiting_one() {
+    let switch = SwitchFixture::new(None).await;
+    let newest = switch.register_newest();
+    switch.start_turn().await;
+    switch
+        .fixture
+        .starts
+        .script_session(Arc::new(ScriptedChannel::default()));
+
+    // Each move records the conversation's home, then waits for the turn in the same poll.
+    let mut replaced = pin!(switch.switch_to(&switch.to));
+    while switch.fixture.bindings.recovery_data().is_empty() {
+        assert!(
+            poll!(&mut replaced).is_pending(),
+            "the move waits for the turn"
+        );
+        settle().await;
+    }
+    let mut newer = pin!(switch.switch_to(&newest));
+    while switch.fixture.bindings.recovery_data().len() < 2 {
+        assert!(
+            poll!(&mut newer).is_pending(),
+            "the move waits for the turn"
+        );
+        settle().await;
+    }
+    assert!(switch.fixture.starts.take_started().is_empty());
+    switch.fixture.end_turn(&switch.start, switch.session_id);
+    let relaunched = switch.fixture.next_start().await;
+    let (replaced, newer) = tokio::join!(replaced, newer);
+    settle().await;
+
+    let SessionAccountMoveOutcome::Landed {
+        provider_account_id: landed_on,
+        ..
+    } = newer.expect("the newer move lands").outcome
+    else {
+        panic!("the newer move lands rather than being replaced");
+    };
+    assert_eq!(landed_on, newest);
+    assert!(matches!(
+        replaced.expect("the replaced move is answered with the landing").outcome,
+        SessionAccountMoveOutcome::Replaced { landed_on } if landed_on == newest
+    ));
+    assert_eq!(
+        environment_value(&relaunched.environment, SECURE_STORAGE_FOLDER_VARIABLE),
+        Some(switch.store("newest").as_str())
+    );
+    assert!(
+        switch.fixture.starts.take_started().is_empty(),
+        "one relaunch"
+    );
+    assert_eq!(switch.admitted(), newest);
+    assert_eq!(
+        switch.fixture.bindings.moves(),
+        [(binding_id("resting"), newest.clone())]
+    );
+}
+
+// A move asked once a relaunch is set going but before it has read its account joins it: the
+// process starts again once, on the newer move's account, and the first move is answered with
+// that landing as replaced. Killed by a second relaunch beside the first, by the relaunch on the
+// first move's account, and by the first move answered as a landing of its own.
+#[tokio::test(start_paused = true)]
+async fn a_move_asked_before_the_relaunch_reads_its_account_joins_that_relaunch() {
+    let switch = SwitchFixture::new(None).await;
+    let newest = switch.register_newest();
+    switch
+        .fixture
+        .starts
+        .script_session(Arc::new(ScriptedChannel::default()));
+
+    let first = switch.ask_move(&switch.to, ClaudeAccountMoveAsker::Person);
+    let newer = switch.ask_move(&newest, ClaudeAccountMoveAsker::Person);
+    let relaunched = switch.fixture.next_start().await;
+    let (first, newer) = tokio::join!(first, newer);
+    settle().await;
+
+    let first = first
+        .expect("the move is answered")
+        .expect("the move lands");
+    let newer = newer
+        .expect("the move is answered")
+        .expect("the move lands");
+    assert!(first.is_replaced && first.provider_account_id == newest);
+    assert!(!newer.is_replaced && newer.provider_account_id == newest);
+    assert_eq!(
+        environment_value(&relaunched.environment, SECURE_STORAGE_FOLDER_VARIABLE),
+        Some(switch.store("newest").as_str())
+    );
+    assert!(
+        switch.fixture.starts.take_started().is_empty(),
+        "one relaunch"
+    );
+    assert_eq!(switch.admitted(), newest);
+}
+
+// A switch asked as the session's turn settles, once the turn's `result` let the turn go and
+// before the session's task has settled it, lands at that settle: the process starts again once,
+// on the switch's account, and the move is answered as its own landing. Killed by the ask's own
+// start dropped (the move reads as relaunching and nothing takes it, so it never lands) and by the
+// settle starting a relaunch beside the one the ask started.
+#[tokio::test(start_paused = true)]
+async fn a_switch_asked_as_the_turn_settles_lands_at_that_settle() {
+    let switch = SwitchFixture::new(None).await;
+    switch.start_turn().await;
+    switch
+        .fixture
+        .starts
+        .script_session(Arc::new(ScriptedChannel::default()));
+
+    // The `result` lets the turn go at once; the session's task settles it only once polled.
+    switch.fixture.end_turn(&switch.start, switch.session_id);
+    let landing = switch.ask_move(&switch.to, ClaudeAccountMoveAsker::Person);
+    let (relaunched, landed) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(switch.fixture.next_start(), landing)
+    })
+    .await
+    .expect("the move relaunches the process and lands");
+    let landed = landed
+        .expect("the move is answered")
+        .expect("the move lands");
+    settle().await;
+
+    assert!(!landed.is_replaced && landed.provider_account_id == switch.to);
+    assert_eq!(
+        environment_value(&relaunched.environment, SECURE_STORAGE_FOLDER_VARIABLE),
+        Some(switch.store("to").as_str())
+    );
+    assert!(
+        switch.fixture.starts.take_started().is_empty(),
+        "one relaunch"
+    );
+    assert_eq!(switch.admitted(), switch.to);
+}
+
+// The driver's own relaunch, as a hand-back asks it, asked while the person's switch waits for
+// the session's turn leaves the person's account standing: once the turn settles the process
+// starts again once, on the person's account, and the hand-back is answered with that landing as
+// replaced. Killed by the newest move winning over the person's switch (a relaunch on the account
+// handed back).
+#[tokio::test(start_paused = true)]
+async fn a_hand_back_asked_while_a_switch_waits_leaves_the_persons_account() {
+    let switch = SwitchFixture::new(None).await;
+    switch.start_turn().await;
+    switch
+        .fixture
+        .starts
+        .script_session(Arc::new(ScriptedChannel::default()));
+
+    let persons = switch.ask_move(&switch.to, ClaudeAccountMoveAsker::Person);
+    let handed_back = switch.ask_move(&test_provider_account_id(), ClaudeAccountMoveAsker::Driver);
+    settle().await;
+    assert!(switch.fixture.starts.take_started().is_empty());
+    switch.fixture.end_turn(&switch.start, switch.session_id);
+    let relaunched = switch.fixture.next_start().await;
+    let (persons, handed_back) = tokio::join!(persons, handed_back);
+    settle().await;
+
+    let persons = persons
+        .expect("the move is answered")
+        .expect("the move lands");
+    let handed_back = handed_back
+        .expect("the move is answered")
+        .expect("the move lands");
+    assert!(!persons.is_replaced && persons.provider_account_id == switch.to);
+    assert!(handed_back.is_replaced && handed_back.provider_account_id == switch.to);
+    assert_eq!(
+        environment_value(&relaunched.environment, SECURE_STORAGE_FOLDER_VARIABLE),
+        Some(switch.store("to").as_str())
+    );
+    assert!(
+        switch.fixture.starts.take_started().is_empty(),
+        "one relaunch"
+    );
+    assert_eq!(switch.admitted(), switch.to);
+}
+
+// A login refusal on the first request of the process a store switch started again moves the
+// session back the same way: once that turn settles its process starts again on the previous
+// account's store, under the binding the move's relaunch recorded, moved back first. Killed by no
+// hand-back, by a hand-back sent in place, and by a hand-back that leaves the session's account
+// or its binding on the refused account.
 #[tokio::test(start_paused = true)]
 async fn a_login_refusal_after_the_move_hands_the_previous_account_back() {
     let switch = SwitchFixture::new(None).await;
-    let sent_before = switch.channel.control_requests().len();
-    let moved = switch.switch().await;
-    settle().await;
+    let moved_channel = Arc::new(ScriptedChannel::default());
+    switch
+        .fixture
+        .starts
+        .script_session(Arc::clone(&moved_channel));
+    let (moved, relaunched) = tokio::join!(switch.switch(), switch.fixture.next_start());
     switch.start_turn().await;
+    switch
+        .fixture
+        .starts
+        .script_session(Arc::new(ScriptedChannel::default()));
 
     switch.frame(
-        &switch.start,
+        &relaunched,
         &json!({
             "type": "system",
             "subtype": "api_retry",
@@ -420,142 +537,36 @@ async fn a_login_refusal_after_the_move_hands_the_previous_account_back() {
             "session_id": SCRIPTED_PROVIDER_SESSION_ID,
         }),
     );
+    settle().await;
+    switch.fixture.end_turn(&relaunched, switch.session_id);
+    let handed_back = switch.fixture.next_start().await;
 
     assert_eq!(
-        moved.first_request.await.expect("the hand-back is made"),
+        moved
+            .into_first_request()
+            .await
+            .expect("the hand-back is made"),
         FirstRequestAfterMove::HandedBack
     );
-    settle().await;
     assert_eq!(
-        switch.sent_environments(sent_before),
-        [
-            json!({SECURE_STORAGE_FOLDER_VARIABLE: switch.store("to")}),
-            json!({SECURE_STORAGE_FOLDER_VARIABLE: switch.store("from")}),
-        ]
+        environment_value(&handed_back.environment, SECURE_STORAGE_FOLDER_VARIABLE),
+        Some(switch.store("from").as_str())
+    );
+    assert!(
+        [&switch.channel, &moved_channel]
+            .iter()
+            .flat_map(|channel| channel.control_requests())
+            .all(|request| request["settings"]["env"]
+                .get(SECURE_STORAGE_FOLDER_VARIABLE)
+                .is_none()),
+        "no store is sent in place"
     );
     assert_eq!(switch.admitted(), test_provider_account_id());
-    // Each binding's last move, the marker's and the leg's landing in either order.
     let moves = switch.fixture.bindings.moves();
-    for binding in [binding_id("resting"), binding_id("lead")] {
-        let last = moves.iter().rev().find(|(moved, _)| *moved == binding);
-        assert_eq!(
-            last.map(|(_, account)| account),
-            Some(&test_provider_account_id()),
-            "{binding:?}"
-        );
-    }
-}
-
-// A reply begun before an in-place switch streams its messages on after the move, so the switch
-// hears its first request only at the `message_start` of a reply opened after it. Killed by any
-// answered `assistant` frame settling the watch.
-#[tokio::test(start_paused = true)]
-async fn the_first_request_after_a_store_switch_is_heard_at_its_message_start() {
-    let switch = SwitchFixture::new(None).await;
-    switch.start_turn().await;
-    let mut moved = switch.switch().await;
-    settle().await;
-
-    switch.frame(
-        &switch.start,
-        &json!({
-            "type": "assistant",
-            "session_id": SCRIPTED_PROVIDER_SESSION_ID,
-            "message": {
-                "id": "message-begun-before",
-                "role": "assistant",
-                "content": [{"type": "text", "text": "still streaming"}],
-            },
-        }),
-    );
-    settle().await;
-    assert!(
-        poll!(&mut moved.first_request).is_pending(),
-        "a reply begun before the move is no request on the new account"
-    );
-
-    switch.frame(
-        &switch.start,
-        &json!({
-            "type": "stream_event",
-            "session_id": SCRIPTED_PROVIDER_SESSION_ID,
-            "event": {"type": "message_start", "message": {"id": "message-after"}},
-        }),
-    );
-    assert_eq!(
-        moved.first_request.await.expect("the watch is answered"),
-        FirstRequestAfterMove::Ran
-    );
-}
-
-// After an in-place switch, a one-turn copy of the session and a rewind's fork sign in to the
-// store the process was pointed at, in the home that holds the conversation. Killed by a copy or
-// a fork started from the environment the process spawned with, and by the signed-in environment
-// keeping the spawn's store.
-#[tokio::test(start_paused = true)]
-async fn a_process_started_from_the_legs_after_a_store_switch_signs_in_to_the_new_store() {
-    let switch = SwitchFixture::new(None).await;
-    drop(switch.switch().await);
-    settle().await;
-    let live = switch
-        .fixture
-        .driver
-        .composed_parts()
-        .expect("composed")
-        .slots()
-        .live_session(switch.session_id)
-        .expect("the session is live");
-    let conversation_home = folders(switch.fixture.folder.path(), "from").configuration_folder;
-    // Two turns, so a fork after the first has a later turn to discard.
-    let project_folder = conversation_home.join("projects").join("work");
-    std::fs::create_dir_all(&project_folder).expect("the project folder is made");
-    std::fs::write(
-        project_folder.join(format!("{}.jsonl", live.provider_session_id)),
-        concat!(
-            r#"{"type":"user","uuid":"u1","message":{"content":"first"}}"#,
-            "\n",
-            r#"{"type":"assistant","uuid":"a1","message":{"content":"one"}}"#,
-            "\n",
-            r#"{"type":"user","uuid":"u2","message":{"content":"second"}}"#,
-            "\n",
-            r#"{"type":"assistant","uuid":"a2","message":{"content":"two"}}"#,
-            "\n",
-        ),
-    )
-    .expect("the conversation is written");
-    switch
-        .fixture
-        .starts
-        .script_session(Arc::new(ScriptedChannel::default()));
-    switch
-        .fixture
-        .driver
-        .move_session_to_fork(MoveSessionToForkParams {
-            session_id: switch.session_id,
-            position: SafeInt::new(1).expect("1 is a position"),
-            binding_id: binding_id("resting"),
-        })
-        .await
-        .expect("the fork is answered");
-    let fork = switch.fixture.next_start().await;
-    assert!(matches!(
-        fork.conversation,
-        ClaudeConversationStart::Fork { .. }
-    ));
-
-    for environment in [
-        one_turn_legs(&live, None, None).spawn_environment,
-        fork.environment,
-    ] {
-        assert_eq!(
-            environment_value(&environment, SECURE_STORAGE_FOLDER_VARIABLE),
-            Some(switch.store("to").as_str())
-        );
-        assert_eq!(
-            environment_value(&environment, "CLAUDE_CONFIG_DIR"),
-            Some(conversation_home.to_string_lossy().as_ref())
-        );
-    }
+    assert_eq!(moves.len(), 2, "{moves:?}");
+    assert_eq!(moves[0], (binding_id("resting"), switch.to.clone()));
+    assert_ne!(moves[1].0, binding_id("resting"), "{moves:?}");
+    assert_eq!(moves[1].1, test_provider_account_id(), "{moves:?}");
 }
 
 // A session whose process ended and whose restart is held moves its binding, after naming the
@@ -603,6 +614,7 @@ async fn a_held_restart_whose_binding_cannot_move_stays_on_the_old_account() {
                 binding_id: binding_id("resting"),
             }],
             switching_person(),
+            oneshot::channel().0,
         )
         .await;
 

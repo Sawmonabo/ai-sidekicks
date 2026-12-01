@@ -27,7 +27,6 @@ use sidekicks_mcp::status::notices::McpNoticeBoard;
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_std::port_registration::PortRegistration;
-use sidekicks_std::scheduler::budget::ProcessorMeter;
 use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -94,8 +93,6 @@ impl McpStatusServices {
         Arc::new(McpInventoryService::new(McpInventorySources {
             providers: Arc::clone(start.providers),
             reads: Arc::clone(start.reads),
-            // The accounts read's time on the pool, over the daemon's life.
-            meter: ProcessorMeter::default(),
             projects: Arc::clone(start.projects),
             store: self.store.clone(),
             tracker: Arc::clone(&self.status),
@@ -144,8 +141,9 @@ pub(crate) struct McpSignIns {
 }
 
 /// Builds the sign-in service, the sign-outs a removal owes, the binding edits' service over them
-/// and the sign-in commands over `start`, and starts the service's seed of the signed-in servers
-/// from the keychain. Fails when the sign-ins' HTTP pools cannot be built.
+/// and the sign-in commands over `start`; the service's seed of the signed-in servers is started
+/// once the drivers' ports stand, since a new address key reads the bindings' addresses. Fails
+/// when the sign-ins' HTTP pools cannot be built.
 pub(crate) fn build_sign_ins(start: &McpSignInStart<'_>) -> Result<McpSignIns, reqwest::Error> {
     let custody = SignInCustody::new(Arc::new(
         start.secret_items.keychain(KeychainService::McpSignIns),
@@ -154,15 +152,6 @@ pub(crate) fn build_sign_ins(start: &McpSignInStart<'_>) -> Result<McpSignIns, r
         Arc::clone(start.reads),
         Arc::clone(start.writer),
     ));
-    let service = SignInService::new(
-        custody,
-        admitted_clients,
-        Arc::clone(start.providers),
-        OAuthHttpPools::new()?,
-        &RELAY_ADDRESS,
-        Arc::clone(start.appender),
-    );
-    service.start_signed_in_seed();
     let target_reads = || {
         SignInTargetReads::new(
             Arc::clone(start.inventory),
@@ -172,6 +161,15 @@ pub(crate) fn build_sign_ins(start: &McpSignInStart<'_>) -> Result<McpSignIns, r
             Arc::clone(start.projects),
         )
     };
+    let service = SignInService::new(
+        custody,
+        admitted_clients,
+        Arc::clone(start.providers),
+        Arc::new(target_reads()),
+        OAuthHttpPools::new()?,
+        &RELAY_ADDRESS,
+        Arc::clone(start.appender),
+    );
     let owed_sign_outs = OwedSignOuts::new(
         Arc::clone(&service),
         target_reads(),

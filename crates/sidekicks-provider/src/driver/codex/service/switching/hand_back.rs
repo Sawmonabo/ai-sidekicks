@@ -25,7 +25,7 @@ use tokio::sync::oneshot;
 
 use crate::driver::codex::account::auth_file::CodexAuthTokens;
 use crate::driver::codex::account::login::CODEX_LOGIN_START_METHOD;
-use crate::driver::codex::account::switch::{share_failure, wait_for_move};
+use crate::driver::codex::account::switch::wait_for_move;
 use crate::driver::codex::account::token_refresh::CodexTokenRenewer;
 use crate::driver::codex::auth_status::read_codex_auth_status;
 use crate::driver::codex::service::supervisor::CodexService;
@@ -38,7 +38,7 @@ use crate::driver::codex::session::inbound::{CodexAccountMove, CodexSessionInbou
 use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::contract::account::FirstRequestAfterMove;
 use crate::driver::contract::error::DriverError;
-use crate::driver::session_control::DriverAuthProbeStatus;
+use crate::driver::session_control::auth_probe::DriverAuthProbeStatus;
 use crate::runtime_binding::writer::RuntimeBindingWriter;
 
 /// How long the window's check waits for its `account/read`, inside which Codex asks for fresh
@@ -182,7 +182,7 @@ impl HandBackWindow {
     fn fail(self, error: DriverError) {
         let error = Arc::new(error);
         for session in self.sessions {
-            let _unheard = session.watch.send(Err(share_failure(&error)));
+            let _unheard = session.watch.send(Err(DriverError::shared(&error)));
         }
     }
 }
@@ -265,28 +265,34 @@ impl CodexSwitchingAccount {
         }
     }
 
-    // Hands `window`'s previous account its `api_key` once this task holds the hand, where the
-    // service still carries the account the window moved onto, so a switch that landed meanwhile
-    // is never undone and the window dropped settles each watch as unobserved. A login that
-    // cannot be sent or is refused fails every watch with its error and moves no session.
+    // Hands `window`'s previous account its `api_key` once this task holds the hand and no turn
+    // runs, as a held switch lands, where the service still carries the account the window moved
+    // onto, so a switch that landed meanwhile is never undone and the window dropped settles each
+    // watch as unobserved. The refused turn ends on the refresh's refusal, so the wait is for the
+    // others. A login that cannot be sent or is refused fails every watch with its error and moves
+    // no session.
     async fn hand_back_key(
         self: Arc<Self>,
         window: HandBackWindow,
         api_key: SecretString,
         bindings: Arc<dyn RuntimeBindingWriter>,
     ) {
-        let _hand = self.hands.lock().await;
-        if self.carried_account().as_ref() != Some(&window.to) {
-            return;
-        }
         let Some(service) = window.service.upgrade() else {
             return;
         };
-        let unlanded = Arc::new(Mutex::new(Some(window)));
-        let Err(error) = self
-            .send_key_back(&service, &unlanded, api_key, bindings)
-            .await
-        else {
+        let hand = self.take_hand_between_turns(&service).await;
+        let sent = if self.carried_account().as_ref() == Some(&window.to) {
+            let unlanded = Arc::new(Mutex::new(Some(window)));
+            let sent = self
+                .send_key_back(&service, &unlanded, api_key, bindings)
+                .await;
+            Some((sent, unlanded))
+        } else {
+            None
+        };
+        self.let_turns_start();
+        drop(hand);
+        let Some((Err(error), unlanded)) = sent else {
             return;
         };
         tracing::warn!(

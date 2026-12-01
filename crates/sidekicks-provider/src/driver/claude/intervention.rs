@@ -41,7 +41,9 @@ use crate::driver::claude::run::start::ClaudeRunStart;
 use crate::driver::claude::session::errors::{
     ClaudeSessionError, ClaudeSessionUnavailableReason, ClaudeUnansweredCause,
 };
-use crate::driver::claude::session::state::{ClaudeSessionRoutingBand, LiveClaudeSession};
+use crate::driver::claude::session::state::{
+    ClaudeSessionRoutingBand, ClaudeToolCallThread, LiveClaudeSession,
+};
 use crate::driver::claude::session::transport::channel::ClaudeProcessChannel;
 use crate::driver::claude::session::transport::control::{
     ClaudeBackgroundTasksReply, ClaudeControlRequest, ClaudeInterruptReceipt,
@@ -235,6 +237,31 @@ impl ClaudeInterventions {
         lock(&self.routing_bands).insert(session_id, band);
     }
 
+    /// The tool call a thread of `session_id` waits on for the helper `subagent_id`, while one
+    /// waits on it in the foreground.
+    pub(crate) fn awaited_helper_call(
+        &self,
+        session_id: SessionId,
+        subagent_id: &str,
+    ) -> Option<String> {
+        let band = lock(&self.routing_bands).get(&session_id).cloned()?;
+        lock(&band)
+            .router
+            .call_awaiting_child(subagent_id)
+            .map(str::to_owned)
+    }
+
+    /// The thread of `session_id`'s stream that made the daemon's tool call `call_id`; `None` when
+    /// the stream made no such call, or answered it already.
+    pub(crate) fn daemon_tool_call_thread(
+        &self,
+        session_id: SessionId,
+        call_id: &str,
+    ) -> Option<ClaudeToolCallThread> {
+        let band = lock(&self.routing_bands).get(&session_id).cloned()?;
+        lock(&band).daemon_tool_calls.get(call_id).cloned()
+    }
+
     /// Forgets a session whose process is gone: its held steers are dropped unwritten, the queue
     /// handing them again, and its helpers' tracking goes.
     pub(crate) fn forget_session(&self, session_id: SessionId) {
@@ -366,7 +393,7 @@ impl ClaudeInterventions {
         {
             return Ok(applied());
         }
-        lock(&self.pauses).hold_interrupted_helper(&route.session_id, &route.agent_id);
+        lock(&self.pauses).hold_interrupted_helper(&route.session_id, route.agent_id.as_str());
         let command_ids = self
             .writer
             .start

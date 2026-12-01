@@ -29,7 +29,7 @@ use crate::daemon::process::database::{
     DatabaseFileCloseFailure, DatabaseFileOpenError, close_database_file,
 };
 use crate::daemon::process::providers::{ProvidersRegistrationStopFailure, shut_down_drivers};
-use crate::daemon::process::start_error::DaemonStartError;
+use crate::daemon::process::start::error::DaemonStartError;
 use crate::daemon::process::stop::mcp::{stop_mcp_settle, stop_mcp_sign_ins};
 use crate::daemon::process::{DAEMON_STOP_DRAIN_BOUND, DaemonProcess};
 use crate::daemon::stop_drain::describe_drain;
@@ -120,7 +120,8 @@ pub(crate) enum DaemonStopFailure {
     /// account's home one left.
     #[error("sign-ins were still settling when the stop's drain bound ran out")]
     SignInsRunning,
-    /// The scheduler's task ended abnormally, or still ran at the drain bound and was aborted.
+    /// The scheduler's task, its running job or an owner task ended abnormally, or one still ran
+    /// at the drain bound and was aborted.
     #[error("the scheduler did not stop cleanly")]
     Scheduler(#[source] SchedulerStopError),
     /// The session search index did not close cleanly.

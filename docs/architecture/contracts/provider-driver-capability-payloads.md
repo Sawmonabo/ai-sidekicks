@@ -185,9 +185,9 @@ interface McpServerStatusEmission {
 interface McpServerStatusUpdate {
   sessionId: SessionId;
   // leg key — daemon-stamped from the injection context, never driver-supplied; run→bindings is
-  // 1:many (the SetSessionGoalParams.bindingId precedent), so statuses key per (binding, server): a
-  // relaunched leg's fresh census supersedes its OWN predecessor without clobbering a concurrent
-  // live leg's rows
+  // 1:many (a posture relaunch mints a new binding for the same run), so statuses key per (binding,
+  // server): a relaunched leg's fresh census supersedes its OWN predecessor without clobbering a
+  // concurrent live leg's rows
   bindingId: string;
   serverName: string;
   status: McpServerStatus;
@@ -202,13 +202,15 @@ type McpServerStatusProducer = (emission: McpServerStatusEmission) => void;
 // is the `disabled` arm, and the daemon withholds the provider's helper tool; any other number N is
 // passed as Codex's own limit, `features.multi_agent_v2.max_concurrent_threads_per_session` set to
 // N + 1, because Codex counts the lead among those threads (its helper limit is that setting minus
-// one). On Claude Code the daemon lifts Claude Code's own helper caps
-// (`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` and `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` at their
-// largest value) and applies the limit itself: its pre-tool hook on the Agent and `SendMessage`
-// tools holds a new helper's start, or a message that would wake a finished helper, while N of
-// that session's helpers run, and lets it go when one finishes. There is no ceiling of the app's
-// own, and nothing bounds how deep helpers nest (Spec-004 §Parity Capability Mechanism Grades;
-// Spec-014 §Provider-Native Subagents).
+// one). On Claude Code the daemon lifts Claude Code's own helper caps for every process a session
+// starts (`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` and `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` at
+// their largest value) and applies the limit itself: its pre-tool hook on the Agent and
+// `SendMessage` tools holds a new helper's start, or a message that would wake a finished helper,
+// while N of that session's helpers run, and lets it go when one finishes. A one-turn copy of the
+// session answers that hook through the same count, so its helpers count with the session's own
+// and its slots are given back when its process ends. There is no ceiling of the app's own, and
+// nothing bounds how deep helpers nest (Spec-004 §Parity Capability Mechanism Grades; Spec-014
+// §Provider-Native Subagents).
 type SubagentPolicy =
   // Discriminated on `policy`: a disabled policy carries no limit or definitions —
   // "off but configured" is unrepresentable; the daemon sends the full arm on enable.

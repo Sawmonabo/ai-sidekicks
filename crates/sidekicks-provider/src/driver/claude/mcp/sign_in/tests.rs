@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use rstest::rstest;
-use secrecy::SecretString;
+use secrecy::ExposeSecret;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::EnvironmentRow;
@@ -135,6 +135,7 @@ fn request(
         server_address: address(),
         every_project_rows: Vec::new(),
         project_rows: Vec::new(),
+        owner_client_secret: None,
         lifetime: Duration::from_secs(30),
         authorization_url,
         browser_return: ProviderSignInReturn::ThroughDaemonReceiver {
@@ -156,7 +157,7 @@ pub(super) fn driver_on_environment(
     ClaudeDriver::with_engine(
         services,
         starts.clone(),
-        starts.keychain.clone(),
+        starts.keychain.sign_in_move(),
         &host,
         &dispatch,
         sandbox_cannot_run,
@@ -201,14 +202,23 @@ fn a_saved_sign_in_matches_by_name_and_address_and_its_expiry_reads_in_milliseco
     .expect("the server's sign-in reads");
 
     let takeover = read.takeover;
-    assert_eq!(takeover.access_token, "access-of-the-server");
+    assert_eq!(
+        takeover.access_token.expose_secret(),
+        "access-of-the-server"
+    );
     assert_eq!(
         takeover.expires_at,
         Some(UNIX_EPOCH + Duration::from_millis(EXPIRY_MILLISECONDS))
     );
     assert_eq!(takeover.scopes, ["read", "write"]);
     assert_eq!(takeover.client_id, "client-one");
-    assert_eq!(takeover.client_secret.as_deref(), Some("secret-one"));
+    assert_eq!(
+        takeover
+            .client_secret
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("secret-one")
+    );
     assert_eq!(
         takeover.issuer.as_deref(),
         Some("https://auth.example.test")
@@ -238,7 +248,7 @@ async fn a_claude_takeover_leaves_the_persons_saved_sign_ins_as_they_were() {
     let signed_in = signed_in.expect("the sign-in reads back");
 
     assert_eq!(opened.as_str(), "https://auth.example.test/authorize");
-    assert_eq!(signed_in.access_token, "access-one");
+    assert_eq!(signed_in.access_token.expose_secret(), "access-one");
     let handed_back = channel
         .control_requests()
         .into_iter()
@@ -278,6 +288,10 @@ async fn a_claude_takeover_leaves_the_persons_saved_sign_ins_as_they_were() {
 #[tokio::test]
 async fn a_sign_in_saved_in_the_keychain_is_read_and_its_item_removed() {
     let scripted = ScriptedDriver::new();
+    // Only a system whose providers keep their sign-in in a keychain item reads one.
+    if scripted.starts.keychain.sign_in_move().is_none() {
+        return;
+    }
     std::fs::create_dir_all(&scripted.home).expect("the person's home is made");
     std::fs::write(scripted.home.join(".claude.json"), PERSON_CONFIG)
         .expect("the person's config is written");
@@ -291,22 +305,24 @@ async fn a_sign_in_saved_in_the_keychain_is_read_and_its_item_removed() {
     let (_opened, signed_in) = sign_in(&scripted, user_binding()).await;
     let signed_in = signed_in.expect("the keychain's sign-in reads back");
 
-    assert_eq!(signed_in.access_token, "access-one");
-    assert_eq!(signed_in.client_secret.as_deref(), Some("secret-one"));
+    assert_eq!(signed_in.access_token.expose_secret(), "access-one");
+    assert_eq!(
+        signed_in
+            .client_secret
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("secret-one")
+    );
     let [start] = scripted
         .starts
         .take_sign_in_starts()
         .try_into()
         .ok()
         .expect("one");
-    let item = scripted
-        .starts
-        .keychain
-        .read(
-            &claude_keychain_service(&start.environment),
-            &claude_keychain_account(&start.environment),
-        )
-        .expect("the keychain reads");
+    let item = scripted.starts.keychain.item(
+        &claude_keychain_service(&start.environment),
+        &claude_keychain_account(&start.environment),
+    );
     assert!(item.is_none(), "the sign-in's keychain item is removed");
 }
 
@@ -354,7 +370,8 @@ async fn a_plugin_binding_signs_in_with_its_entry_and_a_connector_reads_the_no_e
     assert_eq!(
         signed_in
             .expect("the plugin's server signs in")
-            .access_token,
+            .access_token
+            .expose_secret(),
         "access-one"
     );
     let [start] = scripted
@@ -454,7 +471,10 @@ async fn a_sign_in_beside_a_managed_file_passes_no_servers_file(
     let starts = scripted.starts.take_sign_in_starts();
     if is_signed_in {
         assert_eq!(
-            signed_in.expect("the sign-in reads back").access_token,
+            signed_in
+                .expect("the sign-in reads back")
+                .access_token
+                .expose_secret(),
             "access-one"
         );
         let [start] = starts.try_into().ok().expect("one");
@@ -668,7 +688,7 @@ async fn an_entry_address_with_variables_matches_as_the_sign_in_process_fills_it
         .expect("the sign-in runs")
         .expect("the entry matches and the sign-in reads back");
 
-    assert_eq!(signed_in.access_token, "access-one");
+    assert_eq!(signed_in.access_token.expose_secret(), "access-one");
     let [start] = scripted
         .starts
         .take_sign_in_starts()
@@ -852,9 +872,7 @@ async fn a_dropped_sign_in_leaves_no_folder_and_the_sweep_removes_a_left_one() {
         claude_keychain_service(&leftover_environment),
         claude_keychain_account(&leftover_environment),
     );
-    keychain
-        .write(&service, &account, &SecretString::from("{}".to_owned()))
-        .expect("its keychain item is planted");
+    keychain.put_item(&service, &account, b"{}");
 
     scripted
         .driver
@@ -863,11 +881,10 @@ async fn a_dropped_sign_in_leaves_no_folder_and_the_sweep_removes_a_left_one() {
         .expect("the sweep removes the leftovers");
 
     assert!(!sign_ins.exists(), "the left folder is removed");
-    assert!(
-        keychain
-            .read(&service, &account)
-            .expect("the keychain reads")
-            .is_none(),
+    // Only a system whose providers keep their sign-in in a keychain item has one to remove.
+    assert_eq!(
+        keychain.item(&service, &account).is_none(),
+        keychain.sign_in_move().is_some(),
         "the left folder's keychain item is removed"
     );
 }

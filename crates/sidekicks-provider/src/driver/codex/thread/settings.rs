@@ -1,22 +1,24 @@
 //! The settings every Codex conversation is started, resumed and forked with: its folder, model,
 //! permission level and profile, base instructions, and a `config` carrying its model's window, the
-//! features it runs with, its tool servers, its connectors' defaults, its commands' environment,
-//! its helper limit, its helpers' role files and the session's memory switch. A resume and a fork
-//! send them all again, so a conversation never falls back to what Codex persisted; a resume that
-//! joins a conversation the service holds loaded sends none, since Codex applies none there. A
-//! start and every turn select the daemon's executor relay as the conversation's environment. Also
-//! the `turn/start` and `thread/settings/update` params, whose members carry absent, `null` and a
-//! value as three meanings, the Build or Plan collaboration mode they carry, and the
-//! item-injection method a loaded conversation takes changed instructions through.
+//! features it runs with, its tool servers, the daemon's hook rows beside its hooks entry, its
+//! connectors' defaults, its commands' environment, its helper limit, its helpers' role files and
+//! the session's memory switch. A resume and a fork send them all again, so a conversation never
+//! falls back to what Codex persisted; a resume that joins a conversation the service holds loaded
+//! sends none, since Codex applies none there. A start and every turn select the daemon's executor
+//! relay as the conversation's environment. Also the `turn/start` and `thread/settings/update`
+//! params, whose members carry absent, `null` and a value as three meanings, the Build or Plan
+//! collaboration mode they carry, and the item-injection method a loaded conversation takes
+//! changed instructions through.
 
+pub(crate) mod hook_rows;
 pub(crate) mod memories;
+pub(crate) mod tool_servers;
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
-use sidekicks_contracts::session::id::SessionId;
 
 use crate::driver::codex::app_server_protocol::{
     ApprovalsReviewer, AskForApproval, CollaborationMode, ModeKind, ReasoningEffort, Settings,
@@ -30,6 +32,7 @@ use crate::driver::codex::permission_level::{
 };
 use crate::driver::codex::session::helper_roles::CodexHelperRole;
 use crate::driver::session_control::{SessionToolServer, SubagentPolicy};
+use crate::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
 
 /// The config table of the MCP servers, by name.
 pub(crate) const MCP_SERVERS_KEY: &str = "mcp_servers";
@@ -40,8 +43,6 @@ const CODEX_UNLIMITED_HELPERS: i64 = i64::MAX;
 /// Everything one conversation's thread settings are composed from.
 #[derive(Clone, Debug)]
 pub(crate) struct CodexThreadSettings {
-    /// The session the conversation belongs to, which names its tool servers' addresses.
-    pub(crate) session_id: SessionId,
     /// The conversation's working folder, absolute.
     pub(crate) working_directory: PathBuf,
     /// The model the conversation runs.
@@ -81,7 +82,8 @@ struct CodexThreadMembers {
 
 /// The `thread/start` params for `settings` with `mcp_servers`, the call's tool-server table,
 /// without the output speed, which the caller sets per request, the conversation's commands
-/// running on the daemon's relay.
+/// running on the daemon's relay. The daemon's tools reach the conversation only through that
+/// table, never as `dynamicTools`, which Codex would offer the model a second time.
 pub(crate) fn compose_codex_thread_start_params(
     settings: &CodexThreadSettings,
     mcp_servers: Map<String, Value>,
@@ -378,7 +380,8 @@ fn compose_thread_members(
 // The `config` a start, resume and fork carry. Dotted keys are Codex's own paths into its config.
 // Codex merges each table into the person's own config by name and by member, so none replaces
 // theirs: `agents` and `permissions` add the daemon's roles and profiles beside the person's, and
-// `mcp_servers` switches off by name each of their servers the session leaves out.
+// `mcp_servers` switches off by name each of their servers the session leaves out. The daemon's
+// hook rows go only beside its hooks entry, whose tools they call.
 fn compose_thread_config(
     settings: &CodexThreadSettings,
     mcp_servers: Map<String, Value>,
@@ -397,6 +400,12 @@ fn compose_thread_config(
     config.extend(compose_helper_limit(settings.subagent_policy.as_ref()));
     if let Some(roles) = compose_helper_roles(settings) {
         config.insert("agents".to_owned(), roles);
+    }
+    if mcp_servers.contains_key(DAEMON_HOOKS_TOOL_SERVER_NAME) {
+        config.insert(
+            hook_rows::HOOKS_KEY.to_owned(),
+            hook_rows::compose_codex_hooks_config(&hook_rows::codex_daemon_hook_rows()),
+        );
     }
     config.insert(MCP_SERVERS_KEY.to_owned(), Value::Object(mcp_servers));
     config.insert(
@@ -483,8 +492,8 @@ mod tests {
     use std::path::Path;
 
     use rstest::rstest;
+    use secrecy::SecretString;
     use serde_json::{Map, Value, json};
-    use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_platforms::PathRules;
 
@@ -497,6 +506,7 @@ mod tests {
     };
     use crate::driver::PROVIDERS;
     use crate::driver::codex::DESCRIPTOR;
+    use crate::driver::codex::account::login::CodexLoginAccountParams;
     use crate::driver::codex::app_server_protocol::{ModeKind, Settings, TextUserInputType};
     use crate::driver::codex::session::test_fixture::test_thread_settings;
     use crate::driver::codex::vendored_schema::vendored_schema_file;
@@ -509,9 +519,7 @@ mod tests {
     fn settings_with(subagent_policy: Option<SubagentPolicy>) -> CodexThreadSettings {
         CodexThreadSettings {
             subagent_policy,
-            ..test_thread_settings(
-                SessionId::new("0192f3a4-5b6c-7d8e-9f01-23456789abcd").expect("the text is a UUID"),
-            )
+            ..test_thread_settings()
         }
     }
 
@@ -681,8 +689,9 @@ mod tests {
         );
     }
 
-    // The member names of a hand-written request type, every member set so none is skipped.
-    fn hand_written_members(type_name: &str) -> Vec<String> {
+    // Every arm of a hand-written request type, serialized with every member set so none is
+    // skipped; a struct is its one arm.
+    fn hand_written_requests(type_name: &str) -> Vec<Value> {
         let collaboration_mode = Some(CollaborationMode {
             mode: ModeKind::Default,
             settings: Settings {
@@ -691,8 +700,8 @@ mod tests {
                 reasoning_effort: None,
             },
         });
-        let params = match type_name {
-            "TurnStartParams" => serde_json::to_value(CodexTurnStartParams {
+        let requests = match type_name {
+            "TurnStartParams" => vec![serde_json::to_value(CodexTurnStartParams {
                 thread_id: "thread".to_owned(),
                 input: vec![UserInput::TextUserInput {
                     text: "hello".to_owned(),
@@ -710,55 +719,87 @@ mod tests {
                 service_tier: Some(Some("fast".to_owned())),
                 service_tier_for_turn: Some("fast".to_owned()),
                 environments: Some(compose_codex_relay_environments(Path::new("/work"))),
-            }),
-            "ThreadSettingsUpdateParams" => serde_json::to_value(CodexThreadSettingsUpdateParams {
-                thread_id: "thread".to_owned(),
-                collaboration_mode,
-                permissions: Some("profile".to_owned()),
-                approval_policy: Some(AskForApproval::Never),
-                approvals_reviewer: Some(ApprovalsReviewer::User),
-                service_tier: Some(Some("fast".to_owned())),
-            }),
+            })],
+            "ThreadSettingsUpdateParams" => {
+                vec![serde_json::to_value(CodexThreadSettingsUpdateParams {
+                    thread_id: "thread".to_owned(),
+                    collaboration_mode,
+                    permissions: Some("profile".to_owned()),
+                    approval_policy: Some(AskForApproval::Never),
+                    approvals_reviewer: Some(ApprovalsReviewer::User),
+                    service_tier: Some(Some("fast".to_owned())),
+                })]
+            }
+            "LoginAccountParams" => [
+                CodexLoginAccountParams::Chatgpt {},
+                CodexLoginAccountParams::ChatgptDeviceCode {},
+                CodexLoginAccountParams::ChatgptAuthTokens {
+                    access_token: SecretString::from("token"),
+                    chatgpt_account_id: "workspace".to_owned(),
+                    chatgpt_plan_type: Some("plus".to_owned()),
+                },
+                CodexLoginAccountParams::ApiKey {
+                    api_key: SecretString::from("key"),
+                },
+            ]
+            .iter()
+            .map(serde_json::to_value)
+            .collect(),
             _ => unreachable!("{type_name} is not hand-written"),
         };
-        params
-            .expect("the params serialize")
-            .as_object()
-            .expect("the params are an object")
-            .keys()
-            .cloned()
+        requests
+            .into_iter()
+            .map(|request| request.expect("the params serialize"))
             .collect()
     }
 
-    // The two request types the daemon writes by hand, for their three-state service tier, name
-    // only members the vendored release's schema has and every member it requires, so a release
-    // that drops, renames or newly requires one fails here instead of at the service. Killed by
-    // a member the schema lacks or a required member the type lacks.
+    // The request types the daemon writes by hand, for their three-state service tier or the
+    // login's secret credentials, name in each arm only members the vendored release's schema arm
+    // of the same `type` has and every member that arm requires, so a release that drops, renames
+    // or newly requires one fails here instead of at the service. Killed by a member the schema
+    // lacks, a required member the type lacks or a `type` no schema arm names.
     #[rstest]
     #[case("TurnStartParams")]
     #[case("ThreadSettingsUpdateParams")]
+    #[case("LoginAccountParams")]
     fn a_hand_written_request_names_the_schemas_members(#[case] type_name: &str) {
         let schema = vendored_schema_file("codex_app_server_protocol.v2.schemas.json");
         let definition = &schema["definitions"][type_name];
-        let members = hand_written_members(type_name);
-        let properties = definition["properties"]
-            .as_object()
-            .expect("the schema names the type's members");
-        for member in &members {
-            assert!(
-                properties.contains_key(member),
-                "{type_name} sends {member}, which the schema does not name"
-            );
-        }
-        for required in definition["required"]
+        let arms: Vec<&Value> = definition["oneOf"]
             .as_array()
-            .expect("the schema names the type's required members")
-        {
-            let required = required.as_str().expect("a required member is a name");
-            assert!(
-                members.iter().any(|member| member == required),
-                "the schema requires {type_name}.{required}, which the type does not send"
-            );
+            .map_or_else(|| vec![definition], |arms| arms.iter().collect());
+        for request in hand_written_requests(type_name) {
+            let members = request.as_object().expect("the params are an object");
+            let tag = members.get("type");
+            let arm = arms
+                .iter()
+                .find(|arm| {
+                    tag.is_none_or(|tag| {
+                        arm["properties"]["type"]["enum"]
+                            .as_array()
+                            .is_some_and(|tags| tags.contains(tag))
+                    })
+                })
+                .unwrap_or_else(|| panic!("the schema names no {type_name} arm of type {tag:?}"));
+            let properties = arm["properties"]
+                .as_object()
+                .expect("the schema names the arm's members");
+            for member in members.keys() {
+                assert!(
+                    properties.contains_key(member),
+                    "{type_name} {tag:?} sends {member}, which the schema does not name"
+                );
+            }
+            for required in arm["required"]
+                .as_array()
+                .expect("the schema names the arm's required members")
+            {
+                let required = required.as_str().expect("a required member is a name");
+                assert!(
+                    members.contains_key(required),
+                    "the schema requires {type_name} {tag:?}.{required}, which the type does not send"
+                );
+            }
         }
     }
 }

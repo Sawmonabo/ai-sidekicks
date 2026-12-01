@@ -132,9 +132,7 @@ windows-sys = "0.61.2"
 zbus = { version = "5.19.0", features = ["tokio"] }
 
 # Credentials.
-apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 keyring-core = "1.0.1"
-security-framework = "3.7.0"
 windows-native-keyring-store.version = "1.1.0"
 windows-native-keyring-store.default-features = false
 windows-native-keyring-store.features = ["search"]
@@ -409,9 +407,6 @@ name = "sidekicks-crates"
 
 [workspace.metadata.cargo-shear]
 ignored = [
-  # Session's spawn, the shell crate's tools and the daemon's handlers will name the saved agents
-  # and their tool server.
-  "sidekicks-agent",
   # The daemon's preview handlers and its registration of the browser tools will name the browser
   # runtime.
   "sidekicks-browser",

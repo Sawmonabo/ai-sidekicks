@@ -14,6 +14,7 @@
 //!   missing. A managed mount is never detached.
 
 use std::borrow::Cow;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -37,20 +38,24 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, place_value, text_binding,
+    StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
-use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, place_column, text_column,
+};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError, sqlite_error_code};
 use sidekicks_store::events::session::appender::SessionEventEmitError;
-use tokio::sync::Notify;
 
 use crate::event_emitter::WorkspaceEventEmitter;
+use crate::git::worktree::occupancy::MountOccupancyReader;
 use crate::projector::{HealthProjectionError, RepoMountHealthRow};
 use crate::repo::errors::{RepoRefusal, refuse_distribution};
+use crate::repo::mount::attach_notice::ProjectAttachNotice;
 use crate::repo::mount::health::{MountHealthProbeError, probe_repo_mount_health};
 use crate::repo::root_resolver::RepoRootResolver;
-use crate::row_guards::COMMON_DIR_METADATA_PATH;
+use crate::row_guards::{COMMON_DIR_METADATA_PATH, ROOT_COMMIT_METADATA_PATH};
 use crate::schema::MountOrigin;
+use crate::service::root_mismatch;
 
 /// The statements the service's reads keep prepared on each read connection.
 pub const REPO_MOUNT_SERVICE_STATEMENT_CAPACITY: usize = 6;
@@ -67,7 +72,8 @@ static INSERT_ATTACHED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
   )
   SELECT @id, @machine_id, @local_path, @canonical_root, @place, @vcs_type, '{origin}',
          @project_id, '{attached}', @now, @now,
-         json_set('{{}}', '{COMMON_DIR_METADATA_PATH}', @common_dir)
+         json_set('{{}}', '{COMMON_DIR_METADATA_PATH}', @common_dir,
+                  '{ROOT_COMMIT_METADATA_PATH}', @root_commit)
    WHERE NOT EXISTS (
      SELECT 1 FROM repo_mounts
       WHERE machine_id = @machine_id
@@ -195,6 +201,9 @@ pub enum RepoMountServiceError {
     /// The health probe and the mount row did not belong together.
     #[error(transparent)]
     HealthProjection(#[from] HealthProjectionError),
+    /// The root an attach holds against the retired-tree cleanup could not be resolved.
+    #[error("the attached root could not be resolved")]
+    Folder(#[source] io::Error),
     /// The detach committed, but appending a `workspace.archived` failed, so the log under-reports
     /// the archived rows; the rows are the truth and a rerun is a no-op.
     #[error(
@@ -234,6 +243,9 @@ pub(crate) struct RepoAttachTarget {
     pub(crate) canonical_root: FilesystemPath,
     /// The repository's resolved git common folder, the mount's identity anchor.
     pub(crate) common_folder: PathBuf,
+    /// The first commit of the repository's history, which knows it after its folder moves;
+    /// `None` while it has no commit.
+    pub(crate) root_commit: Option<String>,
     /// Where the root is; `None` on macOS and Linux.
     pub(crate) place: Option<Place>,
 }
@@ -302,8 +314,10 @@ pub struct RepoMountService {
     events: Arc<WorkspaceEventEmitter>,
     resolver: RepoRootResolver,
     machine_id: MachineId,
-    // Raised once a project's mount is attached, a raise no one waits for kept for the next wait.
-    project_attached: Notify,
+    occupancy: MountOccupancyReader,
+    // Raised once a project's mount is attached, and shared with the re-attach, which raises it
+    // too.
+    attach_notice: Arc<ProjectAttachNotice>,
     /// Where a test holds a detach between its row read and its write.
     #[cfg(test)]
     pub(crate) detach_pause: PausePoint,
@@ -314,13 +328,15 @@ pub struct RepoMountService {
 
 impl RepoMountService {
     /// The mounts of `machine_id`'s daemon, written through `writer`, read through `reads`, roots
-    /// resolved by `resolver` and a detach's archivals appended through `events`.
+    /// resolved by `resolver`, a detach's archivals appended through `events` and each attach held
+    /// against the retired-tree cleanup through the daemon's `occupancy` reader.
     pub fn new(
         writer: Arc<DatabaseWriter>,
         reads: Arc<DatabaseReadPool>,
         events: Arc<WorkspaceEventEmitter>,
         resolver: RepoRootResolver,
         machine_id: MachineId,
+        occupancy: MountOccupancyReader,
     ) -> Self {
         Self {
             writer,
@@ -328,7 +344,8 @@ impl RepoMountService {
             events,
             resolver,
             machine_id,
-            project_attached: Notify::new(),
+            occupancy,
+            attach_notice: Arc::default(),
             #[cfg(test)]
             detach_pause: PausePoint::default(),
             #[cfg(test)]
@@ -367,30 +384,24 @@ impl RepoMountService {
         }));
         Arc::new(Self::new(
             writer,
-            reads,
+            Arc::clone(&reads),
             Arc::new(WorkspaceEventEmitter::new(event_log)),
             resolver,
             MachineId::new("machine".to_owned()).expect("the id is short"),
+            MountOccupancyReader::new(reads),
         ))
     }
 
     /// The attach target of `resolved`, once the machine has no active mount of its repository,
     /// writing nothing. Refuses a root that resolved past the wire's path cap
-    /// (`repoMount.rootResolutionFailed`, `pathTooLong`), and `repoMount.alreadyAttached` naming
-    /// the mount that holds the repository.
+    /// (`repoMount.rootResolutionFailed`, `pathTooLong`), `repoMount.alreadyAttached` naming
+    /// the mount that holds the repository, and a first-commit read git cannot answer as the
+    /// resolver refuses it.
     pub(crate) async fn attach_target_of(
         &self,
         resolved: &ResolvedFolder,
     ) -> Result<RepoAttachTarget, RepoMountServiceError> {
-        // A link or junction can resolve to a longer path than the one entered; a resolved path
-        // holds no NUL, so passing the cap is the one way it is refused.
-        let canonical_root =
-            FilesystemPath::new(stored_path(&resolved.canonical_root)).map_err(|_over_cap| {
-                RepoRefusal::RootResolutionFailed {
-                    reason: RepoMountRootResolutionReason::PathTooLong,
-                    detail: None,
-                }
-            })?;
+        let canonical_root = wire_root(&resolved.canonical_root)?;
         let place = None;
         if let Some(holder) = self
             .find_active_mount_of_repository(
@@ -402,31 +413,57 @@ impl RepoMountService {
         {
             return Err(already_attached(&holder).into());
         }
+        let root_commit = self
+            .resolver
+            .read_root_commit(&resolved.canonical_root)
+            .await?;
         Ok(RepoAttachTarget {
             local_path: resolved.local_path.clone(),
             canonical_root,
             common_folder: resolved.common_folder.clone(),
+            root_commit,
             place,
         })
     }
 
-    /// Settles once a project's mount was attached since the last wait settled, at once when one
-    /// was attached with no one waiting; attaches meanwhile settle one wait.
-    pub async fn wait_for_project_attach(&self) {
-        self.project_attached.notified().await;
+    /// The notice raised each time a project's mount is attached, which a re-attach or a move of
+    /// a project's mount raises too.
+    pub fn attach_notice(&self) -> &Arc<ProjectAttachNotice> {
+        &self.attach_notice
     }
 
     /// Keeps a resolved target as the mount of `project_id`, in one write after
     /// `project_statements` (the project row a new project needs, written with its mount or not
-    /// at all), then raises [`Self::wait_for_project_attach`]. Refuses `repoMount.alreadyAttached`
-    /// when the repository was attached since it was resolved; fails with the write's failure
-    /// otherwise.
+    /// at all), then raises [`Self::attach_notice`]. Refuses `repoMount.alreadyAttached`
+    /// when the repository was attached since it was resolved, and, once it waited for the
+    /// retired-tree cleanup to delete a folder holding the root, as the resolver refuses the root
+    /// or `repoMount.rootResolutionFailed` (`rootMismatch`) when it no longer resolves to the
+    /// target; fails with `Folder` when the root cannot be resolved for its hold, and with the
+    /// write's failure otherwise.
     pub(crate) async fn insert_attached_mount(
         &self,
         target: &RepoAttachTarget,
         project_id: ProjectId,
         project_statements: Vec<WriteStatement>,
     ) -> Result<RepoMountAttachResponse, RepoMountServiceError> {
+        // Held until the write commits, so the cleanup never deletes the root under the mount.
+        let written = self
+            .occupancy
+            .hold_folder_for_write(Path::new(target.canonical_root.as_str()))
+            .await
+            .map_err(RepoMountServiceError::Folder)?;
+        // A root the cleanup deleted meanwhile is resolved again, as the attach first resolved it.
+        if written.has_waited {
+            let resolution = self
+                .resolver
+                .resolve_canonical_root(Path::new(target.local_path.as_str()))
+                .await?;
+            if resolution.canonical_root != Path::new(target.canonical_root.as_str())
+                || resolution.common_folder != target.common_folder
+            {
+                return Err(root_mismatch().into());
+            }
+        }
         let repo_mount_id = new_repo_mount_id();
         let insert_index = project_statements.len();
         let mut statements = project_statements;
@@ -441,6 +478,7 @@ impl RepoMountService {
                 text_binding("@vcs_type", <&'static str>::from(VcsType::Git)),
                 text_binding("@project_id", project_id.text().as_str()),
                 text_binding("@common_dir", &stored_path(&target.common_folder)),
+                nullable_text_binding("@root_commit", target.root_commit.as_deref()),
                 text_binding("@now", WireInstant::now().as_str()),
             ]),
             expected_row_count: Some(1),
@@ -456,7 +494,7 @@ impl RepoMountService {
                 )
                 .await);
         }
-        self.project_attached.notify_one();
+        self.attach_notice.raise();
         Ok(RepoMountAttachResponse {
             repo_mount_id,
             state: RepoMountState::Attached,
@@ -756,6 +794,17 @@ fn already_attached(holder: &ActiveMount) -> RepoRefusal {
     }
 }
 
+/// A resolved root as the wire carries it. Refuses `repoMount.rootResolutionFailed` with reason
+/// `pathTooLong` for one past the wire's path cap.
+pub(crate) fn wire_root(root: &Path) -> Result<FilesystemPath, RepoRefusal> {
+    // A link or junction can resolve to a longer path than the one entered; a resolved path holds
+    // no NUL, so passing the cap is the one way it is refused.
+    FilesystemPath::new(stored_path(root)).map_err(|_over_cap| RepoRefusal::RootResolutionFailed {
+        reason: RepoMountRootResolutionReason::PathTooLong,
+        detail: None,
+    })
+}
+
 /// A freshly minted repository mount id.
 pub(crate) fn new_repo_mount_id() -> RepoMountId {
     RepoMountId::try_from(mint_uuid_v7()).expect("a minted UUID is a repo mount id")
@@ -782,9 +831,7 @@ fn read_mount_row(
                     })?,
                     local_path: text_column(row, 2, FilesystemPath::new)?,
                     canonical_root: PathBuf::from(row.get::<_, String>(3)?),
-                    place: optional_text_column(row, 4, |text| {
-                        serde_json::from_str::<Place>(&text)
-                    })?,
+                    place: place_column(row, 4)?,
                     vcs_type: text_column(row, 5, closed_word)?,
                     origin: text_column(row, 6, closed_word)?,
                     state: text_column(row, 7, closed_word)?,

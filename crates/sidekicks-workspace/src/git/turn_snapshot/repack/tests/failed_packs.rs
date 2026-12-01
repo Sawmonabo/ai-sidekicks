@@ -10,7 +10,6 @@ use rstest::rstest;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_platforms::{is_superuser, make_unwritable};
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::scheduler::budget::ProcessorMeter;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
 use super::{collect_garbage, counted, service_and_packing, stage_file};
@@ -78,7 +77,7 @@ async fn a_sweep_packs_again_a_capture_whose_own_pack_failed(#[case] is_restarte
     let database = TestDatabase::new(schema_parts());
     let (service, packing) = service_and_packing(&git, &database);
     let owner = root.path().join("owner");
-    let capture_folder = CaptureFolder::open_or_create(&git, None, &owner, &common)
+    let capture_folder = CaptureFolder::open_or_create(&git, None, &packing, &owner, &common)
         .await
         .expect("the capture folder is made");
     let folder = capture_folder.folder();
@@ -128,7 +127,6 @@ async fn a_sweep_packs_again_a_capture_whose_own_pack_failed(#[case] is_restarte
             &[],
             &[],
             SystemTime::now(),
-            &ProcessorMeter::default(),
         )
         .await;
     write_in(&git, &repository, &["reset", "--quiet"]).await;
@@ -196,7 +194,7 @@ async fn a_sweep_or_a_pack_queued_behind_the_owners_hold_finds_its_folder_gone(
         Arc::new(GitFloorReports::default()),
     ));
     let owner = root.path().join("owner");
-    let capture_folder = CaptureFolder::open_or_create(&git, None, &owner, &common)
+    let capture_folder = CaptureFolder::open_or_create(&git, None, &packing, &owner, &common)
         .await
         .expect("the capture folder is made");
     let folder = capture_folder.folder().to_path_buf();
@@ -207,7 +205,6 @@ async fn a_sweep_or_a_pack_queued_behind_the_owners_hold_finds_its_folder_gone(
         .await
         .expect("the owner's folders are held");
     let handles = packing.folder_lock.queue_handle_count(folder.clone());
-    let meter = ProcessorMeter::default();
     let commit = GitObjectId::new(commit).expect("the commit is an object id");
     let captured = CapturedCommit::new(capture_folder, commit.clone(), commit, None);
     let mut waiting = std::pin::pin!(async {
@@ -222,7 +219,6 @@ async fn a_sweep_or_a_pack_queued_behind_the_owners_hold_finds_its_folder_gone(
                     &[],
                     &[],
                     SystemTime::now(),
-                    &meter,
                 )
                 .await
                 .map(Some),
@@ -280,7 +276,7 @@ async fn capture_with_a_failed_pack(
         .expect("the repository's git folder is read");
     let (service, packing) = service_and_packing(git, database);
     let owner = root.join("owner");
-    let capture_folder = CaptureFolder::open_or_create(git, None, &owner, &common)
+    let capture_folder = CaptureFolder::open_or_create(git, None, &packing, &owner, &common)
         .await
         .expect("the capture folder is made");
     let unwritable = make_unwritable(&capture_folder.folder().join("objects").join("pack"))
@@ -321,7 +317,6 @@ async fn sweep(failed: &FailedCapture) -> Result<CaptureFolderSweep, PackingErro
             &[],
             &[],
             SystemTime::now(),
-            &ProcessorMeter::default(),
         )
         .await
 }

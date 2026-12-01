@@ -12,7 +12,6 @@ use serde_json::Value;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::run::events::CutGroupStart;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -33,7 +32,7 @@ use crate::run::delivery::{
     SessionScopedRow, UnstampedRow,
 };
 use crate::run::start_request::DaemonTurnStartRequest;
-use crate::run::state_entry::{RunStateEntry, RunStateReport};
+use crate::run::state_entry::{ProviderProcessExit, RunStateEntry, RunStateReport};
 use crate::run::turn_end::{ProviderTurnEnd, StartedTurn, TurnOutcome};
 use crate::runtime_binding::store::RuntimeBinding;
 
@@ -117,6 +116,8 @@ pub(crate) struct RecordingRunEngine {
     turns_numbered: Mutex<HashMap<RunId, u64>>,
     fails_daemon_turns: AtomicBool,
     daemon_turns_held: AtomicUsize,
+    refuses_overlapping_daemon_turns: AtomicBool,
+    daemon_turns_starting: AtomicUsize,
     leaves_turns_unnumbered: AtomicBool,
     session_legs: Mutex<HashMap<SessionId, RuntimeBinding>>,
     changed: Notify,
@@ -241,6 +242,13 @@ impl RecordingRunEngine {
     /// exists, as the engine refuses one while the session's turn is held for another run.
     pub(crate) fn refuse_next_daemon_turns_held(&self, count: usize) {
         self.daemon_turns_held.store(count, Ordering::SeqCst);
+    }
+
+    /// Refuses each later daemon turn's start with [`DaemonTurnHeld`] while another daemon turn's
+    /// start has not returned, as the engine takes no second lead run while one is live.
+    pub(crate) fn refuse_daemon_turns_while_one_starts(&self) {
+        self.refuses_overlapping_daemon_turns
+            .store(true, Ordering::SeqCst);
     }
 
     /// Makes every later turn open with no number, as a turn the engine could not number.
@@ -420,17 +428,22 @@ impl RunHost for RecordingRunEngine {
                 left.checked_sub(1)
             })
             .is_ok();
-        if is_held {
+        let is_overlapping = self.refuses_overlapping_daemon_turns.load(Ordering::SeqCst)
+            && self.daemon_turns_starting.load(Ordering::SeqCst) > 0;
+        if is_held || is_overlapping {
             let session_id = request.session_id;
             return async move { Err(DaemonTurnHeld { session_id }.into()) }.boxed();
         }
         self.record(EngineCall::StartDaemonTurn(run_id));
         let hold = lock(&self.daemon_turn_start_holds).pop_front();
+        self.daemon_turns_starting.fetch_add(1, Ordering::SeqCst);
         async move {
             if let Some(hold) = hold {
                 hold.await.unwrap_or(());
             }
-            (request.start_turn)(run_id).await?;
+            let started = (request.start_turn)(run_id).await;
+            self.daemon_turns_starting.fetch_sub(1, Ordering::SeqCst);
+            started?;
             Ok(run_id)
         }
         .boxed()
@@ -439,7 +452,7 @@ impl RunHost for RecordingRunEngine {
     fn end_turn_on_process_exit(
         &self,
         run_id: RunId,
-        _process_exit: ProcessExit,
+        _process_exit: ProviderProcessExit,
     ) -> BoxFuture<'_, Result<(), RunHostError>> {
         self.record(EngineCall::EndTurnOnProcessExit(run_id));
         async { Ok(()) }.boxed()

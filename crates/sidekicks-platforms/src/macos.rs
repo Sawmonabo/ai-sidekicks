@@ -22,6 +22,7 @@ pub(crate) mod code_signature;
 pub(crate) mod credential_store;
 pub(crate) mod descriptor_path;
 pub(crate) mod input_wait;
+pub(crate) mod keychain_tool;
 pub(crate) mod lasting_child;
 pub(crate) mod loaded_images;
 pub(crate) mod login_items;
@@ -113,10 +114,6 @@ pub fn windows_drive_mounts() -> io::Result<Vec<PathBuf>> {
 /// an offset: yes, since macOS's footprint (the memory it charges a process) leaves out a mapped
 /// file's clean pages, so a mapped file measures smaller.
 pub const SHOULD_MEMORY_MAP_READS: bool = true;
-
-/// Whether the daemon's credential store keeps its items in a file in the data folder: no, since
-/// they go into the login keychain, the account's own.
-pub const CREDENTIAL_STORE_LIVES_IN_THE_DATA_FOLDER: bool = false;
 
 /// A bound in bytes that no single argument a program can start with reaches:
 /// `sysconf(_SC_ARG_MAX)`, which counts the arguments and the environment together. Fails with the

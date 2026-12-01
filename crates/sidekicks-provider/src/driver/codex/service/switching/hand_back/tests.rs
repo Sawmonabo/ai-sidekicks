@@ -11,6 +11,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_std::port_registration::PortRegistration;
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 
 use crate::account::home_lock::AccountHomeLock;
 use crate::driver::codex::account::CodexAccountLegs;
@@ -154,7 +155,13 @@ impl Fixture {
     // answers the named session's move once it landed.
     async fn switch(&mut self, person: DeviceId) -> SessionAccountMove {
         let (moved, _login) = tokio::join!(
-            move_codex_sessions(&self.legs, self.to.clone(), vec![self.lead.clone()], person),
+            move_codex_sessions(
+                &self.legs,
+                self.to.clone(),
+                vec![self.lead.clone()],
+                person,
+                oneshot::channel().0
+            ),
             answer_through_login(&mut self.switching, false)
         );
         let mut moved = moved.into_iter();
@@ -207,7 +214,7 @@ fn signed_in() -> Value {
 
 async fn settle(moved: SessionAccountMove) -> FirstRequestAfterMove {
     moved
-        .first_request
+        .into_first_request()
         .await
         .expect("the first request settles")
 }
@@ -436,4 +443,40 @@ async fn a_key_hand_back_sends_nothing_once_another_switch_landed() {
         Vec::<Value>::new(),
         "the key was handed over the later switch"
     );
+}
+
+// A key hand-back waits for every other turn running on the service, a copy's among them, since
+// its sign-out and login cut that turn's requests. Killed by the key's task taking the hand without
+// waiting for the turns to end, which sends the sign-out while the copy's turn runs.
+#[tokio::test]
+async fn a_key_hand_back_waits_for_the_turns_running_on_the_service() {
+    let mut fixture = Fixture::new(true).await;
+    let named_move = fixture.switch(switching_person()).await;
+    let check = fixture.switching.next_request("account/read").await;
+    let switching = Arc::clone(&fixture.switching.dependencies.switching);
+    let lease = switching.lease_copy_turn(&fixture.switching.service).await;
+
+    refuse_the_renewal(&mut fixture).await;
+    let mut sent_while_running = Vec::new();
+    while let Some(sent) = fixture
+        .switching
+        .script
+        .next_sent_within(Duration::from_millis(300))
+        .await
+    {
+        sent_while_running.push(sent);
+    }
+    drop(lease);
+    let handed = answer_through_login(&mut fixture.switching, false).await;
+    fixture.switching.script.answer(&check, &signed_in());
+    let named = settle(named_move).await;
+
+    assert!(
+        sent_while_running
+            .iter()
+            .all(|sent| sent.get("method").is_none()),
+        "a request went while the copy's turn ran: {sent_while_running:?}"
+    );
+    assert_eq!(handed.methods, ["account/logout", CODEX_LOGIN_START_METHOD]);
+    assert_eq!(named, FirstRequestAfterMove::HandedBack);
 }

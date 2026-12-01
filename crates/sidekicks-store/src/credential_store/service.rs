@@ -1,7 +1,9 @@
 //! The keychain services the daemon files its items under: one closed set, so a move and an erase
-//! find every item the app made, orphans included, since no store keeps an attribute shared across
-//! the app. No name holds a `.`, which the Windows Credential Manager reads as the line between the
-//! account and the service.
+//! find every item this install made, orphans included, since no store keeps an attribute shared
+//! across the app. In the operating system's store each name carries the install's mark
+//! (`items::os_service_name`), so another install's items on the same account are never touched.
+//! No name holds a `.`, which the Windows Credential Manager reads as the line between the account
+//! and the service.
 
 /// A keychain service the daemon files items under; each feature that keeps a secret has its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,11 +23,14 @@ pub enum KeychainService {
     DeliverySecrets,
     /// The key every MCP mutation receipt's digests are keyed with, under one account.
     McpReceiptKey,
+    /// The key each provider process's secret for the daemon's tool servers is derived with,
+    /// under one account.
+    ToolServerKey,
 }
 
 impl KeychainService {
     /// Every service, in the order a move and an erase walk them.
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::WorkflowSecrets,
         Self::Probe,
         Self::MachineKeys,
@@ -33,9 +38,11 @@ impl KeychainService {
         Self::McpSignIns,
         Self::DeliverySecrets,
         Self::McpReceiptKey,
+        Self::ToolServerKey,
     ];
 
-    /// The service's name in the store.
+    /// The service's plain name: the key in the items file, and the word the operating system's
+    /// store files it under before the install's mark.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::WorkflowSecrets => "ai-sidekicks-workflow-secrets",
@@ -45,6 +52,7 @@ impl KeychainService {
             Self::McpSignIns => "ai-sidekicks-mcp-sign-ins",
             Self::DeliverySecrets => "ai-sidekicks-delivery-secrets",
             Self::McpReceiptKey => "ai-sidekicks-mcp-receipt-key",
+            Self::ToolServerKey => "ai-sidekicks-tool-server-key",
         }
     }
 
@@ -57,7 +65,8 @@ impl KeychainService {
             | Self::ProviderTokens
             | Self::McpSignIns
             | Self::DeliverySecrets
-            | Self::McpReceiptKey => true,
+            | Self::McpReceiptKey
+            | Self::ToolServerKey => true,
             Self::Probe => false,
         }
     }

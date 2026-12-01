@@ -32,6 +32,7 @@ pub mod scheduler;
 pub mod settle_all;
 pub mod standard_error;
 pub mod standard_output;
+pub mod terminal_text;
 pub mod text_cut;
 pub mod unix_time;
 pub mod utf8_stream;

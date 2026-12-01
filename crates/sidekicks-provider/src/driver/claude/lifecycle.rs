@@ -7,6 +7,7 @@ mod held_calls;
 mod inspector;
 mod runs;
 mod sessions;
+mod side_question;
 #[cfg(test)]
 mod tests;
 
@@ -17,11 +18,12 @@ use sidekicks_contracts::provider::driver::commands::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::BoundedVec;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PathRules, sign_in_move};
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::data_folder::{program_link_folder, tools_folder};
 use sidekicks_workspace::git::worktree::staged_changes::StagedChangesWorktrees;
+use tokio_util::task::TaskTracker;
 
 use crate::command::askpass::command_askpass_program_path;
 use crate::command::channel::records::LineCapture;
@@ -49,6 +51,7 @@ use crate::driver::claude::goals::endings::ClaudeGoalEndings;
 use crate::driver::claude::handshake_register::ClaudeHandshakeRegister;
 use crate::driver::claude::hooks::command_capture::ClaudeCommandWindows;
 use crate::driver::claude::hooks::helper_limit::ClaudeHelperLimit;
+use crate::driver::claude::hooks::helper_limit::copy::ClaudeSessionHelperCount;
 use crate::driver::claude::hooks::helper_steers::ClaudeHelperSteers;
 use crate::driver::claude::hooks::pause::ClaudeRunPauses;
 use crate::driver::claude::inbox::address::ClaudeRegisteredPlacesAddresser;
@@ -72,6 +75,7 @@ use crate::driver::claude::session::establishment::ClaudeSessionEstablishment;
 use crate::driver::claude::session::establishment::figures::ClaudeHeldFigures;
 use crate::driver::claude::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::driver::claude::session::idle_sleep::ClaudeIdleSleep;
+use crate::driver::claude::session::ignored_settings::ClaudeIgnoredSettings;
 use crate::driver::claude::session::inspector_reads::ClaudeInspectorReads;
 use crate::driver::claude::session::permission_level::ClaudeCommandSandboxCheck;
 use crate::driver::claude::session::permission_level::check_claude_command_sandbox;
@@ -173,37 +177,37 @@ impl ClaudeDriver {
             services,
             starts,
             launcher,
-            ClaudeSignInReader::system(),
+            ClaudeSignInReader::new(sign_in_move(), &services.spawner, &services.keychain_turn),
             check_claude_command_sandbox,
         )
     }
 
     /// The driver over the shared services, starting every process through `starts` and reading
-    /// sign-ins from `keychain`, a test's own, never the system's.
+    /// keychain items through `keychain`, a test's stand-in tool, never the system's.
     #[cfg(test)]
     pub(crate) fn with_starts(
         services: &DriverServices,
         starts: Arc<dyn ClaudeProcessStarts>,
-        keychain: sidekicks_platforms::CredentialStore,
+        keychain: Option<sidekicks_platforms::SignInMove>,
     ) -> Self {
         Self::with_test_sign_in(services, starts, keychain, check_claude_command_sandbox)
     }
 
     // The driver over the shared services, starting every process through `starts`, reading
-    // sign-ins from `keychain`, the test's own, and checking the command sandbox with
-    // `command_sandbox_check`.
+    // keychain items through `keychain`, the test's stand-in tool, and checking the command
+    // sandbox with `command_sandbox_check`.
     #[cfg(test)]
     fn with_test_sign_in(
         services: &DriverServices,
         starts: Arc<dyn ClaudeProcessStarts>,
-        keychain: sidekicks_platforms::CredentialStore,
+        keychain: Option<sidekicks_platforms::SignInMove>,
         command_sandbox_check: ClaudeCommandSandboxCheck,
     ) -> Self {
         Self::with_sign_in(
             services,
             starts,
             compose_claude_launcher(services),
-            ClaudeSignInReader::with_keychain(keychain),
+            ClaudeSignInReader::new(keychain, &services.spawner, &services.keychain_turn),
             command_sandbox_check,
         )
     }
@@ -301,7 +305,7 @@ impl ClaudeDriver {
     pub(crate) fn with_engine(
         services: &DriverServices,
         starts: Arc<dyn ClaudeProcessStarts>,
-        keychain: sidekicks_platforms::CredentialStore,
+        keychain: Option<sidekicks_platforms::SignInMove>,
         engine: &Arc<dyn RunHost>,
         dispatch: &Arc<dyn InboundDispatch>,
         command_sandbox_check: ClaudeCommandSandboxCheck,
@@ -431,7 +435,7 @@ impl ClaudeDriver {
             command_windows: Arc::clone(&command_windows),
             pricing: Arc::clone(&pricing),
         }));
-        let goals = Arc::new(ClaudeGoalCommands::default());
+        let goals = Arc::new(ClaudeGoalCommands::new(Arc::clone(&goal_endings)));
         let cuts = Arc::new(ClaudeConversationCuts {
             routes: Arc::clone(&routes),
             prompts: Arc::clone(&prompts),
@@ -481,6 +485,7 @@ impl ClaudeDriver {
                 Arc::clone(&helper_steers),
                 Arc::clone(&pauses),
             ));
+            let one_turn_tasks = TaskTracker::new();
             let session_controls = Arc::new(ClaudeSessionControls::new(
                 run_start.clone(),
                 Arc::clone(&self.starts),
@@ -493,6 +498,13 @@ impl ClaudeDriver {
                     usage: Arc::clone(&ports.usage),
                     live: Arc::clone(&pricing),
                 },
+                ClaudeSessionHelperCount {
+                    limit: Arc::clone(&helpers),
+                    agent_tree_lookup: Arc::clone(&ports.agent_tree_lookup),
+                    pauses: Arc::clone(&pauses),
+                    tasks: one_turn_tasks.clone(),
+                },
+                one_turn_tasks,
             ));
             let run_controls = ClaudeRunControls {
                 start: run_start.clone(),
@@ -533,8 +545,10 @@ impl ClaudeDriver {
                 shell_lines: Arc::clone(&self.shell_lines),
                 scheduler: Arc::clone(&self.scheduler),
                 background_work: Arc::clone(&self.sources.background_work),
-                tool_servers: Arc::clone(&ports.in_process_tool_servers),
                 agent_tree_lookup: Arc::clone(&ports.agent_tree_lookup),
+                session_directory_lookup: Arc::clone(&ports.session_directory_lookup),
+                provider_account_registry: Arc::clone(&ports.provider_account_registry),
+                base_environment: Arc::clone(&self.sources.base_environment),
                 edit_checkpoint: Arc::clone(&ports.edit_checkpoint),
                 command_windows,
                 processes: Arc::clone(&self.sources.processes),
@@ -543,6 +557,11 @@ impl ClaudeDriver {
                 idle_sleep,
                 inboxes,
                 context_readings,
+                ignored_settings: Arc::new(ClaudeIgnoredSettings::new(
+                    self.sources.spawner.clone(),
+                    Arc::clone(dispatch),
+                    &self.sources.data_folder,
+                )),
                 exports: Arc::clone(&self.exports),
                 inspector_reads: Arc::clone(&inspector_reads),
             });

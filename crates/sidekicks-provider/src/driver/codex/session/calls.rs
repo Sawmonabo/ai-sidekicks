@@ -31,7 +31,7 @@ use crate::driver::codex::session::fork::{CodexForkDependencies, move_codex_sess
 use crate::driver::codex::session::inbound::{
     CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender,
 };
-use crate::driver::codex::session::recovery::drop_codex_turns;
+use crate::driver::codex::session::recovery::dropped_turns::drop_codex_turns;
 use crate::driver::codex::session::recovery::in_place_resume::{
     reopen_released_codex_helper, resume_codex_session_in_place, take_codex_helper_reopen_waits,
 };
@@ -82,24 +82,8 @@ pub(crate) struct CodexSessionReading {
     /// session's own or one of its helpers'.
     pub(crate) is_thread_loaded: bool,
     /// The session's level and roots as they stand now.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the driver method that delivers another session's message, wake-up or \
-                      reminder starts its turn at it"
-        )
-    )]
     pub(crate) execution_posture: ExecutionPosture,
     /// The account the session's process was admitted against.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the driver method that delivers another session's message, wake-up or \
-                      reminder starts its turn on it"
-        )
-    )]
     pub(crate) provider_account_id: ProviderAccountId,
     /// The session's `Auto memory` switch, which a conversation the service loads again starts
     /// under.

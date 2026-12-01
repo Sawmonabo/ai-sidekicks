@@ -11,6 +11,7 @@
 
 use std::borrow::Cow;
 use std::error::Error;
+use std::ops::ControlFlow;
 
 use satteri_pulldown_cmark::{Options, parse_no_positions, parse_no_positions_into};
 use serde_json::{Map, Value};
@@ -428,15 +429,9 @@ fn packed(starts: impl Iterator<Item = u32>) -> Result<Option<BlockStarts>, Bloc
         .ok_or(BlockCutError::OverPage { count })
 }
 
-/// UTF-16 offsets as the wire's `u32`s.
-fn wire_offsets(starts: Vec<u64>) -> impl Iterator<Item = u32> {
-    starts
-        .into_iter()
-        .map(|start| u32::try_from(start).expect("a body's UTF-16 offset fits 32 bits"))
-}
-
-/// A row's cut while its pieces stream in: the drawn text after its last frozen start, and that
-/// start as a UTF-16 offset into the row's drawn body. Frozen starts never move.
+/// A row's cut while its pieces stream in: the drawn text after its last frozen start, that start
+/// as a UTF-16 offset into the row's drawn body, and where the text's kept runs sit in the stored
+/// body. Frozen starts never move.
 #[derive(Debug)]
 pub(crate) struct StreamingBlockCut {
     /// How the row's body is drawn as markdown.
@@ -448,10 +443,20 @@ pub(crate) struct StreamingBlockCut {
     stripper: EscapeSequenceStripper,
     /// The row's drawn text from its last frozen start on.
     tail: String,
+    /// Each kept run of the tail: its start in the tail and in the stored body, ascending.
+    tail_runs: Vec<(usize, usize)>,
+    /// The stored bytes received so far.
+    stored_length: usize,
     /// The last frozen start.
     frozen_utf16: u64,
     /// Whether the row's first start went out.
     has_started: bool,
+    /// The tail's length when a parse of it past one window last froze nothing; the tail is parsed
+    /// again only once a window or an eighth of that length, whichever is more, has arrived after
+    /// it, so one block streamed in many frames costs parsed bytes in proportion to its length and
+    /// a start is frozen within a window or an eighth of the tail, whichever is more. Zero while no
+    /// such parse stands.
+    unsplit_length: usize,
 }
 
 impl StreamingBlockCut {
@@ -462,8 +467,11 @@ impl StreamingBlockCut {
             parse,
             stripper: EscapeSequenceStripper::default(),
             tail: String::new(),
+            tail_runs: Vec::new(),
+            stored_length: 0,
             frozen_utf16: 0,
             has_started: false,
+            unsplit_length: 0,
         }
     }
 
@@ -489,21 +497,26 @@ impl StreamingBlockCut {
     /// or the starts take more than one page.
     pub(crate) fn push(&mut self, text: &str) -> Result<Option<BlockStarts>, BlockCutError> {
         let starts = self.advance(text)?;
-        packed(wire_offsets(starts))
+        packed(starts.iter().map(|start| start.drawn_offset))
     }
 
-    /// Adds `text` and answers the UTF-16 starts it froze.
-    fn advance(&mut self, text: &str) -> Result<Vec<u64>, BlockCutError> {
+    /// Adds `text` and answers the starts it froze.
+    fn advance(&mut self, text: &str) -> Result<Vec<BodyBlockStart>, BlockCutError> {
         let mut starts = Vec::new();
-        let mut drawn = String::with_capacity(text.len());
-        for (_, run) in self.stripper.kept_runs(text) {
-            drawn.push_str(run);
+        for (stored_start, run) in self.stripper.kept_runs(text) {
+            self.tail_runs
+                .push((self.tail.len(), self.stored_length + stored_start));
+            self.tail.push_str(run);
         }
-        if !self.has_started && !drawn.is_empty() {
-            starts.push(0);
+        self.stored_length += text.len();
+        if !self.has_started && !self.tail.is_empty() {
+            starts.push(self.start_at(0, 0));
             self.has_started = true;
         }
-        self.tail.push_str(&drawn);
+        let parse_again_after = CUT_WINDOW_BYTES.max(self.unsplit_length / 8);
+        if self.unsplit_length != 0 && self.tail.len() < self.unsplit_length + parse_again_after {
+            return Ok(starts);
+        }
         let ends = block_ends_of(
             &self.tail,
             false,
@@ -511,17 +524,61 @@ impl StreamingBlockCut {
             SETTLE_LAG_BLOCKS,
             self.parse,
         )?;
-        if let Some(&last_end) = ends.last() {
-            starts.extend(utf16_offsets_of(&self.tail, &ends, self.frozen_utf16));
-            self.frozen_utf16 = *starts.last().expect("a frozen end was just added");
-            self.tail.drain(..last_end);
-        }
+        let Some(&last_end) = ends.last() else {
+            if self.tail.len() > CUT_WINDOW_BYTES {
+                self.unsplit_length = self.tail.len();
+            }
+            return Ok(starts);
+        };
+        let utf16_ends = utf16_offsets_of(&self.tail, &ends, self.frozen_utf16);
+        starts.extend(
+            ends.iter()
+                .zip(&utf16_ends)
+                .map(|(&end, &utf16)| self.start_at(end, utf16)),
+        );
+        self.frozen_utf16 = *utf16_ends.last().expect("a frozen end was just added");
+        self.drain_tail(last_end);
+        self.unsplit_length = 0;
         Ok(starts)
     }
 
+    // The start at `drawn`, a byte offset into the tail, whose UTF-16 offset in the drawn body is
+    // `utf16`.
+    fn start_at(&self, drawn: usize, utf16: u64) -> BodyBlockStart {
+        let run = self
+            .tail_runs
+            .partition_point(|&(drawn_start, _)| drawn_start <= drawn)
+            .checked_sub(1)
+            .map(|index| self.tail_runs[index]);
+        BodyBlockStart {
+            stored_offset: run.map_or(self.stored_length, |(drawn_start, stored_start)| {
+                stored_start + drawn - drawn_start
+            }),
+            drawn_offset: u32::try_from(utf16).expect("a body's UTF-16 offset fits 32 bits"),
+        }
+    }
+
+    // Drops the tail's text before `end`, a frozen start, and the runs that held only it.
+    fn drain_tail(&mut self, end: usize) {
+        self.tail.drain(..end);
+        let first_kept = self
+            .tail_runs
+            .partition_point(|&(drawn_start, _)| drawn_start <= end)
+            .saturating_sub(1);
+        self.tail_runs.drain(..first_kept);
+        for (drawn_start, stored_start) in &mut self.tail_runs {
+            if *drawn_start < end {
+                *stored_start += end - *drawn_start;
+                *drawn_start = 0;
+            } else {
+                *drawn_start -= end;
+            }
+        }
+    }
+
     /// The starts the row's whole text leaves unsent once it ends. Fails when the cut does not
-    /// advance or the starts take more than one page.
-    pub(crate) fn finish(&self) -> Result<Option<BlockStarts>, BlockCutError> {
+    /// advance.
+    fn final_starts(&self) -> Result<Vec<BodyBlockStart>, BlockCutError> {
         let ends = block_ends_of(
             &self.tail,
             true,
@@ -533,261 +590,68 @@ impl StreamingBlockCut {
             .into_iter()
             .filter(|&end| end < self.tail.len())
             .collect();
-        packed(wire_offsets(utf16_offsets_of(
-            &self.tail,
-            &inner,
-            self.frozen_utf16,
-        )))
+        let utf16_starts = utf16_offsets_of(&self.tail, &inner, self.frozen_utf16);
+        Ok(inner
+            .iter()
+            .zip(utf16_starts)
+            .map(|(&start, utf16)| self.start_at(start, utf16))
+            .collect())
+    }
+
+    /// The starts the row's whole text leaves unsent once it ends. Fails when the cut does not
+    /// advance or the starts take more than one page.
+    pub(crate) fn finish(&self) -> Result<Option<BlockStarts>, BlockCutError> {
+        packed(self.final_starts()?.iter().map(|start| start.drawn_offset))
+    }
+}
+
+/// The cut of an ended reply's body handed in a stretch at a time, so the body is never held
+/// whole: the starts [`body_block_starts`] gives the whole text once it is final, or not cut where
+/// a stretch keeps the body from being drawn as markdown.
+pub(crate) struct EndedBodyCut {
+    cut: StreamingBlockCut,
+    starts: Vec<BodyBlockStart>,
+    is_drawn_as_markdown: bool,
+}
+
+impl EndedBodyCut {
+    /// The cut by `parse` of a body drawn as `prose`, handed nothing yet.
+    pub(crate) fn new(prose: ProseBody, parse: BlockParse) -> Self {
+        Self {
+            cut: StreamingBlockCut::new(prose, parse),
+            starts: Vec::new(),
+            is_drawn_as_markdown: true,
+        }
+    }
+
+    /// Adds the body's next stretch, `text`, breaking once the stretches so far keep the body
+    /// from being drawn as markdown, when no later stretch changes the cut. Fails when the cut
+    /// does not advance.
+    pub(crate) fn push(&mut self, text: &str) -> Result<ControlFlow<()>, BlockCutError> {
+        if !self.is_drawn_as_markdown {
+            return Ok(ControlFlow::Break(()));
+        }
+        if !self.cut.prose().admits(text) {
+            self.is_drawn_as_markdown = false;
+            self.starts = Vec::new();
+            return Ok(ControlFlow::Break(()));
+        }
+        let starts = self.cut.advance(text)?;
+        self.starts.extend(starts);
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Every start of the whole body, ascending; `None` where it is not drawn as markdown. Fails
+    /// when the cut does not advance.
+    pub(crate) fn finish(mut self) -> Result<Option<Vec<BodyBlockStart>>, BlockCutError> {
+        if !self.is_drawn_as_markdown {
+            return Ok(None);
+        }
+        let last = self.cut.final_starts()?;
+        self.starts.extend(last);
+        Ok(Some(self.starts))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::{BTreeMap, HashMap};
-
-    use satteri_pulldown_cmark::parse_no_positions;
-    use sidekicks_contracts::transcript::content::BlockStarts;
-
-    use super::{
-        BYTE_ORDER_MARK, MARKDOWN_OPTIONS, MARKDOWN_PARSE, ProseBody, SETTLE_LAG_BLOCKS,
-        StreamingBlockCut, block_ends_of, body_block_starts, utf16_offsets_of,
-    };
-
-    /// The desktop's hand cases, read where the desktop's own tests read them.
-    const HAND_CASES: &str =
-        include_str!("../../../../apps/desktop/tests/browser/markdown-cut-cases.json");
-
-    /// Texts whose lines, marks or characters move offsets: a byte order mark, lone and paired
-    /// carriage returns, NUL, dollars and astral characters.
-    const EDGE_CASES: [&str; 12] = [
-        "\u{feff}# Title\n\nPara.\n",
-        "\u{feff}Para one.\n\n\u{feff}Para two.\n",
-        "Line one\rLine two\r\r# Heading\r\rAfter.\r",
-        "Para.\r\n\r\n- item\r\n- item\r\n\r\nAfter.\r\n",
-        "Mixed\r\nends\n\rhere\r\n\n# H\n",
-        "Before\0after.\n\n\0# Not a heading\n\nEnd.\n",
-        "\0\0\0\n\n- \0item\n\n\0\n",
-        "$$\nx = 1\n\ny = 2\n$$\n\nAfter.\n",
-        "It costs $5 and $6.\n\n$x$ then $$y$$.\n\nEnd $.\n",
-        "\u{1f600} para.\n\n- \u{1f600} item\n\n  \u{1f600} more\n\nAfter \u{1f600}.\n",
-        "\u{1f600}\u{1f600}\n===\n\n> \u{1f600}\n> quote\n",
-        "- item\n\nAfter.\n\n    code one\n\n    code two\n",
-    ];
-
-    // Every text a case checks: the hand cases, the edge cases and one long body built from both.
-    fn texts() -> Vec<String> {
-        let hand: BTreeMap<String, String> =
-            serde_json::from_str(HAND_CASES).expect("the hand cases read as names to texts");
-        let mut texts: Vec<String> = hand.into_values().collect();
-        texts.extend(EDGE_CASES.iter().map(|text| (*text).to_owned()));
-        let long: String = texts
-            .iter()
-            .cycle()
-            .take(4_000)
-            .map(String::as_str)
-            .collect();
-        texts.push(long);
-        texts
-    }
-
-    // Where each block of `text` starts, in bytes, read straight off one parse of the whole text as
-    // the desktop parses it: NUL as U+FFFD and a leading byte order mark behind a line feed. The
-    // first block starts at the text's start, every later one at its root child's line start.
-    fn whole_parse_starts(text: &str) -> Vec<usize> {
-        if text.is_empty() {
-            return Vec::new();
-        }
-        let lead = if text.starts_with(BYTE_ORDER_MARK) {
-            "\n"
-        } else {
-            ""
-        };
-        let parsed = format!("{lead}{}", text.replace('\0', "\u{fffd}"));
-        // The parsed text's offset of each of `text`'s characters.
-        let mut text_offset_at = HashMap::new();
-        let mut parsed_offset = lead.len();
-        for (text_offset, character) in text.char_indices() {
-            text_offset_at.insert(parsed_offset, text_offset);
-            parsed_offset += if character == '\0' {
-                '\u{fffd}'.len_utf8()
-            } else {
-                character.len_utf8()
-            };
-        }
-        let (tree, _) = parse_no_positions(&parsed, MARKDOWN_OPTIONS);
-        let children = tree.get_children(0);
-        std::iter::once(0)
-            .chain(children.iter().skip(1).map(|&child| {
-                let start = usize::try_from(tree.get_node(child).start_offset).expect("fits");
-                let at = text_offset_at[&start];
-                text[..at].rfind(['\n', '\r']).map_or(0, |index| index + 1)
-            }))
-            .collect()
-    }
-
-    fn unpacked(starts: Option<BlockStarts>) -> Vec<u64> {
-        starts.map_or_else(Vec::new, |starts| {
-            starts
-                .as_bytes()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&start| u64::from(u32::from_le_bytes(start)))
-                .collect()
-        })
-    }
-
-    // The drawn UTF-16 offsets of a whole cut of `text`.
-    fn drawn_starts(text: &str, is_final: bool) -> Vec<u64> {
-        body_block_starts(text, is_final, MARKDOWN_PARSE)
-            .expect("the cut advances")
-            .iter()
-            .map(|start| u64::from(start.drawn_offset))
-            .collect()
-    }
-
-    // Cut points a reply streams in at: a small generator, so the same pieces come every run.
-    fn piece_ends(text: &str, seed: u64) -> Vec<usize> {
-        let mut state = seed;
-        let mut ends = Vec::new();
-        let mut at = 0;
-        while at < text.len() {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            let step = 1 + usize::try_from(state >> 33).expect("fits") % 600;
-            at = text.ceil_char_boundary((at + step).min(text.len()));
-            ends.push(at);
-        }
-        ends
-    }
-
-    // Killed by a window's last children kept, by a start off its child's line, by offsets past a
-    // NUL or a byte order mark left in the parser's bytes, by UTF-16 offsets counted in bytes, by a
-    // streamed start sent twice, moved or left out, by a still-arriving row cut whole, whose last
-    // starts could still move, and by a seed that froze other starts than a read of the same text.
-    #[test]
-    fn block_cut_starts_equal_one_whole_parse_in_any_window_and_streamed() {
-        for text in texts() {
-            let expected = whole_parse_starts(&text);
-            for window_bytes in [16, 64, 256, 1_024, 4_096, 65_536, 262_144] {
-                let ends =
-                    block_ends_of(&text, true, window_bytes, SETTLE_LAG_BLOCKS, MARKDOWN_PARSE)
-                        .expect("the cut advances");
-                let starts: Vec<usize> = std::iter::once(0)
-                    .chain(ends.into_iter().filter(|&end| end < text.len()))
-                    .filter(|_| !text.is_empty())
-                    .collect();
-                assert_eq!(starts, expected, "{window_bytes}-byte windows of {text:?}");
-            }
-            let expected_utf16 = utf16_offsets_of(&text, &expected, 0);
-            assert_eq!(drawn_starts(&text, true), expected_utf16);
-            let open = drawn_starts(&text, false);
-            assert!(
-                expected_utf16.starts_with(&open)
-                    && expected_utf16.len() - open.len() <= SETTLE_LAG_BLOCKS,
-                "a still-arriving cut of {text:?} sends a prefix holding back at most two blocks"
-            );
-            let seeded = StreamingBlockCut::seeded(ProseBody::Declared, &text, MARKDOWN_PARSE)
-                .expect("it advances");
-            let mut read_then_streamed = open;
-            read_then_streamed.extend(unpacked(seeded.finish().expect("the cut advances")));
-            assert_eq!(read_then_streamed, expected_utf16, "seeded {text:?}");
-            for seed in 1..=3 {
-                let mut cut = StreamingBlockCut::new(ProseBody::Declared, MARKDOWN_PARSE);
-                let mut streamed = Vec::new();
-                let mut from = 0;
-                for end in piece_ends(&text, seed) {
-                    streamed.extend(unpacked(cut.push(&text[from..end]).expect("it advances")));
-                    from = end;
-                }
-                streamed.extend(unpacked(cut.finish().expect("the cut advances")));
-                assert_eq!(streamed, expected_utf16, "streamed {text:?}");
-            }
-        }
-    }
-
-    // Block ends of `text` streamed a character at a time: the text past the ends so far is cut
-    // again after each append holding back `lag_blocks`, then cut whole once it is all in.
-    fn streamed_block_ends(text: &str, lag_blocks: usize) -> Vec<usize> {
-        let mut ends = Vec::new();
-        let mut from = 0;
-        for (index, character) in text.char_indices() {
-            let received = index + character.len_utf8();
-            let tail = block_ends_of(
-                &text[from..received],
-                false,
-                65_536,
-                lag_blocks,
-                MARKDOWN_PARSE,
-            )
-            .expect("the cut advances");
-            ends.extend(tail.iter().map(|end| from + end));
-            from = ends.last().copied().unwrap_or(0);
-        }
-        let last = block_ends_of(&text[from..], true, 65_536, lag_blocks, MARKDOWN_PARSE)
-            .expect("it advances");
-        ends.extend(last.iter().map(|end| from + end));
-        ends
-    }
-
-    // The negative control: holding back one child freezes a loose ordered list before its third
-    // item arrives, which two children of lag do not.
-    #[test]
-    fn block_cut_with_one_child_of_lag_splits_a_loose_list() {
-        let text = "Intro.\n\n1. one\n\n2. two, loose\n\n3. three\n\nAfter.\n";
-        let whole = block_ends_of(
-            text,
-            true,
-            text.len() + 1,
-            SETTLE_LAG_BLOCKS,
-            MARKDOWN_PARSE,
-        )
-        .expect("a whole parse advances");
-        assert_eq!(streamed_block_ends(text, SETTLE_LAG_BLOCKS), whole);
-        assert_ne!(streamed_block_ends(text, 1), whole);
-    }
-
-    // Killed by a parser that splits an indented code block at its blank line once a list closed.
-    #[test]
-    fn block_cut_keeps_an_indented_code_block_after_a_closed_list_whole() {
-        let text = EDGE_CASES[11];
-        assert_eq!(
-            whole_parse_starts(text),
-            [0, "- item\n\n".len(), "- item\n\nAfter.\n\n".len()]
-        );
-    }
-
-    // Killed by a declared markdown body cut on its raw text, by a start's stored offset taken from
-    // the drawn text, by a sequence cut between two pieces kept in part, and by an astral character
-    // ending a sequence kept in part, which would leave half a UTF-16 pair in the drawn text.
-    #[test]
-    fn block_cut_measures_starts_on_the_text_drawn_without_escape_sequences() {
-        let text = concat!(
-            "First.\u{1b}[1;31m\n\n",
-            "\u{1b}]8;;https://a.example\u{7}Second.\u{1b}P1$r\u{9c}\n\n",
-            "\u{1b}\u{1f600}Third.\n",
-        );
-        let drawn = "First.\n\nSecond.\n\nThird.\n";
-        let starts = body_block_starts(text, true, MARKDOWN_PARSE).expect("the cut advances");
-        let drawn_offsets: Vec<u64> = starts
-            .iter()
-            .map(|start| u64::from(start.drawn_offset))
-            .collect();
-        assert_eq!(drawn_offsets, [0, 8, 17]);
-        assert_eq!(
-            drawn_offsets,
-            utf16_offsets_of(drawn, &whole_parse_starts(drawn), 0)
-        );
-        assert!(text[starts[1].stored_offset..].starts_with("Second."));
-        assert!(text[starts[2].stored_offset..].starts_with("Third."));
-        let mut cut = StreamingBlockCut::new(ProseBody::Declared, MARKDOWN_PARSE);
-        let mut streamed = Vec::new();
-        let split = text.find("[1;31m").expect("the text holds the sequence") + 3;
-        for piece in [&text[..split], &text[split..]] {
-            streamed.extend(unpacked(cut.push(piece).expect("it advances")));
-        }
-        streamed.extend(unpacked(cut.finish().expect("it advances")));
-        assert_eq!(streamed, drawn_offsets);
-    }
-}
+mod tests;

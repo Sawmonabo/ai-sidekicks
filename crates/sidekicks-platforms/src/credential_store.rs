@@ -2,8 +2,9 @@
 //! one interface. macOS and Windows offer their store, the login keychain and the Credential
 //! Manager, each platform's module supplying its store, the settings an entry is built with, how
 //! its search names a service, the name of what holds the items, and the reading of a locked store
-//! from the store's own error. Linux offers systemd's credential service, which seals each secret
-//! to this computer (`seal`); the store itself stays on every system for the tests' stores.
+//! from the store's own error. Linux
+//! offers systemd's credential service, which seals each secret to this computer (`seal`); the
+//! store itself stays on every system for the tests' stores.
 //!
 //! A store whose entries hold a capped number of bytes keeps a larger value as a head and numbered
 //! pieces under the same service (`pieces`); its listings and calls hide that from callers but for
@@ -23,6 +24,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use keyring_core::Entry;
 use keyring_core::error::PlatformError;
@@ -34,6 +36,10 @@ use crate::credential_store::seal::CredentialSeal;
 use crate::macos::credential_store as native;
 #[cfg(target_os = "windows")]
 use crate::windows::credential_store as native;
+
+/// How long one call on the operating system's credential store may take from its turn at the
+/// store, a prompt included; a call of the keychain tool held past it is ended.
+pub const KEYCHAIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 // The socket systemd's credential service listens on.
 #[cfg(target_os = "linux")]
@@ -62,22 +68,6 @@ pub fn secret_store_offer() -> SecretStoreOffer {
             open: CredentialStore::open,
             description: native::DESCRIPTION,
         })
-    }
-}
-
-/// The macOS login keychain, where a provider's program files its own sign-in; `None` on Windows
-/// and Linux, where a provider keeps its sign-in in a file.
-pub fn login_keychain() -> Option<StoreOpener> {
-    #[cfg(target_os = "macos")]
-    {
-        Some(StoreOpener {
-            open: CredentialStore::open,
-            description: native::DESCRIPTION,
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
     }
 }
 
@@ -120,12 +110,30 @@ impl CredentialStore {
     #[cfg(not(target_os = "linux"))]
     pub fn open() -> Result<Self, CredentialStoreError> {
         let store = native::open_store().map_err(CredentialStoreError::from_store_error)?;
-        Ok(Self {
+        Ok(Self::native(store))
+    }
+
+    // The credential store over `store`, built with this system's own pieces.
+    #[cfg(not(target_os = "linux"))]
+    fn native(store: Arc<keyring_core::CredentialStore>) -> Self {
+        Self {
             store,
             modifiers: native::ENTRY_MODIFIERS,
             search_spec: native::search_spec,
             entry_capacity: native::ENTRY_CAPACITY,
-        })
+        }
+    }
+
+    /// The login keychain through `program`, a test's stand-in for Apple's keychain tool, with
+    /// every piece of the system's store but the tool.
+    #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+    pub(crate) fn over_keychain_tool(program: std::path::PathBuf) -> Self {
+        Self::native(
+            crate::macos::credential_store::KeychainToolStore::over_program(
+                program,
+                KEYCHAIN_CALL_TIMEOUT,
+            ),
+        )
     }
 
     /// A credential store over `store`, which a test supplies in place of the system's, its entries

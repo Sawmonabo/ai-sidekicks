@@ -25,6 +25,9 @@ use crate::port::session_message_reading_publisher::{
 // How long the watch's task is given to act before the test goes on.
 const WRITE_GAP: Duration = Duration::from_millis(50);
 
+// How long an idle notice is given to settle once its reply is written.
+const NOTICE_WITHIN: Duration = Duration::from_secs(10);
+
 const PROMPT: &str = "6f1c1e0a-0000-4000-8000-000000000001";
 const PROMPT_REPLY: &str = "6f1c1e0a-0000-4000-8000-000000000002";
 const MESSAGE_M: &str = "6f1c1e0a-0000-4000-8000-0000000000a1";
@@ -60,6 +63,7 @@ fn terminal_session(
         status: None,
         socket: None,
         working_folder: Some(PathBuf::from(working_folder)),
+        host_session_id: None,
         registry_file: config_folder.join("sessions").join("4101.json"),
         process_id: 4101,
     }
@@ -193,6 +197,56 @@ async fn a_watched_transcript_answers_the_turn_each_message_started_and_no_other
             SessionMessageReading::NotDelivered {
                 message_id: MESSAGE_C.to_owned(),
             },
+        ]
+    );
+}
+
+// Killed by its lines folded from the start (the earlier record of M is delivered before the wait's
+// own lines, and answers "stale"), and by its lines counted from the file's start while its reads
+// begin at the wait's (M's lines are passed over: `NotDelivered`).
+#[tokio::test]
+async fn a_watch_reads_only_what_the_transcript_gains_after_the_wait_begins() {
+    if !WATCHES_ARRIVALS_AND_APPENDS {
+        return;
+    }
+    let scratch = tempfile::tempdir().expect("a scratch folder is made");
+    let config_folder = scratch.path().join("config");
+    let project_folder = config_folder.join("projects").join("-work-app");
+    std::fs::create_dir_all(&project_folder).expect("the project folder is made");
+    let session_id = "0d9e8f7a-1111-4222-8333-444455556667";
+    let transcript = project_folder.join(format!("{session_id}.jsonl"));
+    append(
+        &transcript,
+        &[
+            peer_start(MESSAGE_M, PROMPT_REPLY, &[]),
+            reply(OUR_FIRST, MESSAGE_M, "msg-stale", "stale"),
+        ],
+    );
+    let (replies, recording) = recording_replies();
+    let receiver = terminal_session(&config_folder, session_id, "/work/app");
+    let _wait = replies
+        .await_reply(&receiver, MESSAGE_M.to_owned(), "n-m".to_owned())
+        .await
+        .expect("the reply is awaited");
+
+    tokio::time::sleep(WRITE_GAP).await;
+    let before_reply = recording.message_readings();
+    append(
+        &transcript,
+        &[
+            peer_start(MESSAGE_M, PROMPT_REPLY, &[]),
+            reply(OUR_LAST, MESSAGE_M, "msg-fresh", "fresh"),
+        ],
+    );
+    let taken = tokio::time::timeout(NOTICE_WITHIN, replies.take_idle_notice("n-m")).await;
+
+    assert_eq!(before_reply, Vec::new());
+    assert_eq!(taken, Ok(true));
+    assert_eq!(
+        recording.message_readings(),
+        vec![
+            delivered(MESSAGE_M),
+            answered(MESSAGE_M, MESSAGE_M, "fresh")
         ]
     );
 }

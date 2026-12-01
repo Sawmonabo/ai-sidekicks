@@ -16,10 +16,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use secrecy::SecretString;
 use serde_json::Value;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::CredentialStore;
+use sidekicks_platforms::{
+    ProgramStart, StandInKeychain, harness_test_name, run_keychain_tool_stand_in,
+};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -34,6 +35,7 @@ use crate::driver::claude::mcp::machine_probe::ClaudeMcpProbeProcessRequest;
 use crate::driver::claude::mcp::sign_in::{ClaudeMcpSignInStart, SIGN_IN_KEYCHAIN_ACCOUNT_FILE};
 use crate::driver::claude::session::answered_commands::ClaudeAttachedAdvisor;
 use crate::driver::claude::session::frame_observation::ClaudeStreamFrameRead;
+use crate::driver::claude::session::ignored_settings::ClaudeSettingsReport;
 use crate::driver::claude::session::process::account::ClaudeProcessAccount;
 use crate::driver::claude::session::process::{ClaudeProcessListener, ClaudeStreamFrame};
 use crate::driver::claude::session::transport::channel::ClaudeProcessChannel;
@@ -46,7 +48,7 @@ use crate::driver::claude::session::transport::readings::{
 use crate::driver::claude::spawn::arguments::ClaudeConversationStart;
 use crate::driver::claude::spawn::launch::ClaudeLaunchError;
 use crate::driver::claude::spawn::launch::bring_up::{
-    ClaudeBringUpRequest, ClaudeSettingsReadback,
+    ClaudeBringUpRequest, ClaudeSettingsReadback, compose_claude_session_settings,
 };
 use crate::driver::claude::spawn::launch::control_only::ClaudeShortProcessArrival;
 use crate::driver::claude::spawn::launch::installed_build::{
@@ -54,12 +56,16 @@ use crate::driver::claude::spawn::launch::installed_build::{
 };
 use crate::driver::claude::spawn::launch::one_turn::{ClaudeOneTurnOutcome, ClaudeOneTurnRequest};
 use crate::driver::claude::spawn::launch::session_listing::ClaudeSessionListing;
-use crate::driver::claude::spawn::settings::ClaudeSessionAdvisor;
+use crate::driver::claude::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::GetCapabilitiesResult;
 use crate::driver::session_control::SubagentDefinition;
 use crate::process_identity::ProviderProcessIdentity;
 use crate::runtime_binding::test_store::spawned_build;
+use crate::spawned_version::ResolvedProviderExecutable;
+
+/// The program a scripted session's doctor run starts: one that prints nothing and exits 0.
+const SILENT_PROGRAM: &str = "/usr/bin/true";
 
 /// The build every scripted process reports.
 pub(super) const SCRIPTED_BUILD_VERSION: &str = "2.1.0";
@@ -95,6 +101,19 @@ pub(crate) struct ScriptedOneTurnRecord {
     pub(crate) text: String,
 }
 
+/// What one one-turn process the driver asked for starts with, and how far it may act.
+pub(crate) struct ScriptedOneTurnStart {
+    /// Its starting environment.
+    pub(crate) environment: Vec<(String, String)>,
+    /// The settings document a bring-up composes from its legs.
+    pub(crate) settings: Value,
+    /// The deny rules it carries in place of the person's settings files; `None` where it loads
+    /// those files.
+    pub(crate) deny_rules_only: Option<Vec<String>>,
+    /// Whether it is handed the daemon's in-process tool servers.
+    pub(crate) has_tool_servers: bool,
+}
+
 #[derive(Default)]
 struct ScriptedStartTables {
     sessions: VecDeque<Result<Arc<ScriptedChannel>, String>>,
@@ -111,7 +130,7 @@ struct ScriptedStartTables {
     // Each scripted one turn's outcome, and what it waits for before answering it.
     one_turn_outcomes: VecDeque<(ClaudeOneTurnOutcome, OneTurnWait)>,
     one_turns: Vec<ScriptedOneTurnRecord>,
-    one_turn_environments: Vec<Vec<(String, String)>>,
+    one_turn_starts: Vec<ScriptedOneTurnStart>,
     account_server_channels: VecDeque<Arc<ScriptedChannel>>,
     account_server_holds: VecDeque<oneshot::Receiver<()>>,
     account_server_reads: usize,
@@ -177,7 +196,7 @@ pub(crate) struct ScriptedStarts {
     tables: Mutex<ScriptedStartTables>,
     started: Notify,
     /// The keychain a scripted sign-in saves into, which the driver a test builds reads.
-    pub(crate) keychain: CredentialStore,
+    pub(crate) keychain: StandInKeychain,
 }
 
 impl Default for ScriptedStarts {
@@ -185,7 +204,7 @@ impl Default for ScriptedStarts {
         Self {
             tables: Mutex::default(),
             started: Notify::new(),
-            keychain: CredentialStore::in_memory(),
+            keychain: stand_in_keychain(),
         }
     }
 }
@@ -369,9 +388,9 @@ impl ScriptedStarts {
         std::mem::take(&mut self.lock().one_turns)
     }
 
-    /// Takes the environment of each one-turn process run so far.
-    pub(crate) fn take_one_turn_environments(&self) -> Vec<Vec<(String, String)>> {
-        std::mem::take(&mut self.lock().one_turn_environments)
+    /// Takes what each one-turn process run so far started with, and how far it may act.
+    pub(crate) fn take_one_turn_starts(&self) -> Vec<ScriptedOneTurnStart> {
+        std::mem::take(&mut self.lock().one_turn_starts)
     }
 
     /// Waits until at least `count` session starts were recorded since the last take.
@@ -439,13 +458,23 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 },
                 initialize,
                 settings_readback: ClaudeSettingsReadback {
-                    cleanup_period_days: None,
+                    settings_report: ClaudeSettingsReport::default(),
                     auto_memory_enabled: None,
                     attached_advisor: ClaudeAttachedAdvisor::Unreported,
                     resolved_advisor,
                     ultracode: None,
                 },
                 spawned_version: spawned_build(SCRIPTED_BUILD_VERSION, "/scripted/claude"),
+                // A program that prints nothing, so the session's doctor run reports nothing.
+                executable: ResolvedProviderExecutable {
+                    requested_command: "claude".to_owned(),
+                    resolved_executable_path: PathBuf::from(SILENT_PROGRAM),
+                    start: ProgramStart {
+                        program: PathBuf::from(SILENT_PROGRAM),
+                        leading_arguments: Vec::new(),
+                    },
+                    environment: Vec::new(),
+                },
             })
         }
         .boxed()
@@ -483,9 +512,17 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 permission_mode: request.permission_mode,
                 text: request.text.text.clone(),
             });
-            tables
-                .one_turn_environments
-                .push(request.spawn.legs.spawn_environment.clone());
+            let settings = compose_claude_session_settings(&request.spawn, request.pre_approvals)
+                .expect("a scripted one turn's settings compose");
+            tables.one_turn_starts.push(ScriptedOneTurnStart {
+                environment: request.spawn.legs.spawn_environment.clone(),
+                settings: serde_json::to_value(settings).expect("the settings serialize"),
+                deny_rules_only: match request.pre_approvals {
+                    ClaudePreApprovals::Kept => None,
+                    ClaudePreApprovals::DenyRulesOnly(deny_rules) => Some(deny_rules.to_vec()),
+                },
+                has_tool_servers: request.spawn.in_process_servers.is_some(),
+            });
             tables.one_turn_outcomes.pop_front()
         };
         let (outcome, wait) = outcome.unwrap_or_else(|| {
@@ -647,14 +684,11 @@ impl ClaudeProcessStarts for ScriptedStarts {
                     .await
                     .map_err(ClaudeLaunchError::Spawn)?;
                 }
-                ScriptedSignInPlace::Keychain => self
-                    .keychain
-                    .write(
-                        &claude_keychain_service(&start.environment),
-                        &claude_keychain_account(&start.environment),
-                        &SecretString::from(credentials.to_string()),
-                    )
-                    .map_err(|error| ClaudeLaunchError::Spawn(std::io::Error::other(error)))?,
+                ScriptedSignInPlace::Keychain => self.keychain.put_item(
+                    &claude_keychain_service(&start.environment),
+                    &claude_keychain_account(&start.environment),
+                    credentials.to_string().as_bytes(),
+                ),
             }
             let channel: Arc<dyn ClaudeProcessChannel> = channel;
             Ok(ClaudeMcpProcess {
@@ -730,4 +764,21 @@ fn scripted_arrivals(
 // A start that fails as a spawn the system refused.
 fn spawn_failure(reason: &str) -> ClaudeLaunchError {
     ClaudeLaunchError::Spawn(std::io::Error::other(reason.to_owned()))
+}
+
+/// A stand-in keychain whose tool is this module's stand-in test, answering every call as Apple's
+/// keychain tool would.
+pub(crate) fn stand_in_keychain() -> StandInKeychain {
+    StandInKeychain::new(
+        &harness_test_name(module_path!(), "the_keychain_tool_stand_in"),
+        &[],
+    )
+}
+
+/// The keychain tool's stand-in, run as `security` through a stand-in keychain's script; it does
+/// nothing in any other run.
+#[test]
+#[ignore = "run only as the keychain tool's stand-in, through a stand-in keychain's script"]
+fn the_keychain_tool_stand_in() {
+    run_keychain_tool_stand_in();
 }

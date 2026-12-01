@@ -36,8 +36,8 @@ use tokio::time::Instant;
 
 use crate::driver::codex::delivery::frames::turns::codex_compaction_wait_key;
 use crate::driver::codex::event_normalizer::{
-    CODEX_ITEM_COMPLETED_METHOD, CODEX_THREAD_SETTINGS_UPDATED_METHOD, CODEX_TURN_COMPLETED_METHOD,
-    CODEX_TURN_STARTED_METHOD,
+    CODEX_ITEM_COMPLETED_METHOD, CODEX_SKILLS_CHANGED_METHOD, CODEX_THREAD_SETTINGS_UPDATED_METHOD,
+    CODEX_TURN_COMPLETED_METHOD, CODEX_TURN_STARTED_METHOD,
 };
 use crate::driver::codex::lifecycle::CodexDriverParts;
 use crate::driver::codex::lifecycle::account_move::CodexBindingMove;
@@ -94,9 +94,6 @@ pub(super) const USAGE_RECORDER_QUEUE: usize = 256;
 struct UsageRecorderEnded {
     lost: usize,
 }
-
-/// Codex's signal that the skills it lists for a conversation changed.
-const CODEX_SKILLS_CHANGED_METHOD: &str = "skills/changed";
 
 /// One session's task: its record until it is let go, its routing band and its turn waits.
 pub(crate) struct CodexSessionIntake {
@@ -207,6 +204,7 @@ impl CodexSessionIntake {
             run_control: &parts.run_control,
             config_forks: &parts.config_forks,
             delivery: &parts.delivery,
+            peer_messages: &parts.peer_messages,
         }
     }
 
@@ -726,6 +724,19 @@ impl CodexSessionInboundHandler for CodexSessionIntake {
 
     fn exported_responses(&mut self, exported: Vec<CodexExportedResponse>) -> BoxFuture<'_, ()> {
         self.price_exported_responses(exported).boxed()
+    }
+
+    fn settings_reading_began(&mut self) -> BoxFuture<'_, ()> {
+        async move {
+            // A record let go has no session to post on.
+            if let Some(record) = &self.record {
+                self.parts
+                    .delivery
+                    .deliver_settings_reading_began(record)
+                    .await;
+            }
+        }
+        .boxed()
     }
 
     fn next_deadline(&self) -> Option<Instant> {

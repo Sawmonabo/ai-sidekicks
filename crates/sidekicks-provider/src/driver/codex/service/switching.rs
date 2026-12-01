@@ -5,7 +5,8 @@
 //! key over handed tokens; either is held in memory alone. The sign-in is handed
 //! at each start or rejoin of the service, before it answers, so before any resume or admission
 //! there; at a switch, and at any hand onto another account than the one carried, its answer the
-//! acknowledgment that moves every session on the service with it; and when a limits read in the
+//! place among the service's frames where every session on it moves with it, between their turns;
+//! and when a limits read in the
 //! carried account's home finds its access token renewed, and when the API key of the account it
 //! carries on its key is re-supplied. Never on a timer, since each such login refreshes the tool
 //! servers of every conversation loaded there.
@@ -16,8 +17,11 @@
 //! here answers. A switch off another account opens a hand-back window over the sessions it moved,
 //! checked by one `account/read` once the hand is let go: a login refused there hands the previous
 //! account back.
+//! A switch, a session start's hand onto another account and a re-supplied key's hand are held
+//! until no turn runs on the service, in `held`.
 
 pub(crate) mod hand_back;
+pub(crate) mod held;
 mod refresh;
 /// What a test of the switching service's moves runs its sessions and binding store on.
 #[cfg(test)]
@@ -30,7 +34,7 @@ pub(crate) mod test_sign_in;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use secrecy::SecretString;
 use serde_json::value::RawValue;
@@ -43,7 +47,9 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::unix_time::read_unix_time_ms;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+
+use self::held::{CodexSwitchAsker, CodexSwitchLanding, HeldSwitch};
 
 use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::account::api_key::read_codex_api_key;
@@ -81,7 +87,8 @@ pub(crate) struct CodexNamedMove {
 }
 
 /// The account the switching service carries, the sign-in it was last handed for it, the renewer
-/// its token refreshes are answered through, and the hand-back window of its last switch.
+/// its token refreshes are answered through, the hand-back window of its last switch, and the
+/// switch held until the service's turns end.
 pub(crate) struct CodexSwitchingAccount {
     provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
     // Shared with the hook a switch's answer runs on the connection's reader.
@@ -94,6 +101,14 @@ pub(crate) struct CodexSwitchingAccount {
     renewer: OnceLock<CodexTokenRenewer>,
     // Shared with the hook a switch's answer runs, which opens it, and with its check's task.
     windows: Arc<HandBackWindows>,
+    // The one switch waiting for the service's turns to end, which a newer one joins.
+    held: Mutex<Option<HeldSwitch>>,
+    // `true` from a switch's hold until its login is answered and no other is held, while every
+    // turn start on the switching service waits.
+    is_switch_held: watch::Sender<bool>,
+    // The switching service last signed in at its start, set under the hand: the one a held switch
+    // lands on, so a service started beside another takes the landing.
+    serving: Mutex<Weak<CodexService>>,
 }
 
 // The account the service carries and the kind of sign-in last handed for it.
@@ -180,6 +195,9 @@ impl CodexSwitchingAccount {
             hands: tokio::sync::Mutex::default(),
             renewer: OnceLock::new(),
             windows: Arc::default(),
+            held: Mutex::default(),
+            is_switch_held: watch::channel(false).0,
+            serving: Mutex::default(),
         }
     }
 
@@ -207,107 +225,112 @@ impl CodexSwitchingAccount {
     /// account it carries, else of Codex's current account, and carries that account; a service
     /// that carried none moves every session attached to it onto that account, as a switch does.
     /// An API-key account's key is handed once the service is signed out of any other kind of
-    /// sign-in; a key refused after that sign-out leaves it carrying none. Fails with the refusal
-    /// of an account with no current one, no `ChatGPT` sign-in in its home or no key sealed, as
-    /// its home or key cannot be read, and with Codex's refusal of the sign-out or the login.
+    /// sign-in; a key refused after that sign-out leaves it carrying none. Signed in, the service
+    /// is the one a held switch lands on. Fails with the refusal of an account with no current
+    /// one, no `ChatGPT` sign-in in its home or no key sealed, as its home or key cannot be read,
+    /// and with Codex's refusal of the sign-out or the login.
     pub(crate) async fn hand_at_start(
         &self,
         service: &Arc<CodexService>,
         connection: &CodexAppServerConnection,
     ) -> Result<(), CodexError> {
         let hand = self.hands.lock().await;
-        let Some(provider_account_id) = self.carried_account() else {
-            let current = read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id())
-                .await
-                .map_err(CodexError::Driver)?;
-            // Carrying none, the service has no account to hand back to, so no window opens.
-            return self
-                .hand_switch_holding(&hand, service, connection, current, Vec::new(), None)
-                .await
-                .map(drop);
-        };
-        let login = self.read_login(&provider_account_id).await?;
-        let prepared = self.prepare_login(connection, login).await?;
-        self.windows.close();
-        self.settle_handed_login(
-            connection
-                .request(CODEX_LOGIN_START_METHOD, &prepared.params)
-                .await,
-            prepared.is_signed_out,
-        )?;
-        carry(
-            &self.carried,
-            &self.switches,
-            provider_account_id,
-            prepared.sign_in,
-        );
-        Ok(())
+        let handed = async {
+            let Some(provider_account_id) = self.carried_account() else {
+                let current =
+                    read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id())
+                        .await
+                        .map_err(CodexError::Driver)?;
+                // Carrying none, the service has no account to hand back to, so no window opens.
+                return self
+                    .hand_switch_holding(&hand, service, connection, current, Vec::new(), None)
+                    .await
+                    .map(drop);
+            };
+            let login = self.read_login(&provider_account_id).await?;
+            let prepared = self.prepare_login(connection, login).await?;
+            self.windows.close();
+            self.settle_handed_login(
+                connection
+                    .request(CODEX_LOGIN_START_METHOD, &prepared.params)
+                    .await,
+                prepared.is_signed_out,
+            )?;
+            carry(
+                &self.carried,
+                &self.switches,
+                provider_account_id,
+                prepared.sign_in,
+            );
+            Ok(())
+        }
+        .await;
+        if handed.is_ok() {
+            *lock(&self.serving) = Arc::downgrade(service);
+        }
+        handed
     }
 
     /// Hands the switching `service` the sign-in of `to`'s account, the switch's one call for
-    /// `actor`: at its answer's place among the service's frames its readings start afresh, it
-    /// carries `to`, and every session attached to it is queued its move onto `to`, each of
-    /// `named` with its lead's binding and its switch's wait, every other one reported as moved by
-    /// `actor`; a refused login moves nothing and leaves it carrying what it did, or nothing where
-    /// it was signed out for a key. A switch off another account then checks its hand-back window.
-    /// Fails as [`Self::hand_at_start`] does, before anything is sent where `to` has no sign-in to
-    /// hand, and while the service has no connection.
+    /// `actor`, once no turn runs on it, every turn start there waiting meanwhile, telling
+    /// `accepted` once the switch is held; a person's switch asked while this one is held takes its
+    /// place, so one login onto the newest account lands both. At the login's answer's place among
+    /// the service's frames its readings start afresh, it carries the account landed on, and every
+    /// session attached to it is queued its move there, each of `named` with its lead's binding and
+    /// its switch's wait, every other one reported as moved by `actor`; a refused login moves
+    /// nothing and leaves it carrying what it did, or nothing where it was signed out for a key. A
+    /// switch off another account then checks its hand-back window. Answers where it landed, with
+    /// the sessions of `named` a newer switch named too, once the login is answered, and fails as
+    /// [`Self::hand_at_start`] does, before anything is sent where the account has no sign-in to
+    /// hand, and while the service has no connection; a caller whose switch another joined gets a
+    /// copy of the failure.
     pub(crate) async fn hand_switch(
         &self,
         service: &Arc<CodexService>,
         to: ProviderAccountId,
         named: Vec<CodexNamedMove>,
         actor: DeviceId,
-    ) -> Result<(), CodexError> {
-        let hand = self.hands.lock().await;
-        self.hand_switch_then_check(hand, service, to, named, Some(actor))
-            .await
+        accepted: oneshot::Sender<()>,
+    ) -> Result<CodexSwitchLanding, CodexError> {
+        self.hold_switch(
+            service,
+            to,
+            named,
+            CodexSwitchAsker::Person(actor),
+            Some(accepted),
+        )
+        .await
     }
 
-    /// Hands the switching `service` `to`'s sign-in as a switch does where it carries another
-    /// account or none, so a session following the current account starts on `to` though no
-    /// switch moved the service there, and every session already on it moves with it; a service
-    /// carrying `to` is handed nothing. Fails as [`Self::hand_switch`] does.
+    /// Hands the switching `service` `to`'s sign-in as a switch does, held the same way, where it
+    /// carries another account or none, so a session following the current account starts on `to`
+    /// though no switch moved the service there, and every session already on it moves with it; a
+    /// switch held already is joined as it is, the session opening once it lands. A service
+    /// carrying `to` with no switch held is handed nothing. Fails as [`Self::hand_switch`] does.
     pub(crate) async fn carry_for_session(
         &self,
         service: &Arc<CodexService>,
         to: &ProviderAccountId,
     ) -> Result<(), CodexError> {
-        let hand = self.hands.lock().await;
-        if self.carried_account().as_ref() == Some(to) {
+        if lock(&self.held).is_none() && self.carried_account().as_ref() == Some(to) {
             return Ok(());
         }
-        self.hand_switch_then_check(hand, service, to.clone(), Vec::new(), None)
-            .await
+        self.hold_switch(
+            service,
+            to.clone(),
+            Vec::new(),
+            CodexSwitchAsker::SessionStart,
+            None,
+        )
+        .await
+        .map(drop)
     }
 
-    // The switch's login under `hand`, as `hand_switch_holding` sends it, then, with the hand let
-    // go, the check of the hand-back window it opened: the check's refresh is answered under the
-    // hand.
-    async fn hand_switch_then_check(
-        &self,
-        hand: tokio::sync::MutexGuard<'_, ()>,
-        service: &Arc<CodexService>,
-        to: ProviderAccountId,
-        named: Vec<CodexNamedMove>,
-        actor: Option<DeviceId>,
-    ) -> Result<(), CodexError> {
-        let connection = service.connection()?;
-        let opened = self
-            .hand_switch_holding(&hand, service, &connection, to, named, actor)
-            .await?;
-        drop(hand);
-        if let Some(window) = opened {
-            self.check_window(service, connection, window);
-        }
-        Ok(())
-    }
-
-    // The switch's login, sent on `connection` under `_hand`, its answer the acknowledgment that
-    // moves the service and every session attached to it onto `to`, those `named` not reported as
-    // moved by `actor`, the person whose switch it is, or else by no one; a key's sign-out before
-    // it moves nothing. A switch off another account opens the hand-back window over every session
-    // it moved, whose serial it answers.
+    // The switch's login, sent on `connection` under `_hand`. Its answer is the place among the
+    // service's frames where the service and every session attached to it move onto `to`; each
+    // session not in `named` is reported as moved by `actor`, the person whose switch it is, or
+    // else by no one. A key's sign-out before it moves nothing. A switch off another account opens
+    // the hand-back window over every session it moved, whose serial it answers.
     async fn hand_switch_holding(
         &self,
         _hand: &tokio::sync::MutexGuard<'_, ()>,
@@ -388,32 +411,33 @@ impl CodexSwitchingAccount {
         Ok(true)
     }
 
-    /// Hands the switching service on `connection` `api_key`, just re-supplied for
-    /// `provider_account_id`'s account, where it carries that account on its key, so its running
-    /// conversations take the new key; carrying another account or that one on tokens, it is
-    /// handed nothing, its next hand reading the sealed key. The carried account is checked under
-    /// the hand and stays as it was. Fails with Codex's refusal of the login.
+    /// Hands the switching `service` `api_key`, just re-supplied for `provider_account_id`'s
+    /// account, where it carries that account on its key, so its
+    /// conversations take the new key, held as a switch is until no turn runs there, since the
+    /// login cuts every request in flight; a switch held already is joined as it is. Carrying
+    /// another account or that one on tokens, it is handed nothing, its next hand reading the
+    /// sealed key. Fails with Codex's refusal of the login.
     pub(crate) async fn hand_resupplied_key(
         &self,
-        connection: &CodexAppServerConnection,
+        service: &Arc<CodexService>,
         provider_account_id: &ProviderAccountId,
         api_key: SecretString,
     ) -> Result<(), CodexError> {
-        let _hand = self.hands.lock().await;
-        if !matches!(self.carried_token(), Some((carried, None)) if carried == *provider_account_id)
-        {
+        let is_carried_on_its_key = matches!(
+            self.carried_token(),
+            Some((carried, None)) if carried == *provider_account_id
+        );
+        if lock(&self.held).is_none() && !is_carried_on_its_key {
             return Ok(());
         }
-        let prepared = self
-            .prepare_login(connection, CodexHandedLogin::ApiKey(api_key))
-            .await?;
-        self.windows.close();
-        self.settle_handed_login(
-            connection
-                .request(CODEX_LOGIN_START_METHOD, &prepared.params)
-                .await,
-            prepared.is_signed_out,
+        self.hold_switch(
+            service,
+            provider_account_id.clone(),
+            Vec::new(),
+            CodexSwitchAsker::KeyResupply(api_key),
+            None,
         )
+        .await
         .map(drop)
     }
 
