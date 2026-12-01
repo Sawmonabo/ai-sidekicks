@@ -710,7 +710,8 @@ fn ending_error(error: &DaemonEndingError) -> Value {
         | DaemonEndingError::Wait(_)
         | DaemonEndingError::End(_)
         | DaemonEndingError::EndTask(_)
-        | DaemonEndingError::RepairingNotEnded { .. } => {
+        | DaemonEndingError::RepairingNotEnded { .. }
+        | DaemonEndingError::StaleStopRecord(_) => {
             wire_value(&JsonRpcError::internal(untyped_call::error_text(error)))
         }
     }

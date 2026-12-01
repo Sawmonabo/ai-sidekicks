@@ -463,8 +463,9 @@ impl ShellRecord {
     }
 
     // Takes out the open output subscriptions of `transport_id` that `is_ended` picks, stops
-    // counting the connection as a watcher once none of its own is left, and closes the pastes
-    // those panes left open; answers the subscriptions it took out.
+    // counting the connection as a watcher once none of its own is left, and leaves open the paste
+    // each of those panes had open, for its next subscription, before the hold's release closes
+    // every paste not left open; answers the subscriptions it took out.
     fn end_streams(
         &self,
         transport_id: TransportId,
@@ -494,7 +495,7 @@ impl ShellRecord {
             self.apply_read_change(change);
         }
         for subscription_id in &ended {
-            self.input.close_paste_of(*subscription_id);
+            self.input.leave_paste_of(*subscription_id);
         }
         ended
     }
@@ -577,8 +578,6 @@ impl ShellOutputSource for ShellRecord {
         {
             return;
         }
-        // Before the release, whose change of holder closes every paste not left open.
-        self.input.leave_paste_of(subscription_id);
         let lease = Arc::clone(&self.lease);
         let terminal_id = self.terminal_id.clone();
         self.deps.runtime.spawn(async move {
