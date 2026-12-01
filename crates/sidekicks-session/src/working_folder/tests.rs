@@ -8,7 +8,8 @@ use serde_json::json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::folders::RepoMountRequest;
-use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId};
+use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId};
+use sidekicks_contracts::repo::workspace::WorkspaceBindRequest;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::directory::{
@@ -582,6 +583,19 @@ async fn a_removed_trees_sweep_passes_over_a_bound_session_until_its_run_ends() 
     let tree = PathBuf::from(tree);
     let run_id = fixture.bind_running_run().await;
     insert_session_row(&fixture.roots.rows, OTHER_SESSION_ID, None, None);
+    // A move is held for the asking session's own workspace, whose mount its sweep names.
+    let other_workspace_id = fixture
+        .roots
+        .workspaces
+        .bind(&WorkspaceBindRequest {
+            session_id: SessionId::new(OTHER_SESSION_ID).expect("the id is a UUID"),
+            repo_mount_id: RepoMountId::new(MOUNT_ID).expect("the id is a UUID"),
+            execution_mode: ExecutionMode::BoundRoot,
+            directory: None,
+        })
+        .await
+        .expect("the other session binds")
+        .workspace_id;
     fixture
         .roots
         .rows
@@ -589,7 +603,11 @@ async fn a_removed_trees_sweep_passes_over_a_bound_session_until_its_run_ends() 
             "UPDATE sessions \
              SET pending_working_folder = ?1, pending_working_folder_workspace_id = ?2 \
              WHERE id = ?3",
-            params![tree.to_string_lossy(), OTHER_WORKSPACE_ID, OTHER_SESSION_ID],
+            params![
+                tree.to_string_lossy(),
+                other_workspace_id.text().as_str(),
+                OTHER_SESSION_ID
+            ],
         )
         .expect("the other session holds a move into the tree");
     fixture

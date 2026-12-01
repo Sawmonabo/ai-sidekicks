@@ -373,13 +373,14 @@ async fn the_status_read_names_the_sign_in_as_claude_code_s_own_status_does(
 
 // A stand-in for `claude` whose `auth login` shows its address and prompt, finishes in the browser
 // a moment later with no code pasted, and whose status read then answers as Claude Code answers for
-// a claude.ai subscriber: its subscription and email, and no token source.
+// a claude.ai subscriber: its subscription and email, and no token source. The subcommand follows
+// the settings document the daemon passes first.
 fn browser_login_stand_in() -> String {
     format!(
-        "#!/bin/sh\nif [ \"$1\" = auth ]; then\n\
+        "#!/bin/sh\nfor argument in \"$@\"; do\nif [ \"$argument\" = auth ]; then\n\
          printf \"If the browser didn't open, visit: %s\\n\" '{SIGN_IN_ADDRESS}'\n\
          printf 'Paste code here if prompted > '\nsleep 1\nprintf 'Login successful.\\n'\nexit 0\n\
-         fi\n{}",
+         fi\ndone\n{}",
         status_stand_in(SUBSCRIBER_ACCOUNT)
     )
 }

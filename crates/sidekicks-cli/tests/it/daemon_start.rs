@@ -1,15 +1,13 @@
-//! `sidekicks daemon start` against the built daemon program and stand-ins for it, each run under a
-//! home, temporary folder and runtime folder of the test's own, every process it starts ended
-//! before the test returns.
+//! `sidekicks daemon start` against the built daemon program, started apart from the account
+//! through its launcher, and stand-ins for it, each run under a home, temporary folder and runtime
+//! folder of the test's own, every process it starts ended before the test returns.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use sidekicks_platforms::pin_running_process;
 
-use crate::helpers::{
-    DaemonEnding, PrivateFolders, STOP_GRACE, built_daemon_program, path_text, text,
-};
+use crate::helpers::{DaemonEnding, PrivateFolders, STOP_GRACE, path_text, text};
 
 /// Ends the process whose id the stand-in wrote to `pid_file`, where it still runs, when it drops.
 struct StandInEnding {
@@ -37,7 +35,7 @@ fn read_pid(pid_file: &Path) -> Option<u32> {
 #[test]
 fn a_start_reports_success_once_the_daemon_answers_and_a_second_start_spawns_nothing() {
     let folders = PrivateFolders::new();
-    let daemon = built_daemon_program();
+    let daemon = folders.write_isolated_daemon_launcher();
     let _ending = DaemonEnding::new(&folders);
 
     // A debug build's first launch, its large program checked by the system, can pass the default

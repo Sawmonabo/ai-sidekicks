@@ -16,6 +16,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::test_registry::registry_of_first_providers;
+use sidekicks_session::auto_title::message_first_words;
 use sidekicks_session::service::{SESSION_SERVICE_STATEMENT_CAPACITY, SessionService};
 use sidekicks_store::credential_store::SecretKeychain;
 use sidekicks_store::credential_store::service::KeychainService;
@@ -247,12 +248,18 @@ async fn a_message_past_a_page_reads_on_by_its_lines_to_its_last() {
     let lines: Vec<String> = std::iter::once(long_line.clone())
         .chain((2..=6_000).map(|line| format!("line {line:05}")))
         .collect();
+    let message = lines.join("\n");
     let (_, message_id) = insert_test_event(
         &reader,
         builder,
         json!({
             "type": SessionEventType::UserMessageSent.as_str(),
-            "payload": {"sessionId": builder, "actor": "person", "message": lines.join("\n")},
+            "payload": {
+                "sessionId": builder,
+                "actor": "person",
+                "message": message,
+                "firstWords": message_first_words(&message, &[]),
+            },
         }),
         None,
         AT,

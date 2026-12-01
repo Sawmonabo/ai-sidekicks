@@ -519,6 +519,9 @@ async fn the_frames_read_before_the_close_ended_the_process_end_their_run_as_int
         .start_run(start_params(session_id, run_id))
         .await
         .expect("the run starts");
+    // The start's settings reading posts off the session's task first; the hold is for the first
+    // frame's delivery, which that task makes.
+    settle().await;
     let release_engine = fixture.engine.hold_next_delivery();
     let release_close = channel.hold_next_close();
 

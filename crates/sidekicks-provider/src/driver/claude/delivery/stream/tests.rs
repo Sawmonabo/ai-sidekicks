@@ -377,6 +377,8 @@ async fn each_unnumbered_turn_of_a_run_settles_its_own_end() {
 #[tokio::test(start_paused = true)]
 async fn a_frame_no_run_holds_is_reported_once_per_kind_and_adds_nothing() {
     let session = ScriptedSession::new().await;
+    session.wait_for_start_settings_reading().await;
+    let start_calls = session.engine.calls().len();
     let recorded = RecordedEvents::default();
     let recording = recorded.record_until_dropped();
 
@@ -390,7 +392,7 @@ async fn a_frame_no_run_holds_is_reported_once_per_kind_and_adds_nothing() {
         recorded.field_on("driver.normalize.unmappedWireKind", "raw_wire_type"),
         ["assistant"]
     );
-    assert_eq!(session.engine.calls(), []);
+    assert_eq!(session.engine.calls().split_off(start_calls), []);
 }
 
 // Killed by a router that reads an unlisted family as connection-scoped, by a reader that writes
@@ -398,6 +400,8 @@ async fn a_frame_no_run_holds_is_reported_once_per_kind_and_adds_nothing() {
 #[tokio::test(start_paused = true)]
 async fn an_unlisted_frame_family_is_quarantined_once_and_adds_nothing() {
     let session = ScriptedSession::new().await;
+    session.wait_for_start_settings_reading().await;
+    let start_calls = session.engine.calls().len();
     session.hold_lead_turn("lead");
     let unlisted = json!({
         "type": "system",
@@ -416,7 +420,7 @@ async fn an_unlisted_frame_family_is_quarantined_once_and_adds_nothing() {
         recorded.field_on("driver.threadRouter.quarantined", "raw_wire_type"),
         ["system/brand_new"]
     );
-    assert_eq!(session.engine.calls(), []);
+    assert_eq!(session.engine.calls().split_off(start_calls), []);
 }
 
 // Killed by quarantining a `result` whose subtype the census does not list (the `result/` arm of

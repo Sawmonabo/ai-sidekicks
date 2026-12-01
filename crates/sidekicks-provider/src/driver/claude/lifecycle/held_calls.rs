@@ -36,15 +36,19 @@ use crate::driver::claude::session::transport::channel::ClaudeProcessChannel;
 use crate::driver::claude::session::transport::control::ClaudeControlRequest;
 use crate::driver::claude::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::driver::claude::spawn::arguments::ClaudeConversationStart;
-use crate::driver::claude::spawn::launch::bring_up::{ClaudeBringUpRequest, ClaudeSessionSpawn};
+use crate::driver::claude::spawn::launch::bring_up::{
+    ClaudeBringUpRequest, ClaudeSessionSpawn, open_claude_tool_servers,
+};
 use crate::driver::claude::spawn::launch::control_only::{
     ClaudeShortProcessArrival, ForwardedArrivals,
 };
 use crate::driver::claude::spawn::launch::one_turn::answer_unwatched;
+use crate::driver::claude::spawn::legs::{ClaudeCallbackToolRegistry, bind_claude_callback_tools};
 use crate::driver::claude::spawn::settings::ClaudePreApprovals;
 use crate::driver::contract::error::DriverError;
 use crate::driver::session_control::{HeldCallsSettle, SettleHeldToolCallsParams};
 use crate::port::held_tool_calls::HeldToolCall;
+use crate::port::tool_server_route::ToolServerConversation;
 
 /// How long a person's close, or an undo, waits for Claude Code to take its held tasks' stops; at
 /// rest, from the moment the resumed process is up to the last answer.
@@ -356,7 +360,47 @@ impl ClaudeDriver {
                 return kept;
             }
         };
-        let servers = self.sources.ports.in_process_tool_servers.port();
+        // The process names the daemon's in-process servers, so a task on one of them is restored
+        // and stopped; it offers no callback tool, and its binding refuses a stray call.
+        let host = match self.sources.ports.callback_tool_host.require_port() {
+            Ok(host) => host,
+            Err(error) => {
+                tracing::warn!(
+                    %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "the process that stops a closed Claude Code session's surviving tasks has no \
+                     callback-tool host, so none of them is stopped"
+                );
+                return kept;
+            }
+        };
+        let in_process_tool_servers = self.sources.ports.in_process_tool_servers.port();
+        let (legs, callback_tools) = bind_claude_callback_tools(
+            legs,
+            &ClaudeCallbackToolRegistry {
+                host,
+                is_in_process_route_registered: in_process_tool_servers.is_some(),
+            },
+            None,
+        );
+        let servers = match open_claude_tool_servers(
+            in_process_tool_servers,
+            session_id,
+            ToolServerConversation::mint(),
+            callback_tools.dispatcher(),
+        ) {
+            Ok(servers) => servers,
+            Err(error) => {
+                callback_tools.rollback();
+                tracing::warn!(
+                    %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "the in-process tool servers of the process that stops a closed Claude Code \
+                     session's surviving tasks could not be opened, so none of them is stopped"
+                );
+                return kept;
+            }
+        };
         let (listener, mut arrivals) = ForwardedArrivals::open();
         let resume_handle = conversation.provider_session_id.clone();
         let started = self
@@ -366,7 +410,7 @@ impl ClaudeDriver {
                     legs: &legs,
                     session_rules: &[],
                     step_bound: None,
-                    in_process_servers: servers,
+                    in_process_servers: servers.as_ref(),
                     path_rules: PathRules::NATIVE,
                 },
                 provider_session_id: resume_handle.clone(),
@@ -382,6 +426,7 @@ impl ClaudeDriver {
         let channel = match started {
             Ok(started) => started.channel,
             Err(error) => {
+                callback_tools.rollback();
                 tracing::warn!(
                     %session_id,
                     error = &error as &(dyn Error + 'static),
@@ -396,7 +441,7 @@ impl ClaudeDriver {
             session_id,
             provider_account_id: account,
             channel: Arc::clone(&channel),
-            servers: servers.cloned(),
+            servers,
         };
         let stops = stop_restored_tasks(&tool_calls, &context, &mut arrivals, surviving);
         if timeout_at(Instant::now() + HELD_TASK_STOP_BOUND, stops)

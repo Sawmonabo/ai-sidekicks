@@ -3,6 +3,7 @@
 //! a second service that failed to start is tried again at the next check, and a move toward a
 //! service and its retire exclude each other.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -508,6 +509,10 @@ async fn run_a_busy_session(
                     waits.push(answer);
                 }
                 let _unheard = reply.send(wait);
+            }
+            // No earlier move left a helper to reopen.
+            CodexSessionInbound::Call(CodexSessionCall::TakeHelperReopenWaits { reply }) => {
+                let _unheard = reply.send(HashMap::new());
             }
             CodexSessionInbound::Call(CodexSessionCall::ResumeInPlace { resume, reply }) => {
                 let _unheard = resumed_on.send(resume.service.id());
