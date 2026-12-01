@@ -1,6 +1,6 @@
 //! What the tests of the built program share: a home, temporary folder and runtime folder of a
-//! test's own, the built daemon program, the ending of the daemon a test started, and readers of a
-//! run's output.
+//! test's own, the built daemon program and the launcher that starts it apart from the account,
+//! the ending of the daemon a test started, and readers of a run's output.
 
 use std::env::consts::EXE_SUFFIX;
 use std::fs;
@@ -17,6 +17,11 @@ use tempfile::TempDir;
 
 /// How long a process the test ends has between the stop and the kill.
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(5);
+
+// The daemon program's argument that starts the service apart from the account; the command line
+// cannot link the daemon's crate that names it, and a word the daemon does not know ends its
+// program before any service starts.
+const ISOLATED_SERVICE_MODE: &str = "isolated-service";
 
 /// A home, temporary folder and runtime folder of the test's own, so nothing it starts reads or
 /// writes the person's.
@@ -67,6 +72,19 @@ impl PrivateFolders {
         )
         .expect("the script is written");
         path
+    }
+
+    /// Writes a launcher that runs the built daemon program as the service apart from the account,
+    /// its secrets in the plain items file under these folders' home and never the account's
+    /// keychain, and answers its path: the `--daemon-path` of a test that starts a real service,
+    /// since the command starts its program with no argument. `exec` keeps the service the very
+    /// process the command started. Panics as [`built_daemon_program`] does.
+    pub(crate) fn write_isolated_daemon_launcher(&self) -> PathBuf {
+        let daemon = built_daemon_program();
+        self.write_script(
+            "isolated-daemon",
+            &format!("exec '{}' {ISOLATED_SERVICE_MODE}", path_text(&daemon)),
+        )
     }
 }
 
