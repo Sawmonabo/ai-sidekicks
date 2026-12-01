@@ -351,9 +351,9 @@ pub(crate) async fn run_claude_one_turn(
     }
 }
 
-/// Answers `asked` on a process no one watches: a tool ask is denied and every other request
-/// passes, and a message for an in-process tool server goes to its server as on the session's own
-/// process, held in `calls`.
+/// Answers `asked` on a process no one watches: a tool ask is denied and every other request the
+/// helper limit left passes, and a message for an in-process tool server goes to its server as on
+/// the session's own process, held in `calls`.
 pub(crate) async fn answer_unwatched(
     calls: &ClaudeToolServerCalls,
     context: ClaudeToolServerCallContext,
