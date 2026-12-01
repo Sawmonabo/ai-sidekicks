@@ -93,7 +93,8 @@ impl ClaudeDriver {
 
 // `copy` locked down for another session's ask, carrying the person's own deny rules from the
 // settings files its process would load, which it loads none of. Fails as the copy cannot be
-// composed or a settings file cannot be read as a strict JSON object.
+// composed, its folder's repository cannot be read, or a settings file cannot be read as a strict
+// JSON object.
 async fn lock_down(
     copy: ClaudeCopyComposition,
     sources: Arc<ClaudeSpawnSources>,
@@ -101,7 +102,7 @@ async fn lock_down(
     let copy = copy.await?;
     let settings_sources = sources
         .read_settings_sources(&copy.legs.spawn_environment, &copy.legs.working_directory)
-        .await;
+        .await?;
     let person_deny_rules = read_claude_deny_list(&settings_sources.sources()).await?;
     Ok(ClaudeSideQuestionCopy {
         reach: ClaudeOneTurnReach::LockedDown { person_deny_rules },
