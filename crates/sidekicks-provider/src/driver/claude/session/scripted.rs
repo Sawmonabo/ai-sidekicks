@@ -40,6 +40,7 @@ use self::daemon_services::{
 use self::driver::{ScriptedDriver, create_params};
 use self::starts::SCRIPTED_BUILD_VERSION;
 use crate::background_work::BackgroundWorkForms;
+use crate::bounded_poll::poll_until;
 use crate::command::running_set::RunningCommandSets;
 use crate::driver::claude::delivery::requests::ClaudeInboundRequests;
 use crate::driver::claude::delivery::stream::ClaudeSessionStream;
@@ -343,6 +344,25 @@ impl ScriptedSession {
         self.channel
             .control_requests()
             .split_off(self.start_requests)
+    }
+
+    /// Waits until the start's first settings reading has posted its `settingsLoaded` notice, which
+    /// a session's first start since the daemon began always posts, so a test reads what comes
+    /// after the start apart from it.
+    pub(crate) async fn wait_for_start_settings_reading(&self) {
+        poll_until(
+            || self.engine.deliveries(),
+            |deliveries| {
+                deliveries.iter().any(|delivery| {
+                    delivery.session_id == Some(self.session_id)
+                        && delivery
+                            .payload
+                            .as_ref()
+                            .is_some_and(|payload| payload["kind"] == "settingsLoaded")
+                })
+            },
+        )
+        .await;
     }
 
     /// Hands the reader's next stream frame over, as the process wrote it.

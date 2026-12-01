@@ -361,6 +361,7 @@ mod tests {
     use sidekicks_provider::driver::PROVIDERS;
     use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
     use sidekicks_provider::driver::test_registry::registry_of_first_providers;
+    use sidekicks_session::auto_title::message_first_words;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::schema::session_directory::insert_session_row;
     use sidekicks_store::database::writer::test_file::{
@@ -406,7 +407,12 @@ mod tests {
                 session_id,
                 json!({
                     "type": "user.message.sent",
-                    "payload": { "sessionId": session_id, "actor": "person", "message": message },
+                    "payload": {
+                        "sessionId": session_id,
+                        "actor": "person",
+                        "message": message,
+                        "firstWords": message_first_words(message, &[]),
+                    },
                 }),
                 None,
                 AT,

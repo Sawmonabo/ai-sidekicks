@@ -346,7 +346,11 @@ mod tests {
             assert_eq!(resumed["params"]["threadId"], "thread-left");
             assert_eq!(
                 resumed["params"]["config"],
-                json!({"memories.use_memories": true, "memories.generate_memories": true}),
+                json!({
+                    "memories.use_memories": true,
+                    "memories.generate_memories": true,
+                    "features.memories": true,
+                }),
                 "the conversation loads under the session's memory switch"
             );
             script.answer(&resumed, &json!({"thread": {"id": "thread-left"}}));
