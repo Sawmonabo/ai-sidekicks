@@ -41,6 +41,7 @@ use crate::driver::claude::spawn::launch::control_only::{
     ClaudeShortProcessArrival, ForwardedArrivals,
 };
 use crate::driver::claude::spawn::launch::one_turn::answer_unwatched;
+use crate::driver::claude::spawn::settings::ClaudePreApprovals;
 use crate::driver::contract::error::DriverError;
 use crate::driver::session_control::{HeldCallsSettle, SettleHeldToolCallsParams};
 use crate::port::held_tool_calls::HeldToolCall;
@@ -375,6 +376,7 @@ impl ClaudeDriver {
                 turn_holds: None,
                 permission_mode: None,
                 messaging_socket: None,
+                pre_approvals: ClaudePreApprovals::Kept,
             })
             .await;
         let channel = match started {

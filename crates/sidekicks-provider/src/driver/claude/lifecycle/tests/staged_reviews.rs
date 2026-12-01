@@ -33,6 +33,7 @@ use crate::driver::claude::spawn::launch::bring_up::{
     ClaudeSessionSpawn, compose_claude_session_settings,
 };
 use crate::driver::claude::spawn::launch::one_turn::{ClaudeOneTurnOutcome, ClaudeOneTurnReply};
+use crate::driver::claude::spawn::settings::ClaudePreApprovals;
 use crate::driver::contract::params_and_results::RunOpeningItem;
 use crate::driver::run_control::InterruptRunRequest;
 use crate::driver::test_registry::new_run_id;
@@ -384,13 +385,16 @@ async fn the_staged_reviews_process_starts_on_a_channel_of_its_own() {
         (&live.spawn_bound_legs, &session_channel),
         (&legs, &review_channel),
     ] {
-        let settings = compose_claude_session_settings(&ClaudeSessionSpawn {
-            legs,
-            session_rules: &[],
-            step_bound: None,
-            in_process_servers: None,
-            path_rules: PathRules::NATIVE,
-        })
+        let settings = compose_claude_session_settings(
+            &ClaudeSessionSpawn {
+                legs,
+                session_rules: &[],
+                step_bound: None,
+                in_process_servers: None,
+                path_rules: PathRules::NATIVE,
+            },
+            ClaudePreApprovals::Kept,
+        )
         .expect("the settings compose");
         let env = &serde_json::to_value(settings).expect("the settings serialize")["env"];
         assert_eq!(

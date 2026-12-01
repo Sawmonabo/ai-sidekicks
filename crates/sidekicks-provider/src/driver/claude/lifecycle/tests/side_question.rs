@@ -24,7 +24,6 @@ use crate::driver::child_records::UnrecordedChildren;
 use crate::driver::claude::session::conversation_home::claude_conversation_home_metadata;
 use crate::driver::claude::session::scripted::binding_id;
 use crate::driver::claude::session::scripted::driver::{ScriptedDriver, resume_params};
-use crate::driver::claude::session::scripted::starts::ScriptedOneTurnReach;
 use crate::driver::claude::session::transport::control::ClaudePermissionMode;
 use crate::driver::claude::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::driver::claude::spawn::launch::ClaudeProcessLauncher;
@@ -165,16 +164,11 @@ async fn a_session_asks_copy_is_locked_down_and_the_persons_holds_no_tool_server
             Some(ClaudePermissionMode::DontAsk),
         ]
     );
-    let reaches = fixture.starts.take_one_turn_reaches();
-    assert_eq!(
-        reaches[0],
-        ScriptedOneTurnReach {
-            deny_rules_only: None,
-            has_tool_servers: false,
-        }
-    );
-    assert!(!reaches[1].has_tool_servers);
-    let deny_rules = reaches[1]
+    let starts = fixture.starts.take_one_turn_starts();
+    assert_eq!(starts[0].deny_rules_only, None);
+    assert!(!starts[0].has_tool_servers);
+    assert!(!starts[1].has_tool_servers);
+    let deny_rules = starts[1]
         .deny_rules_only
         .as_deref()
         .expect("the ask's copy carries only deny rules");
@@ -250,6 +244,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         advisor: ClaudeSessionAdvisor::Unpicked,
         output_style: None,
         command_channel: None,
+        can_ask_for_credentials: false,
     };
     let conversation_files = count_conversation_files(&home.join("projects"));
 

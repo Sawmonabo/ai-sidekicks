@@ -147,7 +147,7 @@ impl CodexServiceRegistry {
             config_overrides,
         );
         let mut services = self.lock();
-        if services.is_shut_down {
+        if services.is_shutting_down {
             return Err(shut_down_refusal());
         }
         services.transient.push(Arc::clone(&service));
