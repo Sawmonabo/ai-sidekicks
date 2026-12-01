@@ -7,6 +7,7 @@ mod held_calls;
 mod inspector;
 mod runs;
 mod sessions;
+mod side_question;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +23,7 @@ use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::data_folder::{program_link_folder, tools_folder};
 use sidekicks_workspace::git::worktree::staged_changes::StagedChangesWorktrees;
+use tokio_util::task::TaskTracker;
 
 use crate::command::askpass::command_askpass_program_path;
 use crate::command::channel::records::LineCapture;
@@ -49,6 +51,7 @@ use crate::driver::claude::goals::endings::ClaudeGoalEndings;
 use crate::driver::claude::handshake_register::ClaudeHandshakeRegister;
 use crate::driver::claude::hooks::command_capture::ClaudeCommandWindows;
 use crate::driver::claude::hooks::helper_limit::ClaudeHelperLimit;
+use crate::driver::claude::hooks::helper_limit::copy::ClaudeSessionHelperCount;
 use crate::driver::claude::hooks::helper_steers::ClaudeHelperSteers;
 use crate::driver::claude::hooks::pause::ClaudeRunPauses;
 use crate::driver::claude::inbox::address::ClaudeRegisteredPlacesAddresser;
@@ -481,6 +484,7 @@ impl ClaudeDriver {
                 Arc::clone(&helper_steers),
                 Arc::clone(&pauses),
             ));
+            let one_turn_tasks = TaskTracker::new();
             let session_controls = Arc::new(ClaudeSessionControls::new(
                 run_start.clone(),
                 Arc::clone(&self.starts),
@@ -493,6 +497,13 @@ impl ClaudeDriver {
                     usage: Arc::clone(&ports.usage),
                     live: Arc::clone(&pricing),
                 },
+                ClaudeSessionHelperCount {
+                    limit: Arc::clone(&helpers),
+                    agent_tree_lookup: Arc::clone(&ports.agent_tree_lookup),
+                    pauses: Arc::clone(&pauses),
+                    tasks: one_turn_tasks.clone(),
+                },
+                one_turn_tasks,
             ));
             let run_controls = ClaudeRunControls {
                 start: run_start.clone(),
@@ -533,8 +544,10 @@ impl ClaudeDriver {
                 shell_lines: Arc::clone(&self.shell_lines),
                 scheduler: Arc::clone(&self.scheduler),
                 background_work: Arc::clone(&self.sources.background_work),
-                tool_servers: Arc::clone(&ports.in_process_tool_servers),
                 agent_tree_lookup: Arc::clone(&ports.agent_tree_lookup),
+                session_directory_lookup: Arc::clone(&ports.session_directory_lookup),
+                provider_account_registry: Arc::clone(&ports.provider_account_registry),
+                base_environment: Arc::clone(&self.sources.base_environment),
                 edit_checkpoint: Arc::clone(&ports.edit_checkpoint),
                 command_windows,
                 processes: Arc::clone(&self.sources.processes),

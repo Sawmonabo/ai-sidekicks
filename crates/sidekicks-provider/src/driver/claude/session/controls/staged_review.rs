@@ -27,7 +27,7 @@ use sidekicks_workspace::git::worktree::staged_changes::{
 use tokio_util::sync::CancellationToken;
 
 use super::review::review_text;
-use super::{ClaudeSessionControls, one_turn_legs};
+use super::{ClaudeOneTurnReach, ClaudeSessionControls, one_turn_legs};
 use crate::driver::claude::delivery::commands::ClaudeCommandChannel;
 use crate::driver::claude::pricing::ClaudeOneTurnCharge;
 use crate::driver::claude::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
@@ -244,7 +244,10 @@ impl ClaudeSessionControls {
             legs,
             provider_account_id.clone(),
             None,
-            None,
+            ClaudeOneTurnReach::Session {
+                permission_mode: None,
+                callback_tools: Arc::clone(&live.callback_tool_binding),
+            },
             review_text(SessionReviewTarget::Staged).text,
             stop.clone(),
         );

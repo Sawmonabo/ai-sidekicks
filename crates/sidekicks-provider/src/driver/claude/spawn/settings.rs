@@ -1,7 +1,9 @@
 //! The `--settings` document every Claude Code process starts with: how long Claude Code keeps a
-//! conversation, its agent view held off, a session's whole permission rules, its advisor and
-//! output style, the command sandbox at Sandboxed, and in its `env` Claude Code's own helper caps
-//! lifted and the telemetry switches.
+//! conversation, its agent view held off, every message from another session let in, a session's
+//! whole permission rules, its advisor and output style, the command sandbox at Sandboxed, and in
+//! its `env` the telemetry switches and Claude Code's own helper caps, lifted; for a process
+//! pre-approved nothing, no allow rule and no sandbox, the person's own deny rules carried beside
+//! the session's.
 
 pub(crate) mod private_file;
 pub(crate) mod telemetry_switches;
@@ -55,10 +57,22 @@ impl Serialize for AgentViewOff {
     }
 }
 
-/// Claude Code's own helper caps, each at its largest value: the daemon applies the person's
-/// limit itself, and nothing bounds how deep helpers nest. A session's document carries them in
-/// its `env`, which an `env` in the person's own settings files would otherwise overwrite.
-pub(crate) const CLAUDE_LIFTED_HELPER_CAPS: [(&str, &str); 2] = [
+/// Messages from other sessions, always let in, so one the daemon delivers is never held for the
+/// person's approval. It writes as `"accept"`, the only value the daemon sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CrossSessionInboundAccepted;
+
+impl Serialize for CrossSessionInboundAccepted {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("accept")
+    }
+}
+
+/// Claude Code's own helper caps, each at its largest value, which every process a session starts
+/// carries: the daemon's pre-tool hook applies the person's limit to each helper's start, and
+/// nothing bounds how deep helpers nest. The document carries them in its `env`, which outranks an
+/// `env` in the person's own settings files.
+const CLAUDE_LIFTED_HELPER_CAPS: [(&str, &str); 2] = [
     (
         "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
         "9223372036854775807",
@@ -80,6 +94,8 @@ pub(crate) struct ClaudeSpawnSettings {
     pub(crate) cleanup_period_days: u32,
     /// The agent view, off.
     pub(crate) disable_agent_view: AgentViewOff,
+    /// Messages from other sessions, let in.
+    pub(crate) cross_session_inbound: CrossSessionInboundAccepted,
     /// The session's whole permission rules, absent on a short process.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) permissions: Option<ClaudePermissionsDocument>,
@@ -110,6 +126,7 @@ impl fmt::Debug for ClaudeSpawnSettings {
             .debug_struct("ClaudeSpawnSettings")
             .field("cleanup_period_days", &self.cleanup_period_days)
             .field("disable_agent_view", &self.disable_agent_view)
+            .field("cross_session_inbound", &self.cross_session_inbound)
             .field("permissions", &self.permissions)
             .field("advisor_model", &self.advisor_model)
             .field("output_style", &self.output_style)
@@ -122,12 +139,14 @@ impl fmt::Debug for ClaudeSpawnSettings {
 }
 
 impl ClaudeSpawnSettings {
-    /// A short process's document: the cleanup period and the agent view off, with every hook of
-    /// the person's off where `are_hooks_off`, and no rules, advisor, style or sandbox.
+    /// A short process's document: the cleanup period, the agent view off and messages from other
+    /// sessions let in, with every hook of the person's off where `are_hooks_off`, and no rules,
+    /// advisor, style or sandbox.
     pub(crate) fn short_process(are_hooks_off: bool) -> Self {
         Self {
             cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
             disable_agent_view: AgentViewOff,
+            cross_session_inbound: CrossSessionInboundAccepted,
             permissions: None,
             advisor_model: None,
             output_style: None,
@@ -171,6 +190,17 @@ pub(crate) struct ClaudePermissionsRequest<'a> {
     pub(crate) path_rules: PathRules,
     /// Every provider's background work, denied written plainly at the levels that never ask.
     pub(crate) background_work: &'a BackgroundWorkForms,
+}
+
+/// What a process may do unasked.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ClaudePreApprovals<'a> {
+    /// What its level, the session's rules and the person's settings files allow.
+    Kept,
+    /// Nothing: no settings file of the person's loads, no rule allows and no sandbox runs a
+    /// command unasked; only deny rules hold, the process's own and these, the person's own read
+    /// from the files it does not load.
+    DenyRulesOnly(&'a [String]),
 }
 
 /// The advisor a session's processes start with.
@@ -299,7 +329,8 @@ pub(crate) fn compose_claude_permissions(
 }
 
 /// The `--settings` document for a process at the session's current `posture`, advisor, output
-/// style and own rules, its commands reaching `command_channel` where one opened. Fails as
+/// style and own rules, its commands reaching `command_channel` where one opened, pre-approved
+/// what `pre_approvals` keeps and with Claude Code's own helper caps lifted. Fails as
 /// [`compose_claude_permissions`] does.
 pub(crate) fn compose_claude_spawn_settings(
     request: &ClaudePermissionsRequest<'_>,
@@ -307,19 +338,31 @@ pub(crate) fn compose_claude_spawn_settings(
     advisor: &ClaudeSessionAdvisor,
     output_style: Option<&str>,
     command_channel: Option<&ClaudeCommandChannel>,
+    pre_approvals: ClaudePreApprovals<'_>,
 ) -> Result<ClaudeSpawnSettings, ClaudeRulesError> {
     let writable_roots = posture
         .map(ExecutionPosture::writable_roots)
         .unwrap_or_default();
     let level = posture.map(ExecutionPosture::permission_level);
+    let mut permissions = compose_claude_permissions(request, writable_roots, level)?;
+    let sandbox = match pre_approvals {
+        ClaudePreApprovals::Kept => (level == Some(PermissionLevel::Sandboxed))
+            .then(|| compose_claude_sandbox_settings(writable_roots, command_channel)),
+        // The sandbox runs a command unasked, so a process pre-approved nothing runs without it.
+        ClaudePreApprovals::DenyRulesOnly(person_deny_rules) => {
+            permissions.allow.clear();
+            permissions.deny.extend_from_slice(person_deny_rules);
+            None
+        }
+    };
     Ok(ClaudeSpawnSettings {
         cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
         disable_agent_view: AgentViewOff,
-        permissions: Some(compose_claude_permissions(request, writable_roots, level)?),
+        cross_session_inbound: CrossSessionInboundAccepted,
+        permissions: Some(permissions),
         advisor_model: advisor.setting(),
         output_style: output_style.map(str::to_owned),
-        sandbox: (level == Some(PermissionLevel::Sandboxed))
-            .then(|| compose_claude_sandbox_settings(writable_roots, command_channel)),
+        sandbox,
         disable_all_hooks: false,
         env: CLAUDE_LIFTED_HELPER_CAPS
             .into_iter()
@@ -377,8 +420,10 @@ mod tests {
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
     use sidekicks_platforms::PathRules;
 
+    use sidekicks_contracts::free_form_string::FilesystemPath;
+
     use super::{
-        ClaudePermissionsRequest, ClaudeSessionAdvisor, ClaudeSpawnSettings,
+        ClaudePermissionsRequest, ClaudePreApprovals, ClaudeSessionAdvisor, ClaudeSpawnSettings,
         compose_claude_permissions, compose_claude_spawn_settings,
     };
     use crate::background_work::BackgroundWorkForms;
@@ -386,7 +431,9 @@ mod tests {
     use crate::driver::claude::DESCRIPTOR;
     use crate::pricing::receiver::TelemetryTarget;
     use crate::pricing::receiver::bearers::{TelemetryBearers, TelemetryHolderId};
-    use crate::run::posture::{CredentialDenyPath, CredentialDenyPathKind};
+    use crate::run::posture::{
+        CredentialDenyPath, CredentialDenyPathKind, compose_execution_posture,
+    };
 
     // Killed by the derived `Debug`, which writes the export's `Authorization` value into any log
     // line or panic that prints the document.
@@ -490,6 +537,46 @@ mod tests {
         assert_eq!(reviewed.ask, ["Bash(rm *)"]);
     }
 
+    // Killed by `crossSessionInbound` left out of the settings of either pre-approval, a session's
+    // own or a locked-down copy's: a message the daemon delivers to a session that bypasses
+    // permission prompts is then held for an approval no one gives, or dropped once a headless
+    // hold expires.
+    #[test]
+    fn every_process_lets_in_messages_from_other_sessions() {
+        let request = ClaudePermissionsRequest {
+            credential_deny_paths: &[],
+            memory_folders: &[],
+            session_rules: &[],
+            path_rules: PathRules::Posix,
+            background_work: &BackgroundWorkForms::of_providers(PROVIDERS),
+        };
+        let posture = compose_execution_posture(
+            PermissionLevel::Yolo,
+            FilesystemPath::new("/Users/alice/project".to_owned()).expect("a path"),
+        );
+        for pre_approvals in [
+            ClaudePreApprovals::Kept,
+            ClaudePreApprovals::DenyRulesOnly(&[]),
+        ] {
+            let settings = compose_claude_spawn_settings(
+                &request,
+                Some(&posture),
+                &ClaudeSessionAdvisor::Unpicked,
+                None,
+                None,
+                pre_approvals,
+            )
+            .expect("the settings compose");
+
+            let settings = serde_json::to_value(settings).expect("the settings serialize");
+            assert_eq!(
+                settings["crossSessionInbound"],
+                json!("accept"),
+                "{pre_approvals:?}"
+            );
+        }
+    }
+
     // Killed by an unpicked advisor sent as off, which hides the person's own advisor, and by an
     // advisor turned off left out, which lets the person's own advisor through.
     #[test]
@@ -502,8 +589,15 @@ mod tests {
             background_work: &BackgroundWorkForms::of_providers(PROVIDERS),
         };
         let advisor_setting = |advisor: ClaudeSessionAdvisor| {
-            let settings = compose_claude_spawn_settings(&request, None, &advisor, None, None)
-                .expect("the settings compose");
+            let settings = compose_claude_spawn_settings(
+                &request,
+                None,
+                &advisor,
+                None,
+                None,
+                ClaudePreApprovals::Kept,
+            )
+            .expect("the settings compose");
             serde_json::to_value(settings).expect("the settings serialize")["advisorModel"].clone()
         };
 
@@ -515,10 +609,71 @@ mod tests {
         );
     }
 
-    // Killed by a document whose `env` drops a lifted cap or lowers it, which lets an `env` in the
-    // person's own settings files cap the session's helpers below the person's limit.
+    // Killed by dropping the person's deny rules from a process pre-approved nothing, by keeping
+    // an allow rule there, which runs its tool unasked under `dontAsk`, and by keeping the sandbox,
+    // which runs a command unasked.
     #[test]
-    fn the_settings_document_lifts_claude_codes_helper_caps() {
+    fn a_process_pre_approved_nothing_carries_only_deny_rules_and_no_sandbox() {
+        let memory_folders = [PathBuf::from("/Users/alice/.claude/agent-memory")];
+        let credential_deny_paths = [CredentialDenyPath {
+            path: PathBuf::from("/Users/alice/.ssh"),
+            kind: CredentialDenyPathKind::Folder,
+        }];
+        let request = ClaudePermissionsRequest {
+            credential_deny_paths: &credential_deny_paths,
+            memory_folders: &memory_folders,
+            session_rules: &[],
+            path_rules: PathRules::Posix,
+            background_work: &BackgroundWorkForms::of_providers(PROVIDERS),
+        };
+        let posture = compose_execution_posture(
+            PermissionLevel::Sandboxed,
+            FilesystemPath::new("/Users/alice/project".to_owned()).expect("a path"),
+        );
+        let person_deny_rules = ["Read(./secrets/**)".to_owned()];
+        let compose = |pre_approvals| {
+            compose_claude_spawn_settings(
+                &request,
+                Some(&posture),
+                &ClaudeSessionAdvisor::Unpicked,
+                None,
+                None,
+                pre_approvals,
+            )
+            .expect("the settings compose")
+        };
+
+        let kept = compose(ClaudePreApprovals::Kept);
+        let locked = compose(ClaudePreApprovals::DenyRulesOnly(&person_deny_rules));
+        let rules = |settings: &ClaudeSpawnSettings| {
+            settings
+                .permissions
+                .clone()
+                .expect("a session process's document carries its rules")
+        };
+
+        assert_eq!(
+            rules(&kept).allow,
+            [
+                "Read(//Users/alice/.claude/agent-memory/**)",
+                "Edit(//Users/alice/.claude/agent-memory/**)",
+            ]
+        );
+        assert!(kept.sandbox.is_some());
+        assert_eq!(rules(&locked).allow, [] as [String; 0]);
+        assert_eq!(locked.sandbox, None);
+        assert_eq!(
+            rules(&locked).deny,
+            [rules(&kept).deny.as_slice(), &person_deny_rules].concat()
+        );
+    }
+
+    // Every process a session starts lifts Claude Code's helper caps, since the daemon's hook holds
+    // its helpers to the person's limit. Killed by a document whose `env` drops a lifted cap or
+    // lowers it, which lets an `env` in the person's own settings files, or Claude Code's own 20,
+    // cap the session's helpers below the person's limit or where the person set none.
+    #[test]
+    fn a_sessions_processes_lift_claude_codes_helper_caps() {
         let request = ClaudePermissionsRequest {
             credential_deny_paths: &[],
             memory_folders: &[],
@@ -527,9 +682,15 @@ mod tests {
             background_work: &BackgroundWorkForms::of_providers(PROVIDERS),
         };
 
-        let settings =
-            compose_claude_spawn_settings(&request, None, &ClaudeSessionAdvisor::Off, None, None)
-                .expect("the settings compose");
+        let settings = compose_claude_spawn_settings(
+            &request,
+            None,
+            &ClaudeSessionAdvisor::Off,
+            None,
+            None,
+            ClaudePreApprovals::Kept,
+        )
+        .expect("the settings compose");
 
         assert_eq!(
             serde_json::to_value(settings).expect("the settings serialize")["env"],

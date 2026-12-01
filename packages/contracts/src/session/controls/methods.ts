@@ -12,7 +12,11 @@
 // at load time.
 import { z } from "zod";
 
-import { wireFreeFormString, wireUncappedFreeFormString } from "../../free-form-string.js";
+import {
+  FILE_PATH_MAX_LEN,
+  wireFreeFormString,
+  wireUncappedFreeFormString,
+} from "../../free-form-string.js";
 import { brandedUuidIdSchema } from "../../internal/branded.js";
 import { composedTextSchema, countSchema } from "../../internal/wire-scalars.js";
 import { SubscribeAckResponseSchema, type SubscribeAckResponse } from "../../jsonrpc/streaming.js";
@@ -415,9 +419,16 @@ export const SessionTerminalProviderSessionListRequestSchema: z.ZodType<
 /** One provider session a person typed in a terminal, inside that provider's shared service. */
 export interface TerminalProviderSession {
   provider: ProviderName;
+  /** Its own name, else the start of its first message, else its thread id. */
   name: string;
+  /** Whether `name` is the session's own name. */
+  isNamed: boolean;
   threadId: string;
   state: "working" | "idle" | "unreachable";
+  /** The folder it runs in; absent where the provider names none. */
+  folder?: string | undefined;
+  /** The model it runs on; absent where the provider names none. */
+  model?: string | undefined;
 }
 
 /** The longest name or resume command a provider's descriptor carries. */
@@ -448,8 +459,11 @@ export const SessionTerminalProviderSessionListResponseSchema: z.ZodType<Session
           .object({
             provider: ProviderNameSchema,
             name: composedTextSchema,
+            isNamed: z.boolean(),
             threadId: composedTextSchema,
             state: z.enum(["working", "idle", "unreachable"]),
+            folder: z.string().min(1).max(FILE_PATH_MAX_LEN).optional(),
+            model: composedTextSchema.optional(),
           })
           .strict(),
       ),

@@ -2,7 +2,7 @@
 //! its routing band, and the slot each session occupies, from a process coming up to one whose
 //! disposal failed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -40,6 +40,7 @@ use crate::driver::claude::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::driver::claude::session::ultracode::ClaudeUltracodeReading;
 use crate::driver::claude::spawn::settings::ClaudeSessionAdvisor;
 use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
+use crate::port::in_process_tool_servers::SpawnInProcessToolServers;
 use crate::port::reviewer_denial::ReviewerDenialPort;
 use crate::process_identity::ProviderProcessIdentity;
 use crate::thread_frame_router::{
@@ -108,6 +109,18 @@ pub(crate) struct ClaudeSessionRoutingBand {
     /// The `SendMessage` calls read in the lead's running turn, answered or not: a helper one wakes
     /// runs on past the call's result, so its start waits on no call.
     pub(crate) message_call_ids: HashSet<String>,
+    /// The calls of the daemon's own tool server read in the session's stream and not answered
+    /// yet, each with the thread that made it.
+    pub(crate) daemon_tool_calls: HashMap<String, ClaudeToolCallThread>,
+}
+
+/// The thread of a session's stream that made one tool call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeToolCallThread {
+    /// The session's own thread.
+    Session,
+    /// A helper's, by the agent id its frames carry.
+    Helper(String),
 }
 
 impl ClaudeSessionRoutingBand {
@@ -121,6 +134,7 @@ impl ClaudeSessionRoutingBand {
             accountant: UsageDeltaAccountant::new(DESCRIPTOR.provider_id()),
             usage_tally: ClaudeThreadUsageTally::default(),
             message_call_ids: HashSet::new(),
+            daemon_tool_calls: HashMap::new(),
         }
     }
 }
@@ -231,6 +245,9 @@ pub(crate) struct LiveClaudeSession {
     /// The spawn's callback-tool registry, released once no process of the session holds it; a
     /// rewind's fork shares its predecessor's.
     pub(crate) callback_tool_binding: Arc<CallbackToolSpawnBinding>,
+    /// The daemon's in-process tool servers the spawn opened, admitted while the process lives;
+    /// `None` before the tool-server front registered them.
+    pub(crate) tool_servers: Option<Arc<dyn SpawnInProcessToolServers>>,
     /// The exit the process ended with, set once it ended, for a rewind's predecessor whose exit
     /// is taken up only once its fork fails.
     pub(crate) process_exit: OnceLock<ProcessExit>,

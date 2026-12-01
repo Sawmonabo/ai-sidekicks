@@ -21,10 +21,12 @@ use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 
+use super::helper_calls::{
+    helper_start_refused_reason, route_helper_start, route_helper_wake, route_message_target,
+};
 use super::{
     ClaudeHeldHelper, ClaudeRequestRoute, ClaudeShellCall, HookToolInput,
-    UNTIMED_BACKGROUND_REASON, answer_background_work_check, helper_start_refused_reason,
-    route_claude_request, route_helper_start, route_helper_wake, route_message_target,
+    UNTIMED_BACKGROUND_REASON, answer_background_work_check, route_claude_request,
 };
 use crate::background_work::BackgroundWorkForms;
 use crate::driver::PROVIDERS;
@@ -38,14 +40,16 @@ use crate::driver::claude::session::scripted::{ScriptedSession, settle};
 use crate::driver::claude::session::transport::inbound::{
     ClaudeHookCallback, ClaudeInboundRequest, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
 };
-use crate::driver::hook_pauses::{HELD_TARGET_REASON, PAUSED_REASON, target_unread_reason};
+use crate::driver::hook_pauses::{HELD_TARGET_REASON, PAUSED_REASON};
 use crate::driver::run_control::HelperStopReason;
 use crate::driver::session_control::{CreateSessionParams, SubagentPolicy};
+use crate::driver::session_messages::target_unread_reason;
 use crate::driver::test_registry::fixed_session_id;
 use crate::port::agent_tree_lookup::{AgentTreeHelper, AgentTreeLookup};
 use crate::run::posture::{compose_execution_posture, resolve_posture};
 
 mod command_windows;
+mod copy_messages;
 mod edit_copies;
 
 // Routes one pre-tool callback of `hook` for `tool_name`, called by the helper `agent_id` or the

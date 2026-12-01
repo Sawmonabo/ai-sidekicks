@@ -26,6 +26,7 @@ use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedStat
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 
 use super::CodexDriver;
@@ -55,11 +56,13 @@ use crate::driver::contract::sign_in::{ProviderSignInTakeover, ProviderSignInTak
 use crate::driver::mcp_server::read::{McpServersReadRequest, ProviderMcpServersReading};
 use crate::driver::mcp_server::session_switch::McpSessionSwitch;
 use crate::driver::read_current_account;
+use crate::driver::session_control::auth_probe::{
+    DriverAuthProbeResult, DriverAuthProbeStatus, build_auth_probe_result,
+};
 use crate::driver::session_control::{
-    AskSideQuestionParams, ClearSessionGoalParams, DriverAuthProbeResult, DriverAuthProbeStatus,
-    DriverGoalResult, ProviderCommandsListener, RevokeRuleParams, SessionToolServer,
-    SetSessionGoalParams, StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
-    UpdatePermissionLevelParams, UpdateSessionModeParams, build_auth_probe_result,
+    AskSideQuestionParams, ClearSessionGoalParams, DriverGoalResult, ProviderCommandsListener,
+    RevokeRuleParams, SessionToolServer, SetSessionGoalParams, StartingLevel, StartingLevelParams,
+    SubscribeProviderCommandsParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 
 /// The id of the switch that runs a Codex service on the person's own folder.
@@ -156,16 +159,16 @@ impl CodexDriver {
     }
 
     /// Asks a side question on a read-only copy of the session's conversation: the live one, else
-    /// the stored one `params.resume` names, forked on the account's service; answers once the
-    /// copy's turn ended with its answer delivered, or once a close or the shutdown stopped it.
-    /// Refused `session.sideQuestion.refused` where Codex's policy refused the turn, and
+    /// the stored one `params.resume` names, forked on the account's service; answers the copy's
+    /// answer once its turn ended with it delivered, or `None` once a close or the shutdown stopped
+    /// it. Refused `session.sideQuestion.refused` where Codex's policy refused the turn, and
     /// `provider.unavailable` in Codex's words where it gave no answer otherwise; fails with
     /// `CodexError::Transport` with neither a live record nor a resume handle, and as the ask
     /// fails.
     pub(crate) async fn ask_side_question(
         &self,
         params: AskSideQuestionParams,
-    ) -> Result<(), DriverError> {
+    ) -> Result<Option<FreeFormText<{ usize::MAX }>>, DriverError> {
         let answer = match (self.slots.require_live(params.session_id), &params.resume) {
             // Asked on the session's task, which reads the copy's frames; waited for off it.
             (Ok(inbound), _) => {

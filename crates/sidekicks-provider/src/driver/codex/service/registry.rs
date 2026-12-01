@@ -9,7 +9,7 @@
 //! folder of the daemon's own, which the registry never holds, and a read on the person's own
 //! folder with no fitting service there runs one on a socket of its own beside it.
 
-pub(crate) mod personal_folder_read;
+pub(crate) mod personal_folder;
 pub(crate) mod terminal_sessions;
 
 use std::collections::HashMap;
@@ -35,6 +35,7 @@ use crate::driver::codex::service::home::{
     CodexConversationHome, CodexHomeKind, CodexServiceHome, CodexServiceKind,
 };
 use crate::driver::codex::service::record::{recorded_home_keys, service_record_folder};
+use crate::driver::codex::service::registry::personal_folder::stored_turns::StoredTurnWaits;
 use crate::driver::codex::service::socket_link::{is_listening, point_socket_link_at_service};
 use crate::driver::codex::service::supervisor::start::kept_records::{
     KeptServicesStop, report_kept_service_unstopped, stop_kept_services,
@@ -89,6 +90,8 @@ pub(crate) struct CodexServiceRegistry {
     dependencies: Arc<CodexServiceDependencies>,
     // Shared with the tasks that retire a service the switch took off its home.
     services: Arc<Mutex<RegisteredServices>>,
+    // The waits on stored turns in the person's own Codex folder, which its reads read.
+    stored_turn_waits: Mutex<StoredTurnWaits>,
 }
 
 #[derive(Default)]
@@ -100,6 +103,8 @@ struct RegisteredServices {
     // Services started for one read on the person's own Codex folder, held until stopped so a
     // shutdown meanwhile stops them too.
     transient: Vec<Arc<CodexService>>,
+    // Whether the shutdown has begun, past which no transient service is made.
+    is_shut_down: bool,
 }
 
 impl CodexServiceRegistry {
@@ -112,6 +117,7 @@ impl CodexServiceRegistry {
             homes,
             dependencies,
             services: Arc::default(),
+            stored_turn_waits: Mutex::default(),
         }
     }
 
@@ -263,10 +269,17 @@ impl CodexServiceRegistry {
     /// The service on the person's own folder while terminal reach is on, read as
     /// [`Self::is_terminal_service_on`] reads it; `None` while it is off.
     pub(crate) fn terminal_reach_service(&self) -> Option<Arc<CodexService>> {
+        self.terminal_home_service()
+            .filter(|service| service.is_serving())
+    }
+
+    /// The service on the folder terminal reach names, running or not: one that went down still
+    /// tells how long the terminals joined to it have been without it.
+    pub(crate) fn terminal_home_service(&self) -> Option<Arc<CodexService>> {
         self.lock()
             .by_home
             .values()
-            .find(|service| is_terminal_reach_home(service.home()) && service.is_serving())
+            .find(|service| is_terminal_reach_home(service.home()))
             .cloned()
     }
 
@@ -465,6 +478,11 @@ impl CodexServiceRegistry {
             Arc::clone(&self.dependencies),
             home_config_overrides(&home.kind),
         );
+        // The terminals joined to the home move with it; the replacement's own clock never stands
+        // for them, since it is registered only once up.
+        replacement
+            .terminal_conversations()
+            .take_listing_from(service.terminal_conversations());
         if let Err(error) = replacement
             .ensure_started(self.dependencies.startup_timeout)
             .await
@@ -533,6 +551,7 @@ impl CodexServiceRegistry {
         self.dependencies.drains.call_off();
         let services: Vec<Arc<CodexService>> = {
             let mut services = self.lock();
+            services.is_shut_down = true;
             let replaced = std::mem::take(&mut services.replaced);
             let transient = std::mem::take(&mut services.transient);
             services

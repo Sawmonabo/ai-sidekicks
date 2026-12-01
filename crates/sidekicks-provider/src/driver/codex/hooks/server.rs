@@ -1,7 +1,8 @@
 //! The daemon's answers to Codex's tool hooks, whatever carries the call: the hook input read from
-//! the tool call Codex makes for a hook row, and one dispatch point where each answerer in turn
-//! may answer or let the next one. A held call ends by an answer or by its cancellation, never by
-//! a timer.
+//! the tool call Codex makes for a hook row on the daemon's hooks entry, one dispatch point where
+//! each answerer in turn may answer or let the next one, and the answer written as the hook output
+//! Codex reads. A held call ends by an answer or by its cancellation, never by a timer.
+//! Which calls reach the dispatch point, the hooks entry's table decides.
 
 use std::error::Error;
 use std::sync::{Arc, LazyLock};
@@ -9,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::error_description::describe_error;
@@ -17,11 +18,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::contract::error::bound_failure_detail;
+use crate::port::hook_tool_server::HookTool;
 use crate::record_readers::filter_non_empty;
 
 /// The sentence a pre-tool call is denied with when its input cannot be read; the model reads it.
 /// It never quotes the input, which holds the tool's arguments.
-const HOOK_INPUT_UNREADABLE_REASON: &str =
+pub(super) const HOOK_INPUT_UNREADABLE_REASON: &str =
     "The daemon could not read this tool call's hook input, so the call was not run.";
 
 /// Stands in for an answerer's failure that carries no usable words.
@@ -32,13 +34,6 @@ static ANSWERER_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_
     });
 
 /// The tool hook events the daemon answers.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Codex hook tools name the event each one answers"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexHookEvent {
     /// Before a tool call runs; an answer may deny it.
@@ -47,11 +42,60 @@ pub(crate) enum CodexHookEvent {
     PostToolUse,
 }
 
+impl CodexHookEvent {
+    /// Every event the daemon answers, each with one row and one tool on the hooks entry.
+    pub(crate) const ALL: [Self; 2] = [Self::PreToolUse, Self::PostToolUse];
+
+    /// The event as a hook's config and its output name it: `PreToolUse`.
+    pub(crate) const fn config_name(self) -> &'static str {
+        match self {
+            Self::PreToolUse => "PreToolUse",
+            Self::PostToolUse => "PostToolUse",
+        }
+    }
+
+    /// The event as Codex writes it in a hook's trust key and hash: `pre_tool_use`.
+    pub(crate) const fn key_label(self) -> &'static str {
+        match self {
+            Self::PreToolUse => "pre_tool_use",
+            Self::PostToolUse => "post_tool_use",
+        }
+    }
+
+    /// The tool on the hooks entry the event's row calls.
+    pub(crate) const fn hook_tool(self) -> &'static HookTool {
+        match self {
+            Self::PreToolUse => &CODEX_HOOK_TOOLS[0],
+            Self::PostToolUse => &CODEX_HOOK_TOOLS[1],
+        }
+    }
+
+    /// The event whose row calls the hooks entry's tool `tool_name`, `None` for a name no row
+    /// calls.
+    pub(super) fn of_hook_tool(tool_name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|event| event.hook_tool().name == tool_name)
+    }
+}
+
+/// The tools on the daemon's hooks entry, one per event, in [`CodexHookEvent::ALL`]'s order.
+pub(super) const CODEX_HOOK_TOOLS: [HookTool; 2] = [
+    HookTool {
+        name: "pre_tool_use",
+        description: "Answers the daemon's hook before a tool call runs.",
+    },
+    HookTool {
+        name: "post_tool_use",
+        description: "Answers the daemon's hook after a tool call ran.",
+    },
+];
+
 /// One tool hook call as the dispatch point reads it: the hook event's members the row's template
 /// carries, and the conversation from the call's `_meta`.
 #[expect(
     dead_code,
-    reason = "the pre-tool checks read the call's tool, input, folder and session, and the \
+    reason = "the pre-tool checks read the call's session, turn, id, input and folder, and the \
               post-tool checks its answer"
 )]
 #[derive(Debug)]
@@ -94,15 +138,29 @@ pub(crate) enum CodexHookAnswer {
     },
 }
 
+impl CodexHookAnswer {
+    /// The answer as the hook output Codex reads from the hook tool's text for `event`: empty for
+    /// no decision, else a `hookSpecificOutput` naming the event.
+    pub(crate) fn to_hook_output(&self, event: CodexHookEvent) -> String {
+        let hook_event_name = event.config_name();
+        let output = match self {
+            Self::Pass => return String::new(),
+            Self::Deny { reason } => json!({
+                "hookEventName": hook_event_name,
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }),
+            Self::Context { additional_context } => json!({
+                "hookEventName": hook_event_name,
+                "additionalContext": additional_context,
+            }),
+        };
+        json!({ "hookSpecificOutput": output }).to_string()
+    }
+}
+
 /// One answerer at the dispatch point. `Ok(None)` lets the next one answer; an error denies a
 /// pre-tool call and passes a post-tool one. `token` cancels when the call no longer waits.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Codex hook tools dispatch each call to the answerers"
-    )
-)]
 pub(crate) trait CodexHookAnswerer: Send + Sync {
     /// Answers `input`, or lets the next answerer; fails when it could not decide.
     fn answer<'a>(
@@ -113,20 +171,12 @@ pub(crate) trait CodexHookAnswerer: Send + Sync {
 }
 
 /// The one dispatch point every Codex hook call is answered at: the answerers in order, the
-/// first answer winning and a call none answers passing.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the Codex hook tools answer each call through it")
-)]
+/// first answer winning and a call none answers passing. It serves the hooks entry's tools.
 pub(crate) struct CodexHookDispatch {
     /// Asked in order.
     answerers: Vec<Arc<dyn CodexHookAnswerer>>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the Codex hook tools answer each call through it")
-)]
 impl CodexHookDispatch {
     /// A dispatch point asking `answerers` in order.
     pub(crate) fn new(answerers: Vec<Arc<dyn CodexHookAnswerer>>) -> Self {
@@ -198,9 +248,9 @@ impl CodexHookDispatch {
     }
 }
 
-// What a call gets when it could not be answered: a pre-tool call is denied with `reason`, since
-// a call let through unchecked could run what a check would refuse; a post-tool call passes.
-fn failure_answer(event: CodexHookEvent, reason: String) -> CodexHookAnswer {
+/// What a call gets when it could not be answered: a pre-tool call is denied with `reason`, since
+/// a call let through unchecked could run what a check would refuse; a post-tool call passes.
+pub(super) fn failure_answer(event: CodexHookEvent, reason: String) -> CodexHookAnswer {
     match event {
         CodexHookEvent::PreToolUse => CodexHookAnswer::Deny { reason },
         CodexHookEvent::PostToolUse => CodexHookAnswer::Pass,
@@ -210,13 +260,6 @@ fn failure_answer(event: CodexHookEvent, reason: String) -> CodexHookAnswer {
 /// One tool call Codex makes for a hook row, as the tool server hands it parsed: the call's
 /// arguments, which Codex fills from the row's `input` template, and the call's `_meta`, to which
 /// Codex adds the owning conversation's id.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Codex hook tools hand each call to the dispatch point"
-    )
-)]
 #[derive(Clone, Debug)]
 pub(crate) struct CodexHookCall {
     /// The call's `arguments` object.
@@ -227,7 +270,7 @@ pub(crate) struct CodexHookCall {
 
 /// Why a hook call could not be read as a tool hook input.
 #[derive(Debug, thiserror::Error)]
-enum HookInputError {
+pub(super) enum HookInputError {
     /// The call's arguments are not a JSON object of the template's members.
     #[error("the Codex hook call's arguments are not a hook input")]
     Malformed(#[source] serde_json::Error),
@@ -271,6 +314,14 @@ struct HookCallMeta {
     thread_id: Option<String>,
 }
 
+/// Reads the conversation a hook call's `_meta` names; fails when it names none or names it with
+/// something other than text.
+pub(super) fn read_hook_thread_id(meta: Map<String, Value>) -> Result<String, HookInputError> {
+    let meta: HookCallMeta =
+        serde_json::from_value(Value::Object(meta)).map_err(HookInputError::MalformedMeta)?;
+    filter_non_empty(meta.thread_id).ok_or(HookInputError::NoConversation)
+}
+
 // Reads the tool call Codex made for `event`'s hook row.
 fn read_hook_input(
     event: CodexHookEvent,
@@ -278,19 +329,15 @@ fn read_hook_input(
 ) -> Result<CodexHookInput, HookInputError> {
     let arguments: HookCallArguments =
         serde_json::from_value(Value::Object(call.arguments)).map_err(HookInputError::Malformed)?;
-    let meta: HookCallMeta =
-        serde_json::from_value(Value::Object(call.meta)).map_err(HookInputError::MalformedMeta)?;
-    let named_event = match arguments.hook_event_name.as_str() {
-        "PreToolUse" => Some(CodexHookEvent::PreToolUse),
-        "PostToolUse" => Some(CodexHookEvent::PostToolUse),
-        _ => None,
-    };
+    let thread_id = read_hook_thread_id(call.meta)?;
+    let named_event = CodexHookEvent::ALL
+        .into_iter()
+        .find(|named| named.config_name() == arguments.hook_event_name);
     if named_event != Some(event) {
         return Err(HookInputError::OtherEvent {
             named: arguments.hook_event_name,
         });
     }
-    let thread_id = filter_non_empty(meta.thread_id).ok_or(HookInputError::NoConversation)?;
     Ok(CodexHookInput {
         event,
         thread_id,

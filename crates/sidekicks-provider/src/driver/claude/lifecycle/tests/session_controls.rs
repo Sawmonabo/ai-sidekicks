@@ -45,7 +45,7 @@ use crate::driver::contract::ProviderDriver;
 use crate::driver::contract::error::DriverError;
 use crate::driver::session_control::{
     AskSideQuestionParams, CloseSessionParams, CreateSessionParams, MoveSessionToForkParams,
-    ResumeSessionParams, SessionCloseCause,
+    ResumeSessionParams, SessionCloseCause, SideQuestionPurpose,
 };
 use crate::driver::test_registry::{new_run_id, new_session_id};
 use crate::port::run_host::test_host::EngineCall;
@@ -124,9 +124,10 @@ pub(super) fn counts(input: u64, output: u64) -> UsageAxisCounts {
 // alias instead of its full id, by refusing one on a session at rest, by a copy that keeps an
 // askpass or channel variable or sets only `GIT_TERMINAL_PROMPT` of the no-prompt environment, by
 // a copy at rest started in its account's home rather than the one its binding names as holding
-// its conversation, where a switch left it, and by a copy priced off anything but its own spend:
+// its conversation, where a switch left it, by a copy priced off anything but its own spend:
 // a parent's sum taken off (rows less 100 and 10), the spend no message showed dropped (one row at
-// 20,000), the rows owned as a run's, or the result's figures left untaken (`derivedExact`).
+// 20,000), the rows owned as a run's, or the result's figures left untaken (`derivedExact`), and
+// by answering the ask with no text or another than the one published.
 #[tokio::test]
 async fn a_side_question_runs_in_plan_mode_live_or_at_rest_and_prices_the_copy_at_its_own_spend() {
     let scratch = tempfile::tempdir().expect("a scratch folder is made");
@@ -180,13 +181,14 @@ async fn a_side_question_runs_in_plan_mode_live_or_at_rest_and_prices_the_copy_a
         .script_one_turn(one_turn_outcome(one_turn_reply("at rest"), spent(None)));
     let ask = |session_id, resume| AskSideQuestionParams {
         session_id,
+        purpose: SideQuestionPurpose::Person,
         binding_id: binding_id("lead"),
         side_question_id: SideQuestionId::try_from(mint_uuid_v7()).expect("a UUID is an id"),
         question: "Why?".to_owned(),
         resume,
     };
 
-    fixture
+    let live_answer = fixture
         .driver
         .ask_side_question(ask(live_session, None))
         .await
@@ -197,12 +199,14 @@ async fn a_side_question_runs_in_plan_mode_live_or_at_rest_and_prices_the_copy_a
         runtime_metadata: claude_conversation_home_metadata(&conversation_home),
         ..resume_params(resting_session)
     };
-    fixture
+    let resting_answer = fixture
         .driver
         .ask_side_question(ask(resting_session, Some(resting_resume)))
         .await
         .expect("the resting session's question is answered");
     assert_eq!(answered(&fixture), 2);
+    let texts = [live_answer, resting_answer].map(|answer| answer.map(FreeFormText::into_string));
+    assert_eq!(texts, [Some("live".to_owned()), Some("at rest".to_owned())]);
 
     let live_provider_session = fixture
         .driver
@@ -326,6 +330,7 @@ async fn a_side_question_the_model_refuses_is_refused_as_such() {
         .driver
         .ask_side_question(AskSideQuestionParams {
             session_id,
+            purpose: SideQuestionPurpose::Person,
             binding_id: binding_id("lead"),
             side_question_id: SideQuestionId::try_from(mint_uuid_v7()).expect("a UUID is an id"),
             question: "Why?".to_owned(),
@@ -358,6 +363,7 @@ async fn a_side_question_dropped_mid_turn_still_records_the_copy_spend() {
 
     let asked = fixture.driver.ask_side_question(AskSideQuestionParams {
         session_id,
+        purpose: SideQuestionPurpose::Person,
         binding_id: binding_id("lead"),
         side_question_id: SideQuestionId::try_from(mint_uuid_v7()).expect("a UUID is an id"),
         question: "Why?".to_owned(),

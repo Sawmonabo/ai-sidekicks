@@ -265,7 +265,7 @@ impl CodexExecRelay {
             detail: "The Codex relay's token could not be minted.".to_owned(),
             cause: Some(Box::new(error)),
         })?;
-        let auth_bearer_token = token.text().to_owned();
+        let auth_bearer_token = token.text().as_str().to_owned();
         let endpoint = lock(&self.endpoint);
         let endpoint = endpoint.as_ref().ok_or_else(|| CodexError::Transport {
             detail: "The Codex relay has not started.".to_owned(),

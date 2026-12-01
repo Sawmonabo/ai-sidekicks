@@ -4,7 +4,9 @@
 //! service, and the frames of a conversation a session moved off only while its commands still
 //! run. A frame naming a conversation not registered yet, a start's or a fork's in flight or a
 //! spawned helper's ahead of its spawn item, is held until it is, within a frame count, a byte
-//! bound and a timeout.
+//! bound and a timeout. On a service terminals join, a status change, close or item end of a
+//! conversation no session holds also reaches the terminal-session code, which watches the
+//! conversations people typed in a terminal with no seat on them.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,6 +17,7 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::session::id::SessionId;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::driver::codex::delivery::rows::{
     CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND,
@@ -22,9 +25,11 @@ use crate::driver::codex::delivery::rows::{
 };
 use crate::driver::codex::event_normalizer::{
     CODEX_ITEM_COMPLETED_METHOD, CODEX_ITEM_METHOD_PREFIX, CODEX_ITEM_STARTED_METHOD,
-    CODEX_THREAD_STARTED_METHOD, resolve_codex_frame_emission_route,
+    CODEX_THREAD_STARTED_METHOD, CODEX_THREAD_STATUS_CHANGED_METHOD,
+    resolve_codex_frame_emission_route,
 };
 use crate::driver::codex::service::config_warnings::CodexConfigWarnings;
+use crate::driver::codex::service::home::CodexServiceKind;
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::service::supervisor::rate_limit_readings::CodexRateLimitReadings;
 use crate::driver::codex::service::threads::{CodexHeldThreadFrame, CodexThreadFrameRoute};
@@ -39,6 +44,14 @@ pub(crate) const CODEX_THREAD_CLOSED_METHOD: &str = "thread/closed";
 
 /// The service-wide config warning, which names no conversation and goes to every session.
 pub(crate) const CODEX_CONFIG_WARNING_METHOD: &str = "configWarning";
+
+// The frames of a conversation no session holds that the terminal-session code reads: a status
+// change, a close, and an item's end, among them a command's.
+const TERMINAL_WATCHED_METHODS: [&str; 3] = [
+    CODEX_THREAD_STATUS_CHANGED_METHOD,
+    CODEX_THREAD_CLOSED_METHOD,
+    CODEX_ITEM_COMPLETED_METHOD,
+];
 
 /// What one service's routing keeps beside its thread index: each session's queue, the waits on a
 /// conversation's unload, the config warnings and the account's rate-limit readings.
@@ -320,6 +333,36 @@ impl CodexService {
         self.lock_threads().session_for(thread_id).copied()
     }
 
+    /// The session holding `thread_id` on this service, waiting while none does yet for the
+    /// registration a start, a fork or a helper's spawn item makes; `None` once `token` is
+    /// canceled first.
+    pub(crate) async fn await_session_of_thread(
+        &self,
+        thread_id: &str,
+        token: &CancellationToken,
+    ) -> Option<SessionId> {
+        let mut registrations = {
+            let threads = self.lock_threads();
+            if let Some(session_id) = threads.session_for(thread_id) {
+                return Some(*session_id);
+            }
+            // Subscribed under the same lock as the look, so no registration falls between them.
+            threads.watch_registrations()
+        };
+        loop {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return None,
+                changed = registrations.changed() => {
+                    changed.expect("the table's sender lives as long as the service waited on");
+                }
+            }
+            if let Some(session_id) = self.session_of_thread(thread_id) {
+                return Some(session_id);
+            }
+        }
+    }
+
     /// The session `thread_id` was bound to when this service released it; `None` for a thread
     /// the service holds now, never held or forgot.
     pub(crate) fn former_session_of_thread(&self, thread_id: &str) -> Option<SessionId> {
@@ -372,6 +415,21 @@ impl CodexService {
         let Some(thread_id) = thread_id else {
             return;
         };
+        // Held as any other after, since a helper's frame can come ahead of its spawn item; a
+        // conversation the last terminal listing named is a terminal's, so its frame is taken.
+        if TERMINAL_WATCHED_METHODS.contains(&method)
+            && matches!(
+                self.kind(),
+                CodexServiceKind::Terminal | CodexServiceKind::Joined
+            )
+            && self.session_of_thread(&thread_id).is_none()
+        {
+            let is_remembered = self.terminal_conversations().remembers(&thread_id);
+            self.watch_terminal_frame(method, &params, &thread_id);
+            if is_remembered {
+                return;
+            }
+        }
         let frame = CodexHeldThreadFrame {
             method: method.to_owned(),
             params,

@@ -10,6 +10,7 @@ use std::time::SystemTime;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
+use serde_json::{Map, Value};
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
@@ -25,13 +26,16 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
 #[cfg(any(test, feature = "test-support"))]
 use sidekicks_std::mutex_lock::lock;
 
 use crate::command::channel::stop::StoppedCommandParties;
+use crate::driver::agent_tools::AgentToolCaller;
 use crate::driver::codex::lifecycle::CodexDriver;
 use crate::driver::codex::mcp::compose_codex_mcp_entry;
 use crate::driver::codex::mcp::sign_in::read_codex_server_addresses;
+use crate::driver::codex::messages::compose_codex_end_your_turn_text;
 use crate::driver::codex::permission_level::list_codex_modes;
 #[cfg(any(test, feature = "test-support"))]
 use crate::driver::codex::service::registry::CodexServiceRegistry;
@@ -74,15 +78,19 @@ use crate::driver::run_control::{
     OverrideDenialParams, PauseRunParams, PickedSkill, ReattachHelpersParams, ResumeRunOutcome,
     ResumeRunParams, TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
+use crate::driver::session_control::auth_probe::DriverAuthProbeResult;
 use crate::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, ClearSessionGoalParams, CloseSessionParams,
-    CreateSessionParams, DriverAuthProbeResult, DriverGoalResult, DriverHandoverBriefResult,
-    DriverResumeResult, EndKeptTurnsParams, ExportHandoverBriefParams, MoveSessionToForkParams,
+    CreateSessionParams, DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult,
+    EndKeptTurnsParams, ExportHandoverBriefParams, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
     ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
     SessionCommandAnswer, SessionToolServer, SetSessionGoalParams, SettleHeldToolCallsParams,
     StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
     UpdatePermissionLevelParams, UpdateSessionModeParams,
+};
+use crate::driver::session_messages::{
+    SessionMessageDelivery, SessionMessageSent, SessionWaitWording, compose_waiting_on_text,
 };
 use crate::driver::task_list::{TaskListChange, ToolCallRecord};
 use crate::driver::{DriverServices, HelperModeServices};
@@ -134,6 +142,7 @@ mod service;
 mod session;
 mod shells;
 mod telemetry;
+mod terminal_session;
 mod thread;
 mod token_usage;
 mod tools;
@@ -703,7 +712,7 @@ impl ProviderDriver for CodexDriver {
     fn ask_side_question(
         &self,
         params: AskSideQuestionParams,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
+    ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>> {
         self.ask_side_question(params).boxed()
     }
 
@@ -734,6 +743,25 @@ impl ProviderDriver for CodexDriver {
     // through an inbox of its own.
     fn session_inbox_addresser(&self) -> Option<Arc<dyn SessionInboxAddresser>> {
         None
+    }
+
+    fn deliver_session_message(
+        &self,
+        delivery: SessionMessageDelivery,
+    ) -> BoxFuture<'_, Result<SessionMessageSent, DriverError>> {
+        self.deliver_session_message(delivery).boxed()
+    }
+
+    // Codex answers a wait's call at once and wakes the caller with a message later, so it words
+    // the line ending the caller's turn and the listing, never a held call's end.
+    fn compose_session_wait_text(&self, wording: SessionWaitWording) -> Option<String> {
+        match wording {
+            SessionWaitWording::Called { name } => Some(compose_codex_end_your_turn_text(&name)),
+            SessionWaitWording::Ended { .. } => None,
+            SessionWaitWording::Pending { awaited, now } => {
+                Some(compose_waiting_on_text(&awaited, now))
+            }
+        }
     }
 
     fn account_legs(&self) -> Arc<dyn ProviderAccountLegs> {
@@ -793,5 +821,13 @@ impl ProviderDriver for CodexDriver {
     ) -> BoxFuture<'_, Vec<Result<McpServerAddressReading, DriverError>>> {
         read_codex_server_addresses(&self.registry, &self.project_rules.home_folder, requests)
             .boxed()
+    }
+
+    fn calling_run(
+        &self,
+        session_id: SessionId,
+        call_meta: Map<String, Value>,
+    ) -> BoxFuture<'_, Option<AgentToolCaller>> {
+        ready(self.calling_run(session_id, call_meta)).boxed()
     }
 }

@@ -1,21 +1,22 @@
 //! A side question on Codex: a throwaway, read-only copy of the session's conversation answers it
-//! in one turn, the answer is delivered as `session.sideQuestion.answered`, and the ask is answered
-//! once the copy's turn ended: with the answer delivered, refused where Codex's policy refused the
+//! in one turn, the person's answer is delivered as `session.sideQuestion.answered`, and the ask is
+//! answered once the copy's turn ended: with the answer, refused where Codex's policy refused the
 //! turn, else refused `provider.unavailable` in Codex's words for why no answer came. The copy runs
 //! under the daemon's read-only profile, which keeps the credential denies, asks nothing and
-//! reaches no tool server. On a live session it is forked on the session's service and its frames
-//! are diverted before the session's own routing; on a resting one it is forked from the stored
-//! conversation on the account's service over a connection of its own, which only it reads. Its
-//! cost is metered apart from the session's turns, and the copy is let go once it answered or its
-//! session closed.
+//! reaches no tool server; another session's ask also runs it with the session's folder untrusted,
+//! so none of the person's project rules or hooks load, and delivers its answer to no stream. On a
+//! live session the copy is forked on the session's service and its frames are diverted before the
+//! session's own routing; on a resting one it is forked from the stored conversation on the
+//! account's service over a connection of its own, which only it reads. Its cost is metered apart
+//! from the session's turns, and the copy is let go once it answered or its session closed.
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -29,10 +30,10 @@ use sidekicks_contracts::session::controls::methods::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::text_cut::cut_to_code_points;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -46,18 +47,13 @@ use crate::driver::codex::mcp::session_table::{
 };
 use crate::driver::codex::output_speed::read_codex_declared_tier;
 use crate::driver::codex::permission_level::{codex_repository_root, compose_codex_profile_name};
-use crate::driver::codex::pricing::CodexRecorderPricing;
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::service::supervisor::routing::read_codex_frame_thread_id;
-use crate::driver::codex::session::detached_conversation::{
-    CodexDetachedFrame, CodexDetachedFrames, file_received_usage, read_detached_turn,
-    stop_detached_turn,
-};
+use crate::driver::codex::session::detached_conversation::stop_detached_turn;
 use crate::driver::codex::session::errors::CodexError;
-use crate::driver::codex::session::establishment::CodexSessionEstablishment;
 use crate::driver::codex::session::establishment::mcp_read::send_with_stale_name_resend;
 use crate::driver::codex::session::side_questions::copy_turn::{
-    CopyFrameReading, CopyTurn, CopyTurnFailure, CopyTurnMeter, SessionUsageFiling,
+    CopyFrameReading, CopyTurn, CopyTurnFailure, CopyTurnMeter,
 };
 use crate::driver::codex::session::slots::let_go_codex_thread;
 use crate::driver::codex::session::state::CodexSessionRecord;
@@ -74,10 +70,9 @@ use crate::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
 use crate::driver::error_causes::{
     UNSPECIFIED_PROVIDER_FAILURE_DETAIL, provider_failure_refusal, side_question_refusal,
 };
-use crate::driver::session_control::{AskSideQuestionParams, ResumeSessionParams};
+use crate::driver::session_control::{AskSideQuestionParams, SideQuestionPurpose};
 use crate::port::inbound_dispatch::InboundDispatch;
-use crate::port::usage_sink::{MeteredUsage, MeteredUsageOwner, UsageSink};
-use crate::pricing::live::LivePricing;
+use crate::port::usage_sink::{MeteredUsage, MeteredUsageOwner};
 use crate::run::delivery::{InboundDelivery, SessionScopedRow};
 
 const THREAD_FORK_METHOD: &str = "thread/fork";
@@ -85,9 +80,11 @@ const THREAD_FORK_METHOD: &str = "thread/fork";
 /// The `codexErrorInfo` arms of a turn Codex's policy refused.
 const CODEX_POLICY_REFUSALS: [&str; 2] = ["cyberPolicy", "misalignmentPolicyViolation"];
 
-/// What came of a side question whose copy was forked: answered with its answer delivered, or why
-/// none came. It closes unanswered when a close or the driver's shutdown stopped the copy.
-pub(crate) type CodexSideQuestionAnswer = oneshot::Receiver<Result<(), CodexError>>;
+/// What came of a side question whose copy was forked: its answer, once delivered, or why none
+/// came. It closes unanswered when a close or the driver's shutdown stopped the copy.
+pub(crate) type CodexSideQuestionAnswer = oneshot::Receiver<CodexSideQuestionOutcome>;
+/// A side question's answer as delivered, or why none came.
+pub(crate) type CodexSideQuestionOutcome = Result<FreeFormText<{ usize::MAX }>, CodexError>;
 /// A frame of a side question's copy, taken before the session's routing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexDivertedFrame {
@@ -100,6 +97,7 @@ pub(crate) struct CodexDivertedFrame {
 struct CodexSideQuestion {
     service: Arc<CodexService>,
     session_id: SessionId,
+    purpose: SideQuestionPurpose,
     // The session's binding, which the copy's cost is filed under.
     binding_id: RuntimeBindingId,
     provider_account_id: ProviderAccountId,
@@ -111,7 +109,7 @@ struct CodexSideQuestion {
     meter: CopyTurnMeter,
     answer: Option<String>,
     // Where what came of the question goes.
-    answered: oneshot::Sender<Result<(), CodexError>>,
+    answered: oneshot::Sender<CodexSideQuestionOutcome>,
     // Fires once the copy's session closed or the driver shut down before its turn ended.
     stop: CancellationToken,
     // The copy's turn, once its start answered.
@@ -136,7 +134,7 @@ impl CodexSideQuestion {
         params: &AskSideQuestionParams,
         (copy_thread_id, model, declared_tier): (&str, String, Option<ProviderOutputSpeedState>),
         stop: CancellationToken,
-        answered: oneshot::Sender<Result<(), CodexError>>,
+        answered: oneshot::Sender<CodexSideQuestionOutcome>,
     ) -> Self {
         let meter = CopyTurnMeter::new(
             copy_thread_id.to_owned(),
@@ -146,6 +144,7 @@ impl CodexSideQuestion {
         Self {
             service,
             session_id: params.session_id,
+            purpose: params.purpose,
             binding_id: params.binding_id.clone(),
             provider_account_id,
             side_question_id: params.side_question_id,
@@ -251,8 +250,13 @@ impl CodexSideQuestions {
         let claim = service.begin_thread_claim();
         let forked = async {
             let connection = service.connection()?;
-            let reply =
-                request_copy_fork(&connection, &record.thread_settings, &record.thread_id).await?;
+            let reply = request_copy_fork(
+                &connection,
+                &record.thread_settings,
+                &record.thread_id,
+                is_project_untrusted_for(params.purpose),
+            )
+            .await?;
             let copy_thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
             Ok::<_, CodexError>((connection, reply, copy_thread_id))
         }
@@ -308,110 +312,6 @@ impl CodexSideQuestions {
             }
         };
         self.keep_live_turn(&copy_thread_id, turn_id).await;
-        Ok(answer)
-    }
-
-    /// Asks `params`' question on a read-only copy of the resting session's stored conversation,
-    /// which `resume` names with the session's settings and account: forked on the account's
-    /// service, started now, over a connection of its own, each usage reading recorded through
-    /// `usage` and priced through `pricing` at the copy's model and declared tier; answers,
-    /// once Codex took its turn, where what came of it will go. The copy is let go with its
-    /// connection once its turn ended, or once [`Self::forget_session`] or
-    /// [`Self::stop_every_copy`] stopped it, its turn stopped where it started; a copy stopped
-    /// closes its answer unanswered. Fails as `establishment` cannot compose the settings or start
-    /// the service, as the connection, the fork or the turn's request fails, and with
-    /// `CodexError::Transport` when the copy does not run read-only.
-    pub(crate) async fn ask_at_rest(
-        &self,
-        establishment: &CodexSessionEstablishment,
-        resume: &ResumeSessionParams,
-        params: &AskSideQuestionParams,
-        usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
-        pricing: Arc<LivePricing>,
-    ) -> Result<CodexSideQuestionAnswer, CodexError> {
-        let (answered, answer) = oneshot::channel();
-        let stop = self.enter_copy(params);
-        if stop.is_cancelled() {
-            return Ok(answer);
-        }
-        // A stop before the copy's turn is asked for drops the connection, which ends the copy.
-        let forked = stop
-            .run_until_cancelled(fork_resting_copy(establishment, resume))
-            .await;
-        let (service, mut copy) = match forked {
-            Some(Ok(forked)) => forked,
-            Some(Err(error)) => {
-                self.remove_copy_stop(params.side_question_id);
-                return Err(error);
-            }
-            None => return Ok(answer),
-        };
-        // Built before the turn is asked for, so a stop during its start files what it received.
-        let tier = copy.declared_tier.clone();
-        let mut question = CodexSideQuestion::new(
-            service,
-            resume.provider_account_id.clone(),
-            params,
-            (&copy.thread_id, copy.model.clone(), tier),
-            stop.clone(),
-            answered,
-        );
-        let mut filing = SessionUsageFiling {
-            usage,
-            session_id: params.session_id,
-            binding_id: params.binding_id.clone(),
-            provider_account_id: resume.provider_account_id.clone(),
-            pricing: CodexRecorderPricing::new(pricing),
-        };
-        // Each exported response on the copy's thread is filed where its stream files.
-        question.service.dependencies().exports.copy_thread(
-            question.service.id(),
-            &copy.thread_id,
-            &filing,
-            &copy.working_directory,
-        );
-        let started = {
-            let start = start_turn(
-                &copy.connection,
-                &copy.thread_id,
-                &copy.working_directory,
-                &params.question,
-            );
-            tokio::pin!(start);
-            tokio::select! {
-                biased;
-                started = &mut start => started,
-                // Once asked for, the turn starts whatever the stop: wait for its id, then stop it.
-                () = stop.cancelled() => {
-                    stop_detached_turn(&copy.connection, &copy.thread_id, start).await;
-                    file_received_usage(
-                        &mut copy.frames,
-                        &mut question.meter,
-                        &mut filing,
-                        &question.service,
-                        &copy.working_directory,
-                    )
-                    .await;
-                    return Ok(answer);
-                }
-            }
-        };
-        let turn_id = match started {
-            Ok(turn_id) => turn_id,
-            Err(error) => {
-                self.remove_copy_stop(params.side_question_id);
-                return Err(error);
-            }
-        };
-        question.turn_id = Some(turn_id.clone());
-        self.tasks.spawn(answer_at_rest(
-            Arc::clone(&self.dispatch),
-            filing,
-            question,
-            copy,
-            turn_id,
-            Arc::clone(&self.copy_stops),
-        ));
         Ok(answer)
     }
 
@@ -564,15 +464,38 @@ impl CodexSideQuestions {
     }
 }
 
-// `thread/fork` of `thread_id` into a side question's copy under `settings` on `connection`, sent
-// over the servers the fork's own read loads, and the reply. Fails as the reads or the request do.
+// Whether `purpose`'s copy runs with the session's folder untrusted: another session's ask must
+// not run what the person pre-approved for their own work there.
+fn is_project_untrusted_for(purpose: SideQuestionPurpose) -> bool {
+    match purpose {
+        SideQuestionPurpose::Person => false,
+        SideQuestionPurpose::SessionAsk => true,
+    }
+}
+
+// `thread/fork` of `thread_id` into a throwaway copy under `settings` on `connection`, sent over
+// the servers the fork's own read loads, the session's folder untrusted where
+// `is_project_untrusted`, and the reply. Fails as the reads or the request do.
 async fn request_copy_fork(
     connection: &CodexAppServerConnection,
     settings: &CodexThreadSettings,
     thread_id: &str,
+    is_project_untrusted: bool,
 ) -> Result<Box<RawValue>, CodexError> {
+    // Codex falls back to the folder as written where it cannot resolve, and so does its mark.
+    let canonical_folder = if is_project_untrusted {
+        let folder = &settings.working_directory;
+        Some(
+            resolve_real_location(folder)
+                .await
+                .unwrap_or_else(|_unresolved| folder.clone()),
+        )
+    } else {
+        None
+    };
+    let canonical_folder = canonical_folder.as_deref();
     send_with_stale_name_resend(connection, &settings.working_directory, move |loaded| {
-        let fork = compose_copy_fork(settings, thread_id.to_owned(), &loaded);
+        let fork = compose_copy_fork(settings, thread_id.to_owned(), &loaded, canonical_folder);
         async move { connection.request(THREAD_FORK_METHOD, &fork).await }
     })
     .await
@@ -581,14 +504,16 @@ async fn request_copy_fork(
 // The fork of `thread_id` a side question's copy runs on: ephemeral, its turns left out, asking
 // nothing, under the read-only profile. A fork keeps none of the thread's inline profiles, so the
 // copy carries the settings again; every server `loaded`, the fork's own read, names is switched
-// off and no other is sent, so it reaches no tool server.
+// off and no other is sent, so it reaches no tool server. Where `canonical_folder` names the
+// copy's folder's canonical spelling, that folder is marked untrusted, so Codex loads none of its
+// project rules, hooks or config.
 fn compose_copy_fork(
     settings: &CodexThreadSettings,
     thread_id: String,
     loaded: &CodexLoadedServers,
+    canonical_folder: Option<&Path>,
 ) -> ThreadForkParams {
     let mcp_servers = compose_codex_session_table(CodexSessionTableInput {
-        session_id: settings.session_id,
         tool_servers: &settings.tool_servers,
         loaded,
         unloaded_entries: &[],
@@ -606,6 +531,18 @@ fn compose_copy_fork(
         &settings.profile_folders,
     ));
     fork.approval_policy = Some(AskForApproval::Never);
+    if let Some(canonical_folder) = canonical_folder {
+        // Codex looks a folder's trust up under its canonical path first and then as written, so
+        // a folder reached through a link is marked under both, the person's mark on either never
+        // winning.
+        let written = settings.working_directory.to_string_lossy().into_owned();
+        let canonical = canonical_folder.to_string_lossy().into_owned();
+        let untrusted = json!({ "trust_level": "untrusted" });
+        fork.config.get_or_insert_default().insert(
+            "projects".to_owned(),
+            json!({ (canonical): untrusted, (written): untrusted }),
+        );
+    }
     fork
 }
 
@@ -638,87 +575,6 @@ pub(crate) async fn start_turn(
         )
         .await?;
     read_turn_id(&reply, TURN_START_METHOD)
-}
-
-/// Forks the resting session's stored conversation that `resume` names into a read-only copy on the
-/// account's service, over a connection of its own; the service and the copy. Fails as
-/// `ask_at_rest` fails.
-pub(crate) async fn fork_resting_copy(
-    establishment: &CodexSessionEstablishment,
-    resume: &ResumeSessionParams,
-) -> Result<(Arc<CodexService>, CodexRestingCopy), CodexError> {
-    let (service, settings) = establishment.compose_resting_conversation(resume).await?;
-    let (events, frames) = CodexDetachedFrames::new();
-    let connection = service.open_detached_connection(events).await?;
-    // An error from here drops the connection, which ends the copy.
-    let reply = request_copy_fork(&connection, &settings, &resume.resume_handle).await?;
-    let thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
-    let read_only_profile =
-        compose_codex_profile_name(PermissionLevel::Readonly, &settings.profile_folders);
-    assert_active_permission_profile(&reply, &read_only_profile, THREAD_FORK_METHOD)?;
-    let declared_tier = read_codex_declared_tier(resume.session_id, &reply);
-    Ok((
-        service,
-        CodexRestingCopy {
-            connection,
-            frames,
-            thread_id,
-            model: settings.model,
-            declared_tier,
-            working_directory: settings.working_directory,
-        },
-    ))
-}
-
-/// A resting session's copy: the connection of its own it runs on, where that connection's
-/// notifications arrive, its conversation, the model it runs and the tier its fork declared.
-pub(crate) struct CodexRestingCopy {
-    pub(crate) connection: CodexAppServerConnection,
-    pub(crate) frames: mpsc::UnboundedReceiver<CodexDetachedFrame>,
-    pub(crate) thread_id: String,
-    pub(crate) model: String,
-    pub(crate) declared_tier: Option<ProviderOutputSpeedState>,
-    pub(crate) working_directory: PathBuf,
-}
-
-// Reads a resting session's copy's frames until its turn ended and delivers its answer, each usage
-// reading filed through `filing` on the copy's service; once its connection dropped the ask fails
-// with no answer, and once the question's stop fired its turn is stopped, the readings received by
-// then filed, and nothing is delivered. The copy leaves `copy_stops` and is let go with its
-// connection.
-async fn answer_at_rest(
-    dispatch: Arc<dyn InboundDispatch>,
-    mut filing: SessionUsageFiling,
-    mut question: CodexSideQuestion,
-    mut copy: CodexRestingCopy,
-    turn_id: String,
-    copy_stops: Arc<Mutex<CodexCopyStops>>,
-) {
-    let stop = question.stop.clone();
-    let read = read_detached_turn(
-        &mut copy.frames,
-        &mut question.meter,
-        &mut filing,
-        &question.service,
-        &copy.working_directory,
-        stop.cancelled(),
-    )
-    .await;
-    lock(&copy_stops).copies.remove(&question.side_question_id);
-    if let Some(read) = read {
-        question.answer = read.answer;
-        deliver_answer(&*dispatch, question, read.turn).await;
-    } else {
-        stop_detached_turn(&copy.connection, &copy.thread_id, async { Ok(turn_id) }).await;
-        file_received_usage(
-            &mut copy.frames,
-            &mut question.meter,
-            &mut filing,
-            &question.service,
-            &copy.working_directory,
-        )
-        .await;
-    }
 }
 
 // Takes the live copy off its session's routing, stops its turn where it started, as a throwaway
@@ -755,8 +611,9 @@ async fn finish(
     let_go_codex_thread(&service, &thread_id).await;
 }
 
-// Delivers the copy's answer when its turn completed with one, and answers the ask with what came
-// of it. A NUL the answer holds is dropped, since the row's text carries none.
+// Delivers the person's answer when the copy's turn completed with one, another session's to no
+// stream, and answers the ask with what came of it. A NUL the answer holds is dropped, since the
+// row's text carries none.
 async fn deliver_answer(
     dispatch: &dyn InboundDispatch,
     question: CodexSideQuestion,
@@ -764,6 +621,7 @@ async fn deliver_answer(
 ) {
     let CodexSideQuestion {
         session_id,
+        purpose,
         provider_account_id,
         side_question_id,
         question,
@@ -776,26 +634,32 @@ async fn deliver_answer(
     let is_completed = CopyTurn::is_completed(turn.as_ref());
     let outcome = match answer {
         Some(answer) if is_completed => {
-            Box::pin(dispatch_delivery(
-                dispatch,
-                DeliveryOrigin {
-                    provider: DESCRIPTOR.provider_id(),
-                    provider_account_id: Some(provider_account_id),
-                    raw_wire_type: Some(CODEX_TURN_COMPLETED_METHOD),
-                },
-                InboundDelivery::SessionEvent {
-                    row: SessionScopedRow::SideQuestionAnswered(
-                        SessionSideQuestionAnsweredPayload {
-                            session_id,
-                            side_question_id,
-                            question,
-                            answer,
+            match purpose {
+                SideQuestionPurpose::Person => {
+                    Box::pin(dispatch_delivery(
+                        dispatch,
+                        DeliveryOrigin {
+                            provider: DESCRIPTOR.provider_id(),
+                            provider_account_id: Some(provider_account_id),
+                            raw_wire_type: Some(CODEX_TURN_COMPLETED_METHOD),
                         },
-                    ),
-                },
-            ))
-            .await;
-            Ok(())
+                        InboundDelivery::SessionEvent {
+                            row: SessionScopedRow::SideQuestionAnswered(
+                                SessionSideQuestionAnsweredPayload {
+                                    session_id,
+                                    side_question_id,
+                                    question,
+                                    answer: answer.clone(),
+                                },
+                            ),
+                        },
+                    ))
+                    .await;
+                }
+                // Returned to the asking session alone.
+                SideQuestionPurpose::SessionAsk => {}
+            }
+            Ok(answer)
         }
         Some(_) | None => Err(unanswered(
             session_id,
@@ -860,17 +724,18 @@ fn wire_handle(text: &str) -> Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>
     FreeFormText::new(cut_to_code_points(text, PROVIDER_WIRE_HANDLE_MAX_LEN).to_owned()).ok()
 }
 
-/// Waits for what came of a side question: `Ok` once its answer was delivered, and once a close
-/// or the driver's shutdown stopped its copy, with nothing delivered. Fails as the copy's turn gave
-/// no answer: refused `session.sideQuestion.refused` where Codex's policy refused it.
+/// Waits for what came of a side question: its answer once delivered, and `None` once a close or
+/// the driver's shutdown stopped its copy, with nothing delivered. Fails as the copy's turn gave no
+/// answer: refused `session.sideQuestion.refused` where Codex's policy refused it.
 pub(crate) async fn wait_for_side_question_answer(
     answer: CodexSideQuestionAnswer,
-) -> Result<(), CodexError> {
+) -> Result<Option<FreeFormText<{ usize::MAX }>>, CodexError> {
     // A stopped copy drops its question unanswered.
-    answer.await.unwrap_or(Ok(()))
+    answer.await.ok().transpose()
 }
 
 pub(crate) mod copy_turn;
+pub(crate) mod resting_copy;
 #[cfg(test)]
 pub(crate) mod test_copies;
 #[cfg(test)]
