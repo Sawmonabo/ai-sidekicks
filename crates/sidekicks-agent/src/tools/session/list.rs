@@ -8,14 +8,18 @@ use sidekicks_contracts::project::{PROJECT_NAME_MAX_LEN, ProjectName};
 use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
 use sidekicks_contracts::wire::text::FreeFormText;
 
+use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{ToolDescription, text_field};
+
+/// How `session_list` is gated: it only reads what the calling session may already read.
+pub const GATE: CallbackToolGate = CallbackToolGate::Read;
 
 /// What a model reads about `session_list`.
 pub const DESCRIPTION: ToolDescription = ToolDescription {
     name: "session_list",
     summary: "List the person's sessions: each one's name, id, provider, model, project, \
-              computer, whether it is working, idle or waiting on the person, and its last \
-              message. The session you are in is marked \"this session\".",
+              computer, whether it is working, idle, waiting on the person or not reachable, and \
+              its last message. The session you are in is marked \"this session\".",
     body: "{\"group\": \"auth work\"}\n\nUse it to find a session before you read, message or \
            wait on it. A session started on another computer shows that computer's name.",
 };
@@ -78,6 +82,9 @@ pub enum SessionListState {
         /// What it is asking.
         what: String,
     },
+    /// A session typed in a terminal whose provider's service has been away past its reconnect
+    /// window.
+    NotReachable,
 }
 
 impl fmt::Display for SessionListState {
@@ -86,6 +93,7 @@ impl fmt::Display for SessionListState {
             Self::Working { doing } => write!(formatter, "working: {doing}"),
             Self::Idle => formatter.write_str("idle"),
             Self::WaitingOnPerson { what } => write!(formatter, "needs the person: {what}"),
+            Self::NotReachable => formatter.write_str("not reachable"),
         }
     }
 }
@@ -99,10 +107,11 @@ pub struct SessionListLine {
     pub id: String,
     /// The provider's name as the person reads it.
     pub provider: String,
-    /// The model's name as the person reads it.
-    pub model: String,
-    /// The session's project.
-    pub project: String,
+    /// The model's name as the person reads it; `None` where the provider does not say.
+    pub model: Option<String>,
+    /// The session's project; `None` for a chat and for a session typed in a terminal whose
+    /// provider names no folder.
+    pub project: Option<String>,
     /// The computer the session runs on.
     pub computer: String,
     /// What the session is doing.
@@ -115,11 +124,14 @@ pub struct SessionListLine {
 
 impl fmt::Display for SessionListLine {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{} · {} · {} {} · {} · {}",
-            self.name, self.id, self.provider, self.model, self.project, self.computer
-        )?;
+        write!(formatter, "{} · {} · {}", self.name, self.id, self.provider)?;
+        if let Some(model) = &self.model {
+            write!(formatter, " {model}")?;
+        }
+        if let Some(project) = &self.project {
+            write!(formatter, " · {project}")?;
+        }
+        write!(formatter, " · {}", self.computer)?;
         if self.is_calling_session {
             return formatter.write_str(" · this session");
         }

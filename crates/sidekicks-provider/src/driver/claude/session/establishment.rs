@@ -13,7 +13,6 @@ pub(crate) mod resume;
 pub(crate) mod spawn_sources;
 
 use std::error::Error;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -39,6 +38,7 @@ use self::figures::ClaudeHeldFigures;
 use self::resume::ClaudeContinuedTurn;
 use self::spawn_sources::ClaudeSpawnSources;
 use crate::callback_tools::spawn_binding::CallbackToolSpawnBinding;
+use crate::driver::callback_tool::CallbackToolDispatcher;
 use crate::driver::claude::delivery::commands::{ClaudeCommandChannel, ClaudeSessionChannel};
 use crate::driver::claude::delivery::file_tool_writes::ClaudeFileToolWrites;
 use crate::driver::claude::delivery::mcp_tasks::restore::ClaudeKeptCallsSource;
@@ -46,7 +46,9 @@ use crate::driver::claude::delivery::stream::{ClaudeSessionStream, ClaudeSession
 use crate::driver::claude::frame_routing::ClaudeFrameRouting;
 use crate::driver::claude::goals::file::{ClaudeGoalFile, ClaudeGoalFork, ClaudeProcessGoal};
 use crate::driver::claude::handshake_register::ClaudeHandshakeRegister;
-use crate::driver::claude::hooks::helper_limit::ClaudeHelperLimit;
+use crate::driver::claude::hooks::helper_limit::{
+    ClaudeHelperLimit, ClaudeHelperProcess, answer_admitted_starts,
+};
 use crate::driver::claude::inbox::listener::ClaudeSessionInboxes;
 use crate::driver::claude::run::prompts::ClaudeSentPrompts;
 use crate::driver::claude::run::routes::ClaudeRunRoutes;
@@ -79,6 +81,7 @@ use crate::driver::claude::spawn::environment::{
 };
 use crate::driver::claude::spawn::launch::bring_up::{
     ClaudeBringUpRequest, ClaudeSessionSpawn, claude_spawn_permission_mode,
+    open_claude_tool_servers,
 };
 use crate::driver::claude::spawn::launch::installed_build::{
     ClaudeProcessStarts, ClaudeStartedSession,
@@ -88,7 +91,7 @@ use crate::driver::claude::spawn::legs::{
     ClaudeSpawnLegsRequest, bind_claude_callback_tools, build_claude_spawn_binding,
     build_claude_spawn_bound_legs,
 };
-use crate::driver::claude::spawn::settings::ClaudeSessionAdvisor;
+use crate::driver::claude::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use crate::driver::mcp_server::status::McpServerStatusProducer;
@@ -96,6 +99,7 @@ use crate::driver::session_control::{
     CreateSessionParams, DriverResumeResult, ProviderSessionHandle, SessionToolServer,
     SubagentPolicy,
 };
+use crate::port::tool_server_route::ToolServerConversation;
 use crate::run::posture::CredentialPolicyResolveError;
 use crate::tool_call_arguments::ToolCallArgumentStore;
 
@@ -143,6 +147,13 @@ impl ClaudeCallbackBinding {
         match self {
             Self::Own(binding) => binding.rollback(),
             Self::Shared(_) => {}
+        }
+    }
+
+    fn dispatcher(&self) -> &CallbackToolDispatcher {
+        match self {
+            Self::Own(binding) => binding.dispatcher(),
+            Self::Shared(binding) => binding.dispatcher(),
         }
     }
 
@@ -596,7 +607,19 @@ impl ClaudeSessionEstablishment {
             Arc::clone(&stream),
             arrivals,
         ));
-        let in_process_servers = sources.ports.in_process_tool_servers.port();
+        // Opened before the process starts, since its `initialize` names the servers.
+        let tool_servers = match open_claude_tool_servers(
+            sources.ports.in_process_tool_servers.port(),
+            session_id,
+            ToolServerConversation::of_session(session_id),
+            callback_tools.dispatcher(),
+        ) {
+            Ok(tool_servers) => tool_servers,
+            Err(error) => {
+                callback_tools.roll_back();
+                return Err(ClaudeEstablishmentError::ToolServerSecret(error));
+            }
+        };
         let messaging_socket = self.task_services.inboxes.mint_process_socket(session_id);
         let started = self
             .starts
@@ -606,7 +629,7 @@ impl ClaudeSessionEstablishment {
                     session_rules: &session_rules,
                     step_bound: step_bound
                         .map(|bound| u32::try_from(bound.get()).unwrap_or(u32::MAX)),
-                    in_process_servers,
+                    in_process_servers: tool_servers.as_ref(),
                     path_rules: PathRules::NATIVE,
                 },
                 provider_session_id: provider_session_id.clone(),
@@ -620,6 +643,7 @@ impl ClaudeSessionEstablishment {
                 }),
                 permission_mode: requested_mode,
                 messaging_socket: messaging_socket.as_deref(),
+                pre_approvals: ClaudePreApprovals::Kept,
             })
             .await;
         let started = match started {
@@ -706,6 +730,7 @@ impl ClaudeSessionEstablishment {
             permission_mode,
             process_identity: started.identity,
             callback_tool_binding: callback_tools.into_shared(),
+            tool_servers,
             process_exit: OnceLock::new(),
             task_ended: SetOnce::new(),
             served_bindings: Mutex::default(),
@@ -737,7 +762,8 @@ impl ClaudeSessionEstablishment {
             self.end_unadopted_live(&started, &live).await;
             return Err(ClaudeEstablishmentError::Closed);
         }
-        self.adopt(&live, stream, band, receiver, level_reports, &started);
+        self.adopt(&live, stream, band, receiver, level_reports, &started)
+            .await;
         self.task_services.ignored_settings.follow(
             ClaudeSettingsWatch::new(
                 session_id,
@@ -752,11 +778,11 @@ impl ClaudeSessionEstablishment {
         Ok(started.spawned_version)
     }
 
-    // The adopted process's stream and task; the helper limit counts the helpers its
-    // routing `band` holds, and an interrupt reads there the helpers the session waits on. The
-    // follow of Claude Code's own mode moves reads `level_reports`, subscribed at the record's
-    // making.
-    fn adopt(
+    // The adopted process's stream and task; the helper limit counts the helpers its routing
+    // `band` holds beside any copy's, and an interrupt reads there the helpers the session waits
+    // on. The follow of Claude Code's own mode moves reads `level_reports`, subscribed at the
+    // record's making.
+    async fn adopt(
         &self,
         live: &Arc<LiveClaudeSession>,
         stream: Arc<ClaudeSessionStream>,
@@ -792,16 +818,16 @@ impl ClaudeSessionEstablishment {
             &live.provider_session_id,
             &started.initialize.commands,
         );
-        if let Some(SubagentPolicy::Enabled {
-            helpers_at_once: Some(helpers_at_once),
-            ..
-        }) = &live.spawn_bound_legs.subagent_policy
+        if let Some(limit) =
+            ClaudeHelperLimit::limit_of(live.spawn_bound_legs.subagent_policy.as_ref())
         {
-            let limit = usize::try_from(helpers_at_once.get())
-                .ok()
-                .and_then(NonZeroUsize::new)
-                .unwrap_or(NonZeroUsize::MAX);
-            lock(&self.helpers).limit_session(&session_id, limit, band);
+            let process = ClaudeHelperProcess {
+                band,
+                channel: Arc::clone(&live.channel),
+                account: live.account.clone(),
+            };
+            let admitted = lock(&self.helpers).limit_session(&session_id, limit, process);
+            answer_admitted_starts(&session_id, admitted).await;
         }
         let account = stream.account();
         let mut task =

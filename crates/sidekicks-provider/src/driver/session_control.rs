@@ -4,7 +4,8 @@
 //! new session starts at, the live permission-level and mode moves, a revoked rule's removal, the
 //! session's goal, the commands the daemon answers itself, the side question and the review, the
 //! hand-over brief's summary, the live command list, the move onto a fork or a new provider build,
-//! the sign-in probe, and the purge of the provider's own copy of its conversations.
+//! and the purge of the provider's own copy of its conversations; the sign-in probe's answer is in
+//! [`auth_probe`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,7 +42,6 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_policy::ask_rule::ProviderAskRule;
-use sidekicks_std::text_cut::cut_to_code_points;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -51,16 +51,13 @@ use crate::driver::idle_sleep::KeptSchedule;
 use crate::driver::mcp_server::status::McpServerStatusProducer;
 use crate::driver::session_control::held_run_continue::HeldRunContinue;
 
+pub mod auth_probe;
 mod held_calls;
 pub mod held_run_continue;
 mod subagent_policy;
 
 pub use self::held_calls::{HeldCallsSettle, SettleHeldToolCallsParams};
 pub use self::subagent_policy::{SubagentDefinition, SubagentPolicy};
-
-/// The longest account or plan descriptor an authentication probe keeps, in code points; a longer
-/// one is cut, and dropping it loses only words, never the probe's status.
-const PROVIDER_AUTH_DETAIL_MAX_LEN: usize = 512;
 
 /// What the daemon hands a driver to open a session: its config, its spawn-bound legs and the
 /// daemon's callbacks. A spawn-bound leg that gets nothing here launches without it; per-run
@@ -659,13 +656,25 @@ pub struct UpdateSessionModeParams {
     pub is_provider_reported: bool,
 }
 
+/// Who asks a side question, which sets how its copy is locked down and where its answer goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideQuestionPurpose {
+    /// The person's own side question, its answer published on the session's stream.
+    Person,
+    /// Another session's `session_ask`: the copy holds none of the daemon's tool servers and takes
+    /// no pre-approval, and its answer is returned and drawn on no stream.
+    SessionAsk,
+}
+
 /// Params of `ask_side_question`: a question asked on a throwaway copy of the conversation,
-/// leaving the session's own conversation and permissions as they were. Its answer is appended as
-/// `session.sideQuestion.answered` under `side_question_id`.
+/// leaving the session's own conversation and permissions as they were. The person's answer is
+/// appended as `session.sideQuestion.answered` under `side_question_id`.
 #[derive(Clone)]
 pub struct AskSideQuestionParams {
     /// The session.
     pub session_id: SessionId,
+    /// Who asks.
+    pub purpose: SideQuestionPurpose,
     /// The session's binding, which the side question's usage is recorded on.
     pub binding_id: RuntimeBindingId,
     /// The id the answer carries.
@@ -836,42 +845,6 @@ pub enum MoveSessionToForkResult {
         /// The fallback it took.
         fallback_action: Option<FreeFormText<PROVIDER_FALLBACK_ACTION_MAX_LEN>>,
     },
-}
-
-/// What an authentication probe found. An indeterminate probe counts as not signed in for
-/// admission, yet stays apart from a signed-out one, so a person can tell probe health from
-/// credential state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DriverAuthProbeStatus {
-    /// Signed in.
-    Authenticated,
-    /// Signed out.
-    Unauthenticated,
-    /// The probe could not be read.
-    Indeterminate,
-}
-
-/// The answer of the zero-turn authentication probe. Admission reads `status`; a turn mid-run whose
-/// credential expired is a recovery condition, not this probe.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DriverAuthProbeResult {
-    /// What the probe found.
-    pub(crate) status: DriverAuthProbeStatus,
-    /// The provider's account or plan descriptor, which can hold an email address: shown to the
-    /// person and never stored or carried on an event.
-    pub(crate) detail: Option<FreeFormText<PROVIDER_AUTH_DETAIL_MAX_LEN>>,
-}
-
-/// A probe's answer with `detail` cut to its cap, and dropped where it is still not valid text,
-/// since `status` alone carries the decision.
-pub(crate) fn build_auth_probe_result(
-    status: DriverAuthProbeStatus,
-    detail: &str,
-) -> DriverAuthProbeResult {
-    // A blank or NUL-holding descriptor is dropped: it only explains the status.
-    let detail =
-        FreeFormText::new(cut_to_code_points(detail, PROVIDER_AUTH_DETAIL_MAX_LEN).to_owned()).ok();
-    DriverAuthProbeResult { status, detail }
 }
 
 /// One tool server a session can reach, by its binding, and whether the person switched it on.

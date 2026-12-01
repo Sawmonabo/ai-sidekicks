@@ -8,7 +8,8 @@ use sidekicks_contracts::event::usage::UsageContextWindowUpdatedPayload;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemNotDeliveredReason;
+use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::{ProviderTurnId, TurnUsageUpdate};
 use sidekicks_contracts::wire::integer::SafeInt;
 
@@ -19,12 +20,14 @@ use crate::driver::codex::run::control::CodexRunControl;
 use crate::driver::codex::run::routes::CodexRunRoutes;
 use crate::driver::codex::run::steer::{remember_codex_prompt_hook_run, take_blocked_codex_steers};
 use crate::driver::codex::session::fork::config_change::CodexConfigForks;
+use crate::driver::codex::session::peer_delivery::CodexPeerMessages;
 use crate::driver::codex::session::state::CodexSessionRecord;
 use crate::driver::codex::telemetry::completed_response::CodexCompletedResponse;
 use crate::driver::codex::telemetry::placement::refuse_unplaced;
 use crate::driver::codex::telemetry::sessionless_spend::CodexSightedResponse;
 use crate::driver::ports::DriverPorts;
 use crate::port::run_host::RunHost;
+use crate::port::session_message_reading_publisher::SessionMessageReading;
 use crate::port::usage_sink::{MeteredUsage, MeteredUsageOwner};
 use crate::run::delivery::{DeliveryBinding, InboundDelivery, LateAppendableRow};
 use crate::run::turn_end::ProviderTurnEnd;
@@ -44,6 +47,9 @@ pub(crate) struct CodexRoutedFramesIntake<'parts> {
     pub(crate) config_forks: &'parts Arc<CodexConfigForks>,
     /// The frame delivery a context-window reading's row goes out through.
     pub(crate) delivery: &'parts CodexFrameDelivery,
+    /// The daemon's own messages each session was handed, whose readings go to the session
+    /// message readings instead of the queue.
+    pub(crate) peer_messages: &'parts CodexPeerMessages,
 }
 
 /// Applies what a delivery reported on `record`'s session, in delivery order: each context-window
@@ -52,9 +58,11 @@ pub(crate) struct CodexRoutedFramesIntake<'parts> {
 /// Codex echoed, which its frame already landed, each prompt's hook runs remembered, each turn's
 /// task list published, and for each ended turn its blocked steers refused and those a pause or a
 /// retry dropped given back, its end recorded where no run moved, its route retired, its pause or
-/// continue acted on and its owed fork let go. Answers the spend it metered, for the session's task
-/// to record, and each reading with no binding to file on, with its stream sighting, for the task
-/// to charge as its account's spend outside any session.
+/// continue acted on and its owed fork let go. A message of the daemon's own, echoed as a steer or
+/// as its turn's opening, refused or given back, reads so on the session message readings and
+/// never reaches the queue. Answers the spend it metered, for the session's task to record, and
+/// each reading with no binding to file on, with its stream sighting, for the task to charge as
+/// its account's spend outside any session.
 pub(crate) async fn apply_codex_routed_frames(
     intake: &CodexRoutedFramesIntake<'_>,
     record: &mut CodexSessionRecord,
@@ -85,6 +93,10 @@ pub(crate) async fn apply_codex_routed_frames(
             }
         }
         for taken in dispatch.taken_messages {
+            // The daemon's own message is delivered once echoed, and never reaches the queue.
+            if settle_echoed(intake, session_id, taken.message_id) {
+                continue;
+            }
             let run_id = record
                 .active_turn_run(&taken.turn_id)
                 .or_else(|| record.interrupted_turn_run(&taken.turn_id));
@@ -93,14 +105,27 @@ pub(crate) async fn apply_codex_routed_frames(
                 listener.message_taken(session_id, &taken.message_id.to_string(), run_id);
             }
         }
+        for echoed in dispatch.unsteered_echoes {
+            settle_echoed(intake, session_id, echoed);
+        }
         for hook_run in dispatch.prompt_hook_runs {
             remember_codex_prompt_hook_run(record, hook_run);
         }
         for ended in dispatch.turns_ended {
             // Before the queue registers its intake there is no queue to tell.
             let steers = take_blocked_codex_steers(record, &ended.turn_id, ended.ending);
-            if let Some(listener) = intake.ports.message_refused.port() {
-                for (message_id, words) in steers.refused {
+            let refusals = intake.ports.message_refused.port();
+            for (message_id, words) in steers.refused {
+                if intake.peer_messages.settle(session_id, message_id) {
+                    publish_reading(
+                        intake,
+                        SessionMessageReading::Refused {
+                            message_id: message_id.to_string(),
+                            reason: Some(words.into_string()),
+                            drop_reason: None,
+                        },
+                    );
+                } else if let Some(listener) = refusals {
                     listener.message_refused(
                         session_id,
                         &message_id.to_string(),
@@ -108,8 +133,17 @@ pub(crate) async fn apply_codex_routed_frames(
                     );
                 }
             }
-            if let Some(listener) = intake.ports.message_given_back.port() {
-                for message_id in steers.dropped {
+            let give_backs = intake.ports.message_given_back.port();
+            for message_id in steers.dropped {
+                // The daemon's own message goes back for the paused session's queue, never lost.
+                if intake.peer_messages.settle(session_id, message_id) {
+                    publish_reading(
+                        intake,
+                        SessionMessageReading::GivenBack {
+                            message_id: message_id.to_string(),
+                        },
+                    );
+                } else if let Some(listener) = give_backs {
                     listener.message_given_back(session_id, &message_id.to_string());
                 }
             }
@@ -134,6 +168,33 @@ pub(crate) async fn apply_codex_routed_frames(
         }
     }
     (metered_usage, unbound)
+}
+
+// Settles an echoed message the daemon handed `session_id` as delivered, answering whether it was
+// one; a message the daemon never handed is left to the queue.
+fn settle_echoed(
+    intake: &CodexRoutedFramesIntake<'_>,
+    session_id: SessionId,
+    message_id: QueueItemId,
+) -> bool {
+    if !intake.peer_messages.settle(session_id, message_id) {
+        return false;
+    }
+    publish_reading(
+        intake,
+        SessionMessageReading::Delivered {
+            message_id: message_id.to_string(),
+        },
+    );
+    true
+}
+
+// Publishes one reading of a message of the daemon's own; one made before the readings are
+// registered is dropped.
+fn publish_reading(intake: &CodexRoutedFramesIntake<'_>, reading: SessionMessageReading) {
+    if let Some(publisher) = intake.ports.session_message_readings.port() {
+        publisher.publish(reading);
+    }
 }
 
 // Adds a delta of the session's own conversation to its live turn's tokens received and publishes

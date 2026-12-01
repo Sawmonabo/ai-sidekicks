@@ -4,14 +4,15 @@
 //! where the call returns at once, the provider's driver words the line ending the caller's turn,
 //! and a later turn brings the answer.
 
-use std::fmt;
-use std::time::Duration;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
 
+use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{SessionReference, ToolDescription, text_limits};
+
+/// How `session_wait` is gated: it acts, so the calling session's level decides it.
+pub const GATE: CallbackToolGate = CallbackToolGate::Level;
 
 /// What a model reads about `session_wait`.
 pub const DESCRIPTION: ToolDescription = ToolDescription {
@@ -22,7 +23,8 @@ pub const DESCRIPTION: ToolDescription = ToolDescription {
     body: "{\"sessions\": [\"builder\", \"tax-fix\"]}\n{}\n\nUse it for sessions you did not just \
            message or start: one you started earlier, or several at once. After session_send or \
            session_start, pass wait: true instead. Wait only when your next step needs the \
-           result; meanwhile do work that does not depend on it.",
+           result; meanwhile do work that does not depend on it. When a session failed, its \
+           outcome is unknown: check what it did before redoing its work.",
 };
 
 /// The words a model reads about the sessions to wait on.
@@ -50,80 +52,6 @@ pub struct SessionWaitArguments {
     )]
     #[schemars(with = "Vec<SessionReference>")]
     pub sessions: Option<Vec<SessionReference>>,
-}
-
-/// How the caller came to wait on a session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WaitOrigin {
-    /// The caller's message started the session's turn.
-    YourMessage,
-    /// The caller started the session.
-    StartedByYou,
-}
-
-/// One session the caller waits on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WaitEntry {
-    /// The session's name.
-    pub name: String,
-    /// How the wait began.
-    pub started: WaitOrigin,
-    /// How long ago the wait began.
-    pub since: Duration,
-}
-
-impl fmt::Display for WaitEntry {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let origin = match self.started {
-            WaitOrigin::YourMessage => "your message",
-            WaitOrigin::StartedByYou => "started by you",
-        };
-        let age = match self.since.as_secs() / 60 {
-            0 => "just now".to_owned(),
-            minutes => format!("{minutes} min ago"),
-        };
-        write!(formatter, "{} ({origin}, {age})", self.name)
-    }
-}
-
-/// What a held wait answers, the same on every provider: the awaited session's result, or the list
-/// of what the caller waits on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SessionWaitResult {
-    /// The awaited session finished its turn.
-    Finished {
-        /// The session's name.
-        name: String,
-        /// Its answer.
-        answer: String,
-    },
-    /// The awaited session needs the person.
-    NeedsPerson {
-        /// The session's name.
-        name: String,
-        /// What it asks the person.
-        what: String,
-    },
-    /// The sessions the caller waits on, oldest wait first.
-    Waiting(Vec<WaitEntry>),
-}
-
-impl fmt::Display for SessionWaitResult {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Finished { name, answer } => write!(formatter, "{name} finished: {answer}"),
-            Self::NeedsPerson { name, what } => {
-                write!(formatter, "{name} needs the person: {what}")
-            }
-            Self::Waiting(entries) if entries.is_empty() => {
-                formatter.write_str("Not waiting on any session.")
-            }
-            Self::Waiting(entries) => {
-                let listed: Vec<String> = entries.iter().map(WaitEntry::to_string).collect();
-                write!(formatter, "Waiting on: {}.", listed.join(", "))
-            }
-        }
-    }
 }
 
 /// The refusal to wait on the calling session itself, a turn that would wait on its own end.

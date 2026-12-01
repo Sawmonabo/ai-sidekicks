@@ -160,14 +160,14 @@ impl CodexServiceKind {
         }
     }
 
-    /// Whether a session on this kind of service runs the daemon's hooks: on a terminal service
-    /// only while the daemon's program dispatches its hook mode, as `dispatches_hook_mode` says; on
-    /// an account service none, since no tool server's route is wired; on a joined one never, the
-    /// service not being the daemon's.
-    pub(crate) const fn runs_daemon_hooks(self, dispatches_hook_mode: bool) -> bool {
+    /// Whether a service of this kind starts with Codex's own browser tool off: the daemon's own
+    /// service, whose sessions browse through the daemon's browser tools; never the terminal
+    /// service on the person's own Codex folder, whose terminals keep what the person chose, nor
+    /// one the daemon only joins.
+    pub(crate) const fn is_codex_browser_off(self) -> bool {
         match self {
-            Self::Terminal => dispatches_hook_mode,
-            Self::Account | Self::Joined => false,
+            Self::Account => true,
+            Self::Terminal | Self::Joined => false,
         }
     }
 }

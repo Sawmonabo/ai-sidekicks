@@ -16,7 +16,8 @@ use crate::driver::codex::session::establishment::CodexSessionEstablishment;
 use crate::driver::codex::session::side_questions::copy_turn::{
     CopyTurn, CopyTurnFailure, CopyTurnMeter, SessionUsageFiling,
 };
-use crate::driver::codex::session::side_questions::{fork_resting_copy, start_turn};
+use crate::driver::codex::session::side_questions::resting_copy::fork_resting_copy;
+use crate::driver::codex::session::side_questions::start_turn;
 use crate::driver::contract::error::DriverError;
 use crate::driver::error_causes::provider_failure_refusal;
 use crate::driver::session_control::{
@@ -55,7 +56,10 @@ async fn summarize_on_copy(
     mut filing: SessionUsageFiling,
 ) -> Result<DriverHandoverBriefResult, CodexError> {
     // The service is held until the copy's turn ended; the copy goes with its connection.
-    let (service, mut copy) = fork_resting_copy(establishment, &params.resume).await?;
+    // The person's own summary runs with the session's folder trusted, as the session does.
+    let is_project_untrusted = false;
+    let (service, mut copy) =
+        fork_resting_copy(establishment, &params.resume, is_project_untrusted).await?;
     // Each exported response on the copy's thread is filed where its stream files.
     service.dependencies().exports.copy_thread(
         service.id(),

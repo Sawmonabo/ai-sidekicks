@@ -800,6 +800,7 @@ pub(crate) async fn register_method_inputs(
                 run_queue: Arc::clone(&session.queue),
                 binding_cursors: Arc::clone(&session.binding_cursors),
             },
+            session_max_steps: Arc::clone(&database.writer),
             branches: Arc::clone(&repo.branches),
             working_folders: Arc::clone(&repo.folder_watch),
             projects,

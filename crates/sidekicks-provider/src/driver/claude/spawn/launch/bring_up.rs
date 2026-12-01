@@ -9,9 +9,11 @@ use std::sync::Arc;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 
+use crate::driver::callback_tool::CallbackToolDispatcher;
 use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::hooks::registration::compose_claude_initialize_request;
 use crate::driver::claude::mcp::organization::has_readable_managed_mcp_file;
@@ -43,11 +45,14 @@ use crate::driver::claude::spawn::launch::{
     ClaudeLaunchError, ClaudeProcessLauncher, initialize_reply,
 };
 use crate::driver::claude::spawn::settings::{
-    ClaudePermissionsRequest, ClaudeSessionAdvisor, ClaudeSpawnSettings,
+    ClaudePermissionsRequest, ClaudePreApprovals, ClaudeSessionAdvisor, ClaudeSpawnSettings,
     compose_claude_spawn_settings,
 };
 use crate::driver::session_control::SubagentPolicy;
-use crate::port::in_process_tool_servers::InProcessToolServers;
+use crate::port::in_process_tool_servers::{
+    InProcessToolServers, SpawnInProcessToolServers, ToolServerSecretError,
+};
+use crate::port::tool_server_route::{ToolServerConversation, ToolServerSpawn};
 use crate::spawned_version::ResolvedProviderExecutable;
 use crate::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
@@ -59,8 +64,9 @@ pub(crate) struct ClaudeSessionSpawn<'a> {
     pub(crate) session_rules: &'a [ProviderAskRule],
     /// The session's step bound, `None` where it sets none.
     pub(crate) step_bound: Option<u32>,
-    /// The daemon's in-process tool servers, once registered.
-    pub(crate) in_process_servers: Option<&'a Arc<dyn InProcessToolServers>>,
+    /// The daemon's in-process tool servers the spawn opened; `None` for a spawn that reaches
+    /// none.
+    pub(crate) in_process_servers: Option<&'a Arc<dyn SpawnInProcessToolServers>>,
     /// How the place the process runs in spells paths.
     pub(crate) path_rules: PathRules,
 }
@@ -86,6 +92,9 @@ pub(crate) struct ClaudeBringUpRequest<'a> {
     /// The socket the process listens on for other sessions' messages; `None` for a process
     /// no inbox passes messages to.
     pub(crate) messaging_socket: Option<&'a Path>,
+    /// What the process may do unasked; with only deny rules, it loads none of the person's
+    /// settings files.
+    pub(crate) pre_approvals: ClaudePreApprovals<'a>,
 }
 
 /// What a `get_settings` reply says the process runs with.
@@ -124,7 +133,7 @@ pub(crate) async fn bring_up_claude_process(
 ) -> Result<ClaudeBroughtUp, ClaudeLaunchError> {
     let spawn = request.spawn;
     let legs = spawn.legs;
-    let settings = compose_claude_session_settings(&spawn)?;
+    let settings = compose_claude_session_settings(&spawn, request.pre_approvals)?;
     let has_managed_mcp_file =
         has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref()).await;
     // A fork's predecessor keeps running on the session's channel until the fork is adopted, which
@@ -143,6 +152,7 @@ pub(crate) async fn bring_up_claude_process(
         has_managed_mcp_file,
         conversation: request.conversation,
         messaging_socket: request.messaging_socket,
+        loads_settings_files: matches!(request.pre_approvals, ClaudePreApprovals::Kept),
     });
     // Under an administrator's MCP file only the daemon's own server is fronted, and Claude Code
     // loads the organization's servers itself.
@@ -150,7 +160,7 @@ pub(crate) async fn bring_up_claude_process(
         if has_managed_mcp_file {
             vec![DAEMON_TOOL_SERVER_NAME.to_owned()]
         } else {
-            servers.server_names(&legs.session_id)
+            servers.server_names()
         }
     });
     let process = launcher
@@ -189,9 +199,11 @@ pub(crate) async fn bring_up_claude_process(
 }
 
 /// The `--settings` document a process of `spawn`'s session starts with, from its legs and the
-/// session's own rules. Fails as the session's own rules fail to compose.
+/// session's own rules, pre-approved what `pre_approvals` keeps. Fails as the session's own rules
+/// fail to compose.
 pub(crate) fn compose_claude_session_settings(
     spawn: &ClaudeSessionSpawn<'_>,
+    pre_approvals: ClaudePreApprovals<'_>,
 ) -> Result<ClaudeSpawnSettings, ClaudeRulesError> {
     let legs = spawn.legs;
     compose_claude_spawn_settings(
@@ -207,6 +219,7 @@ pub(crate) fn compose_claude_session_settings(
         legs.output_style.as_deref(),
         legs.command_channel.as_deref(),
         legs.can_ask_for_credentials,
+        pre_approvals,
     )
 }
 
@@ -257,6 +270,29 @@ fn read_settings_readback(reply: Option<&RawValue>) -> ClaudeSettingsReadback {
     }
 }
 
+/// Opens `servers`, the daemon's in-process tool servers once registered, for one spawn of
+/// `session_id`'s `conversation`, its calls answered by `dispatcher`; `None` while none are
+/// registered. Fails when the spawn's secret cannot be minted.
+pub(crate) fn open_claude_tool_servers(
+    servers: Option<&Arc<dyn InProcessToolServers>>,
+    session_id: SessionId,
+    conversation: ToolServerConversation,
+    dispatcher: &CallbackToolDispatcher,
+) -> Result<Option<Arc<dyn SpawnInProcessToolServers>>, ToolServerSecretError> {
+    servers
+        .map(|servers| {
+            servers.open(ToolServerSpawn {
+                session_id,
+                conversation,
+                provider: DESCRIPTOR.provider_id(),
+                dispatcher: Arc::clone(dispatcher),
+                // Claude Code's hooks reach the daemon by its own hook callbacks, never a row.
+                hook_tools: None,
+            })
+        })
+        .transpose()
+}
+
 /// The mode a process starts in: `requested` where given, else the mode the posture's level runs
 /// in, Read-only's for a process with no posture.
 pub(crate) fn claude_spawn_permission_mode(
@@ -283,8 +319,9 @@ mod tests {
     use tokio::runtime::Handle;
 
     use super::{
-        ClaudeBringUpRequest, ClaudePermissionMode, ClaudeProcessAccount, ClaudeSessionSpawn,
-        ClaudeSpawnBoundLegs, bring_up_claude_process, claude_spawn_permission_mode,
+        ClaudeBringUpRequest, ClaudePermissionMode, ClaudePreApprovals, ClaudeProcessAccount,
+        ClaudeSessionSpawn, ClaudeSpawnBoundLegs, bring_up_claude_process,
+        claude_spawn_permission_mode,
     };
     use crate::background_work::BackgroundWorkForms;
     use crate::command::channel::records::LineCapture;
@@ -462,6 +499,7 @@ mod tests {
                 turn_holds: None,
                 permission_mode: None,
                 messaging_socket: None,
+                pre_approvals: ClaudePreApprovals::Kept,
             },
         )
         .await;

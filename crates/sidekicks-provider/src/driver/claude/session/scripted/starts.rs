@@ -56,7 +56,7 @@ use crate::driver::claude::spawn::launch::installed_build::{
 };
 use crate::driver::claude::spawn::launch::one_turn::{ClaudeOneTurnOutcome, ClaudeOneTurnRequest};
 use crate::driver::claude::spawn::launch::session_listing::ClaudeSessionListing;
-use crate::driver::claude::spawn::settings::ClaudeSessionAdvisor;
+use crate::driver::claude::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::GetCapabilitiesResult;
 use crate::driver::session_control::SubagentDefinition;
@@ -101,12 +101,17 @@ pub(crate) struct ScriptedOneTurnRecord {
     pub(crate) text: String,
 }
 
-/// What one one-turn process the driver asked for starts with.
+/// What one one-turn process the driver asked for starts with, and how far it may act.
 pub(crate) struct ScriptedOneTurnStart {
     /// Its starting environment.
     pub(crate) environment: Vec<(String, String)>,
     /// The settings document a bring-up composes from its legs.
     pub(crate) settings: Value,
+    /// The deny rules it carries in place of the person's settings files; `None` where it loads
+    /// those files.
+    pub(crate) deny_rules_only: Option<Vec<String>>,
+    /// Whether it is handed the daemon's in-process tool servers.
+    pub(crate) has_tool_servers: bool,
 }
 
 #[derive(Default)]
@@ -383,7 +388,7 @@ impl ScriptedStarts {
         std::mem::take(&mut self.lock().one_turns)
     }
 
-    /// Takes what each one-turn process run so far started with.
+    /// Takes what each one-turn process run so far started with, and how far it may act.
     pub(crate) fn take_one_turn_starts(&self) -> Vec<ScriptedOneTurnStart> {
         std::mem::take(&mut self.lock().one_turn_starts)
     }
@@ -507,11 +512,16 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 permission_mode: request.permission_mode,
                 text: request.text.text.clone(),
             });
-            let settings = compose_claude_session_settings(&request.spawn)
+            let settings = compose_claude_session_settings(&request.spawn, request.pre_approvals)
                 .expect("a scripted one turn's settings compose");
             tables.one_turn_starts.push(ScriptedOneTurnStart {
                 environment: request.spawn.legs.spawn_environment.clone(),
                 settings: serde_json::to_value(settings).expect("the settings serialize"),
+                deny_rules_only: match request.pre_approvals {
+                    ClaudePreApprovals::Kept => None,
+                    ClaudePreApprovals::DenyRulesOnly(deny_rules) => Some(deny_rules.to_vec()),
+                },
+                has_tool_servers: request.spawn.in_process_servers.is_some(),
             });
             tables.one_turn_outcomes.pop_front()
         };

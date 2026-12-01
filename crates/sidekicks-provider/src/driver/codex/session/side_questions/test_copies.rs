@@ -22,7 +22,9 @@ use crate::driver::codex::permission_level::{CodexProfileFolders, compose_codex_
 use crate::driver::codex::service::supervisor::test_service::{
     next_socket_request, send_on_socket,
 };
-use crate::driver::session_control::{AskSideQuestionParams, ResumeSessionParams};
+use crate::driver::session_control::{
+    AskSideQuestionParams, ResumeSessionParams, SideQuestionPurpose,
+};
 use crate::driver::test_registry::new_agent_id;
 use crate::run::posture::compose_execution_posture;
 use crate::runtime_binding::store::mint_runtime_binding_id;
@@ -75,10 +77,19 @@ pub(crate) fn resting_session(session_id: SessionId, folder: &Path) -> ResumeSes
 pub(crate) fn resting_question(session_id: SessionId, folder: &Path) -> AskSideQuestionParams {
     AskSideQuestionParams {
         session_id,
+        purpose: SideQuestionPurpose::Person,
         binding_id: mint_runtime_binding_id(),
         side_question_id: SideQuestionId::try_from(mint_uuid_v7()).expect("a UUID is an id"),
         question: "What does this read?".to_owned(),
         resume: Some(resting_session(session_id, folder)),
+    }
+}
+
+/// Another session's ask on `session_id` at rest in `folder`, as [`resting_question`] is asked.
+pub(crate) fn resting_session_ask(session_id: SessionId, folder: &Path) -> AskSideQuestionParams {
+    AskSideQuestionParams {
+        purpose: SideQuestionPurpose::SessionAsk,
+        ..resting_question(session_id, folder)
     }
 }
 
@@ -118,13 +129,10 @@ pub(crate) async fn accept_copy(listener: &Listener) -> CopySocket {
     socket
 }
 
-/// Serves the copy's connection as Codex up to its turn's start: the connection's start and a fork
-/// of the stored conversation under `profile` at the `priority` tier; answers the connection, the
-/// fork's params and the turn's.
-pub(crate) async fn open_copy(
-    listener: &Listener,
-    profile: &str,
-) -> (CopySocket, Map<String, Value>, Value) {
+// Serves the copy's connection as Codex through its fork: the connection's start and a fork of the
+// stored conversation at the `priority` tier whose reply names `profile`, or no profile; answers
+// the connection and the fork's params.
+async fn fork_copy(listener: &Listener, profile: Option<&str>) -> (CopySocket, Map<String, Value>) {
     let mut socket = accept_copy(listener).await;
     let read = next_socket_request(&mut socket).await;
     assert_eq!(read["method"], "config/read");
@@ -135,15 +143,29 @@ pub(crate) async fn open_copy(
     .await;
     let fork = next_socket_request(&mut socket).await;
     assert_eq!(fork["method"], "thread/fork");
-    send_on_socket(
-        &mut socket,
-        json!({"id": fork["id"], "result": {
-            "thread": {"id": COPY_THREAD, "sessionId": "codex-session"},
-            "activePermissionProfile": {"id": profile},
-            "serviceTier": "priority",
-        }}),
-    )
-    .await;
+    let mut reply = json!({
+        "thread": {"id": COPY_THREAD, "sessionId": "codex-session"},
+        "serviceTier": "priority",
+    });
+    if let Some(profile) = profile {
+        reply["activePermissionProfile"] = json!({"id": profile});
+    }
+    send_on_socket(&mut socket, json!({"id": fork["id"], "result": reply})).await;
+    let fork = fork["params"]
+        .as_object()
+        .expect("the fork's params are an object")
+        .clone();
+    (socket, fork)
+}
+
+/// Serves the copy's connection as Codex up to its turn's start: the connection's start and a fork
+/// of the stored conversation under `profile` at the `priority` tier; answers the connection, the
+/// fork's params and the turn's.
+pub(crate) async fn open_copy(
+    listener: &Listener,
+    profile: &str,
+) -> (CopySocket, Map<String, Value>, Value) {
+    let (mut socket, fork) = fork_copy(listener, Some(profile)).await;
     let turn = next_socket_request(&mut socket).await;
     assert_eq!(turn["method"], "turn/start");
     assert_eq!(turn["params"]["threadId"], COPY_THREAD);
@@ -153,11 +175,20 @@ pub(crate) async fn open_copy(
             "status": "inProgress"}}}),
     )
     .await;
-    let fork = fork["params"]
-        .as_object()
-        .expect("the fork's params are an object")
-        .clone();
     (socket, fork, turn["params"].clone())
+}
+
+/// Serves the copy's connection as Codex through a fork whose reply names no permission profile;
+/// answers the text messages the daemon sent after the fork, once it let the connection go.
+pub(crate) async fn serve_unprofiled_copy(listener: Listener) -> Vec<Message> {
+    let (mut socket, _fork) = fork_copy(&listener, None).await;
+    let mut later = Vec::new();
+    while let Some(Ok(message)) = socket.next().await {
+        if let Message::Text(_) = message {
+            later.push(message);
+        }
+    }
+    later
 }
 
 /// How the copy's one turn ends.

@@ -151,14 +151,31 @@ impl ScriptedCodexService {
         self.publish_disconnected(CodexServiceAvailability::CrashLoop)
     }
 
+    /// Publishes the service stopped, as a service another took its home over from ends, its
+    /// connection set aside.
+    pub(crate) fn publish_stopped(&self) -> Option<Arc<CodexAppServerConnection>> {
+        self.publish_disconnected(CodexServiceAvailability::Stopped)
+    }
+
+    /// Publishes the service shut down with the daemon, its connection set aside.
+    pub(crate) fn publish_shut_down(&self) -> Option<Arc<CodexAppServerConnection>> {
+        self.publish_disconnected(CodexServiceAvailability::ShutDown)
+    }
+
+    /// Sets the service's connection aside while it still reads up, as a drop leaves it until the
+    /// away state is published.
+    pub(crate) fn take_connection(&self) -> Option<Arc<CodexAppServerConnection>> {
+        self.service.lock_live().connection.take()
+    }
+
     // Publishes the service as `availability`, one it is not up in, its connection set aside so
     // the script stays open.
     fn publish_disconnected(
         &self,
         availability: CodexServiceAvailability,
     ) -> Option<Arc<CodexAppServerConnection>> {
-        let connection = self.service.lock_live().connection.take();
-        self.service.availability.send_replace(availability);
+        let connection = self.take_connection();
+        self.service.publish_availability(availability);
         connection
     }
 
@@ -210,8 +227,7 @@ impl ScriptedCodexService {
     pub(crate) fn publish_up(&self, connection: Option<Arc<CodexAppServerConnection>>) {
         self.service.lock_live().connection = connection;
         self.service
-            .availability
-            .send_replace(CodexServiceAvailability::Up);
+            .publish_availability(CodexServiceAvailability::Up);
     }
 
     /// Publishes the service up again on `connection` once its supervisor reads it starting, as a
@@ -511,9 +527,7 @@ pub(crate) fn script_codex_service(
     service.routed_dial.store(SCRIPTED_DIAL, Ordering::Release);
     service.start_connection(None);
     service.lock_live().connection = Some(Arc::new(connection));
-    service
-        .availability
-        .send_replace(CodexServiceAvailability::Up);
+    service.publish_availability(CodexServiceAvailability::Up);
     (service, script)
 }
 

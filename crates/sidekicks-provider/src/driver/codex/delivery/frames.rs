@@ -78,6 +78,9 @@ pub(crate) trait CodexFrameEffects: Send + Sync {
     /// Receives each tool call of the session's own thread that ended while its turn runs.
     fn on_tool_boundary(&self, boundary: RunToolBoundary);
 
+    /// Receives each turn of the session's own run that a pause stopped.
+    fn on_turn_paused(&self, session_id: SessionId);
+
     /// Receives a plan Codex proposed on `run`, its whole `text`, from the plan item `item_id` of
     /// the turn `turn_id`.
     fn plan_proposed(&self, run: &CodexRowRun, text: &str, turn_id: &str, item_id: &str);
@@ -169,6 +172,9 @@ pub(crate) struct CodexTurnMove {
 pub(crate) struct CodexFrameDispatch {
     /// The steers Codex took into a turn.
     pub(crate) taken_messages: Vec<CodexTakenMessage>,
+    /// The messages Codex echoed into a turn that no steer registered, a start's opening among
+    /// them, by the id each was sent under.
+    pub(crate) unsteered_echoes: Vec<QueueItemId>,
     /// The `userPromptSubmit` hook runs the frame reported.
     pub(crate) prompt_hook_runs: Vec<CodexPromptHookRun>,
     /// The runs the frame moved.

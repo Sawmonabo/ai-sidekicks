@@ -10,6 +10,9 @@ use sidekicks_platforms::{
     WindowsSystemFolder,
 };
 
+use crate::driver::agent_tools::{
+    AgentToolInstructions, AgentToolLoading, AgentToolLongCall, AgentToolWait,
+};
 use crate::driver::claude::account::credentials::{
     CONFIG_FOLDER_VARIABLE, OAUTH_TOKEN_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE,
 };
@@ -27,6 +30,10 @@ use crate::driver::{
     BackgroundWork, InstallFolder, InstallFolderBase, ProviderCommand, ProviderCommandLookup,
     ProviderDescriptor, ProviderMemoryEstimates, ProviderSwitchBoundaries,
 };
+
+/// A host app's own id for the session it runs Claude Code in, which only that app sets; Claude
+/// Code writes it into its registry entry, where other sessions send to it.
+const CLAUDE_HOST_SESSION_ID_VARIABLE: &str = "CLAUDE_CODE_HOST_SESSION_ID";
 
 /// Claude Code's fixed facts. Its plan ids read as their own words, and it reads no tool-server
 /// declaration member beyond the shared ones.
@@ -118,6 +125,8 @@ pub(crate) const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         // A tool-server call, or a helper started in the foreground, still running after 120 s
         // moves to the background.
         ("CLAUDE_AUTO_BACKGROUND_TASKS", "1"),
+        // Set, the variable decides the cross-session inbox, so a remote flag cannot close it.
+        ("CLAUDE_CODE_HARBOR_KITE", "1"),
         // A waiting dialog arms no deadline.
         ("CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS", "0"),
         // A background command's `timeout` is honored up to Claude Code's own cap.
@@ -154,6 +163,8 @@ pub(crate) const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         "CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT",
         // Joins the per-session memories the daemon keeps apart.
         "CLAUDE_CODE_REMOTE_MEMORY_DIR",
+        // Also withheld here, so an environment row that sets it reaches no Claude Code process.
+        CLAUDE_HOST_SESSION_ID_VARIABLE,
         // A shell's own sign-in token, which would beat the account's.
         OAUTH_TOKEN_VARIABLE,
         // Names the pipe a pasted token is handed on, which only the daemon's start sets.
@@ -164,6 +175,7 @@ pub(crate) const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         CLAUDE_RESUME_PROMPT_KEY,
         CLAUDE_RESUME_MAX_AGE_KEY,
     ],
+    host_session_environment_names: &[CLAUDE_HOST_SESSION_ID_VARIABLE],
     screen_reader_environment_names: &["CLAUDE_AX_SCREEN_READER"],
     voice_kinds: &[VoiceKind::Dictation],
     mcp_transports: &[McpTransport::Stdio, McpTransport::Http, McpTransport::Sse],
@@ -183,6 +195,19 @@ pub(crate) const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         "auto-accept",
     ],
     callback_tools_asked: true,
+    // A tool whose listing carries this `_meta` key set to `true` is sent in full, never deferred
+    // behind its tool search.
+    agent_tool_loading: AgentToolLoading::MarkedOnListing {
+        meta_key: "anthropic/alwaysLoad",
+    },
+    // It reads a tool server's `instructions` from the connection's `initialize` answer.
+    agent_tool_instructions: AgentToolInstructions::OnConnection,
+    // A held call costs it no model pass, so a wait holds the call open.
+    agent_tool_wait: AgentToolWait::Held,
+    // A tool-server call still running after 120 s moves to its own background task.
+    agent_tool_long_call: AgentToolLongCall::ProviderBackgrounds,
+    // Its own wake-up tool, so it is not offered the daemon's reminder tool.
+    own_wake_up_tool: Some("ScheduleWakeup"),
     // Its sign-in takes the daemon's receiver's address when the authorization server accepts it.
     can_mcp_sign_in_return_to_daemon_receiver: true,
     background_work: Some(BackgroundWork {

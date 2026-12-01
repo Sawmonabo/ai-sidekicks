@@ -5,7 +5,7 @@
 //! of servers each start, resume and fork sends, against what that call's own read loads; the
 //! resources one of a session's servers offers; and a session's own switch of its servers.
 
-mod config;
+pub(super) mod config;
 pub(super) mod live_switch;
 pub(super) mod machine_probe;
 pub(super) mod requirements;
@@ -32,7 +32,7 @@ use crate::driver::codex::mcp::requirements::{
     CodexRequirementsSources, read_codex_mcp_requirements,
 };
 use crate::driver::codex::service::registry::CodexServiceRegistry;
-use crate::driver::codex::service::registry::personal_folder_read::PersonalFolderRead;
+use crate::driver::codex::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::mcp_server::read::{McpServersReadRequest, ProviderMcpServersReading};
 

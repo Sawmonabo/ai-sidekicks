@@ -1,7 +1,8 @@
 //! The controls on a live Claude Code session as a whole, each answered on Claude Code's own
 //! means: Build or Plan, the commands the daemon answers itself (the output style and the advisor
-//! for this one session), a side question in a one-turn process that keeps nothing, Claude Code's
-//! own review as the session's own run, and the live command list.
+//! for this one session), a side question in a one-turn process that keeps nothing, locked down
+//! when another session asks it, Claude Code's own review as the session's own run, and the live
+//! command list.
 
 mod review;
 mod staged_review;
@@ -36,8 +37,10 @@ use sidekicks_workspace::git::worktree::staged_changes::StagedChangesWorktrees;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::callback_tools::spawn_binding::CallbackToolSpawnBinding;
 use crate::driver::claude::delivery::commands::{ClaudeCommandChannel, ClaudeCommandChannels};
 use crate::driver::claude::event_normalizer::is_claude_result_frame_kind;
+use crate::driver::claude::hooks::helper_limit::copy::ClaudeSessionHelperCount;
 use crate::driver::claude::pricing::{ClaudeOneTurnCharge, ClaudeOneTurnPricing};
 use crate::driver::claude::run::start::ClaudeRunStart;
 use crate::driver::claude::session::answered_commands::{
@@ -58,22 +61,25 @@ use crate::driver::claude::session::transport::control::{
 use crate::driver::claude::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::driver::claude::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::driver::claude::spawn::launch::ClaudeLaunchError;
-use crate::driver::claude::spawn::launch::bring_up::ClaudeSessionSpawn;
+use crate::driver::claude::spawn::launch::bring_up::{
+    ClaudeSessionSpawn, open_claude_tool_servers,
+};
 use crate::driver::claude::spawn::launch::installed_build::ClaudeProcessStarts;
 use crate::driver::claude::spawn::launch::one_turn::{
     ClaudeOneTurnOutcome, ClaudeOneTurnReply, ClaudeOneTurnRequest,
 };
-use crate::driver::claude::spawn::settings::ClaudeSessionAdvisor;
+use crate::driver::claude::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::ProviderCommandsSubscription;
 use crate::driver::error_causes::side_question_refusal;
 use crate::driver::session_control::{
-    ProviderCommandsListener, SessionCommandAnswer, UpdatePermissionLevelParams,
-    UpdateSessionModeParams,
+    ProviderCommandsListener, SessionCommandAnswer, SideQuestionPurpose,
+    UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use crate::outbound_text::{OutboundText, OutboundTextOrigin};
 use crate::port::in_process_tool_servers::InProcessToolServers;
 use crate::port::session_rules::SessionRulePort;
+use crate::port::tool_server_route::ToolServerConversation;
 use crate::port::usage_sink::MeteredUsageOwner;
 use crate::run::delivery::{InboundDelivery, InboundOutcome, SessionScopedRow};
 
@@ -107,8 +113,10 @@ pub(crate) struct ClaudeSessionControls {
     read_commands: ClaudeCommandListReader,
     command_channels: Arc<ClaudeCommandChannels>,
     one_turn_pricing: Arc<ClaudeOneTurnPricing>,
-    // The one-turn processes whose spend is recorded apart from their caller, which the daemon's
-    // stop waits for.
+    // The helper limit a copy's helpers count under with its session's.
+    helper_count: ClaudeSessionHelperCount,
+    // The one-turn processes whose spend is recorded apart from their caller, and the answers a
+    // copy's freed slot admits, which the daemon's stop waits for.
     recorded_turns: TaskTracker,
     tables: Arc<Mutex<ClaudeControlTables>>,
 }
@@ -118,8 +126,32 @@ pub(crate) struct ClaudeSessionControls {
 pub(crate) type ClaudeCopyComposition =
     BoxFuture<'static, Result<ClaudeSideQuestionCopy, Box<dyn Error + Send + Sync>>>;
 
-/// The copy a side question runs on: the legs at the session's full model id, the account and the
-/// conversation copied.
+/// How far a one-turn process may act.
+#[derive(Clone)]
+pub(crate) enum ClaudeOneTurnReach {
+    /// As the session's own process: with its rules, the person's settings files and the daemon's
+    /// tool servers, in `permission_mode` where given and else its level's own.
+    Session {
+        /// The mode in place of the level's own.
+        permission_mode: Option<ClaudePermissionMode>,
+        /// The callback-tool installation that answers its calls to the daemon's tool servers.
+        callback_tools: Arc<CallbackToolSpawnBinding>,
+    },
+    /// A copy that answers the person: plan mode, which runs nothing, with the session's rules and
+    /// the person's settings files and none of the daemon's tool servers, since its calls of them
+    /// would run on no run of the session.
+    Plan,
+    /// Read only: in `dontAsk`, pre-approved nothing and holding none of the daemon's tool
+    /// servers, so it asks no one and refuses whatever would need an approval; only deny rules
+    /// hold, the session's own and the person's.
+    LockedDown {
+        /// The person's own deny rules, read from the settings files the process does not load.
+        person_deny_rules: Vec<String>,
+    },
+}
+
+/// The copy a side question runs on: the legs at the session's full model id, the account, the
+/// conversation copied and how far it may act.
 pub(crate) struct ClaudeSideQuestionCopy {
     /// The legs the copy starts on.
     pub(crate) legs: ClaudeSpawnBoundLegs,
@@ -127,6 +159,8 @@ pub(crate) struct ClaudeSideQuestionCopy {
     pub(crate) provider_account_id: ProviderAccountId,
     /// The conversation copied, which the copy resumes.
     pub(crate) parent_provider_session_id: String,
+    /// How far the copy may act: plan mode for the person, locked down for another session's ask.
+    pub(crate) reach: ClaudeOneTurnReach,
 }
 
 impl ClaudeSideQuestionCopy {
@@ -136,6 +170,7 @@ impl ClaudeSideQuestionCopy {
             legs: without_credential_prompts(one_turn_legs(live, None, None)),
             provider_account_id: live.admitted_provider_account_id(),
             parent_provider_session_id: live.provider_session_id.clone(),
+            reach: ClaudeOneTurnReach::Plan,
         }
     }
 }
@@ -143,8 +178,9 @@ impl ClaudeSideQuestionCopy {
 impl ClaudeSessionControls {
     /// The controls, which start the session's own runs through `run_start`, its one-turn
     /// processes through `starts`, a staged review's on a channel of `command_channels`, whose
-    /// spend `one_turn_pricing` records and prices, and read its command list through
-    /// `read_commands`.
+    /// spend `one_turn_pricing` records and prices on `recorded_turns`, the tasks `helper_count`
+    /// answers on, and whose helpers count through `helper_count`, and read its command list
+    /// through `read_commands`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the controls take each port and service their session's controls reach"
@@ -158,6 +194,8 @@ impl ClaudeSessionControls {
         read_commands: ClaudeCommandListReader,
         command_channels: Arc<ClaudeCommandChannels>,
         one_turn_pricing: ClaudeOneTurnPricing,
+        helper_count: ClaudeSessionHelperCount,
+        recorded_turns: TaskTracker,
     ) -> Self {
         Self {
             run_start,
@@ -168,7 +206,8 @@ impl ClaudeSessionControls {
             read_commands,
             command_channels,
             one_turn_pricing: Arc::new(one_turn_pricing),
-            recorded_turns: TaskTracker::new(),
+            helper_count,
+            recorded_turns,
             tables: Arc::new(Mutex::new(ClaudeControlTables::default())),
         }
     }
@@ -341,29 +380,40 @@ impl ClaudeSessionControls {
         Ok(SessionCommandAnswer::Answered { line })
     }
 
-    /// Asks `question` on the copy of the conversation `copy` composes, in a one-turn process in
-    /// plan mode that keeps nothing, and resolves once it is answered: the answer is appended as a
-    /// row, and the copy's own spend recorded on the session's `binding_id`; `hold` keeps the
-    /// session awake until then. Refused `session.sideQuestion.refused` when the model refuses the
-    /// question; fails as the copy cannot be composed or its turn fails, and when its words cannot
-    /// be stored.
+    /// Asks `question` on the copy of the conversation `copy` composes, in a one-turn process that
+    /// keeps nothing and acts as far as the copy's reach lets it, and resolves to the answer once
+    /// it is answered: the person's answer is appended as a row, while the session is never told
+    /// of another session's ask; the copy's own spend is recorded on the session's `binding_id`,
+    /// and `hold` keeps the session awake until then. Refused `session.sideQuestion.refused` when
+    /// the model refuses the question; fails as the copy cannot be composed or its turn fails, and
+    /// when its words cannot be stored.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the question, who asks it, where its spend is recorded and the hold that keeps \
+                  its session awake"
+    )]
     pub(crate) async fn ask_side_question(
         &self,
         session_id: SessionId,
+        purpose: SideQuestionPurpose,
         binding_id: RuntimeBindingId,
         side_question_id: SideQuestionId,
         question: String,
         copy: ClaudeCopyComposition,
         _hold: ClaudeSideQuestionHold,
-    ) -> Result<(), DriverError> {
+    ) -> Result<FreeFormText<{ usize::MAX }>, DriverError> {
         let copy = copy.await.map_err(DriverError::Internal)?;
         let reply = self
             .run_copy_turn(&copy, question.clone(), &binding_id)
             .await?;
-        let row = side_question_row(session_id, side_question_id, question, reply)?;
-        self.deliver(session_id, InboundDelivery::SessionEvent { row })
-            .await;
-        Ok(())
+        let answered = side_question_answered(session_id, side_question_id, question, reply)?;
+        let answer = answered.answer.clone();
+        if purpose == SideQuestionPurpose::Person {
+            let row = SessionScopedRow::SideQuestionAnswered(answered);
+            self.deliver(session_id, InboundDelivery::SessionEvent { row })
+                .await;
+        }
+        Ok(answer)
     }
 
     /// Follows the session's live command list: the listener gets the current list now and each
@@ -543,9 +593,9 @@ impl ClaudeSessionControls {
         Ok(attached)
     }
 
-    /// One turn on `copy` in plan mode sending `text`, the copy's own spend recorded on
-    /// `binding_id` however the turn ended, through [`Self::run_recorded_turn`], so a caller that
-    /// stops waiting still has it recorded. Fails as the copy's turn fails.
+    /// One turn on `copy` as far as its reach lets it act, sending `text`, the copy's own spend
+    /// recorded on `binding_id` however the turn ended, through [`Self::run_recorded_turn`], so a
+    /// caller that stops waiting still has it recorded. Fails as the copy's turn fails.
     pub(crate) async fn run_copy_turn(
         &self,
         copy: &ClaudeSideQuestionCopy,
@@ -556,7 +606,7 @@ impl ClaudeSessionControls {
             copy.legs.clone(),
             copy.provider_account_id.clone(),
             Some(copy.parent_provider_session_id.clone()),
-            Some(ClaudePermissionMode::Plan),
+            copy.reach.clone(),
             text,
             CancellationToken::new(),
         );
@@ -570,21 +620,21 @@ impl ClaudeSessionControls {
     }
 
     // Runs one unkept turn on `legs` with the session's rules, the words given as the daemon's,
-    // in `permission_mode` where given and else the level's own; no process starts, so nothing is
-    // spent, where the rules cannot be read. The turn owns what it reads, so it can run on a task
-    // of its own.
+    // acting as far as `reach` lets it; no process starts, so nothing is spent, where the rules
+    // cannot be read. The turn owns what it reads, so it can run on a task of its own.
     fn run_one_turn(
         &self,
         legs: ClaudeSpawnBoundLegs,
         provider_account_id: ProviderAccountId,
         resume_handle: Option<String>,
-        permission_mode: Option<ClaudePermissionMode>,
+        reach: ClaudeOneTurnReach,
         text: String,
         stop: CancellationToken,
     ) -> impl Future<Output = ClaudeOneTurnOutcome> + Send + 'static {
         let starts = Arc::clone(&self.starts);
         let session_rules = Arc::clone(&self.session_rules);
         let in_process_tool_servers = Arc::clone(&self.in_process_tool_servers);
+        let helper_count = self.helper_count.clone();
         async move {
             let session_rules =
                 match read_claude_session_rules(&session_rules, legs.session_id).await {
@@ -596,24 +646,57 @@ impl ClaudeSessionControls {
                         };
                     }
                 };
-            let in_process_servers = in_process_tool_servers.port();
+            let opened = match &reach {
+                ClaudeOneTurnReach::Session { callback_tools, .. } => open_claude_tool_servers(
+                    in_process_tool_servers.port(),
+                    legs.session_id,
+                    ToolServerConversation::mint(),
+                    callback_tools.dispatcher(),
+                ),
+                ClaudeOneTurnReach::Plan | ClaudeOneTurnReach::LockedDown { .. } => Ok(None),
+            };
+            let in_process_servers = match opened {
+                Ok(in_process_servers) => in_process_servers,
+                Err(error) => {
+                    return ClaudeOneTurnOutcome {
+                        reply: Err(ClaudeLaunchError::Build(DriverError::Internal(Box::new(
+                            error,
+                        )))),
+                        spend: None,
+                    };
+                }
+            };
+            let (permission_mode, pre_approvals) = match &reach {
+                ClaudeOneTurnReach::Session {
+                    permission_mode, ..
+                } => (*permission_mode, ClaudePreApprovals::Kept),
+                ClaudeOneTurnReach::Plan => {
+                    (Some(ClaudePermissionMode::Plan), ClaudePreApprovals::Kept)
+                }
+                ClaudeOneTurnReach::LockedDown { person_deny_rules } => (
+                    Some(ClaudePermissionMode::DontAsk),
+                    ClaudePreApprovals::DenyRulesOnly(person_deny_rules),
+                ),
+            };
             starts
                 .run_one_turn(ClaudeOneTurnRequest {
                     spawn: ClaudeSessionSpawn {
                         legs: &legs,
                         session_rules: &session_rules,
                         step_bound: None,
-                        in_process_servers,
+                        in_process_servers: in_process_servers.as_ref(),
                         path_rules: PathRules::NATIVE,
                     },
                     provider_account_id,
                     resume_handle,
                     permission_mode,
+                    pre_approvals,
                     text: OutboundText {
                         text,
                         origin: OutboundTextOrigin::DriverCommand,
                     },
                     stop,
+                    helper_count: Some(helper_count),
                 })
                 .await
         }
@@ -700,15 +783,15 @@ pub(crate) fn claude_full_model_id(
         .unwrap_or_else(|| model.to_owned())
 }
 
-// The answered row of a side question; refused `session.sideQuestion.refused`, the refusal as the
-// provider gave it in its detail, when the model refused it, and a fault when the question or the
-// answer is blank, holds a NUL or passes the cap.
-fn side_question_row(
+// The answered payload of a side question; refused `session.sideQuestion.refused`, the refusal as
+// the provider gave it in its detail, when the model refused it, and a fault when the question or
+// the answer is blank, holds a NUL or passes the cap.
+fn side_question_answered(
     session_id: SessionId,
     side_question_id: SideQuestionId,
     question: String,
     reply: ClaudeOneTurnReply,
-) -> Result<SessionScopedRow, DriverError> {
+) -> Result<SessionSideQuestionAnsweredPayload, DriverError> {
     if let Some(cause) = reply.refusal {
         return Err(DriverError::from(side_question_refusal(
             session_id,
@@ -719,14 +802,12 @@ fn side_question_row(
     let unstorable = |error: TextError| DriverError::Internal(Box::new(error));
     let question = FreeFormText::new(question).map_err(unstorable)?;
     let answer = FreeFormText::new(reply.text).map_err(unstorable)?;
-    Ok(SessionScopedRow::SideQuestionAnswered(
-        SessionSideQuestionAnsweredPayload {
-            session_id,
-            side_question_id,
-            question: SideQuestionText(question),
-            answer,
-        },
-    ))
+    Ok(SessionSideQuestionAnsweredPayload {
+        session_id,
+        side_question_id,
+        question: SideQuestionText(question),
+        answer,
+    })
 }
 
 // The name Claude Code's own lines give a model: the name `initialize` shows for the alias or

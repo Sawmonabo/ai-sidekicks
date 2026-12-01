@@ -273,6 +273,9 @@ impl ClaudeDeliveryStream {
                 && let Some(message) = &message
             {
                 let arrival = read_peer_arrival(message, session.session_id, None, true);
+                if let Some(arrival) = &arrival {
+                    session.lock().turn_senders.observe(arrival);
+                }
                 publish_peer_arrival(&self.dependencies.session_message_readings, arrival);
             }
             record_unmapped(

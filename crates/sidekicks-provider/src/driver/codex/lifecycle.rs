@@ -43,6 +43,8 @@ use crate::driver::codex::delivery::asks::{
 use crate::driver::codex::delivery::frames::{CodexFrameDelivery, CodexFrameDeliveryDependencies};
 use crate::driver::codex::exec_relay::CodexExecRelayDependencies;
 use crate::driver::codex::goals::CodexSessionGoals;
+use crate::driver::codex::hooks::server::CodexHookAnswerer;
+use crate::driver::codex::hooks::tools::{CodexHookOnlyTools, CodexHookTools};
 use crate::driver::codex::intervention::CodexInterventionDispatcher;
 use crate::driver::codex::lifecycle::effects::{CodexDriverEffects, CodexDriverLink};
 use crate::driver::codex::lifecycle::intake::CodexSessionIntake;
@@ -78,6 +80,9 @@ use crate::driver::codex::session::establishment::{
 };
 use crate::driver::codex::session::fork::CodexForkDependencies;
 use crate::driver::codex::session::fork::config_change::CodexConfigForks;
+use crate::driver::codex::session::peer_delivery::{
+    CodexPeerDelivery, CodexPeerDeliveryDependencies, CodexPeerMessages,
+};
 use crate::driver::codex::session::recovery::{
     CodexServiceRecovery, CodexServiceRecoveryDependencies,
 };
@@ -88,6 +93,9 @@ use crate::driver::codex::shells::read_codex_shells;
 use crate::driver::codex::telemetry::exports::CodexExports;
 use crate::driver::contract::error::DriverError;
 use crate::driver::ports::DriverPorts;
+use crate::driver::session_messages::{
+    SessionMessageDelivery, SessionMessageSent, SessionMessageTarget,
+};
 use crate::driver::{DriverServices, attachments::AttachmentResolver};
 use crate::driver::{ProviderAccountReader, SessionSpawnContextResolver};
 use crate::port::run_host::RunHost;
@@ -119,6 +127,8 @@ pub(crate) struct CodexDriver {
     pending_compactions: PendingCompactionRegistry,
     /// The helpers stopped alone, whose later turns are interrupted at their start.
     pub(crate) stopped_helpers: Arc<CodexStoppedHelpers>,
+    /// Answers the calls every conversation's hook rows make on its hooks entry.
+    hook_tools: Arc<CodexHookTools>,
     processes: Arc<ProviderProcessRegistry>,
     ports: Arc<DriverPorts>,
     helper_roles_folder: PathBuf,
@@ -229,6 +239,10 @@ pub(crate) struct CodexDriverParts {
     /// Codex's live pricing, which every session's recorder and every copy price through and a
     /// reroute marks its model in use on.
     pub(crate) pricing: Arc<LivePricing>,
+    /// Delivers the daemon's texts for other sessions' messages, wake-ups and reminders.
+    pub(crate) peer_delivery: Arc<CodexPeerDelivery>,
+    /// The daemon's own messages each session was handed, which its task settles.
+    pub(crate) peer_messages: Arc<CodexPeerMessages>,
 }
 
 impl CodexDriver {
@@ -326,6 +340,10 @@ impl CodexDriver {
                 source_views.command_source(session_id)
             }),
         );
+        let stopped_helpers = Arc::new(CodexStoppedHelpers::new(tasks.clone()));
+        let hook_tools = Arc::new(CodexHookTools::new(compose_hook_answerers(
+            &stopped_helpers,
+        )));
         let compaction_limits = Arc::new(CodexCompactionLimits::new(
             Arc::clone(&services.pool),
             Arc::clone(&services.ports.database_writer),
@@ -343,7 +361,8 @@ impl CodexDriver {
             background_work: Arc::clone(&services.background_work),
             line_shells: shells.line_shells,
             pending_compactions: services.pending_compactions.clone(),
-            stopped_helpers: Arc::new(CodexStoppedHelpers::new(tasks.clone())),
+            stopped_helpers,
+            hook_tools,
             processes: Arc::clone(&services.processes),
             ports: Arc::clone(&services.ports),
             helper_roles_folder: services.data_folder.join(CODEX_HELPER_ROLES_FOLDER_NAME),
@@ -436,6 +455,8 @@ impl CodexDriver {
                 reserved_names: Arc::clone(&self.reserved_names),
                 helper_roles_folder: self.helper_roles_folder.clone(),
                 tool_server_route: Arc::clone(&ports.tool_server_route),
+                callback_tool_host: Arc::clone(&ports.callback_tool_host),
+                hook_tools: Arc::clone(&self.hook_tools),
                 delivery: Arc::clone(&delivery),
                 run_routes: Arc::clone(&self.run_routes),
                 pending_compactions: self.pending_compactions.clone(),
@@ -498,7 +519,21 @@ impl CodexDriver {
             tasks: self.tasks.clone(),
         }));
         let adoptions = Arc::new(CodexBindingAdoptions::default());
+        let peer_messages = Arc::new(CodexPeerMessages::default());
+        let peer_delivery = Arc::new(CodexPeerDelivery::new(CodexPeerDeliveryDependencies {
+            slots: Arc::clone(&self.slots),
+            engine: Arc::clone(&engine),
+            daemon_turn_bindings: Arc::clone(&daemon_turn_bindings),
+            run_start: Arc::clone(&run_start),
+            run_control: Arc::clone(&run_control),
+            run_routes: Arc::clone(&self.run_routes),
+            sent: Arc::clone(&peer_messages),
+            readings: Arc::clone(&ports.session_message_readings),
+            tasks: self.tasks.clone(),
+        }));
         Ok(CodexDriverParts {
+            peer_delivery,
+            peer_messages,
             compaction_limits: Arc::clone(&self.compaction_limits),
             model_windows: Arc::clone(&self.model_windows),
             runtime_bindings: Arc::clone(&self.runtime_bindings),
@@ -530,6 +565,8 @@ impl CodexDriver {
                     bindings: Arc::clone(&self.runtime_bindings),
                     services: Arc::clone(&self.registry),
                     tool_server_route: Arc::clone(&ports.tool_server_route),
+                    callback_tool_host: Arc::clone(&ports.callback_tool_host),
+                    hook_tools: Arc::clone(&self.hook_tools),
                     reviewer_denials: Arc::clone(&ports.reviewer_denials),
                     pending_compactions: self.pending_compactions.clone(),
                     session_relaunched: Arc::clone(&ports.session_relaunched),
@@ -569,6 +606,33 @@ impl CodexDriver {
             tasks: self.tasks.clone(),
             pricing: Arc::clone(&self.pricing),
         })
+    }
+
+    /// Delivers `delivery` into a session the daemon hosts through the peer delivery, or into a
+    /// conversation a person typed in a terminal on a seat of its own on the terminal service.
+    /// Fails as the driver's pieces cannot be composed and as the delivery fails.
+    pub(crate) async fn deliver_session_message(
+        &self,
+        delivery: SessionMessageDelivery,
+    ) -> Result<SessionMessageSent, DriverError> {
+        match delivery.target.clone() {
+            SessionMessageTarget::Hosted(session_id) => {
+                self.parts()?
+                    .peer_delivery
+                    .deliver(session_id, delivery)
+                    .await
+            }
+            SessionMessageTarget::Terminal(thread_id) => {
+                self.registry
+                    .deliver_session_message_to_terminal(
+                        &thread_id,
+                        delivery,
+                        &self.ports.session_message_readings,
+                        &self.tasks,
+                    )
+                    .await
+            }
+        }
     }
 
     /// Hands an opened session to a task of its own, the only reader of its queue, which applies
@@ -632,4 +696,15 @@ impl CodexDriver {
 // A failure the caller cannot act on beyond reporting it.
 fn internal(error: impl std::error::Error + Send + Sync + 'static) -> DriverError {
     DriverError::Internal(Box::new(error))
+}
+
+/// The answerers every hooks entry's dispatch point asks, in order: a model's call to a hook tool
+/// is refused before any other answerer reads it.
+pub(super) fn compose_hook_answerers(
+    stopped_helpers: &Arc<CodexStoppedHelpers>,
+) -> Vec<Arc<dyn CodexHookAnswerer>> {
+    vec![
+        Arc::new(CodexHookOnlyTools),
+        Arc::clone(stopped_helpers) as _,
+    ]
 }

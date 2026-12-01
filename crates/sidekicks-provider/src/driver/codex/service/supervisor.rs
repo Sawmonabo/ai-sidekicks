@@ -7,6 +7,7 @@
 //! up; a service the daemon started that answers nothing for two minutes is ended as a crash; a
 //! service draining toward its exit refuses new work while its turns run on.
 
+pub(crate) mod away;
 pub(crate) mod connection_events;
 pub(crate) mod drain;
 pub(crate) mod events;
@@ -14,7 +15,7 @@ mod launch;
 mod loaded_threads;
 pub(crate) mod own_record;
 mod rate_limit_readings;
-mod reconnect;
+pub(crate) mod reconnect;
 pub(crate) mod refusals;
 pub(crate) mod routing;
 mod runner;
@@ -78,6 +79,7 @@ use crate::driver::codex::session::inbound::{CodexSessionInbound, CodexSessionIn
 use crate::driver::codex::session::state::CODEX_THREAD_FRAME_ROUTER_CONFIG;
 use crate::driver::codex::shells::CodexShellKind;
 use crate::driver::codex::telemetry::exports::CodexExports;
+use crate::driver::codex::terminal_session::conversations::CodexTerminalConversations;
 use crate::driver::codex::transport::connection::{
     CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexConnectionEvents,
     CodexConnectionHandlers, open_codex_connection,
@@ -231,6 +233,10 @@ pub(crate) struct CodexService {
     supervision: Mutex<Supervision>,
     inputs: mpsc::UnboundedSender<RunnerInput>,
     availability: watch::Sender<CodexServiceAvailability>,
+    // How many times it was reported answering nothing, for a service the daemon only joined.
+    unanswered: watch::Sender<u64>,
+    // Since when it has been anything but up; `None` while it is up or before its first publish.
+    away_since: Mutex<Option<tokio::time::Instant>>,
     live: Mutex<LiveService>,
     // Where the socket of the process the last start brought up really is, which the home's link
     // is cleared against once that process ends.
@@ -252,6 +258,8 @@ pub(crate) struct CodexService {
     routing: Arc<Mutex<CodexServiceRouting>>,
     // The executor relay its first account start made; a terminal service never has one.
     exec_relay: OnceLock<Arc<CodexExecRelay>>,
+    // What the daemon last saw of the conversations people typed in a terminal on it.
+    terminal_conversations: Arc<CodexTerminalConversations>,
 }
 
 impl CodexService {
@@ -275,6 +283,8 @@ impl CodexService {
             supervision: Mutex::new(Supervision::new(kind)),
             inputs,
             availability: watch::Sender::new(CodexServiceAvailability::Stopped),
+            unanswered: watch::Sender::new(0),
+            away_since: Mutex::default(),
             live: Mutex::default(),
             physical_socket: Mutex::default(),
             process_record_file: Mutex::default(),
@@ -298,6 +308,7 @@ impl CodexService {
             ))),
             routing: Arc::default(),
             exec_relay: OnceLock::new(),
+            terminal_conversations: Arc::default(),
         });
         let held_frame_expiry = service.lock_threads().watch_expiry();
         tokio::spawn(
@@ -812,6 +823,12 @@ impl CodexService {
     /// What the service starts, connects and reports through.
     pub(crate) fn dependencies(&self) -> &CodexServiceDependencies {
         &self.dependencies
+    }
+
+    /// What the daemon last saw of the conversations people typed in a terminal on this service,
+    /// and which of them a seat holds.
+    pub(crate) fn terminal_conversations(&self) -> &Arc<CodexTerminalConversations> {
+        &self.terminal_conversations
     }
 
     /// The service's executor relay, once its first account start made it.

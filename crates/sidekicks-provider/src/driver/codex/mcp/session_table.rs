@@ -4,30 +4,25 @@
 //! dropped: each loaded server is switched off unless the session switches it on here, a `local`
 //! or `project` binding only in its own repository; a server the session switches on that the
 //! read does not load is sent whole, its values read for this call from the person's own Codex
-//! folder; and the daemon's own server goes on its route.
+//! folder; and the daemon's own server goes on its route, its secret in a header.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
-use sidekicks_contracts::session::id::SessionId;
 
-use crate::driver::codex::mcp::config::server_entry::{
-    ARGS_MEMBER, COMMAND_MEMBER, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER, ENV_MEMBER,
-    TOOL_TIMEOUT_SEC_MEMBER, URL_MEMBER,
-};
+use crate::driver::codex::mcp::config::server_entry::{ARGS_MEMBER, COMMAND_MEMBER, ENV_MEMBER};
 use crate::driver::codex::mcp::sandbox_wrap::{CodexSandboxWrap, wrap_codex_stdio_server};
 use crate::driver::codex::mcp::server_name::CODEX_MCP_SERVER_NAMES;
 use crate::driver::codex::thread::settings::MCP_SERVERS_KEY;
+use crate::driver::codex::thread::settings::tool_servers::{
+    CODEX_DAEMON_TOOL_SERVER_NAMES, insert_codex_daemon_tool_servers,
+};
 use crate::driver::mcp_server::write::{ENTRY_SWITCH_MEMBER, McpServerEntry};
 use crate::driver::session_control::SessionToolServer;
-use crate::port::tool_server_route::ToolServerRoute;
-use crate::tool_server_name::{DAEMON_TOOL_SERVER_NAME, McpServerNameRefusal};
-
-/// Seconds Codex waits on one call to the daemon's tool server: Codex's own default, above the
-/// route's own bound, so the route answers first.
-const CODEX_DAEMON_TOOL_TIMEOUT_SECONDS: u64 = 300;
+use crate::port::tool_server_route::OpenedToolServerRoute;
+use crate::tool_server_name::McpServerNameRefusal;
 
 /// The servers one call's `config/read` loads, by name, each with its entry's members, values
 /// included. It lives in memory for that call alone and is written nowhere.
@@ -86,8 +81,6 @@ impl CodexLoadedServers {
 /// Everything one call's `mcp_servers` table is composed from.
 #[derive(Clone, Copy)]
 pub(crate) struct CodexSessionTableInput<'input> {
-    /// The session, which names its servers' addresses on the daemon's route.
-    pub(crate) session_id: SessionId,
     /// The session's own tool servers, each with the person's switch.
     pub(crate) tool_servers: &'input [SessionToolServer],
     /// What the call's own `config/read` loads.
@@ -95,8 +88,8 @@ pub(crate) struct CodexSessionTableInput<'input> {
     /// The whole entry of each server [`codex_unloaded_bindings`] names, read for this call from
     /// the person's own Codex folder; a binding the folder declares no transport for has none.
     pub(crate) unloaded_entries: &'input [(McpServerBindingRef, McpServerEntry)],
-    /// The route to the daemon's tool servers, once its owner registered it.
-    pub(crate) route: Option<&'input dyn ToolServerRoute>,
+    /// The daemon's tool-server entries the spawn opened, once the route's owner registered it.
+    pub(crate) route: Option<&'input OpenedToolServerRoute>,
     /// The root of the repository the conversation runs in, which a
     /// `local` or `project` binding must name to be switched on here.
     pub(crate) repository_root: &'input Path,
@@ -160,16 +153,7 @@ pub(crate) fn compose_codex_session_table(table: CodexSessionTableInput<'_>) -> 
         }
     }
     if let Some(route) = table.route {
-        servers.insert(
-            DAEMON_TOOL_SERVER_NAME.to_owned(),
-            json!({
-                URL_MEMBER: route.url_for(&table.session_id, DAEMON_TOOL_SERVER_NAME),
-                ENTRY_SWITCH_MEMBER: true,
-                // The daemon judges each of its own calls itself, so Codex asks nothing first.
-                DEFAULT_TOOLS_APPROVAL_MODE_MEMBER: "approve",
-                TOOL_TIMEOUT_SEC_MEMBER: CODEX_DAEMON_TOOL_TIMEOUT_SECONDS,
-            }),
-        );
+        insert_codex_daemon_tool_servers(&mut servers, route);
     }
     servers
 }
@@ -188,14 +172,14 @@ pub(crate) fn codex_unloaded_bindings<'servers>(
 }
 
 /// Whether a call's table for `tool_servers` in `repository_root` leaves `name` running: the
-/// daemon's own server, a name Codex keeps for a server of its own, or a server the session
+/// daemon's own servers, a name Codex keeps for a server of its own, or a server the session
 /// switches on there.
 pub(crate) fn is_run_by_codex_table(
     tool_servers: &[SessionToolServer],
     repository_root: &Path,
     name: &str,
 ) -> bool {
-    name == DAEMON_TOOL_SERVER_NAME
+    CODEX_DAEMON_TOOL_SERVER_NAMES.contains(&name)
         || is_kept_by_codex(name)
         || switched_on_here(tool_servers, repository_root)
             .any(|binding| binding.server_name().as_str() == name)
@@ -237,7 +221,6 @@ mod tests {
     use rstest::rstest;
     use serde_json::{Map, Value, json};
     use sidekicks_contracts::mcp::server::McpServerBindingRef;
-    use sidekicks_contracts::session::id::SessionId;
 
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
 
@@ -251,20 +234,32 @@ mod tests {
     use crate::driver::codex::native_program::CodexNativeCommand;
     use crate::driver::codex::permission_level::{CodexProfileFolders, codex_repository_root};
     use crate::driver::codex::thread::settings::CodexThreadSettings;
+    use crate::driver::codex::thread::settings::tool_servers::CODEX_OPENED_TOOL_SERVER_NAMES;
     use crate::driver::mcp_server::write::McpServerEntry;
     use crate::driver::session_control::SessionToolServer;
-    use crate::port::tool_server_route::ToolServerRoute;
+    use crate::port::tool_server_route::{OpenedToolServerRoute, ToolServerRouteEntry};
 
     /// The repository every test conversation runs in, from a linked worktree of it.
     const REPOSITORY: &str = "/work/app";
 
-    /// A route that names each server's address by the server alone.
-    struct TestRoute;
-
-    impl ToolServerRoute for TestRoute {
-        fn url_for(&self, _session_id: &SessionId, server_name: &str) -> String {
-            format!("http://127.0.0.1:1/{server_name}")
-        }
+    // The daemon's entries a spawn opens, each at a fixed address under a fixed secret, as the
+    // route opens every name it is handed.
+    fn opened_route() -> OpenedToolServerRoute {
+        OpenedToolServerRoute::new(
+            CODEX_OPENED_TOOL_SERVER_NAMES
+                .iter()
+                .map(|server_name| ToolServerRouteEntry {
+                    server_name: (*server_name).to_owned(),
+                    url: format!("http://127.0.0.1:1/tools/{server_name}"),
+                    http_headers: vec![(
+                        "Authorization".to_owned(),
+                        "Bearer spawn-secret".to_owned(),
+                    )],
+                    tool_input_schema_max_bytes: 4_096,
+                })
+                .collect(),
+            Box::new(()),
+        )
     }
 
     // The binding `json`, a Codex binding in the wire's form.
@@ -331,13 +326,12 @@ mod tests {
             codex_unloaded_bindings(tool_servers, loaded, repository_root)
                 .map(|binding| (binding.clone(), docs_entry()))
                 .collect();
+        let route = opened_route();
         Value::Object(compose_codex_session_table(CodexSessionTableInput {
-            session_id: SessionId::new("0192f3a4-5b6c-7d8e-9f01-23456789abcd")
-                .expect("the text is a UUID"),
             tool_servers,
             loaded,
             unloaded_entries: &unloaded,
-            route: Some(&TestRoute),
+            route: Some(&route),
             repository_root,
             is_copy_fork,
             sandbox_wrap: None,
@@ -346,10 +340,26 @@ mod tests {
 
     fn daemon_entry() -> Value {
         json!({
-            "url": "http://127.0.0.1:1/sidekicks",
+            "url": "http://127.0.0.1:1/tools/sidekicks",
+            "http_headers": { "Authorization": "Bearer spawn-secret" },
             "enabled": true,
             "default_tools_approval_mode": "approve",
             "tool_timeout_sec": 300,
+            "tool_input_schema_max_bytes": 5_000,
+            "omit_tools_from": ["deferred"],
+        })
+    }
+
+    fn hooks_entry() -> Value {
+        json!({
+            "url": "http://127.0.0.1:1/tools/sidekicks_hooks",
+            "http_headers": { "Authorization": "Bearer spawn-secret" },
+            "enabled": true,
+            "required": true,
+            "default_tools_approval_mode": "approve",
+            "tool_timeout_sec": 1_000_000_000_000_u64,
+            "tool_input_schema_max_bytes": 5_000,
+            "omit_tools_from": ["direct", "deferred", "code_mode"],
         })
     }
 
@@ -357,8 +367,12 @@ mod tests {
     // loaded server the session leaves out (it stays on in the person's config), by sending a
     // loaded server as a `url` on the daemon's route, by leaving out the entry of a switched-on
     // server the read does not load, by a copy fork whose table is empty or reaches a server, by
-    // comparing a `local` binding's root with the worktree in place of its repository, and by
-    // switching a `local` or `project` binding on outside its root.
+    // comparing a `local` binding's root with the worktree in place of its repository, by
+    // switching a `local` or `project` binding on outside its root, by a daemon entry that
+    // leaves out the spawn's `Authorization` header, which the route then refuses, or Codex's
+    // `approve`, 300 s or the up-front loading, and by an empty deferred entry while the daemon
+    // lists no deferred group, and by a hooks entry Codex could start without, show the model or
+    // time out before a held hook.
     #[rstest]
     #[case::left_out_and_switched_off(
         vec![switched(user("github"), false)],
@@ -368,13 +382,18 @@ mod tests {
             "github": { "enabled": false },
             "notes": { "enabled": false },
             "sidekicks": daemon_entry(),
+            "sidekicks_hooks": hooks_entry(),
         })
     )]
     #[case::loaded_and_switched_on(
         vec![switched(user("github"), true)],
         &["github"],
         false,
-        json!({ "github": { "enabled": true }, "sidekicks": daemon_entry() })
+        json!({
+            "github": { "enabled": true },
+            "sidekicks": daemon_entry(),
+            "sidekicks_hooks": hooks_entry(),
+        })
     )]
     #[case::switched_on_and_unloaded(
         vec![switched(user("docs"), true)],
@@ -384,6 +403,7 @@ mod tests {
             "github": { "enabled": false },
             "docs": { "command": "docs-server", "args": ["--stdio"], "enabled": true },
             "sidekicks": daemon_entry(),
+            "sidekicks_hooks": hooks_entry(),
         })
     )]
     #[case::copy_fork(
@@ -396,13 +416,21 @@ mod tests {
         vec![switched(local("notes", REPOSITORY), true)],
         &["notes"],
         false,
-        json!({ "notes": { "enabled": true }, "sidekicks": daemon_entry() })
+        json!({
+            "notes": { "enabled": true },
+            "sidekicks": daemon_entry(),
+            "sidekicks_hooks": hooks_entry(),
+        })
     )]
     #[case::emulated_local_elsewhere(
         vec![switched(local("notes", "/work/other"), true)],
         &["notes"],
         false,
-        json!({ "notes": { "enabled": false }, "sidekicks": daemon_entry() })
+        json!({
+            "notes": { "enabled": false },
+            "sidekicks": daemon_entry(),
+            "sidekicks_hooks": hooks_entry(),
+        })
     )]
     #[case::project_elsewhere(
         vec![
@@ -411,7 +439,11 @@ mod tests {
         ],
         &["notes"],
         false,
-        json!({ "notes": { "enabled": false }, "sidekicks": daemon_entry() })
+        json!({
+            "notes": { "enabled": false },
+            "sidekicks": daemon_entry(),
+            "sidekicks_hooks": hooks_entry(),
+        })
     )]
     fn the_table_switches_each_server_against_the_calls_own_read(
         #[case] tool_servers: Vec<SessionToolServer>,
@@ -438,8 +470,6 @@ mod tests {
             command_channel_folder: PathBuf::from("/work/channel"),
         };
         let settings = CodexThreadSettings {
-            session_id: SessionId::new("0192f3a4-5b6c-7d8e-9f01-23456789abcd")
-                .expect("the text is a UUID"),
             working_directory: folders.working_directory.clone(),
             model: "gpt-5".to_owned(),
             model_context_window: None,
@@ -479,7 +509,6 @@ mod tests {
         let unloaded = [(user("docs"), docs_entry())];
 
         let table = compose_codex_session_table(CodexSessionTableInput {
-            session_id: settings.session_id,
             tool_servers: &settings.tool_servers,
             loaded: &loaded,
             unloaded_entries: &unloaded,
