@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
 use crate::background_work::BackgroundWorkForms;
 use crate::command_search::ProviderCommandSearch;
-use crate::driver::ProviderAccountFolders;
 use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::delivery::commands::ClaudeCommandChannels;
 use crate::driver::claude::delivery::requests::answers::{
@@ -26,6 +26,7 @@ use crate::driver::claude::spawn::environment::{
 };
 use crate::driver::contract::error::DriverError;
 use crate::driver::ports::DriverPorts;
+use crate::driver::{AccountFoldersError, ProviderAccountFolders};
 use crate::port::repository_reader::RepositoryReading;
 use crate::process_registry::ProviderProcessRegistry;
 use crate::run::posture::ExecutionPostureService;
@@ -140,41 +141,54 @@ impl ClaudeSpawnSources {
         &self,
         provider_account_id: &ProviderAccountId,
     ) -> Result<Vec<(String, String)>, DriverError> {
-        let folders = self
-            .ports
-            .provider_accounts
-            .require_port()
-            .map_err(|error| DriverError::Internal(Box::new(error)))?
-            .resolve_account_folders(provider_account_id.clone())
-            .await?;
+        let folders = self.account_folders(provider_account_id).await?;
         self.account_process_environment(&folders, &[], &[])
     }
 
+    /// The folders of `provider_account_id`'s home, read with no session. Fails with
+    /// [`AccountFoldersError::NotFound`] or [`AccountFoldersError::CredentialHomeUnavailable`] as
+    /// the account's folders answer, and with [`AccountFoldersError::Read`] as they or the
+    /// accounts reader cannot be read.
+    pub(crate) async fn account_folders(
+        &self,
+        provider_account_id: &ProviderAccountId,
+    ) -> Result<ProviderAccountFolders, AccountFoldersError> {
+        self.ports
+            .provider_accounts
+            .require_port()
+            .map_err(|error| AccountFoldersError::Read(Box::new(error)))?
+            .resolve_account_folders(provider_account_id.clone())
+            .await
+    }
+
     /// The repository of `working_folder` as Claude Code places its project settings; `None`
-    /// outside git, and before the daemon registers its repository reader.
+    /// outside git, or before the daemon registers its repository reads. Fails with the refusal
+    /// of a read that could not place the folder.
     pub(crate) async fn read_repository(
         &self,
         working_folder: &Path,
-    ) -> Option<(RepositoryReading, bool)> {
-        let repositories = self.ports.repositories.port()?;
+    ) -> Result<Option<(RepositoryReading, bool)>, DomainError> {
+        let Some(repositories) = self.ports.repositories.port() else {
+            return Ok(None);
+        };
         read_claude_repository(&**repositories, working_folder).await
     }
 
     /// Where the settings of a Claude Code process started with `environment` in
-    /// `working_folder` are read from. It fails nothing; a folder outside git, or a daemon with no
-    /// repository reader yet, reads with no repository.
+    /// `working_folder` are read from; a folder outside git reads with no repository. Fails as
+    /// [`Self::read_repository`] does.
     pub(crate) async fn read_settings_sources(
         &self,
         environment: &[(String, String)],
         working_folder: &Path,
-    ) -> ClaudeSettingsSourcesReading {
-        ClaudeSettingsSourcesReading {
+    ) -> Result<ClaudeSettingsSourcesReading, DomainError> {
+        Ok(ClaudeSettingsSourcesReading {
             managed_settings_folder: DESCRIPTOR.managed_settings_folder(),
             working_folder: working_folder.to_path_buf(),
-            repository: self.read_repository(working_folder).await,
+            repository: self.read_repository(working_folder).await?,
             home_folder: self.home_folder.clone(),
             account_settings_file: claude_account_settings_file(environment),
-        }
+        })
     }
 }
 

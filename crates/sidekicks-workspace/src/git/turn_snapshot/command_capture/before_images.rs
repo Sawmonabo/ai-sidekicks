@@ -325,10 +325,7 @@ mod tests {
         let service = CommandCaptureService::new(
             git.clone(),
             Arc::new(KeyedLock::new()),
-            Arc::new(CapturePacking::new(
-                git.clone(),
-                Arc::new(GitFloorReports::default()),
-            )),
+            Arc::new(CapturePacking::new(git.clone(), Arc::default())),
             Arc::new(GitFloorReports::default()),
         );
         let input = command_in(&repository, &owner);
@@ -399,10 +396,7 @@ mod tests {
         let service = CommandCaptureService::new(
             git.clone(),
             Arc::new(KeyedLock::new()),
-            Arc::new(CapturePacking::new(
-                git.clone(),
-                Arc::new(GitFloorReports::default()),
-            )),
+            Arc::new(CapturePacking::new(git.clone(), Arc::default())),
             Arc::new(GitFloorReports::default()),
         );
         let before = service

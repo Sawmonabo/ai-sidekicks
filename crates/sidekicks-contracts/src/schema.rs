@@ -61,12 +61,16 @@ fn enum_of_documented_words(schema: &mut Schema) {
 }
 
 /// Names the tag of a tagged union written as `oneOf` as its `discriminator`, so Ajv picks the arm
-/// by the tag. The generator sees no definitions, so a union whose arms are `$ref`s stays plain.
+/// by the tag, unless it names one already. The generator sees no definitions, so a union whose
+/// arms are `$ref`s stays plain. A union whose schema declares members of its own beside it, as an
+/// internally tagged enum held beside another arm's tag does, stays plain too: Ajv's discriminator
+/// counts those members as evaluated only when it picks the first arm, so a closed ancestor would
+/// refuse them under every other.
 fn discriminate_tagged_arms(schema: &mut Schema) {
     let Some(Value::Array(arms)) = schema.get("oneOf") else {
         return;
     };
-    if schema.get("discriminator").is_some() {
+    if schema.get("discriminator").is_some() || schema.get("properties").is_some() {
         return;
     }
     let Some(tag) = tagged_union(arms, |arm| arm).map(|union| union.tag) else {

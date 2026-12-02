@@ -15,6 +15,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::compose_sentence_case_words;
+use sidekicks_platforms::ProcessRecord;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +34,7 @@ use crate::driver::codex::service::config_warnings::CodexConfigWarnings;
 use crate::driver::codex::service::home::CodexServiceKind;
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::service::supervisor::rate_limit_readings::CodexRateLimitReadings;
+use crate::driver::codex::service::supervisor::running_turns::CodexRunningTurns;
 use crate::driver::codex::service::threads::{CodexHeldThreadFrame, CodexThreadFrameRoute};
 use crate::driver::codex::session::inbound::{CodexSessionInbound, CodexSessionInboundSender};
 use crate::driver::codex::transport::connection::read_codex_given_text;
@@ -65,16 +68,23 @@ pub(super) struct CodexServiceRouting {
     pub(super) config_warnings: CodexConfigWarnings,
     /// The account's rate-limit readings.
     pub(super) rate_limits: CodexRateLimitReadings,
-    /// The out-of-table methods already reported on the current connection.
+    /// The out-of-table methods already reported on the current reading.
     reports: OnceReportedDiagnostics,
+    /// The turns running on the service.
+    pub(super) running_turns: CodexRunningTurns,
 }
 
 impl CodexServiceRouting {
-    /// Starts a new connection's reports and config warnings: the service sends its warnings again
-    /// to each connection.
-    pub(super) fn start_connection(&mut self) {
+    /// Starts a connection to `process`: a redial of the process the reading is of keeps its
+    /// reports and config warnings, and any other begins them again. Answers the attached
+    /// sessions owed the new reading's start, none for the redial.
+    pub(super) fn start_connection(&mut self, process: Option<ProcessRecord>) -> Vec<SessionId> {
+        let attached: Vec<SessionId> = self.sessions.keys().copied().collect();
+        let Some(owed) = self.config_warnings.start_connection(process, &attached) else {
+            return Vec::new();
+        };
         self.reports = OnceReportedDiagnostics::default();
-        self.config_warnings.start_connection();
+        owed
     }
 
     /// Sends a session's frames to `sender` from now on.
@@ -82,10 +92,9 @@ impl CodexServiceRouting {
         self.sessions.insert(sender.session_id(), sender);
     }
 
-    /// Stops sending a session its frames and forgets the warnings it was told; answers whether it
-    /// was attached.
+    /// Stops sending a session its frames, keeping the warnings it was told for its next attach;
+    /// answers whether it was attached.
     pub(super) fn detach(&mut self, session_id: &SessionId) -> bool {
-        self.config_warnings.forget_session(session_id);
         self.sessions.remove(session_id).is_some()
     }
 
@@ -108,9 +117,10 @@ impl CodexServiceRouting {
         receiver
     }
 
-    /// Settles the waits on one conversation, or on every one when `thread_id` is `None`: the end
-    /// of a connection unloads every conversation on it.
+    /// Settles the waits on one conversation, or on every one when `thread_id` is `None`, and ends
+    /// its running turn: the end of a connection unloads every conversation on it.
     pub(super) fn settle_closed(&mut self, thread_id: Option<&str>) {
+        self.running_turns.end(thread_id);
         let waiters: Vec<oneshot::Sender<()>> = match thread_id {
             Some(thread_id) => self.closed_waiters.remove(thread_id).unwrap_or_default(),
             None => self
@@ -133,7 +143,6 @@ impl CodexServiceRouting {
 #[serde(rename_all = "camelCase")]
 struct FrameConversation {
     thread_id: Option<Box<RawValue>>,
-    conversation_id: Option<Box<RawValue>>,
     thread: Option<StartedThread>,
     item: Option<Box<RawValue>>,
 }
@@ -157,6 +166,7 @@ struct SpawnItem {
     agent_thread_id: Option<Box<RawValue>>,
     agent_path: Option<Box<RawValue>>,
     receiver_thread_ids: Option<Box<RawValue>>,
+    prompt: Option<Box<RawValue>>,
     model: Option<Box<RawValue>>,
     reasoning_effort: Option<Box<RawValue>>,
 }
@@ -170,6 +180,9 @@ pub(crate) struct CodexSpawnedHelper {
     pub(crate) call_id: Option<String>,
     /// Its path in Codex's tree of helpers, v2's `agentPath`.
     pub(crate) provider_path: Option<String>,
+    /// The ask it was spawned with: v1's `prompt`, or for v2, whose item carries no ask, the task
+    /// name its `agentPath` ends in, in words (`fix_parser` reads `Fix parser`).
+    pub(crate) ask: Option<String>,
     /// The model it runs on, the item's `model`.
     pub(crate) model: Option<String>,
     /// The effort it runs at, the item's `reasoningEffort`.
@@ -210,19 +223,12 @@ pub(crate) fn read_codex_frame_thread_id(method: &str, params: &RawValue) -> Opt
     frame_thread_id(method, read_frame_conversation(params)?)
 }
 
-/// The conversation an ask names: its `threadId`, or an older approval's `conversationId`.
+/// The conversation an ask names: its `threadId`.
 pub(crate) fn read_codex_ask_thread_id(params: &RawValue) -> Option<String> {
-    let conversation = read_frame_conversation(params)?;
-    conversation
+    read_frame_conversation(params)?
         .thread_id
         .as_deref()
         .and_then(read_codex_given_text)
-        .or_else(|| {
-            conversation
-                .conversation_id
-                .as_deref()
-                .and_then(read_codex_given_text)
-        })
 }
 
 /// The conversation a frame names and the helpers its spawn item names; the item is read only on
@@ -280,12 +286,18 @@ fn read_spawned_helpers(is_completed: bool, item: &RawValue) -> Vec<CodexSpawned
             item.agent_thread_id
                 .as_deref()
                 .and_then(read_codex_given_text)
-                .map(|thread_id| CodexSpawnedHelper {
-                    thread_id,
-                    call_id,
-                    provider_path: item.agent_path.as_deref().and_then(read_codex_given_text),
-                    model,
-                    reasoning_effort,
+                .map(|thread_id| {
+                    let provider_path = item.agent_path.as_deref().and_then(read_codex_given_text);
+                    // The item carries no ask, so the head reads the task name instead.
+                    let ask = provider_path.as_deref().map(word_task_name);
+                    CodexSpawnedHelper {
+                        thread_id,
+                        call_id,
+                        provider_path,
+                        ask,
+                        model,
+                        reasoning_effort,
+                    }
                 })
                 .into_iter()
                 .collect()
@@ -303,6 +315,7 @@ fn read_spawned_helpers(is_completed: bool, item: &RawValue) -> Vec<CodexSpawned
                 .receiver_thread_ids
                 .and_then(|ids| serde_json::from_str::<Vec<Box<RawValue>>>(ids.get()).ok())
                 .unwrap_or_default();
+            let ask = item.prompt.as_deref().and_then(read_codex_given_text);
             receivers
                 .iter()
                 .filter_map(|receiver| read_codex_given_text(receiver))
@@ -310,6 +323,7 @@ fn read_spawned_helpers(is_completed: bool, item: &RawValue) -> Vec<CodexSpawned
                     thread_id,
                     call_id: call_id.clone(),
                     provider_path: None,
+                    ask: ask.clone(),
                     model: model.clone(),
                     reasoning_effort: reasoning_effort.clone(),
                 })
@@ -317,6 +331,15 @@ fn read_spawned_helpers(is_completed: bool, item: &RawValue) -> Vec<CodexSpawned
         }
         Some(_) | None => Vec::new(),
     }
+}
+
+// The task name a helper's path ends in, as words: `/root/fix_parser` reads `Fix parser`.
+fn word_task_name(provider_path: &str) -> String {
+    let task_name = provider_path
+        .rsplit('/')
+        .find(|segment| !segment.trim().is_empty())
+        .unwrap_or(provider_path);
+    compose_sentence_case_words(task_name)
 }
 
 /// Whether a frame belongs to one session or every session on the service.
@@ -381,6 +404,7 @@ impl CodexService {
         } = read_codex_frame_threads(method, &params);
         let (audience, has_rate_limits_changed) = {
             let mut routing = self.lock_routing();
+            routing.running_turns.observe(method, &params);
             // Only reported here, once per connection, when the method is outside the table; the
             // session's frame handler reads the route itself.
             let _route = resolve_codex_frame_emission_route(
@@ -472,18 +496,20 @@ impl CodexService {
         method: &str,
         params: &RawValue,
     ) -> (FrameAudience, bool) {
-        let sessions = self.lock_threads().sessions();
         if method == CODEX_CONFIG_WARNING_METHOD {
-            // Only the sessions not told it already, so a reconnect repeats nothing.
+            // Every attached session, a conversation registered on it or not, but only those not
+            // told it already, so a reconnect repeats nothing.
+            let attached: Vec<SessionId> = routing.sessions.keys().copied().collect();
             return (
                 FrameAudience::Sessions(
                     routing
                         .config_warnings
-                        .record_warning(params.to_owned(), &sessions),
+                        .record_warning(params.to_owned(), &attached),
                 ),
                 false,
             );
         }
+        let sessions = self.lock_threads().sessions();
         let mut has_rate_limits_changed = false;
         if method == CODEX_ACCOUNT_RATE_LIMITS_UPDATED_METHOD {
             match serde_json::from_str::<Value>(params.get()) {

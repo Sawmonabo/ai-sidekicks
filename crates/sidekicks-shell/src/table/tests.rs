@@ -1,22 +1,31 @@
 //! The shell table's open, retry, deletion, close and reorder, each shell's terminal failing to
 //! start so no shell runs: one shell per key, a deletion that leaves no shell behind, the refusals
-//! of a request naming no shell, and the drop of a record after its runtime stopped.
+//! of a request naming no shell, the drop of a record after its runtime stopped, a command's end
+//! mark reaching the list's followers, and a connection's end releasing its device's hold.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::terminal::control::TerminalControlChangedPayload;
 use sidekicks_contracts::terminal::{
-    TerminalCloseRequest, TerminalId, TerminalOpenRequest, TerminalReorderRequest,
+    TerminalCloseRequest, TerminalCommandEnd, TerminalId, TerminalListUpdate, TerminalOpenRequest,
+    TerminalReorderRequest,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
+use sidekicks_ipc::stream::feed::{CreditGate, Feed};
+use sidekicks_ipc::stream::latest_value::LatestValueFeed;
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_terminal::OutputFilter as _;
 use tokio::sync::watch;
 
 use super::ShellTable;
+use crate::control_lease::{ShellConnection, ShellLeaseCaller};
 use crate::output::stream::ShellOutputSource;
 use crate::test_table::{SESSION, session, table_fixture};
 
@@ -288,4 +297,182 @@ fn a_record_s_pane_ends_after_its_runtime_stopped_without_a_panic() {
     record.end_output_subscription(subscription_id, TransportId(1));
     drop(record);
     drop(fixture);
+}
+
+/// The last command's end the next list `feed` reads gives its one shell.
+async fn next_command_end(
+    feed: &mut impl Feed<Emission = TerminalListUpdate>,
+    gate: &CreditGate,
+) -> Option<TerminalCommandEnd> {
+    let update = tokio::time::timeout(Duration::from_secs(10), feed.next(gate))
+        .await
+        .expect("a list arrives in time")
+        .expect("the list is read")
+        .expect("the list goes on");
+    match update.terminals.as_slice() {
+        [entry] => entry.last_command_end.clone(),
+        other => panic!("one shell, not {other:?}"),
+    }
+}
+
+// Fails when a command's end mark carrying the shell's nonce does not reach a follower of the list
+// as the entry's last command end, or when a printed mark or an end with no command sets one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_s_end_mark_reaches_the_list_and_a_printed_or_empty_end_does_not() {
+    const NONCE: &str = "0f3c9a7e5b";
+    let (_gate, gate_reader) = watch::channel(true);
+    let fixture = table_fixture(gate_reader).await;
+    let terminal_id = fixture
+        .table
+        .open(open_request(1))
+        .await
+        .expect("the open answers")
+        .terminal_id;
+    let record = fixture
+        .table
+        .shared
+        .held_shell(&session(), &terminal_id)
+        .expect("the shell is held");
+    let table = Arc::clone(&fixture.table);
+    let mut feed =
+        LatestValueFeed::open(|outlet| async move { table.follow_list(session(), outlet).await })
+            .await
+            .expect("the list is followed");
+    let gate = CreditGate::with_credit(1);
+    assert_eq!(next_command_end(&mut feed, &gate).await, None);
+    let list = fixture.table.shared.lock_sessions()[&session()]
+        .list
+        .clone();
+    let mut filter = record.marks.mark_filter(NONCE, list);
+    let mut kept = Vec::new();
+
+    let printed_and_empty =
+        format!("\x1b]133;D;3;nonce=1111111111\x07\x1b]133;D;3\x07\x1b]133;D;nonce={NONCE}\x07");
+    filter.filter(printed_and_empty.as_bytes(), &mut kept);
+    assert_eq!(record.marks.last_command_end(), None);
+    filter.filter(
+        format!("done\r\n\x1b]133;D;3;nonce={NONCE}\x07").as_bytes(),
+        &mut kept,
+    );
+
+    // A list the open's own change sent may still come first, carrying no end.
+    let end = loop {
+        if let Some(end) = next_command_end(&mut feed, &gate).await {
+            break end;
+        }
+    };
+    assert_eq!(end.exit_code.get(), 3);
+    assert!(end.ended_at.timestamp().is_some(), "{end:?}");
+    assert_eq!(record.marks.last_command_end(), Some(end));
+}
+
+/// The pane `pane` of `device`'s connection `transport`.
+fn pane_caller(device: &str, transport: u64, pane: u8) -> ShellLeaseCaller {
+    ShellLeaseCaller {
+        connection: ShellConnection {
+            device_id: DeviceId::new(device.to_owned()).expect("a device id"),
+            transport_id: TransportId(transport),
+        },
+        output_subscription_id: SubscriptionId::new(&format!(
+            "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c02{pane:02}"
+        ))
+        .expect("a subscription id"),
+    }
+}
+
+/// The bound on each wait for a release the table started to land.
+const RELEASE_BOUND: Duration = Duration::from_secs(10);
+
+// Fails when a connection's end leaves its device's hold standing, releases it while another of
+// the device's connections still binds it, tells the release as anything but a disconnect, or
+// lets the ended connection's pane bind the hold again before its subscription ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_s_end_releases_a_hold_as_a_disconnect_once_no_other_binding_remains() {
+    let (_gate, gate_reader) = watch::channel(true);
+    let fixture = table_fixture(gate_reader).await;
+    let terminal_id = fixture
+        .table
+        .open(open_request(1))
+        .await
+        .expect("the open answers")
+        .terminal_id;
+    let record = fixture
+        .table
+        .shared
+        .held_shell(&session(), &terminal_id)
+        .expect("the shell is held");
+    // Two connections of the device and one of another device, each streaming the shell to a pane.
+    let first = pane_caller("device", 1, 1);
+    let second = pane_caller("device", 2, 2);
+    let other = pane_caller("device-other", 3, 3);
+    for pane in [&first, &second, &other] {
+        record.add_stream(pane.output_subscription_id, pane.connection.transport_id);
+    }
+    for pane in [&first, &second] {
+        record
+            .lease
+            .take(pane, false)
+            .await
+            .expect("the device takes the shell");
+    }
+    let refused = record.lease.take(&other, false).await;
+
+    // As the gateway ends a connection: its end first, then each of its subscriptions' ends.
+    fixture.table.release_connection(TransportId(1));
+    let rebound = record.lease.take(&first, false).await;
+    record.end_output_subscription(first.output_subscription_id, TransportId(1));
+    // The first connection's binding is gone once the hold no longer admits it.
+    tokio::time::timeout(RELEASE_BOUND, async {
+        while record
+            .lease
+            .admit_from_holding_connection(&first.connection, || ())
+            .await
+            .is_ok()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first connection's binding ends in time");
+    let kept = record.lease.take(&other, false).await;
+    fixture.table.release_connection(TransportId(2));
+    record.end_output_subscription(second.output_subscription_id, TransportId(2));
+    let taken = tokio::time::timeout(RELEASE_BOUND, async {
+        loop {
+            match record.lease.take(&other, false).await {
+                Ok(taken) => break taken,
+                Err(_held) => tokio::task::yield_now().await,
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(
+        refused.expect_err("another device's take is refused").code,
+        RefusalCode::TerminalControlHeldByOther
+    );
+    assert_eq!(
+        rebound
+            .expect_err("the ended connection's pane binds nothing")
+            .code,
+        RefusalCode::TerminalOutputSubscriptionNotFound
+    );
+    assert_eq!(
+        kept.expect_err("the device's other connection keeps the hold")
+            .code,
+        RefusalCode::TerminalControlHeldByOther
+    );
+    taken.expect("another device takes the shell once the device's last connection ended");
+    let changes = lock(&fixture.changes);
+    assert!(
+        matches!(
+            changes.as_slice(),
+            [
+                TerminalControlChangedPayload::Taken { .. },
+                TerminalControlChangedPayload::AutoReleasedDisconnect { .. },
+                TerminalControlChangedPayload::Taken { .. },
+            ]
+        ),
+        "{changes:?}"
+    );
 }

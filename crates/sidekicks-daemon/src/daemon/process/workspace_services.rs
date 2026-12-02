@@ -14,6 +14,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_session::changes::SessionChanges;
+use sidekicks_session::checkpoints::store::CHECKPOINT_COMMON_FOLDER;
 use sidekicks_session::convert::{
     SessionConversion, SessionConversionDeps, SessionConversionError,
 };
@@ -23,7 +24,10 @@ use sidekicks_session::working_folder::{SessionWorkingFolders, SessionWorkingFol
 use sidekicks_shell::table::ShellTable;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::scheduler::{JobCondition, ScheduledJobOutcome, Scheduler, WakeSignal};
+use sidekicks_std::scheduler::budget::{
+    BudgetTerm, JobBudget, JobWorkload, MeteredJobOutcome, metered_job,
+};
+use sidekicks_std::scheduler::{JobCadence, JobCondition, Scheduler, WakeSignal};
 use sidekicks_std::settle_all::SettleFailures;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -33,6 +37,7 @@ use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::execution_root::{ExecutionRootService, ExecutionRootServiceDeps};
 use sidekicks_workspace::folder::usage::RepoFolderUsage;
 use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::git::worktree::copy_progress::WorktreeCopiesUnderWay;
 use sidekicks_workspace::git::worktree::creation::WorktreeCreator;
 use sidekicks_workspace::git::worktree::path_holds::PathHolds;
@@ -43,12 +48,16 @@ use sidekicks_workspace::git::worktree::removed_store::{
     RemovedWorktreeStore, RemovedWorktreeStoreDeps,
 };
 use sidekicks_workspace::git::worktree::service::WorktreeService;
+use sidekicks_workspace::git::worktree::service::cleanup::WorktreeCleanupReport;
 use sidekicks_workspace::git::worktree::setup::WorktreeSetupRunner;
 use sidekicks_workspace::git::worktree::status::{WorktreeStatusReader, WorktreeStatusReaderDeps};
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::records::ProjectRecords;
 use sidekicks_workspace::project::service::ProjectService;
+use sidekicks_workspace::repo::mount::reattach::moved_captures::{
+    CaptureCarryError, UncarriedCaptures,
+};
 use sidekicks_workspace::repo::mount::reattach::{
     RepoMountReattachService, RepoMountReattachServiceDeps,
 };
@@ -68,12 +77,65 @@ use crate::daemon::process::stop::{DaemonStopFailure, TaskStopFailure, end_start
 // The cleanup job's name in the service log.
 const WORKTREE_CLEANUP_JOB_NAME: &str = "worktree cleanup";
 
+// The units a cleanup pass's processor budget counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorktreeCleanupWorkUnit {
+    // Runs, one each, for the fixed work every pass does.
+    Runs,
+    // Rows the pass acted on: kept copies put right, and trees retired or kept aside.
+    Trees,
+    // Retired trees left in use, each read for the runs working in it and for the workspaces of
+    // every mount standing in it.
+    DeferredTrees,
+    // Retired trees whose folder the pass removed, for the fixed part of each removal.
+    CleanedTrees,
+    // The entries git's index listed across the removed trees: their tracked files, never their
+    // untracked or ignored ones, which the removal deletes uncounted. A removal resumed after its
+    // record went counts no entries, though it removes the whole tree, so its line may warn.
+    IndexEntries,
+}
+
+// A cleanup pass's processor budget on its own threads: 5 ms for the work every pass does, 2 ms
+// per row it acted on, 21 ms per tree it left in use, 50 ms per folder it removed and 120 ms per
+// 1,000 index entries in them. The removal figures come from one pass that removed a tree of
+// 54,011 entries in 4,154 ms, about 77 µs an entry; the tree left in use from passes that left one
+// tree in use beside 1,000 workspaces in 300 folders, which took at most 25.9 ms end to end.
+const WORKTREE_CLEANUP_BUDGET: JobBudget<WorktreeCleanupWorkUnit> = JobBudget::new(&[
+    BudgetTerm {
+        figure: Duration::from_millis(5),
+        per: 1,
+        unit: WorktreeCleanupWorkUnit::Runs,
+    },
+    BudgetTerm {
+        figure: Duration::from_millis(2),
+        per: 1,
+        unit: WorktreeCleanupWorkUnit::Trees,
+    },
+    BudgetTerm {
+        figure: Duration::from_millis(21),
+        per: 1,
+        unit: WorktreeCleanupWorkUnit::DeferredTrees,
+    },
+    BudgetTerm {
+        figure: Duration::from_millis(50),
+        per: 1,
+        unit: WorktreeCleanupWorkUnit::CleanedTrees,
+    },
+    BudgetTerm {
+        figure: Duration::from_millis(120),
+        per: 1_000,
+        unit: WorktreeCleanupWorkUnit::IndexEntries,
+    },
+]);
+
 /// What the execution roots and their run setup gate are built from.
 pub(crate) struct ExecutionRootStart<'start> {
     /// The daemon's one read pool.
     pub(crate) reads: Arc<DatabaseReadPool>,
     /// The daemon's one writer.
     pub(crate) writer: Arc<DatabaseWriter>,
+    /// The daemon's one event log, which a change to a session's pending move appends to.
+    pub(crate) event_log: Arc<EventLogService>,
     /// The daemon's git.
     pub(crate) git: GitRunner,
     /// The repository services, whose event seams and worktree service these take.
@@ -88,6 +150,8 @@ pub(crate) struct ExecutionRootStart<'start> {
     pub(crate) checkout_lock: Arc<KeyedLock<PathBuf>>,
     /// The live projects list, told when a run's held root changes.
     pub(crate) project_list_feed: Arc<ProjectListFeed>,
+    /// The daemon's data folder, whose owners' captures a move carries.
+    pub(crate) data_folder: PathBuf,
 }
 
 /// The workspace lifecycle and the execution roots, with the run setup gate built over them.
@@ -96,7 +160,8 @@ pub(crate) struct ExecutionRootServices {
     pub(crate) workspaces: Arc<WorkspaceService>,
     /// The owner of every workspace's preparation hold.
     pub(crate) execution_roots: Arc<ExecutionRootService>,
-    /// Re-attaches a mount whose folder holds another repository now.
+    /// Re-attaches a mount whose folder holds another repository now, or moves a lost one to a
+    /// picked folder holding its repository.
     pub(crate) reattach: Arc<RepoMountReattachService>,
     /// The sessions' working-folder moves and the sweep out of a removed tree.
     pub(crate) session_working_folders: Arc<SessionWorkingFolders>,
@@ -112,6 +177,7 @@ pub(crate) fn build_execution_root_services(
     let ExecutionRootStart {
         reads,
         writer,
+        event_log,
         git,
         repo,
         creator,
@@ -119,12 +185,14 @@ pub(crate) fn build_execution_root_services(
         live_run_folders,
         checkout_lock,
         project_list_feed,
+        data_folder,
     } = start;
     let workspaces = Arc::new(WorkspaceService::new(WorkspaceServiceDeps {
         reads: Arc::clone(&reads),
         events: Arc::clone(&repo.workspace_events),
         resolver: RepoRootResolver::new(git.clone()),
         writer: Arc::clone(&writer),
+        occupancy: repo.occupancy.clone(),
     }));
     let execution_roots = Arc::new(ExecutionRootService::new(ExecutionRootServiceDeps {
         writer: Arc::clone(&writer),
@@ -145,10 +213,16 @@ pub(crate) fn build_execution_root_services(
             worktree_events: Arc::clone(&repo.worktree_events),
             resolver: RepoRootResolver::new(git.clone()),
             holders: live_run_folders,
+            packing: Arc::clone(&repo.packing),
+            data_folder,
+            common_folder_columns: vec![CHECKPOINT_COMMON_FOLDER],
+            attach_notice: Arc::clone(repo.mounts.attach_notice()),
+            health: Arc::clone(&repo.mount_health),
         },
     ));
     let session_working_folders = Arc::new(SessionWorkingFolders::new(SessionWorkingFoldersDeps {
         reads: Arc::clone(&reads),
+        event_log,
         writer: Arc::clone(&writer),
         execution_roots: Arc::clone(&execution_roots),
         worktree_events: Arc::clone(&repo.worktree_events),
@@ -217,13 +291,17 @@ pub(crate) struct RepoMountMethods {
     pub(crate) projects: Arc<ProjectService>,
     /// The repository mounts.
     pub(crate) mounts: Arc<RepoMountService>,
+    /// The capture folders' packing, which says whether a moved repository's captures are held.
+    pub(crate) packing: Arc<CapturePacking>,
     /// The folders the service can reach and the sessions using each.
     pub(crate) usage: Arc<RepoFolderUsage>,
-    /// Re-attaches a mount whose folder holds another repository now.
+    /// Re-attaches a mount whose folder holds another repository now, or moves a lost one to a
+    /// picked folder holding its repository.
     pub(crate) reattach: Arc<RepoMountReattachService>,
-    /// The setup card of every worktree made, whose retired trees a re-attach forgets.
+    /// The setup card of every worktree made, whose retired trees a re-attach or a move forgets.
     pub(crate) setup: Arc<WorktreeSetupRunner>,
-    /// The live projects list, which a re-attach moves a project's mount in without an event.
+    /// The live projects list, which a re-attach or a move changes a project's mount in without
+    /// an event.
     pub(crate) list_feed: Arc<ProjectListFeed>,
     /// Requests the worktree cleanup after a detach.
     pub(crate) cleanup: WorktreeCleanupRequests,
@@ -337,6 +415,7 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
         repo_mounts: RepoMountMethods {
             projects,
             mounts: Arc::clone(&repo.mounts),
+            packing: Arc::clone(&repo.packing),
             usage: Arc::new(RepoFolderUsage::new(
                 Arc::clone(&reads),
                 repo.occupancy.clone(),
@@ -365,6 +444,9 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
         work: WorkspaceWork {
             creation,
             conversion,
+            reattach: Arc::clone(&roots.reattach),
+            moved_captures: None,
+            carry_stop: CancellationToken::new(),
             cleanup,
             removed,
             start_tasks: Vec::new(),
@@ -404,14 +486,17 @@ impl WorktreeCleanupRequests {
             return;
         }
         let cleanup = Arc::clone(shared);
-        let scheduled = shared.scheduler.schedule(
+        let scheduled = shared.scheduler.schedule_job(
             WORKTREE_CLEANUP_JOB_NAME,
             JobCondition::Always,
-            Duration::ZERO,
-            move |cancel| {
-                let cleanup = Arc::clone(&cleanup);
-                async move { cleanup.run_pass(&cancel).await }.boxed()
-            },
+            JobCadence::Delay(Duration::ZERO),
+            metered_job(
+                WORKTREE_CLEANUP_BUDGET,
+                Box::new(move |cancel| {
+                    let cleanup = Arc::clone(&cleanup);
+                    async move { cleanup.run_pass(&cancel).await }.boxed()
+                }),
+            ),
         );
         if let Err(error) = scheduled {
             shared.is_requested.store(false, Ordering::Release);
@@ -461,8 +546,12 @@ impl WorktreeCleanupRequests {
 impl WorktreeCleanup {
     // One pass: puts right what a crash cut short, logging each failure, then sweeps the retired
     // trees, then forgets the setup card of each tree retired, whatever the sweep answered. Stops
-    // between steps once `cancel` fires.
-    async fn run_pass(&self, cancel: &CancellationToken) -> ScheduledJobOutcome {
+    // between steps once `cancel` fires. Its workload is the pass, the rows it acted on, the trees
+    // it left in use, the folders it removed and the entries their indexes listed.
+    async fn run_pass(
+        &self,
+        cancel: &CancellationToken,
+    ) -> MeteredJobOutcome<WorktreeCleanupWorkUnit> {
         self.is_requested.store(false, Ordering::Release);
         let repair = self.removal.finish_interrupted_kept_copies(cancel).await;
         for failure in &repair.failures {
@@ -473,33 +562,66 @@ impl WorktreeCleanup {
             );
         }
         let swept = if cancel.is_cancelled() {
-            Ok(())
+            Ok(WorktreeCleanupReport::default())
         } else {
             self.worktrees
                 .cleanup_pass(&*self.removal, &self.owners, cancel)
                 .await
-                .map(drop)
         };
         self.setup.forget_retired().await;
-        swept.map_err(Into::into)
+        let swept = swept?;
+        let trees =
+            swept.retired.len() + swept.kept.len() + repair.repaired_removed_worktree_ids.len();
+        let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+        let mut workload = JobWorkload::of(WorktreeCleanupWorkUnit::Runs, 1);
+        workload.add(WorktreeCleanupWorkUnit::Trees, count(trees));
+        workload.add(
+            WorktreeCleanupWorkUnit::DeferredTrees,
+            count(swept.deferred.len()),
+        );
+        workload.add(
+            WorktreeCleanupWorkUnit::CleanedTrees,
+            count(swept.cleaned.len()),
+        );
+        workload.add(
+            WorktreeCleanupWorkUnit::IndexEntries,
+            swept.cleaned_index_entries,
+        );
+        Ok(Some(workload))
     }
 }
 
 /// The workspace services' work at the start and its end at the stop: the finishing of the creates
-/// and conversions a stop cut off, the worktree cleanup job's requests, and the kept worktrees'
-/// background reads.
+/// and conversions a stop cut off, the carry of the moved mounts' captures, the worktree cleanup
+/// job's requests, and the kept worktrees' background reads.
 pub(crate) struct WorkspaceWork {
     creation: Arc<SessionCreation>,
     conversion: Arc<SessionConversion>,
+    reattach: Arc<RepoMountReattachService>,
+    // The carries the start held pending, until the start's background carry takes them.
+    moved_captures: Option<UncarriedCaptures>,
+    // Ends the carry of the captures an opener's ask made, at the stop.
+    carry_stop: CancellationToken,
     cleanup: WorktreeCleanupRequests,
     removed: Arc<RemovedWorktreeStore>,
     start_tasks: Vec<(&'static str, JoinHandle<()>)>,
 }
 
 impl WorkspaceWork {
-    /// Begins in the background the finish of the creates and the removal of the copies a stop
-    /// cut off, and the worktree cleanup, now and on each wake. Called once the start's recovery
-    /// pass has ended.
+    /// Holds pending the carry of each moved mount's captures a stop cut off, so nothing captured
+    /// before the carry runs opens a capture folder of theirs uncarried; a mount whose carry cannot
+    /// be made holds only its own capture folders. Called before anything captures. Fails only as
+    /// the records cannot be read, which fails the start, so no capture folder opens before they
+    /// are known.
+    pub(crate) async fn expect_moved_captures(&mut self) -> Result<(), CaptureCarryError> {
+        self.moved_captures = Some(self.reattach.expect_moved_captures().await?);
+        Ok(())
+    }
+
+    /// Begins in the background the finish of the creates, the removal of the copies and the carry
+    /// of the moved mounts' captures a stop cut off, then the carry of each one an opener's ask
+    /// makes until the stop, and the worktree cleanup, now and on each wake. Called once the
+    /// start's recovery pass has ended.
     pub(crate) fn start(&mut self) {
         let creation = Arc::clone(&self.creation);
         self.start_tasks.push((
@@ -515,13 +637,35 @@ impl WorkspaceWork {
                 log_unremoved_copies(conversion.remove_stopped_copies().await);
             }),
         ));
+        let reattach = Arc::clone(&self.reattach);
+        let moved_captures = self.moved_captures.take();
+        let carry_stop = self.carry_stop.clone();
+        self.start_tasks.push((
+            "moved projects' capture carry",
+            tokio::spawn(async move {
+                if let Some(moved_captures) = moved_captures
+                    && let Err(failures) = reattach.carry_moved_captures(moved_captures).await
+                {
+                    for failure in each_failure(failures) {
+                        tracing::warn!(
+                            repo_mount_id = %failure.repo_mount_id,
+                            error = &failure as &(dyn Error + 'static),
+                            "a moved project's captures could not be carried to its new folder; \
+                             its next start tries again"
+                        );
+                    }
+                }
+                reattach.carry_lifted_captures(&carry_stop).await;
+            }),
+        ));
         self.cleanup.start();
     }
 
-    /// Ends the cleanup's requests, then waits within `bound` for the start's background tasks;
-    /// one still running then is ended. Answers each task that ended abnormally or ran past the
-    /// bound. Run before the scheduler stops.
+    /// Ends the carry of the captures an opener's ask makes and the cleanup's requests, then waits
+    /// within `bound` for the start's background tasks; one still running then is ended. Answers
+    /// each task that ended abnormally or ran past the bound. Run before the scheduler stops.
     pub(crate) async fn stop(&mut self, bound: Duration) -> Vec<DaemonStopFailure> {
+        self.carry_stop.cancel();
         let mut failures: Vec<DaemonStopFailure> = self
             .cleanup
             .stop()

@@ -3,6 +3,8 @@
 //! tool is named by its item type, a tool server's or a daemon tool's by the provider's own tool
 //! name.
 
+use std::path::PathBuf;
+
 use serde_json::value::to_raw_value;
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
@@ -24,6 +26,9 @@ use sidekicks_store::transcript::whole_patch::{omitted_patches_of, stored_patch_
 
 use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::delivery::patches::read_codex_patch_files;
+use crate::driver::codex::delivery::tool_call_action::{
+    read_codex_named_tool_call_action, read_codex_tool_call_action,
+};
 use crate::driver::reorder_buffer::{ReorderBufferedEvent, ReorderPairingRole};
 use crate::port::tool_traces::ToolTrace;
 use crate::record_readers::{read_count, read_non_empty_string};
@@ -121,6 +126,17 @@ impl CodexRowDelivery {
             CodexRow::Late(_) | CodexRow::Thinking(_) => None,
         }
     }
+
+    /// Whether the row opens a tool call whose act names no subject yet, which its end may name.
+    pub(crate) fn is_invoked_act_unnamed(&self) -> bool {
+        match &self.row {
+            CodexRow::Late(LateAppendableRow::AgentToolCallInvoked(payload)) => payload
+                .action
+                .as_ref()
+                .is_some_and(|action| action.subject.is_none()),
+            CodexRow::Late(_) | CodexRow::Thinking(_) => false,
+        }
+    }
 }
 
 impl CodexRow {
@@ -190,15 +206,22 @@ pub(crate) fn read_codex_frame_item(params: &Map<String, Value>) -> Option<&Map<
     params.get("item").and_then(Value::as_object)
 }
 
-/// The row a tool item's start becomes, opening the call's operation; `None` for an item with no
-/// id the transcript can hold.
+/// The row a tool item's start becomes, opening the call's operation and recording what the call
+/// does, a command read without the `-lc` wrapper of any of `line_shells`; `None` for an item with
+/// no id the transcript can hold.
 pub(crate) fn read_codex_tool_start_row(
     item: &Map<String, Value>,
     run: &CodexRowRun,
+    line_shells: &[PathBuf],
     method: &'static str,
 ) -> Option<CodexItemRow> {
     let tool_call_id = read_non_empty_string(item, "id")?;
-    let payload = tool_activity(item, run, tool_call_id, None, None)?;
+    let mut payload = tool_activity(item, run, tool_call_id, None, None)?;
+    payload.action = Some(read_codex_tool_call_action(
+        item,
+        &payload.tool_name,
+        line_shells,
+    ));
     Some(ReorderBufferedEvent {
         tool_call_id: Some(tool_call_id.to_owned()),
         pairing_role: ReorderPairingRole::Initiation,
@@ -216,13 +239,16 @@ pub(crate) fn read_codex_tool_start_row(
 }
 
 /// The row a completed tool item becomes, its result or its failure; any other item adds none.
-/// The duration is Codex's own, else the span between `started_at_ms` and `completed_at_ms`.
+/// The duration is Codex's own, else the span between `started_at_ms` and `completed_at_ms`. Where
+/// `is_act_unnamed`, its start's act named no subject, and a result records the act the item now
+/// names, its command lines read without the `-lc` wrapper of any of `line_shells`.
 pub(crate) fn read_codex_item_completed_row(
     item: &Map<String, Value>,
     run: &CodexRowRun,
     method: &'static str,
-    started_at_ms: Option<u64>,
-    completed_at_ms: Option<u64>,
+    (started_at_ms, completed_at_ms): (Option<u64>, Option<u64>),
+    is_act_unnamed: bool,
+    line_shells: &[PathBuf],
 ) -> Option<CodexItemRow> {
     let item_id = read_non_empty_string(item, "id")?;
     if !is_codex_tool_item(item) {
@@ -235,7 +261,10 @@ pub(crate) fn read_codex_item_completed_row(
             .zip(completed_at_ms)
             .map(|(started, completed)| completed.saturating_sub(started))
     });
-    let payload = tool_activity(item, run, item_id, duration_ms, read_omitted_patches(item))?;
+    let mut payload = tool_activity(item, run, item_id, duration_ms, read_omitted_patches(item))?;
+    if is_act_unnamed {
+        payload.action = read_codex_named_tool_call_action(item, line_shells);
+    }
     let result = read_result_body(item);
     let (row, body) = if is_failed {
         (
@@ -346,6 +375,7 @@ fn tool_activity(
         ),
         duration_ms: duration_ms.and_then(SafeInt::new),
         omitted_patches: omitted_patches.and_then(BoundedVec::new),
+        action: None,
         content_length: None,
         content_encoding: None,
         source_epoch: None,

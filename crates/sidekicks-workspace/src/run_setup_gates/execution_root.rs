@@ -60,7 +60,9 @@ use sidekicks_std::pause_point::PausePoint;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, place_column, text_column,
+};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::append_lock::SessionAppendHold;
 
@@ -361,8 +363,9 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         Ok(Some(self.resolve_run_context(run, &workspace).await?))
     }
 
-    // The tail the session's title, or before it has one its first message or the run's opening
-    // words, gives the tree; `run-<run short id>` when no usable words remain.
+    // The tail the session's title, or before it has one its first message (what a message of
+    // files alone carries, `attached-image`) or the run's opening words, gives the tree;
+    // `run-<run short id>` when no usable words remain.
     async fn derive_tail(&self, run: &RunToBind<'_>) -> Result<String, RunSetupGateError> {
         let session_id = run.session_id;
         let title = self
@@ -784,10 +787,7 @@ fn read_run_workspace(
                     fs_root: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
                     checkout_root: row.get::<_, Option<String>>(5)?.map(PathBuf::from),
                     mount_common_folder: row.get::<_, Option<String>>(6)?.map(PathBuf::from),
-                    // The column holds the place's wire JSON.
-                    place: optional_text_column(row, 7, |text| {
-                        serde_json::from_str::<Place>(&text)
-                    })?,
+                    place: place_column(row, 7)?,
                     is_managed: row.get(8)?,
                 })
             },

@@ -19,6 +19,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use reqwest::Url;
+use sidekicks_provider::driver::contract::sign_in::RedirectAddress;
 use sidekicks_std::mutex_lock::lock;
 use subtle::ConstantTimeEq as _;
 use tokio::net::{TcpListener, TcpStream};
@@ -74,25 +75,37 @@ pub enum RedirectReceiverError {
         /// The callback address as the owner issued it.
         callback_url: String,
     },
+    /// The owner's callback address, as written, does not read as an address whose port the
+    /// receiver can tell, so no listener could be sure to be where the server redirects.
+    #[error("the callback address {callback_url} names no port the receiver can read")]
+    UnreadablePort {
+        /// The callback address as the owner issued it.
+        callback_url: String,
+        /// Why `http` could not read it.
+        #[source]
+        source: http::uri::InvalidUri,
+    },
     /// The operating system refused the listener.
     #[error("could not listen for the sign-in's callback")]
     Bind(#[source] io::Error),
 }
 
-/// Which path the browser returns to, from what the authorization server advertises.
+/// Which path the daemon's own loopback address takes, from what the authorization server
+/// advertises; an owner's or a provider's callback is always taken whole, as `Shared`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallbackPath<'a> {
-    /// `/callback`, for a server that advertises `authorization_response_iss_parameter_supported`:
-    /// the `iss` it returns tells its responses apart.
+    /// The callback as given, `/callback` on the daemon's own address, for a server that
+    /// advertises `authorization_response_iss_parameter_supported`: the `iss` it returns tells
+    /// its responses apart.
     Shared,
-    /// `/callback/<id>`, the id derived from the MCP server's keyed digest, so a response
-    /// arriving at one server's path cannot be taken for another's.
+    /// `/callback/<id>` on the daemon's own address, the id derived from the MCP server's keyed
+    /// digest, so a response arriving at one server's path cannot be taken for another's.
     PerServer(&'a str),
 }
 
 impl CallbackPath<'_> {
-    /// The path segment appended for a server-specific callback: the first 16 hex digits of a
-    /// `blake3` hash over the server's digest, the same for every attempt.
+    /// The path segment the daemon appends for its own server-specific callback: the first 16 hex
+    /// digits of a `blake3` hash over the server's digest, the same for every attempt.
     fn segment(self) -> Option<String> {
         match self {
             Self::Shared => None,
@@ -177,20 +190,22 @@ pub trait RedirectCallbackOwner: Send + Sync {
 /// before the request's `state` exists.
 pub struct RedirectListener {
     listener: TcpListener,
-    redirect_url: Url,
+    redirect_address: RedirectAddress,
 }
 
 impl RedirectListener {
-    /// Binds the listener. With no owner-issued `callback_url` it takes a free port on
-    /// `127.0.0.1`, or on `[::1]` when IPv4 loopback is unusable; an owner-issued address sets the
-    /// host, port and path, a loopback name binding `127.0.0.1`. Fails with `NotHttp` or
-    /// `NotLoopback` for an owner address the receiver must not bind, `UnusablePath` for a path it
-    /// cannot route, and `Bind` when the system refuses.
+    /// Binds the listener. With no owner-issued `callback` it takes a free port on `127.0.0.1`, or
+    /// on `[::1]` when IPv4 loopback is unusable; an owner-issued address sets the host, port and
+    /// path, a loopback name binding `127.0.0.1`, and is sent as its text writes it, except that
+    /// one naming no port takes a free one, which the redirect then carries (RFC 8252 §7.3). Fails
+    /// with `NotHttp` or `NotLoopback` for an owner address the receiver must not bind,
+    /// `UnusablePath` for a path it cannot route, `UnreadablePort` for an address whose port it
+    /// cannot read, and `Bind` when the system refuses.
     pub async fn bind(
-        callback_url: Option<&Url>,
+        callback: Option<&RedirectAddress>,
         path: CallbackPath<'_>,
     ) -> Result<Self, RedirectReceiverError> {
-        let (listener, mut redirect_url) = match callback_url {
+        let (listener, mut redirect_address) = match callback {
             None => {
                 let listener = bind_free_loopback_port()
                     .await
@@ -198,10 +213,11 @@ impl RedirectListener {
                 let address = listener.local_addr().map_err(RedirectReceiverError::Bind)?;
                 let redirect_url = Url::parse(&format!("http://{address}{SHARED_CALLBACK_PATH}"))
                     .expect("a loopback socket address and a fixed path form an http address");
-                (listener, redirect_url)
+                (listener, RedirectAddress::from_url(redirect_url))
             }
-            Some(callback_url) => {
-                let address = owner_issued_address(callback_url)?;
+            Some(callback) => {
+                let callback_url = callback.url();
+                let address = owner_issued_address(callback)?;
                 if !is_routable_callback_path(callback_url.path()) {
                     return Err(RedirectReceiverError::UnusablePath {
                         callback_url: callback_url.to_string(),
@@ -210,42 +226,59 @@ impl RedirectListener {
                 let listener = TcpListener::bind(address)
                     .await
                     .map_err(RedirectReceiverError::Bind)?;
-                (listener, callback_url.clone())
+                let redirect_address = if address.port() == 0 {
+                    let port = listener
+                        .local_addr()
+                        .map_err(RedirectReceiverError::Bind)?
+                        .port();
+                    let mut redirect_url = callback_url.clone();
+                    redirect_url
+                        .set_port(Some(port))
+                        .expect("an http address takes a port");
+                    RedirectAddress::from_url(redirect_url)
+                } else {
+                    callback.clone()
+                };
+                (listener, redirect_address)
             }
         };
         if let Some(segment) = path.segment() {
+            let mut redirect_url = redirect_address.url().clone();
             let base = redirect_url.path().trim_end_matches('/').to_owned();
             redirect_url.set_path(&format!("{base}/{segment}"));
+            redirect_address = RedirectAddress::from_url(redirect_url);
         }
         Ok(Self {
             listener,
-            redirect_url,
+            redirect_address,
         })
     }
 
     /// The address the authorization request names as its `redirect_uri`, port included.
-    pub fn redirect_url(&self) -> &Url {
-        &self.redirect_url
+    pub fn redirect_address(&self) -> &RedirectAddress {
+        &self.redirect_address
     }
 
     /// Starts serving: each callback whose `Host` is this address and whose `state` equals
-    /// `expected_state`, or the one a restart answer put in its place, goes to `owner`. Dropping the receiver before a final answer closes the
-    /// listener at once; after one it closes itself once the result page has had its linger.
+    /// `expected_state`, or the one a restart answer put in its place, goes to `owner`. Dropping
+    /// the receiver before a final answer closes the listener at once; after one it closes itself
+    /// once the result page has had its linger.
     pub fn receive(
         self,
         expected_state: String,
         owner: Arc<dyn RedirectCallbackOwner>,
     ) -> RedirectReceiver {
         let (answered, answered_watch) = watch::channel(false);
+        let redirect_url = self.redirect_address.url();
         let state = Arc::new(ReceiverState {
-            authority: authority(&self.redirect_url),
-            redirect_url: self.redirect_url.clone(),
+            authority: authority(redirect_url),
+            redirect_url: redirect_url.clone(),
             expected_state: Mutex::new(expected_state),
             owner,
             answered,
         });
         let router = Router::new()
-            .route(self.redirect_url.path(), get(receive_callback))
+            .route(redirect_url.path(), get(receive_callback))
             .route(SIGNED_IN_PATH, get(|| async { Html(SIGNED_IN_PAGE) }))
             .route(
                 SIGN_IN_FAILED_PATH,
@@ -296,8 +329,10 @@ async fn bind_free_loopback_port() -> io::Result<TcpListener> {
 
 /// The socket an owner-issued callback address binds: its loopback host as the sign-in judges
 /// loopback, a name (`localhost`, a name under it) as `127.0.0.1` and an IPv4 address an IPv6 one
-/// carries as that address, on its port.
-fn owner_issued_address(callback_url: &Url) -> Result<SocketAddr, RedirectReceiverError> {
+/// carries as that address, on its port, or on port 0, a free one, where it names no port. Refuses
+/// an address whose written text `http` cannot read, since its port could be one it drops.
+fn owner_issued_address(callback: &RedirectAddress) -> Result<SocketAddr, RedirectReceiverError> {
+    let callback_url = callback.url();
     if callback_url.scheme() != "http" {
         return Err(RedirectReceiverError::NotHttp {
             callback_url: callback_url.to_string(),
@@ -310,10 +345,24 @@ fn owner_issued_address(callback_url: &Url) -> Result<SocketAddr, RedirectReceiv
         Some(Host::Domain(_)) => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         None => None,
     };
-    let (Some(host), Some(port)) = (host, callback_url.port_or_known_default()) else {
+    let Some(host) = host else {
         return Err(RedirectReceiverError::NotLoopback {
             callback_url: callback_url.to_string(),
         });
+    };
+    // The `url` crate drops a written port that is the scheme's default, so `http`'s parser reads
+    // the address's own text for an explicit `:80`.
+    let port = match callback_url.port() {
+        Some(port) => port,
+        None => callback
+            .as_str()
+            .parse::<http::Uri>()
+            .map_err(|source| RedirectReceiverError::UnreadablePort {
+                callback_url: callback_url.to_string(),
+                source,
+            })?
+            .port_u16()
+            .unwrap_or(0),
     };
     Ok(SocketAddr::new(host, port))
 }
@@ -548,7 +597,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        AuthorizationResponse, CallbackAnswer, CallbackPath, RedirectCallback,
+        AuthorizationResponse, CallbackAnswer, CallbackPath, RedirectAddress, RedirectCallback,
         RedirectCallbackOwner, RedirectListener, RedirectReceiver, ResultPage,
     };
 
@@ -587,7 +636,7 @@ mod tests {
         let listener = RedirectListener::bind(None, CallbackPath::Shared)
             .await
             .expect("a loopback listener");
-        let redirect_url = listener.redirect_url().clone();
+        let redirect_url = listener.redirect_address().url().clone();
         let owner_handle: Arc<dyn RedirectCallbackOwner> = Arc::<ScriptedOwner>::clone(&owner);
         let receiver = listener.receive(STATE.to_owned(), owner_handle);
         (receiver, owner, redirect_url)
@@ -750,7 +799,8 @@ mod tests {
         #[case] callback_url: &str,
         #[case] socket: Option<&str>,
     ) {
-        let bound = super::owner_issued_address(&Url::parse(callback_url).expect("a URL"));
+        let bound =
+            super::owner_issued_address(&RedirectAddress::parse(callback_url).expect("a URL"));
         assert_eq!(
             bound.ok().map(|address| address.to_string()).as_deref(),
             socket

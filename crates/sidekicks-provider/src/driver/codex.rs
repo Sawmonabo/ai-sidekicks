@@ -10,6 +10,7 @@ use std::time::SystemTime;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
+use secrecy::SecretString;
 use serde_json::{Map, Value};
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
@@ -31,15 +32,18 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::command::channel::stop::StoppedCommandParties;
+use crate::command::helper_background::{HelperBackgroundParams, helper_move_unsupported};
 use crate::driver::agent_tools::AgentToolCaller;
 use crate::driver::codex::lifecycle::CodexDriver;
 use crate::driver::codex::mcp::compose_codex_mcp_entry;
-use crate::driver::codex::mcp::sign_in::read_codex_server_addresses;
+use crate::driver::codex::mcp::sign_in::{
+    read_codex_owner_client_secret, read_codex_server_addresses, read_codex_sign_in_entry,
+};
 use crate::driver::codex::messages::compose_codex_end_your_turn_text;
 use crate::driver::codex::permission_level::list_codex_modes;
 #[cfg(any(test, feature = "test-support"))]
 use crate::driver::codex::service::registry::CodexServiceRegistry;
-use crate::driver::codex::service::supervisor::start::kept_records::{
+use crate::driver::codex::service::supervisor::start::kept_records::stop::{
     KeptServicesStop, stop_kept_services,
 };
 use crate::driver::contract::ProviderDriver;
@@ -55,7 +59,7 @@ use crate::driver::contract::plan_verdict::{
     AnswerPlanParams, PlanVerdictAnswer, answer_plan_holding_no_request,
 };
 use crate::driver::contract::sign_in::{
-    McpServerAddressRead, McpServerAddressReading, ProviderSignInTakeover,
+    McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, ProviderSignInTakeover,
     ProviderSignInTakeoverRequest,
 };
 use crate::driver::daemon_stop::{DaemonStopIntent, RecordedServicesStopError};
@@ -556,6 +560,8 @@ impl ProviderDriver for CodexDriver {
         run_id: RunId,
         tool_servers: Vec<SessionToolServer>,
     ) -> BoxFuture<'_, Result<McpSessionSwitch, DriverError>> {
+        // Each start, resume and fork switches each server the set switches on by name over
+        // Codex's own `enabled = false`, so the switch's fork alone clears it.
         self.switch_session_mcp_servers(session_id, run_id, tool_servers)
             .boxed()
     }
@@ -593,6 +599,15 @@ impl ProviderDriver for CodexDriver {
         params: RunningCommandParams,
     ) -> BoxFuture<'_, Result<bool, DriverError>> {
         std::future::ready(Err(command_act_unsupported(&params.command_id).into())).boxed()
+    }
+
+    // Codex has no foreground helper: each helper is its own thread, and what holds the lead is
+    // its own wait call.
+    fn move_helper_to_background(
+        &self,
+        params: HelperBackgroundParams,
+    ) -> BoxFuture<'_, Result<bool, DriverError>> {
+        std::future::ready(Err(helper_move_unsupported(&params).into())).boxed()
     }
 
     fn write_command_input(
@@ -821,6 +836,28 @@ impl ProviderDriver for CodexDriver {
     ) -> BoxFuture<'_, Vec<Result<McpServerAddressReading, DriverError>>> {
         read_codex_server_addresses(&self.registry, &self.project_rules.home_folder, requests)
             .boxed()
+    }
+
+    fn read_mcp_owner_client_secret(
+        &self,
+        request: McpServerAddressRead,
+    ) -> BoxFuture<'_, Result<Option<SecretString>, DriverError>> {
+        read_codex_owner_client_secret(&self.registry, &self.project_rules.home_folder, request)
+            .boxed()
+    }
+
+    fn read_mcp_sign_in_entry(
+        &self,
+        request: McpServerAddressRead,
+        is_owner_client_secret_read: bool,
+    ) -> BoxFuture<'_, Result<McpSignInEntryReading, DriverError>> {
+        read_codex_sign_in_entry(
+            &self.registry,
+            &self.project_rules.home_folder,
+            request,
+            is_owner_client_secret_read,
+        )
+        .boxed()
     }
 
     fn calling_run(

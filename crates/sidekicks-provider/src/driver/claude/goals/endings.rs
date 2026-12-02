@@ -19,7 +19,8 @@ use sidekicks_std::mutex_lock::lock;
 
 use super::file::{ClaudeProcessGoal, read_new_records};
 use super::records::GoalStatusRecord;
-use crate::driver::claude::delivery::system::{ClaudeProviderWords, read_provider_words};
+use crate::driver::claude::delivery::system::ClaudeProviderWords;
+use crate::driver::contract::error::read_provider_words;
 use crate::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
 
 // The lead's line once `/goal <condition>` set or replaced the goal.
@@ -29,8 +30,11 @@ const GOAL_SET_PREFIX: &str = "Goal set: ";
 // after an unrecoverable error (`Goal cleared after an unrecoverable error`).
 const GOAL_CLEARED_PREFIX: &str = "Goal cleared";
 
-// The lead's line for `/goal` or `/goal clear` with no goal set.
-const NO_GOAL_SET_PREFIX: &str = "No goal set";
+/// The lead's line for `/goal` or `/goal clear` with no goal set.
+pub(crate) const NO_GOAL_SET_PREFIX: &str = "No goal set";
+
+/// The line a bare `/goal` prints while a goal is active, `Goal active: <condition> (<checks>)`.
+pub(crate) const GOAL_ACTIVE_PREFIX: &str = "Goal active: ";
 
 /// The kind a `goal_status` record of the conversation file is named by, in a log line or on its
 /// delivery.
@@ -307,16 +311,35 @@ fn classify_turn_end(
 
 /// Whether `text` reads as one of Claude Code's goal lines.
 pub(crate) fn is_goal_line(text: &str) -> bool {
-    [GOAL_SET_PREFIX, GOAL_CLEARED_PREFIX, NO_GOAL_SET_PREFIX]
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
+    [
+        GOAL_SET_PREFIX,
+        GOAL_CLEARED_PREFIX,
+        NO_GOAL_SET_PREFIX,
+        GOAL_ACTIVE_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
 }
 
-/// Every session's goal while its process runs: the condition of each active goal, by session.
+/// Every session's goal while its process runs: the condition of each active goal, by session,
+/// and the newest goal each session's conversation file recorded set.
 #[derive(Default)]
 pub(crate) struct ClaudeGoalEndings {
     active_by_session: Mutex<HashMap<SessionId, String>>,
+    recorded_sets: Mutex<RecordedGoalSets>,
 }
+
+// The newest set record read on each session, numbered in the order every session's were read.
+#[derive(Default)]
+struct RecordedGoalSets {
+    count: u64,
+    newest_by_session: HashMap<SessionId, (u64, String)>,
+}
+
+/// A point in the order of the goal sets the conversation files recorded, which a later
+/// [`ClaudeGoalEndings::was_set_since`] reads from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GoalSetMark(u64);
 
 impl ClaudeGoalEndings {
     /// Takes the goal a session's process restored from its conversation file as it came up: the
@@ -333,6 +356,30 @@ impl ClaudeGoalEndings {
         }
     }
 
+    /// The condition of the goal active on `session_id`, `None` while none is.
+    pub(crate) fn active_condition(&self, session_id: SessionId) -> Option<String> {
+        lock(&self.active_by_session).get(&session_id).cloned()
+    }
+
+    /// The point a later read of what the conversation files recorded set starts from.
+    pub(crate) fn set_mark(&self) -> GoalSetMark {
+        GoalSetMark(lock(&self.recorded_sets).count)
+    }
+
+    /// Whether the conversation file of `session_id` recorded `condition` set after `mark`, as its
+    /// newest set: a goal Claude Code set and met before anything read it back.
+    pub(crate) fn was_set_since(
+        &self,
+        session_id: SessionId,
+        mark: GoalSetMark,
+        condition: &str,
+    ) -> bool {
+        lock(&self.recorded_sets)
+            .newest_by_session
+            .get(&session_id)
+            .is_some_and(|(number, set)| *number > mark.0 && set == condition)
+    }
+
     /// Classifies `input` against the goal of `session_id`, whose lead is `agent_id`.
     pub(crate) fn classify(
         &self,
@@ -340,6 +387,21 @@ impl ClaudeGoalEndings {
         agent_id: AgentId,
         input: GoalEndingInput<'_>,
     ) -> GoalEnding {
+        if let GoalEndingInput::Record(GoalStatusRecord {
+            is_met: false,
+            is_failed: false,
+            is_sentinel: true,
+            condition: Some(condition),
+            ..
+        }) = input
+        {
+            let mut recorded_sets = lock(&self.recorded_sets);
+            recorded_sets.count += 1;
+            let number = recorded_sets.count;
+            recorded_sets
+                .newest_by_session
+                .insert(session_id, (number, condition.clone()));
+        }
         let mut active = lock(&self.active_by_session);
         let mut session = ClaudeSessionGoal {
             session_id,
@@ -386,6 +448,9 @@ impl ClaudeGoalEndings {
     /// Forgets a session's goal once its process is gone; a later process's bring-up seeds it.
     pub(crate) fn forget_session(&self, session_id: SessionId) {
         lock(&self.active_by_session).remove(&session_id);
+        lock(&self.recorded_sets)
+            .newest_by_session
+            .remove(&session_id);
     }
 }
 

@@ -6,7 +6,8 @@
 //! whose name the person clears is named again the same way, a pass under way finishing as that
 //! naming, and the fresh name is told to its providers, since no provider takes an empty name. A
 //! session left unnamed while the daemon was not following it is named at the next start, one
-//! session at a time. The same name, or those first words, give a worktree's name its title.
+//! session at a time. The same name, or those first words, give a worktree's name its title. A
+//! message of files alone reads what it carries wherever its first words stand, worded here once.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -19,13 +20,14 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_contracts::session::events::SessionRenamedPayload;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
+use sidekicks_contracts::wire::text::{is_blank, is_ecmascript_whitespace};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::{
-    NAME_SESSION_REPLY_MAX_BYTES, NameSessionParams,
+    NAME_SESSION_REPLY_MAX_BYTES, NameSessionParams, NamingFirstMessage,
 };
 use sidekicks_provider::runtime_binding::store::read_bindings_of_runs;
 use sidekicks_std::mutex_lock::lock;
@@ -46,9 +48,9 @@ use crate::changes::SessionChanges;
 use crate::run::read::read_run_provider;
 
 /// The statements the self-naming prepares on a read connection: the first completed lead run,
-/// the name and first message, the run's reply, the unnamed sessions, the session's working folder
-/// and the run's provider.
-pub const SESSION_AUTO_TITLE_STATEMENT_CAPACITY: usize = 6;
+/// the name and first message, whether that message held words, the run's reply, the unnamed
+/// sessions, the session's working folder and the run's provider.
+pub const SESSION_AUTO_TITLE_STATEMENT_CAPACITY: usize = 7;
 
 /// What joins one reply message to the next in the reply the pass reads.
 const REPLY_MESSAGE_SEPARATOR: &str = "\n\n";
@@ -62,6 +64,12 @@ const FIRST_COMPLETED_RUN_SQL: &str = "SELECT event.run_id, event.sequence
 
 const NAMING_SOURCE_SQL: &str = "SELECT name, first_message_preview FROM sessions
   WHERE id = @sessionId";
+
+// The words of the session's first message, the one its row previews, through the type index.
+const FIRST_MESSAGE_WORDS_SQL: &str = "SELECT json_extract(payload, '$.message')
+  FROM session_events
+  WHERE session_id = @sessionId AND type = @sentType
+  ORDER BY sequence LIMIT 1";
 
 static RUN_REPLY_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -101,7 +109,7 @@ enum NamingReadError {
 /// What one session's naming reads: its first message, where it runs, the provider and newest
 /// binding of its first completed run, and that run's reply cut to the pass's bound.
 struct NamingInput {
-    first_message: String,
+    first_message: NamingFirstMessage,
     place: Option<Place>,
     provider: Option<ProviderId>,
     binding_id: Option<RuntimeBindingId>,
@@ -321,7 +329,7 @@ impl SessionAutoTitle {
         if cancel.is_cancelled() {
             return;
         }
-        let name = passed_name.unwrap_or_else(|| first_words_of(&first_message));
+        let name = passed_name.unwrap_or_else(|| first_words_of(first_message.text()));
         if let Err(error) = self.changes.name_unnamed(session_id, &name).await {
             tracing::warn!(
                 error = &error as &(dyn Error + 'static),
@@ -501,10 +509,11 @@ pub async fn read_session_title_words(
         .await
 }
 
-/// The one rule for a name taken from a message's words, which names both a session with no name
-/// of its own and the snapshot standing before a prompt. It keeps the message's whole words, split
-/// at ECMAScript whitespace and joined by single spaces, up to [`DERIVED_NAME_MAX_CODE_POINTS`]
-/// (a first word longer than that cut at it), and is empty when the message has no words.
+/// The one rule for a name taken from a message's words, which names a session with no name of
+/// its own and, through [`message_first_words`], every place a message's first words stand. It
+/// keeps the message's whole words, split at ECMAScript whitespace and joined by single spaces, up
+/// to [`DERIVED_NAME_MAX_CODE_POINTS`] (a first word longer than that cut at it), and is empty
+/// when the message has no words.
 pub fn first_words_of(message: &str) -> String {
     let mut words = message
         .split(is_ecmascript_whitespace)
@@ -527,6 +536,54 @@ pub fn first_words_of(message: &str) -> String {
         code_points = extended;
     }
     name
+}
+
+/// What one file a message carries is, told by its stored media type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentKind {
+    /// A file whose stored media type is `image/…`.
+    Image,
+    /// Any other file, and one whose stored copy no longer reads.
+    File,
+}
+
+impl AttachmentKind {
+    /// The kind a stored media type names: an `image/…` type, in any case, is an image.
+    pub fn of_media_type(media_type: &str) -> Self {
+        let is_image = media_type
+            .split_once('/')
+            .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("image"));
+        if is_image { Self::Image } else { Self::File }
+    }
+}
+
+/// What a message reads as wherever its first words stand: [`first_words_of`] its words, or for a
+/// message of files alone what `attachment_kinds` holds and how many, `Attached image`,
+/// `2 attached images`, `Attached file` or `3 attached files`, the last for images with other
+/// files. Panics on a message with neither words nor a file, which no send holds.
+pub fn message_first_words(message: &str, attachment_kinds: &[AttachmentKind]) -> MessageContent {
+    let words = first_words_of(message);
+    let is_every_image = attachment_kinds
+        .iter()
+        .all(|kind| *kind == AttachmentKind::Image);
+    let first_words = match (words.is_empty(), attachment_kinds.len(), is_every_image) {
+        (false, _, _) | (true, 0, _) => words,
+        (true, 1, true) => "Attached image".to_owned(),
+        (true, 1, false) => "Attached file".to_owned(),
+        (true, count, true) => format!("{count} attached images"),
+        (true, count, false) => format!("{count} attached files"),
+    };
+    MessageContent::new(first_words).expect("a message holds words or at least one file")
+}
+
+/// `first_words` of a message whose words are `message` as they read after `Before`: a message's
+/// own words as written, and what a message of files alone carries in lower case.
+pub fn first_words_after_before(message: &str, first_words: &MessageContent) -> String {
+    if is_blank(message) {
+        first_words.as_str().to_lowercase()
+    } else {
+        first_words.as_str().to_owned()
+    }
 }
 
 // What `session_id`'s naming reads, in one snapshot; `None` when no lead run completed, when the
@@ -561,8 +618,13 @@ fn read_naming_input(
     if completed_at.is_some_and(|sequence| i64::from(sequence) != first_sequence) {
         return Ok(None);
     }
-    let Some((None, Some(first_message))) = read_naming_source(&snapshot, session_id)? else {
+    let Some((None, Some(preview))) = read_naming_source(&snapshot, session_id)? else {
         return Ok(None);
+    };
+    let first_message = if read_is_first_message_files_alone(&snapshot, session_id)? {
+        NamingFirstMessage::FilesAlone(preview)
+    } else {
+        NamingFirstMessage::Words(preview)
     };
     let place = read_working_folder(&snapshot, session_id)?.place;
     let provider = read_run_provider(&snapshot, &run_id)?.map(|run| run.provider);
@@ -591,6 +653,26 @@ fn read_naming_source(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
+}
+
+// Whether `session_id`'s first message held no words, a message of files alone, whose preview is
+// what it carried.
+fn read_is_first_message_files_alone(
+    reader: &Connection,
+    session_id: &SessionId,
+) -> rusqlite::Result<bool> {
+    let message = reader
+        .prepare_cached(FIRST_MESSAGE_WORDS_SQL)?
+        .query_row(
+            named_params! {
+                "@sessionId": session_id.text().as_str(),
+                "@sentType": SessionEventType::UserMessageSent.as_str(),
+            },
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(message.is_some_and(|message| is_blank(&message)))
 }
 
 // The run's reply messages in order, joined, read only as far as the pass's bound and cut there

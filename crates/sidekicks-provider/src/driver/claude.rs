@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
+use secrecy::SecretString;
 use serde_json::{Map, Value};
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
@@ -24,6 +25,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 
 use crate::command::channel::stop::StoppedCommandParties;
+use crate::command::helper_background::HelperBackgroundParams;
 use crate::command::running_set::takes_no_input;
 use crate::driver::agent_tools::AgentToolCaller;
 use crate::driver::claude::attachments::CLAUDE_PICTURE_BASE64_LIMIT;
@@ -55,7 +57,7 @@ use crate::driver::contract::params_and_results::{
 };
 use crate::driver::contract::plan_verdict::{AnswerPlanParams, PlanVerdictAnswer};
 use crate::driver::contract::sign_in::{
-    McpServerAddressRead, McpServerAddressReading, ProviderSignInTakeover,
+    McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, ProviderSignInTakeover,
     ProviderSignInTakeoverRequest,
 };
 use crate::driver::daemon_stop::DaemonStopIntent;
@@ -513,11 +515,11 @@ impl ProviderDriver for ClaudeDriver {
 
     fn switch_session_mcp_servers(
         &self,
-        session_id: SessionId,
+        _session_id: SessionId,
         run_id: RunId,
         tool_servers: Vec<SessionToolServer>,
     ) -> BoxFuture<'_, Result<McpSessionSwitch, DriverError>> {
-        self.switch_session_mcp_servers(session_id, run_id, tool_servers)
+        self.switch_session_mcp_servers(run_id, tool_servers)
             .boxed()
     }
 
@@ -554,6 +556,13 @@ impl ProviderDriver for ClaudeDriver {
         params: RunningCommandParams,
     ) -> BoxFuture<'_, Result<bool, DriverError>> {
         self.move_command_to_background(params).boxed()
+    }
+
+    fn move_helper_to_background(
+        &self,
+        params: HelperBackgroundParams,
+    ) -> BoxFuture<'_, Result<bool, DriverError>> {
+        self.move_helper_to_background(params).boxed()
     }
 
     fn write_command_input(
@@ -757,6 +766,22 @@ impl ProviderDriver for ClaudeDriver {
         requests: Vec<McpServerAddressRead>,
     ) -> BoxFuture<'_, Vec<Result<McpServerAddressReading, DriverError>>> {
         self.read_mcp_server_addresses(requests).boxed()
+    }
+
+    fn read_mcp_owner_client_secret(
+        &self,
+        request: McpServerAddressRead,
+    ) -> BoxFuture<'_, Result<Option<SecretString>, DriverError>> {
+        self.read_mcp_owner_client_secret(request).boxed()
+    }
+
+    fn read_mcp_sign_in_entry(
+        &self,
+        request: McpServerAddressRead,
+        is_owner_client_secret_read: bool,
+    ) -> BoxFuture<'_, Result<McpSignInEntryReading, DriverError>> {
+        self.read_mcp_sign_in_entry(request, is_owner_client_secret_read)
+            .boxed()
     }
 
     // The call's tool use, as the session's stream made it: the session's own thread's gives the

@@ -5,7 +5,7 @@ use futures::FutureExt as _;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Method, Url};
 use rstest::rstest;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
@@ -97,14 +97,14 @@ fn scripted_driver(
                     .send(scripted_browser_url())
                     .expect("the launch waits for the address");
                 Ok(ProviderSignInTakeover {
-                    access_token: PROVIDER_ACCESS_TOKEN.to_owned(),
-                    refresh_token: Some(PROVIDER_REFRESH_TOKEN.to_owned()),
+                    access_token: SecretString::from(PROVIDER_ACCESS_TOKEN),
+                    refresh_token: Some(SecretString::from(PROVIDER_REFRESH_TOKEN)),
                     // Already past, so the first use renews it.
                     expires_at: Some(SystemTime::now() - Duration::from_secs(60)),
                     scopes: vec!["docs.read".to_owned()],
                     token_type: BEARER_TOKEN_TYPE.to_owned(),
                     client_id: PROVIDER_CLIENT_ID.to_owned(),
-                    client_secret: Some(PROVIDER_CLIENT_SECRET.to_owned()),
+                    client_secret: Some(SecretString::from(PROVIDER_CLIENT_SECRET)),
                     issuer: Some(issuer),
                 })
             }

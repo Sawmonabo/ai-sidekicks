@@ -571,6 +571,7 @@ impl ClaudeInboundRequests {
                 | RegisteredHook::CaptureAfterFailedTool
                 | RegisteredHook::HelperSteerAtStop
                 | RegisteredHook::HelperCallFailed
+                | RegisteredHook::SettingsChanged
                 | RegisteredHook::PeerSend,
             )
             | None => record_unattributed(session, "hook_callback", &request_id),

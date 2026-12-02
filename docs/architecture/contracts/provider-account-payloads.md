@@ -309,7 +309,9 @@ interface ProviderAccountRegisterRequest {
   // derives credential material and never speaks a provider token endpoint.
   //
   // Kept as its own item, verified by write-probe-read-delete, and nowhere else: in the operating
-  // system's credential store on macOS and Windows; on Linux in one file in the daemon's own data
+  // system's credential store on macOS and Windows, on macOS read and written only through Apple's
+  // `security` tool, so any build of the daemon reads it with no prompt; on Linux in one file in the
+  // daemon's own data
   // folder, readable by this account alone (mode `0600`), sealed through systemd's credential
   // service where it can seal and plain where not, never the kernel keyring, which a reboot
   // empties. A Mac keeps its items in the same file, plain, from the logged-out service's takeover
@@ -401,21 +403,24 @@ interface ProviderAccountDeleteResponse {
 // SESSION on that provider that is not PINNED to an account moves to it. Pinned means a saved agent
 // definition or a workflow step set to a specific account; those stay where they are pinned.
 //
-// THE MOVE IS IN PLACE on both providers, at each session's next request: an idle session's next
-// turn runs on the new account, and a busy session's model call after the step in flight does — a
-// running tool finishes and is never repeated — with no hold, interrupt, copy, resume or
-// `continue`. On Claude Code the daemon sends each such session `apply_flag_settings` pointing
-// `CLAUDE_SECURESTORAGE_CONFIG_DIR` at the new account's credential store, and the provider
-// re-reads the store at its next request; the daemon never reads or copies a Claude credential. On
-// Codex every session that follows the current account runs in the one Codex service the daemon
-// keeps for the current account, which runs on tokens the daemon hands it, and the switch is one
+// THE MOVE LANDS BETWEEN TURNS on both providers: the turn running when it is asked finishes and
+// bills on the account it started on — a running tool finishes and is never repeated — and the
+// session's next turn runs on the new account, with no interrupt, copy or `continue`. On Claude
+// Code the session's process starts again between turns on the new account's credential store or
+// pasted token and resumes its conversation by its id: an idle session at once, a busy one once
+// its turn settles; the daemon never reads or copies a Claude credential. On Codex every session
+// that follows the current account runs in the one Codex service the daemon keeps for the current
+// account, which runs on tokens the daemon hands it, and the switch is one
 // `account/login/start {type: "chatgptAuthTokens"}` on that service with the new account's tokens,
 // which the daemon holds only in its own memory and never stores, logs, shows or hands to a
-// renderer. Each session's cost splits at the switch's acknowledgment: requests before it stay on
-// the old account, requests after it go to the new one.
-// Every supported version moves in place, and no version is checked: there is no second way to move
-// a session's account. The move lands at the acknowledgment and writes no pending switch, so the
-// working line shows no waiting words for it.
+// renderer. That login waits until no session attached to the service runs, starts or is still
+// ending a turn, and no turn starts there meanwhile; an idle service switches at once. No turn
+// spans a switch, so each turn's cost stays on the account it ran on.
+// Every supported version moves the same way, and no version is checked: there is no second way to
+// move a session's account. A move asked while a turn runs waits in the driver, one per session on
+// Claude Code and one per switching service on Codex, a newer switch taking the waiting one's
+// place; it writes nothing to the agent's pending switch, so the working line shows no waiting
+// words for it.
 //
 // Each move settles on its own session with `agent.providerBinding.changed`
 // (orchestration-payloads.md §Plan-013), `continuity: "inPlace"`: one faint collapsed row at the
@@ -447,7 +452,7 @@ interface ProviderAccountCurrentUpdateRequest {
 }
 interface ProviderAccountCurrentUpdateResponse {
   account: ProviderAccount; // the account now current for its provider
-  // The sessions the daemon is moving, each at its next request, so the caller knows the press
+  // The sessions the daemon is moving, each between its turns, so the caller knows the press
   // reached live work rather than only the registry. It is NOT a settlement: each move settles on
   // its own session's transcript. A press that reached no running session carries an empty array,
   // which is a claim that nothing was live rather than an absence of information.
@@ -716,7 +721,10 @@ type ProviderAccountNotification =
 // `windowMins` IS WHAT NAMES THE WINDOW, and its POSITION in the provider's reply never is. A Codex
 // limit id carries a primary and a secondary window and the provider has moved a given window
 // between those slots, so a surface that read the primary slot as "the short window" would relabel
-// every bar the day that moved. Key on the id; label from the length.
+// every bar the day that moved. Key on the id; label from the length. A window Codex sends with no
+// length carries no `windowMins` and is named by `label` in its place: `Usage` for a primary slot,
+// `Secondary usage` for a secondary one, as Codex's own app draws it; no length is inferred from
+// the plan.
 //
 // COMPLETENESS RIDES `source`, and the prune rule turns on it. A `probe`-source reading set is the
 // account's WHOLE standing and replaces the stored set for that account; a `run`-source reading is
@@ -734,8 +742,8 @@ interface ProviderAccountUsageWindow {
   // member so both paths key alike.
   accountId: ProviderAccountId;
   limitId: string; // untrusted provider-adjacent string, `FreeFormText<MAX>`-bounded; NOT a closed union — the provider's limit vocabulary is open and versioned
-  windowMins: number;
-  label?: string; // the provider's own display label where it publishes one; display-only, never parsed, never a key
+  windowMins?: number; // absent where the provider sent no length; `label` then names the window
+  label?: string; // the provider's own display label where it publishes one, or the name a window with no length is drawn by, which keys it in the length's place; never parsed
   usedPercent: number; // NOT clamped to 100 on the wire: a provider may report over-consumption against a soft limit and clamping would misreport it. Renderers clamp for display.
   resetsAt?: string; // RFC 3339 UTC where the provider supplies it; absent = unknown, never "now" and never "never"
   observedAt: string; // RFC 3339 UTC. THE ORDERING KEY: newest `observedAt` wins per `(accountId, limitId, windowMins)`, and `source` breaks ONLY exact ties. Ordering by arrival, or by preferring one source, would let a stale reading mask real consumption. It is ALSO the read time the surface renders beside the figure: a percentage with no read time invites a reader to plan against a number that on an idle account will be hours old.
@@ -746,13 +754,13 @@ interface ProviderAccountUsageWindow {
 
 **Provider readiness.** `provider.account.list` answers the registry question and the admissibility question in one reply, because a client that had to ask them separately would be free to combine them differently from admission. `readiness` is a **derivation**, not a stored second opinion: resolve the provider's default account, then report that account's stored health verbatim, with the two registry-shape arms standing in where resolution never reaches an account. No client re-derives it from `accounts` — a surface that recomputes readiness from account fields is the defect this member exists to remove, since the recomputed answer is the one nothing enforces. `authenticated` is a statement about the last observation and not a grant: a run bound to an `authenticated`-reading account still refuses at spawn if the home has since been signed out, and `indeterminate` is rendered as undetermined rather than as a sign-in failure.
 
-**Run-start selection.** Which account a run pays from is **resolved by the daemon and never supplied by a client**: the account pinned by the run's saved agent definition or workflow step where one pins, and otherwise the provider's current account. The resolved value rides the driver's session-creation and resume parameter shapes as `providerAccountId` ([Spec-004 §Interfaces And Contracts](../../specs/004-provider-driver-contract-and-capabilities.md#interfaces-and-contracts)) and is stamped server-side as `admittedProviderAccountId` on the run's admission record. No wire request carries an account per session or per run, so there is no per-run override to authorize and a client-supplied stamp is ignored. Resume rebinds to the account the session was last on rather than re-resolving whichever account is current now, so a restart never moves billing. Moving the current account DOES move a live session, in place at its next request (`provider.account.current.update` above): the usage rows before the switch's acknowledgment name the old account and the rows after it the new one, so the receipt's per-paying-account key stays exact and a session that moved mid-way yields two account rows summing to the same total.
+**Run-start selection.** Which account a run pays from is **resolved by the daemon and never supplied by a client**: the account pinned by the run's saved agent definition or workflow step where one pins, and otherwise the provider's current account. The resolved value rides the driver's session-creation and resume parameter shapes as `providerAccountId` ([Spec-004 §Interfaces And Contracts](../../specs/004-provider-driver-contract-and-capabilities.md#interfaces-and-contracts)) and is stamped server-side as `admittedProviderAccountId` on the run's admission record. No wire request carries an account per session or per run, so there is no per-run override to authorize and a client-supplied stamp is ignored. Resume rebinds to the account the session was last on rather than re-resolving whichever account is current now, so a restart never moves billing. Moving the current account DOES move a live session, between its turns (`provider.account.current.update` above): each turn's usage rows name the account the turn ran on, the turns before the move the old account and those after it the new one, so the receipt's per-paying-account key stays exact and a session that moved mid-way yields two account rows summing to the same total.
 
-**Switching a live session's account is `provider.account.current.update` and nothing else.** A session starts on its provider's current account — the one marked current at the moment the session is minted — and moves when that mark moves: in place at its next request, and a session pinned to an account not at all. The verb's own comment above states the mechanism. `agent.config.update` carries no account member (orchestration-payloads.md §Plan-013), so there is no per-session account switch and nothing for a client to reconcile between two controls; an account move writes no pending switch, and it settles with the same binding events as every other switch. The console's account word on the provider surface presses this verb; the session inspector's account fact reads which account the session is on and carries no control.
+**Switching a live session's account is `provider.account.current.update` and nothing else.** A session starts on its provider's current account — the one marked current at the moment the session is minted — and moves when that mark moves: between its turns, and a session pinned to an account not at all. The verb's own comment above states the mechanism. `agent.config.update` carries no account member (orchestration-payloads.md §Plan-013), so there is no per-session account switch and nothing for a client to reconcile between two controls; an account move writes nothing to the agent's pending switch, a move asked while a turn runs waiting in the driver, and it settles with the same binding events as every other switch. The console's account word on the provider surface presses this verb; the session inspector's account fact reads which account the session is on and carries no control.
 
 **The one-time memory import is `provider.account.memory.import`.** Each account row offers to copy the person's own ambient memory store into THAT account's credential home, once, on a press: after it the row reads how many were copied and when, and an account with nothing to copy settles into saying so and offers the press no more. The two homes are never joined, and the copy is the person's act rather than a background sweep. Its request is `ProviderAccountMemoryImportRequest` and its reply `ProviderAccountMemoryImportOutcome` above, the same outcome it records as `ProviderAccount.memoryImport`.
 
-**The provider's own standing rules are `provider.standingRule.list` and `provider.standingRule.revoke`.** Each provider keeps rules of its own that allow or refuse a command on this machine; they are read from and revoked in the provider's own files, the same files the session inspector's `approval.rule.list` and `approval.rule.revoke` read for one session, so one rule has one place: the provider's. Both are machine-wide, needing no session, because a machine-wide page cannot use the driver's reads (`provider.mode.list`, `provider.model.list`, `provider.command.list`), which need an active session.
+**The provider's own standing rules are `provider.standingRule.list` and `provider.standingRule.revoke`.** Each provider keeps rules of its own that allow or refuse a command on this machine; they are read from and revoked in the provider's own files, the same files the session inspector's `approval.rule.list` and `approval.rule.revoke` read for one session, so one rule has one place: the provider's. Both are machine-wide, needing no session, because a machine-wide page cannot use the driver's session reads (`provider.mode.list`, `provider.command.list`), which need an active session.
 
 ```ts
 // provider.standingRule.list — one row per rule, in the provider's own words, read from every

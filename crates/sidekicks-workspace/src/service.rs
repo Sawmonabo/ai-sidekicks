@@ -13,6 +13,9 @@
 //!   another tree) and that folder's checkout (`checkoutRoot`, rewritten by every completed
 //!   preparation).
 //! - No workspace is held for a run: two sessions' runs may work in one folder at once.
+//! - A bind and a completed preparation each hold the checkout they write until the write
+//!   commits; while the retired-tree cleanup deletes a folder holding it, each waits for that to
+//!   end and is admitted again.
 //!
 //! - A workflow run started on a named project works in a workspace of its own on that project's
 //!   mount, which the session's reads leave out.
@@ -25,6 +28,7 @@
 //! run-owned workspace's archive at its run's end and its delete with its run.
 
 use std::borrow::Cow;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -53,7 +57,9 @@ use sidekicks_store::database::schema::session_directory::read_session_state_thr
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
-use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, place_column, text_column,
+};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::log_service::{EventAppendError, EventLogAppendReceipt};
 use sidekicks_store::events::session::appender::{
@@ -62,6 +68,7 @@ use sidekicks_store::events::session::appender::{
 
 use crate::errors::{WorkspaceRefusal, WorkspaceServiceInvariantError};
 use crate::event_emitter::{EmitWorkspaceEventInput, WorkspaceEventEmitter};
+use crate::git::worktree::occupancy::MountOccupancyReader;
 use crate::git::worktree::rows::LIVE_WORKTREE_STATE_PREDICATE;
 use crate::projector::{HealthProjectionError, RepoMountHealthRow};
 use crate::repo::errors::RepoRefusal;
@@ -81,9 +88,11 @@ pub(crate) mod preparation;
 #[cfg(test)]
 mod tests;
 
-/// The statements the service's reads keep prepared on each read connection, the session state
-/// read included.
-pub const WORKSPACE_SERVICE_STATEMENT_CAPACITY: usize = 8;
+/// The statements the service's reads keep prepared on each read connection: a session's live
+/// workspace, the attached mount, the managed folder hold, the attached roots, the mount's live
+/// trees, a workspace, a run's workspace (`SELECT_RUN_WORKSPACE_SQL`), the workspace list and the
+/// session state read.
+pub const WORKSPACE_SERVICE_STATEMENT_CAPACITY: usize = 9;
 
 // A session's own live workspace on one mount; `idx_workspaces_live_session_mount` holds it to one
 // row, and an archived workspace is history and a run-owned one its run's, so neither counts.
@@ -141,8 +150,9 @@ static SELECT_ATTACHED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
 const SELECT_MANAGED_FOLDER_HOLD_SQL: &str = "SELECT EXISTS (SELECT 1 FROM managed_folder_holds
   WHERE repo_mount_id = @repo_mount_id AND session_id = @session_id)";
 
-// The trust envelope's attached roots: the canonical root of every attached mount.
-static SELECT_ATTACHED_MOUNT_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
+/// The canonical root of every attached mount: the trust envelope's attached roots, and the roots
+/// the retired-tree cleanup leaves in place.
+pub(crate) static SELECT_ATTACHED_MOUNT_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT canonical_root FROM repo_mounts WHERE state = '{}' ORDER BY canonical_root",
         <&'static str>::from(RepoMountState::Attached)
@@ -196,6 +206,9 @@ pub enum WorkspaceServiceError {
     /// The event and the row it carries were not kept.
     #[error("a workspace event was not appended")]
     Append(#[source] SessionEventEmitError),
+    /// The folder a workspace is written into could not be resolved (a permission refusal).
+    #[error("the folder a workspace is written into could not be resolved")]
+    Folder(#[source] io::Error),
 }
 
 impl From<WorkspaceRefusal> for WorkspaceServiceError {
@@ -219,7 +232,8 @@ impl From<WorkspaceServiceError> for HandlerError {
             | WorkspaceServiceError::Read(_)
             | WorkspaceServiceError::Row(_)
             | WorkspaceServiceError::HealthProjection(_)
-            | WorkspaceServiceError::Append(_)) => Self::Internal(Box::new(fault)),
+            | WorkspaceServiceError::Append(_)
+            | WorkspaceServiceError::Folder(_)) => Self::Internal(Box::new(fault)),
         }
     }
 }
@@ -235,6 +249,9 @@ pub struct WorkspaceServiceDeps {
     pub resolver: RepoRootResolver,
     /// The writer a run-owned workspace's rows are written through alone, with no event.
     pub writer: Arc<DatabaseWriter>,
+    /// The daemon's one occupancy reader, whose holds keep a workspace's write waiting while the
+    /// retired-tree cleanup deletes its folder.
+    pub occupancy: MountOccupancyReader,
 }
 
 /// Owns every workspace lifecycle transition and the `workspaces` writes that share no other row's
@@ -244,6 +261,7 @@ pub struct WorkspaceService {
     events: Arc<WorkspaceEventEmitter>,
     resolver: RepoRootResolver,
     writer: Arc<DatabaseWriter>,
+    occupancy: MountOccupancyReader,
     /// Where a test holds a `rootLost` move between its row read and its write.
     #[cfg(test)]
     pub(crate) root_lost_pause: PausePoint,
@@ -307,9 +325,16 @@ impl WorkspaceService {
             events: deps.events,
             resolver: deps.resolver,
             writer: deps.writer,
+            occupancy: deps.occupancy,
             #[cfg(test)]
             root_lost_pause: PausePoint::default(),
         }
+    }
+
+    /// The daemon's one occupancy reader, whose write hold every write that puts a workspace in a
+    /// folder takes.
+    pub(crate) fn occupancy(&self) -> &MountOccupancyReader {
+        &self.occupancy
     }
 
     /// Binds `request`'s session to an attached mount: the workspace lands `preparing` with no
@@ -439,15 +464,32 @@ impl WorkspaceService {
 
         // A bind that names no folder roots at the working tree the person attached, never at the
         // repository's main checkout.
-        let admitted = self
-            .admit_on_healthy_mount(&mount, named_folder.unwrap_or(&mount.local_path), None)
-            .await?;
+        let picked = named_folder.unwrap_or(&mount.local_path);
+        let mut admitted = self.admit_on_healthy_mount(&mount, picked, None).await?;
+        // Held until the insert commits, so the cleanup never deletes the checkout under it; a
+        // bind that waited out a deletion there is admitted again, and holds again where its
+        // checkout now is.
+        let _written = loop {
+            let written = self
+                .occupancy
+                .hold_folder_for_write(&admitted.checkout_root)
+                .await
+                .map_err(WorkspaceServiceError::Folder)?;
+            if !written.has_waited {
+                break written;
+            }
+            let readmitted = self.admit_on_healthy_mount(&mount, picked, None).await?;
+            let is_same_checkout = readmitted.checkout_root == admitted.checkout_root;
+            admitted = readmitted;
+            if is_same_checkout {
+                break written;
+            }
+        };
         let bound_root = if named_folder.is_some() {
             &admitted.execution_root
         } else {
             &admitted.checkout_root
         };
-
         let workspace_id = new_workspace_id();
         let workflow_run_text = workflow_run_id.map(|workflow_run_id| workflow_run_id.text());
         let insert = WriteStatement {
@@ -776,8 +818,7 @@ pub(crate) fn workspace_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceRow> {
         fs_root: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
         state: text_column(row, 5, closed_word)?,
         metadata: row.get(6)?,
-        // The column holds the place's wire JSON.
-        place: optional_text_column(row, 7, |text| serde_json::from_str::<Place>(&text))?,
+        place: place_column(row, 7)?,
         is_run_owned: row.get(8)?,
     })
 }
@@ -805,9 +846,7 @@ fn read_attached_mount(
                     id: text_column(row, 0, |text| RepoMountId::new(&text))?,
                     local_path: PathBuf::from(row.get::<_, String>(1)?),
                     canonical_root: PathBuf::from(row.get::<_, String>(2)?),
-                    place: optional_text_column(row, 3, |text| {
-                        serde_json::from_str::<Place>(&text)
-                    })?,
+                    place: place_column(row, 3)?,
                     managed_session_id: optional_text_column(row, 4, |text| SessionId::new(&text))?,
                     common_folder_anchor: row.get::<_, Option<String>>(5)?.map(PathBuf::from),
                 })
@@ -817,7 +856,8 @@ fn read_attached_mount(
 }
 
 // The one path column a read selects, row by row.
-fn read_paths(
+/// The paths in the first column of `sql`'s rows. Fails when the rows cannot be read.
+pub(crate) fn read_paths(
     connection: &Connection,
     sql: &str,
     params: &[(&str, &dyn rusqlite::ToSql)],

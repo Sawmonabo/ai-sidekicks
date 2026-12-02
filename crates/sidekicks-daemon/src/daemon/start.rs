@@ -26,7 +26,9 @@ use sidekicks_provider::driver::PROVIDER_REGISTRATIONS;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::standard_error::write_error_line;
-use sidekicks_store::credential_store::os::SystemCredentialStore;
+use sidekicks_store::credential_store::os::{
+    CredentialStoreAccess, PlainItemsFile, SystemCredentialStore,
+};
 use sidekicks_store::data_folder::lock::{DataFolderLock, DataFolderLockError};
 use sidekicks_store::data_folder::{data_folder, program_link_folder};
 use sidekicks_store::events::session::insert::monotonic_ns_now;
@@ -34,10 +36,11 @@ use sidekicks_workspace::clone::askpass::program::git_askpass_program_path;
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::already_running_error::DaemonAlreadyRunningError;
+use crate::daemon::login_shell_environment::service_environment;
 use crate::daemon::own_root::become_own_root;
 use crate::daemon::panic_hook::install_panic_hook;
-use crate::daemon::process::start_error::DaemonStartError;
-use crate::daemon::process::start_options::{DaemonStartOptions, ProviderBaseEnvironment};
+use crate::daemon::process::start::error::DaemonStartError;
+use crate::daemon::process::start::options::{DaemonStartOptions, ProviderBaseEnvironment};
 use crate::daemon::process::stop::DaemonStopFailure;
 use crate::daemon::process::{DAEMON_STOP_DRAIN_BOUND, DaemonProcess};
 use crate::daemon::release_version::this_build_release_version;
@@ -131,6 +134,9 @@ pub(crate) enum ServiceStart {
     /// As the Mac's system service, which runs while the person is logged out and so cannot reach
     /// the login keychain.
     SystemService,
+    /// Apart from the account it runs as, as a test of the program on a temporary home starts it:
+    /// on the service's own environment, its secrets in the plain items file.
+    Isolated,
 }
 
 /// Runs the service started as `start`: makes it its own responsible process, prepares the
@@ -225,6 +231,20 @@ fn run_daemon(
     )?;
     let caller_process_reader =
         Arc::new(ProcessTableReader::for_this_program().map_err(ServiceStartError::CallerReader)?);
+    let (base_environment, credential_store): (_, Arc<dyn CredentialStoreAccess>) = match start {
+        ServiceStart::LoginSession | ServiceStart::SystemService => (
+            ProviderBaseEnvironment::Capture,
+            Arc::new(SystemCredentialStore {
+                offer: secret_store_offer(),
+            }),
+        ),
+        // The test's service keeps its secrets plain in its own items file, so no call reaches
+        // the person's keychain.
+        ServiceStart::Isolated => (
+            ProviderBaseEnvironment::Given(Arc::from(service_environment())),
+            Arc::new(PlainItemsFile),
+        ),
+    };
     let (exit_code, drain_started) = runtime.block_on(async {
         let mut stop_request = match StopRequest::listen() {
             Ok(stop_request) => stop_request,
@@ -250,10 +270,8 @@ fn run_daemon(
             version: this_build_release_version(),
             caller_process_reader,
             stop,
-            base_environment: ProviderBaseEnvironment::Capture,
-            credential_store: Arc::new(SystemCredentialStore {
-                offer: secret_store_offer(),
-            }),
+            base_environment,
+            credential_store,
             runs_while_logged_out: start == ServiceStart::SystemService,
             service_log_files,
             provider_registrations: PROVIDER_REGISTRATIONS,

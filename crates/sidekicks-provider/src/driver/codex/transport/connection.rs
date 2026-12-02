@@ -17,6 +17,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
 use sidekicks_contracts::jsonrpc::message::JsonRpcId;
+use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -74,8 +75,9 @@ pub(crate) trait CodexConnectionEvents: Send + Sync {
     /// ended. `reason` says how, in words.
     fn dropped(&self, reason: &str);
 
-    /// The connection closed holding asks for the person. Nothing can answer them on it now, and
-    /// Codex asks again, under a new id, on the connection that next resumes their conversation.
+    /// The connection closed holding asks for the person. Nothing can answer them on it now; Codex
+    /// keeps each and sends it again, under the same id, on the connection that next resumes its
+    /// conversation.
     fn held_requests_dropped(&self, dropped: Vec<CodexForgottenRequest>);
 
     /// The service answered a request that it drains toward its exit, in `message`, its own words:
@@ -702,8 +704,10 @@ impl ConnectionShared {
                         .as_ref()
                         .and_then(|error| read_member::<i64>(error.code.as_deref()))
                         .unwrap_or(0),
+                    // A refusal can quote the key it refused, so its words are scrubbed here.
                     message: error
                         .and_then(|error| read_member::<String>(error.message.as_deref()))
+                        .map(|message| scrub_credentials(&message))
                         .unwrap_or_default(),
                     reason,
                     data: data.map(Box::new),

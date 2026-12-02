@@ -64,28 +64,8 @@ pub(crate) async fn capture_provider_base_environment(
     home_folder: &Path,
     stop: &CancellationToken,
 ) -> std::io::Result<Vec<(String, String)>> {
-    let mut pairs = capture_from_source(spawner, home_folder, stop).await?;
-    leave_out_host_session_names(&mut pairs);
-    Ok(pairs)
-}
-
-// The daemon's own environment or the login shell's, as the system's source says.
-async fn capture_from_source(
-    spawner: &Spawner,
-    home_folder: &Path,
-    stop: &CancellationToken,
-) -> std::io::Result<Vec<(String, String)>> {
     let (account_name, shell, temporary_folder) = match base_environment_source()? {
-        BaseEnvironmentSource::ServiceEnvironment => {
-            return Ok(std::env::vars_os()
-                .map(|(name, value)| {
-                    (
-                        name.to_string_lossy().into_owned(),
-                        value.to_string_lossy().into_owned(),
-                    )
-                })
-                .collect());
-        }
+        BaseEnvironmentSource::ServiceEnvironment => return Ok(service_environment()),
         BaseEnvironmentSource::LoginShell {
             account_name,
             shell,
@@ -107,7 +87,26 @@ async fn capture_from_source(
         );
         return Ok(account.pairs());
     };
-    Ok(capture_login_shell_environment(spawner, &shell, LOGIN_SHELL_DEADLINE, stop, account).await)
+    let mut pairs =
+        capture_login_shell_environment(spawner, &shell, LOGIN_SHELL_DEADLINE, stop, account).await;
+    leave_out_host_session_names(&mut pairs);
+    Ok(pairs)
+}
+
+/// The service's own environment as name-value pairs, each read lossily as Unicode and without a
+/// host app's own session id: the base of every provider's process where the system has no login
+/// shell or the start is told to take it.
+pub(crate) fn service_environment() -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = std::env::vars_os()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    leave_out_host_session_names(&mut pairs);
+    pairs
 }
 
 // A host app that started the daemon, or the person's shell, can hold the app's own session id,

@@ -21,12 +21,16 @@ use crate::driver::claude::session::answered_commands::{
     ClaudeAttachedAdvisor, read_claude_attached_advisor,
 };
 use crate::driver::claude::session::errors::ClaudeSessionError;
+use crate::driver::claude::session::ignored_settings::{
+    ClaudeSettingsReport, read_claude_settings_report,
+};
 use crate::driver::claude::session::memory::CLAUDE_AUTO_MEMORY_SETTING;
 use crate::driver::claude::session::permission_level::claude_permission_mode_for;
 use crate::driver::claude::session::process::account::ClaudeProcessAccount;
 use crate::driver::claude::session::process::{
     ClaudeCodeProcess, ClaudeProcessLaunch, ClaudeProcessListener, ClaudeTurnHolds,
 };
+use crate::driver::claude::session::rules::ClaudeRulesError;
 use crate::driver::claude::session::transport::channel::ClaudeProcessChannel;
 use crate::driver::claude::session::transport::control::{
     ClaudeControlRequest, ClaudePermissionMode, ClaudeSettingsReply, ClaudeThinkingDisplay,
@@ -40,9 +44,9 @@ use crate::driver::claude::spawn::arguments::{
 use crate::driver::claude::spawn::launch::{
     ClaudeLaunchError, ClaudeProcessLauncher, initialize_reply,
 };
-use crate::driver::claude::spawn::settings::ClaudeSessionAdvisor;
 use crate::driver::claude::spawn::settings::{
-    ClaudePermissionsRequest, ClaudePreApprovals, compose_claude_spawn_settings,
+    ClaudePermissionsRequest, ClaudePreApprovals, ClaudeSessionAdvisor, ClaudeSpawnSettings,
+    compose_claude_spawn_settings,
 };
 use crate::driver::session_control::SubagentPolicy;
 use crate::port::in_process_tool_servers::{
@@ -96,8 +100,8 @@ pub(crate) struct ClaudeBringUpRequest<'a> {
 /// What a `get_settings` reply says the process runs with.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeSettingsReadback {
-    /// The effective `cleanupPeriodDays`, where the reply carries a number.
-    pub(crate) cleanup_period_days: Option<f64>,
+    /// The settings Claude Code dropped, and the source whose retention is in force.
+    pub(crate) settings_report: ClaudeSettingsReport,
     /// The effective `autoMemoryEnabled`, where the reply carries a boolean.
     pub(crate) auto_memory_enabled: Option<bool>,
     /// The advisor Claude Code says it attaches.
@@ -129,20 +133,7 @@ pub(crate) async fn bring_up_claude_process(
 ) -> Result<ClaudeBroughtUp, ClaudeLaunchError> {
     let spawn = request.spawn;
     let legs = spawn.legs;
-    let settings = compose_claude_spawn_settings(
-        &ClaudePermissionsRequest {
-            credential_deny_paths: &legs.credential_deny_paths,
-            memory_folders: &legs.memory_folders,
-            session_rules: spawn.session_rules,
-            path_rules: spawn.path_rules,
-            background_work: &legs.background_work,
-        },
-        legs.execution_posture.as_ref(),
-        &legs.advisor,
-        legs.output_style.as_deref(),
-        legs.command_channel.as_deref(),
-        request.pre_approvals,
-    )?;
+    let settings = compose_claude_session_settings(&spawn, request.pre_approvals)?;
     let has_managed_mcp_file =
         has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref()).await;
     // A fork's predecessor keeps running on the session's channel until the fork is adopted, which
@@ -207,6 +198,31 @@ pub(crate) async fn bring_up_claude_process(
     }
 }
 
+/// The `--settings` document a process of `spawn`'s session starts with, from its legs and the
+/// session's own rules, pre-approved what `pre_approvals` keeps. Fails as the session's own rules
+/// fail to compose.
+pub(crate) fn compose_claude_session_settings(
+    spawn: &ClaudeSessionSpawn<'_>,
+    pre_approvals: ClaudePreApprovals<'_>,
+) -> Result<ClaudeSpawnSettings, ClaudeRulesError> {
+    let legs = spawn.legs;
+    compose_claude_spawn_settings(
+        &ClaudePermissionsRequest {
+            credential_deny_paths: &legs.credential_deny_paths,
+            memory_folders: &legs.memory_folders,
+            session_rules: spawn.session_rules,
+            path_rules: spawn.path_rules,
+            background_work: &legs.background_work,
+        },
+        legs.execution_posture.as_ref(),
+        &legs.advisor,
+        legs.output_style.as_deref(),
+        legs.command_channel.as_deref(),
+        legs.can_ask_for_credentials,
+        pre_approvals,
+    )
+}
+
 // `initialize`, the thinking display and the settings readback, in order.
 async fn configure(
     process: &ClaudeCodeProcess,
@@ -236,8 +252,6 @@ async fn configure(
 fn read_settings_readback(reply: Option<&RawValue>) -> ClaudeSettingsReadback {
     let reply = ClaudeSettingsReply::read(reply);
     let effective = reply.effective.as_ref();
-    let cleanup_period_days =
-        effective.and_then(|effective| effective.get("cleanupPeriodDays").and_then(Value::as_f64));
     let auto_memory_enabled = effective.and_then(|effective| {
         effective
             .get(CLAUDE_AUTO_MEMORY_SETTING)
@@ -248,7 +262,7 @@ fn read_settings_readback(reply: Option<&RawValue>) -> ClaudeSettingsReadback {
         ClaudeSessionAdvisor::of(effective.get("advisorModel").and_then(Value::as_str))
     });
     ClaudeSettingsReadback {
-        cleanup_period_days,
+        settings_report: read_claude_settings_report(&reply),
         auto_memory_enabled,
         resolved_advisor,
         attached_advisor: read_claude_attached_advisor(&reply),
@@ -410,7 +424,7 @@ mod tests {
         channel.follow(predecessor);
         let program = write_stand_in_program(
             folder.path(),
-            "claude",
+            "claude-stand-in",
             &StandInProgram {
                 answers_by_argument: Vec::new(),
                 otherwise: StandInAnswer {
@@ -450,6 +464,7 @@ mod tests {
             advisor: ClaudeSessionAdvisor::Unpicked,
             output_style: None,
             command_channel: Some(Arc::clone(&channel)),
+            can_ask_for_credentials: true,
         };
         let launcher = ClaudeProcessLauncher::new(
             spawner,

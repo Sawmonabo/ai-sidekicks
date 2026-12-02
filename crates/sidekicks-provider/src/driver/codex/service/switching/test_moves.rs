@@ -18,6 +18,7 @@ use tokio::time::Instant;
 
 use crate::bounded_poll::poll_until;
 use crate::driver::codex::lifecycle::account_move::CodexBindingMove;
+use crate::driver::codex::run::turn_end_waiters::CodexTurnWait;
 use crate::driver::codex::server_requests::{
     CodexInboundServerRequest, CodexServerRequestDecision,
 };
@@ -29,7 +30,9 @@ use crate::driver::codex::session::inbound::{
 use crate::driver::codex::session::lifecycle_call::CodexLifecycleCall;
 use crate::driver::codex::telemetry::exported_response::CodexExportedResponse;
 use crate::driver::codex::transport::connection::CodexForgottenRequest;
-use crate::driver::contract::account::{FirstRequestAfterMove, SessionAccountMove};
+use crate::driver::contract::account::{
+    FirstRequestAfterMove, SessionAccountMove, SessionAccountMoveOutcome,
+};
 use crate::driver::contract::error::DriverError;
 use crate::driver::session_control::SessionToolServer;
 use crate::port::session_account_move::SessionAccountMoveRecorder;
@@ -124,11 +127,17 @@ impl SessionAccountMoveRecorder for RecordedMoves {
     fn record_account_moved(
         &self,
         moved: SessionAccountMove,
-        provider_account_id: ProviderAccountId,
         actor: Option<DeviceId>,
     ) -> BoxFuture<'_, ()> {
+        let SessionAccountMoveOutcome::Landed {
+            provider_account_id,
+            first_request,
+        } = moved.outcome
+        else {
+            panic!("a reported move lands");
+        };
         lock(&self.reported).push((moved.session_id, provider_account_id, actor));
-        lock(&self.first_requests).push(moved.first_request);
+        lock(&self.first_requests).push(first_request);
         async {}.boxed()
     }
 }
@@ -216,8 +225,19 @@ impl CodexSessionInboundHandler for SessionQueue {
 
     fn side_question_released(&mut self, _thread_id: String) {}
 
-    fn call(&mut self, _call: CodexSessionCall) -> BoxFuture<'_, ()> {
-        unreachable!("the driver makes no call")
+    fn call(&mut self, call: CodexSessionCall) -> BoxFuture<'_, ()> {
+        let CodexSessionCall::WaitForTurns {
+            wait: CodexTurnWait::Idle,
+            reply,
+        } = call
+        else {
+            unreachable!("the driver only waits for the session's turns to end")
+        };
+        // The test's session runs no turn, so a switch's wait for its turns is answered at once.
+        let (answer, answered) = oneshot::channel();
+        let _unheard = answer.send(Ok(true));
+        let _unheard = reply.send(answered);
+        async {}.boxed()
     }
 
     fn lifecycle(&mut self, _call: CodexLifecycleCall) -> BoxFuture<'_, ()> {
@@ -242,6 +262,10 @@ impl CodexSessionInboundHandler for SessionQueue {
     }
 
     fn exported_responses(&mut self, _responses: Vec<CodexExportedResponse>) -> BoxFuture<'_, ()> {
+        async {}.boxed()
+    }
+
+    fn settings_reading_began(&mut self) -> BoxFuture<'_, ()> {
         async {}.boxed()
     }
 

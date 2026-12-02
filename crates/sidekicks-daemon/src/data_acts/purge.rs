@@ -6,7 +6,8 @@
 //! - The session is marked `purgeRequested` first, from the states its caller purges, with no
 //!   event, which locks its row against every other change. The mark is refused while a plan the
 //!   session made is being handed to a fresh session whose seed has no queue item yet, so the
-//!   seed's transcript and manifest are always written from a live planning session.
+//!   seed's transcript and manifest are always written from a live planning session. A damaged
+//!   session with no row is deleted without a mark, since nothing runs in it.
 //! - Then the files only this session names go: its shells end and stay refused until the rows
 //!   are gone, its tool-server connections start closing and no new one opens, every provider
 //!   leg of the session ends, so no provider runs a turn on what is deleted, then the provider's
@@ -22,12 +23,12 @@
 //!   plans and the hand-off that made it among them, releases each managed folder it holds (its
 //!   own hold, or the mount with every row on it for the last holder), and appends its
 //!   `session.event.compacted` receipt on the daemon's sentinel session, led by its guards: the
-//!   session is still marked, no event of it lies past the receipt's range, and each folder is
-//!   still held as the files stage read it, so of two holders purged together the one whose guard
-//!   is refused stays marked and its next purge finishes as the last holder. An append the lock
-//!   let go before its commit can land after the range is read; the range is then read again
-//!   once, since the hold keeps any new append out. The writer's connection runs with
-//!   `secure_delete` on, so a freed page is overwritten.
+//!   session is still marked (or still has no row), no event of it lies past the receipt's range,
+//!   and each folder is still held as the files stage read it, so of two holders purged together
+//!   the one whose guard is refused stays marked and its next purge finishes as the last holder.
+//!   An append the lock let go before its commit can land after the range is read; the range is
+//!   then read again once, since the hold keeps any new append out. The writer's connection runs
+//!   with `secure_delete` on, so a freed page is overwritten.
 //! - After the commit the recovery state forgets the session's damage, the stop intent drops its
 //!   name, the session reads let go of its block cuts, the runs' postures forget its level moves,
 //!   the project's other sessions are handed their rules again, the live list loses the session,
@@ -65,7 +66,6 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_mcp::client::McpClient;
-use sidekicks_platforms::remove_tree_awaited;
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_recovery::damaged_history::{
     SessionDeletePurge, SessionDeletePurgeError, SessionDeletion,
@@ -86,8 +86,9 @@ use sidekicks_session::readings::turn::TurnReadings;
 use sidekicks_session::related::ranking::SessionRelatedRanking;
 use sidekicks_session::service::SessionService;
 use sidekicks_shell::table::ShellTable;
+use sidekicks_std::file::remove_tree_awaited;
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::scheduler::budget::ProcessorMeter;
+use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -110,7 +111,7 @@ use sidekicks_workspace::repo::mount::service::held_folders::HeldManagedFolder;
 
 use crate::data_acts::purge::rows::{
     FOLDER_GUARDS_START_INDEX, HAND_OFF_GUARD_INDEX, MARK_INDEX, MARKED_GUARD_INDEX, PurgeCaller,
-    PurgeReadError, UPPER_BOUND_GUARD_INDEX, gone_worktree_ids, mark_statements,
+    PurgeReadError, PurgedRow, UPPER_BOUND_GUARD_INDEX, gone_worktree_ids, mark_statements,
     read_gone_worktree_candidates, read_purge_targets, read_range_and_links,
     session_deletion_statements,
 };
@@ -130,8 +131,9 @@ pub(crate) enum SessionPurgeError {
     /// queued.
     #[error("the session's plan is still being handed to a fresh session")]
     HandOffUnfinished,
-    /// The mark was taken off before the rows were deleted.
-    #[error("the session's purge mark was taken off before its rows were deleted")]
+    /// The mark was taken off before the rows were deleted, or a session deleted with no row came
+    /// to have one.
+    #[error("the session's row changed before its rows were deleted")]
     MarkLost,
     /// The chats holding a managed folder the session holds changed after its files stage read
     /// them, so its rows stay until it is purged again.
@@ -189,12 +191,8 @@ pub(crate) enum SessionPurgeError {
 /// What the purge did to one session.
 #[derive(Debug)]
 pub(crate) enum SessionPurgeOutcome {
-    /// Every row naming the session is gone; `hand_out_failure` is why the project's other sessions
-    /// were not handed their rules again, when they were not.
-    Removed {
-        /// The failure of the rules' hand-out after the rows went.
-        hand_out_failure: Option<ApprovalRuleError>,
-    },
+    /// Every row naming the session is gone.
+    Removed,
     /// The session was refused, and why.
     Refused(SessionPurgeError),
 }
@@ -289,35 +287,29 @@ impl SessionPurge {
 
     /// Purges each of `session_ids` from the states `caller` purges, one at a time, then scores
     /// again the sessions they were linked to and starts the log's truncation. Never fails: each
-    /// session's failure is its outcome. The payloads a purge unlinks are charged to `meter`, the
-    /// meter of the job or call the purge runs under.
+    /// session's failure is its outcome. The payloads a purge unlinks are measured on the meter of
+    /// the metered run whose task calls, if any.
     pub(crate) async fn purge(
         &self,
         session_ids: &[SessionId],
         caller: PurgeCaller,
-        meter: &ProcessorMeter,
     ) -> SessionPurgeReport {
         let operation_id =
             FreeFormText::new(mint_uuid_v7().to_string()).expect("a UUID is an operation id");
         let mut outcomes = Vec::with_capacity(session_ids.len());
         let mut formerly_linked = HashSet::new();
         for session_id in session_ids {
-            let outcome = match self
-                .purge_session(*session_id, caller, &operation_id, meter)
-                .await
-            {
-                Ok(removal) => {
-                    formerly_linked.extend(removal.linked_session_ids);
-                    SessionPurgeOutcome::Removed {
-                        hand_out_failure: removal.hand_out_failure,
-                    }
+            let outcome = match self.purge_session(*session_id, caller, &operation_id).await {
+                Ok(linked_session_ids) => {
+                    formerly_linked.extend(linked_session_ids);
+                    SessionPurgeOutcome::Removed
                 }
                 Err(error) => SessionPurgeOutcome::Refused(error),
             };
             outcomes.push((*session_id, outcome));
         }
         for (session_id, outcome) in &outcomes {
-            if matches!(outcome, SessionPurgeOutcome::Removed { .. }) {
+            if matches!(outcome, SessionPurgeOutcome::Removed) {
                 formerly_linked.remove(session_id);
             }
         }
@@ -331,11 +323,10 @@ impl SessionPurge {
         session_id: SessionId,
         caller: PurgeCaller,
         operation_id: &FreeFormText<EVENT_FIELD_MAX_LEN>,
-        meter: &ProcessorMeter,
-    ) -> Result<SessionRemoval, SessionPurgeError> {
+    ) -> Result<Vec<SessionId>, SessionPurgeError> {
         let deps = &self.deps;
         let _transition = deps.transition_lock.acquire(session_id).await;
-        self.mark(session_id, caller).await?;
+        let row = self.mark(session_id, caller).await?;
         deps.list_feed.refresh([session_id]);
         deps.project_list_feed.refresh_sessions(&[session_id]);
         let targets = deps
@@ -381,7 +372,7 @@ impl SessionPurge {
         remove_tree_awaited(&restored_clones_folder(&deps.data_folder, &session_id))
             .await
             .map_err(SessionPurgeError::VolumeFolder)?;
-        let owed_folders = remove_volume_folders(targets.volume_folders, meter)
+        let owed_folders = remove_volume_folders(targets.volume_folders)
             .await
             .map_err(SessionPurgeError::VolumeFolder)?;
         let withdrawn = deps
@@ -392,6 +383,7 @@ impl SessionPurge {
         let linked_session_ids = self
             .delete_rows(
                 session_id,
+                row,
                 &targets.workflow_run_ids,
                 &targets.held_folders,
                 &owed_folders,
@@ -415,39 +407,33 @@ impl SessionPurge {
         deps.questions.forget_purged_session(session_id);
         deps.list_feed.refresh([session_id]);
         deps.project_list_feed.refresh_sessions(&[session_id]);
-        let hand_out_failure = deps
-            .project_rules
-            .hand_out_after_purge(withdrawn)
-            .await
-            .err();
-        if let Some(failure) = &hand_out_failure {
+        if let Err(failure) = deps.project_rules.hand_out_after_purge(withdrawn).await {
             tracing::error!(
-                error = failure as &(dyn Error + 'static),
+                %session_id,
+                error = &failure as &(dyn Error + 'static),
                 "the project's other sessions were not handed their rules again after a purge"
             );
         }
         deps.payloads
-            .reclaim_unreferenced(&deps.reads, targets.payload_hashes, meter)
+            .reclaim_unreferenced(&deps.reads, targets.payload_hashes)
             .await;
-        Ok(SessionRemoval {
-            linked_session_ids,
-            hand_out_failure,
-        })
+        Ok(linked_session_ids)
     }
 
-    // Marks the session, or answers the unfinished hand-off or the state that refused the mark.
+    // Marks the session, or answers the unfinished hand-off or the state that refused the mark. A
+    // damaged session with no row is deleted without one: nothing runs in a session with no row.
     async fn mark(
         &self,
         session_id: SessionId,
         caller: PurgeCaller,
-    ) -> Result<(), SessionPurgeError> {
+    ) -> Result<PurgedRow, SessionPurgeError> {
         match self
             .deps
             .writer
             .write(mark_statements(session_id, caller))
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(PurgedRow::Marked),
             Err(error) if error.refused_statement_index() == Some(HAND_OFF_GUARD_INDEX) => {
                 Err(SessionPurgeError::HandOffUnfinished)
             }
@@ -461,18 +447,22 @@ impl SessionPurge {
                         })
                     })
                     .await?;
-                Err(SessionPurgeError::NotMarkable { state })
+                match state {
+                    None if caller == PurgeCaller::DamagedHistory => Ok(PurgedRow::Absent),
+                    state => Err(SessionPurgeError::NotMarkable { state }),
+                }
             }
             Err(error) => Err(SessionPurgeError::Write(error)),
         }
     }
 
     // The one write that deletes every row naming the session with its receipt, releases each of
-    // `held_folders` and owes each of `owed_folders`, under the session's append lock; answers the
-    // sessions it was linked to.
+    // `held_folders` and owes each of `owed_folders`, under the session's append lock, while its
+    // row is still as `row` says; answers the sessions it was linked to.
     async fn delete_rows(
         &self,
         session_id: SessionId,
+        row: PurgedRow,
         workflow_run_ids: &[WorkflowRunId],
         held_folders: &[HeldManagedFolder],
         owed_folders: &[VolumeFolder],
@@ -503,6 +493,7 @@ impl SessionPurge {
                 .await?;
             let statements = session_deletion_statements(
                 session_id,
+                row,
                 range.map(|(_first, last)| last),
                 workflow_run_ids,
                 &gone_worktree_ids,
@@ -593,16 +584,14 @@ impl SessionDeletePurge for SessionPurge {
             SessionDeletion::UnfinishedCreate => PurgeCaller::UnfinishedCreate,
         };
         Box::pin(async move {
-            let report = self
-                .purge(&[session_id], caller, &ProcessorMeter::default())
-                .await;
+            let report = self.purge(&[session_id], caller).await;
             let (_, outcome) = report
                 .outcomes
                 .into_iter()
                 .next()
                 .expect("a purge answers one outcome for each session id it was given");
             match outcome {
-                SessionPurgeOutcome::Removed { .. } => Ok(()),
+                SessionPurgeOutcome::Removed => Ok(()),
                 SessionPurgeOutcome::Refused(SessionPurgeError::NotMarkable { .. }) => {
                     Err(SessionDeletePurgeError::NotDeletable)
                 }
@@ -614,12 +603,6 @@ impl SessionDeletePurge for SessionPurge {
     }
 }
 
-// A session removed: the sessions it was linked to, and the rules' hand-out failure.
-struct SessionRemoval {
-    linked_session_ids: Vec<SessionId>,
-    hand_out_failure: Option<ApprovalRuleError>,
-}
-
 // A stored sequence, which the log only ever writes within the safe integers.
 fn stored_sequence(sequence: i64) -> SafeInt<0> {
     u64::try_from(sequence)
@@ -628,23 +611,20 @@ fn stored_sequence(sequence: i64) -> SafeInt<0> {
         .expect("a stored sequence is a safe integer")
 }
 
-// Removes each of `folders` whose volume is mounted, in one task charged to `meter`, and answers
-// those whose volume is absent; fails at the first folder whose removal or volume read fails.
-async fn remove_volume_folders(
-    folders: Vec<VolumeFolder>,
-    meter: &ProcessorMeter,
-) -> io::Result<Vec<VolumeFolder>> {
-    meter
-        .run_blocking(move || -> io::Result<Vec<VolumeFolder>> {
-            let mut absent = Vec::new();
-            for folder in folders {
-                match remove_volume_folder(&folder)? {
-                    VolumeFolderRemoval::Removed => {}
-                    VolumeFolderRemoval::VolumeAbsent => absent.push(folder),
-                }
+// Removes each of `folders` whose volume is mounted, in one task charged to the calling run, and
+// answers those whose volume is absent; fails at the first folder whose removal or volume read
+// fails.
+async fn remove_volume_folders(folders: Vec<VolumeFolder>) -> io::Result<Vec<VolumeFolder>> {
+    run_blocking(move || -> io::Result<Vec<VolumeFolder>> {
+        let mut absent = Vec::new();
+        for folder in folders {
+            match remove_volume_folder(&folder)? {
+                VolumeFolderRemoval::Removed => {}
+                VolumeFolderRemoval::VolumeAbsent => absent.push(folder),
             }
-            Ok(absent)
-        })
-        .await
-        .map_err(io::Error::other)?
+        }
+        Ok(absent)
+    })
+    .await
+    .map_err(io::Error::other)?
 }

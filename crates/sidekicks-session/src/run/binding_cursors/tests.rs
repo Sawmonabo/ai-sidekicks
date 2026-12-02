@@ -2,26 +2,35 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use rstest::rstest;
+use rusqlite::params;
 use serde_json::json;
+use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::envelope::{SourceEpoch, SourcePosition};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::turn_attribution::{EpochPosition, RUN_START_POSITION};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::account::observer::AccountLiveTurns as _;
+use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_provider::run::delivery::DeliveryOperation;
-use sidekicks_provider::runtime_binding::store::CreateRuntimeBindingInput;
+use sidekicks_provider::runtime_binding::store::{
+    CreateRuntimeBindingInput, RuntimeBindingSpawnConfig, read_binding,
+};
 use sidekicks_provider::runtime_binding::test_store::{
     binding_input, open_store, spawn_config_on, spawned_build, test_provider_account_id,
 };
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter as _;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::statement::run_statement;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_envelope, test_session_id};
 use sidekicks_store::events::content::codec::BodyEncoder;
 use sidekicks_store::events::session::followers::CommittedEvent;
@@ -30,6 +39,8 @@ use sidekicks_store::events::session::insert::{
 };
 
 use super::{RUN_BINDING_CURSORS_STATEMENT_CAPACITY, RunBindingCursorError, RunBindingCursors};
+use crate::agent_tree::store::{NewAgentTreeNode, insert_node};
+use crate::agents::projection::test_fixture::write_log_row;
 use crate::questions::schema::schema_parts;
 use crate::run::engine::test_fixture::insert_run;
 use crate::run::epochs::{ConfirmedCut, DeliveryAttribution, ExecutionEpochs};
@@ -43,7 +54,8 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
-        let database = TestDatabase::new(schema_parts());
+        let database =
+            TestDatabase::new(schema_parts().with_parts(crate::agent_tree::schema::schema_parts()));
         let store = open_store(&database).await;
         let epochs = Arc::new(Mutex::new(ExecutionEpochs::new(
             NonZeroUsize::new(8).expect("the cap is not zero"),
@@ -67,15 +79,124 @@ impl Harness {
 
     // A running run of the session.
     fn run(&self) -> RunId {
+        self.run_in("running")
+    }
+
+    // A run of the session in `state`.
+    fn run_in(&self, state: &str) -> RunId {
         let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        insert_run(&self.database, self.session_id, run_id, "running");
+        insert_run(&self.database, self.session_id, run_id, state);
         run_id
+    }
+
+    // A run in `state` under `parent`, reached as `reached_by` names.
+    fn child_run(&self, parent: RunId, reached_by: ChildRunProvenance, state: &str) -> RunId {
+        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+        self.database
+            .reader()
+            .execute(
+                "INSERT INTO runs
+                   (run_id, session_id, parent_run_id, reached_by, state, run_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+                params![
+                    run_id.text().as_str(),
+                    self.session_id.text().as_str(),
+                    parent.text().as_str(),
+                    <&'static str>::from(reached_by),
+                    state,
+                ],
+            )
+            .expect("the test writes the child's run");
+        run_id
+    }
+
+    // A running bridged run under `parent`, queued for an agent of its own as its log says.
+    fn running_bridged_run(&self, parent: RunId) -> RunId {
+        let run_id = self.child_run(parent, ChildRunProvenance::BridgeRun, "running");
+        let reader = self.database.reader();
+        let sequence = reader
+            .query_row(
+                "SELECT coalesce(max(sequence), 0) + 1 FROM session_events WHERE session_id = ?1",
+                [self.session_id.text().as_str()],
+                |row| row.get(0),
+            )
+            .expect("the log's next sequence reads");
+        write_log_row(
+            &reader,
+            self.session_id,
+            sequence,
+            (
+                SessionEventType::AgentRunQueued,
+                &json!({ "agentId": mint_uuid_v7().to_string() }),
+            ),
+            Some(run_id),
+            WireInstant::now().as_str(),
+        );
+        run_id
+    }
+
+    // The provider's helper `subagent_id` under `parent`, its own run in `state`, with its node in
+    // the tree; answers that own run.
+    fn helper(&self, parent: RunId, subagent_id: &str, state: &str) -> RunId {
+        let run_id = self.child_run(parent, ChildRunProvenance::ProviderSubagent, state);
+        let reader = self.database.reader();
+        let node = NewAgentTreeNode {
+            child_handle: ChildHandle::new(format!("handle-{subagent_id}"))
+                .expect("a child handle"),
+            session_id: self.session_id,
+            provider_name: first_provider(),
+            subagent_id: subagent_id.to_owned(),
+            parent_subagent_id: None,
+            parent_child_handle: None,
+            name: None,
+            role: None,
+            provider_path: None,
+            ask: None,
+            model_id: None,
+            effort: None,
+            start_call_id: None,
+            own_run_id: run_id,
+            started_at: WireInstant::now(),
+        };
+        run_statement(&reader, &insert_node(&node)).expect("the test writes the helper's node");
+        run_id
+    }
+
+    // The account binding `binding_id`'s row names.
+    fn stored_account(&self, binding_id: &RuntimeBindingId) -> ProviderAccountId {
+        read_binding(&self.database.reader(), binding_id)
+            .expect("the binding reads")
+            .expect("the binding has a row")
+            .spawn_config
+            .provider_account_id
+    }
+
+    // The account a delivery on `binding_id` is charged to now, by its open cursor.
+    fn charged_account(&self, binding_id: &RuntimeBindingId) -> ProviderAccountId {
+        lock(&self.epochs)
+            .binding(binding_id)
+            .expect("the binding's cursor is open")
+            .provider_account_id
+            .clone()
     }
 
     // Records a binding of `run_id` through the cursors.
     async fn bind(&self, run_id: RunId) -> RuntimeBindingId {
+        self.bind_on(run_id, test_provider_account_id()).await
+    }
+
+    // Records a binding of `run_id` on `provider_account_id` through the cursors.
+    async fn bind_on(
+        &self,
+        run_id: RunId,
+        provider_account_id: ProviderAccountId,
+    ) -> RuntimeBindingId {
+        let input = CreateRuntimeBindingInput {
+            spawn_config: spawn_config_on(provider_account_id),
+            ..binding_of(run_id)
+        };
         self.cursors
-            .create(self.session_id, binding_of(run_id))
+            .create(self.session_id, input)
             .await
             .expect("the binding is recorded")
             .id
@@ -509,4 +630,117 @@ async fn a_binding_moved_onto_another_account_holds_a_live_turn_there() {
 
     assert_eq!(live_on(&moved_to), [harness.session_id]);
     assert_eq!(live_on(&left), Vec::new());
+}
+
+// A lead's binding a driver moves onto another account carries, in the same write, the binding of
+// each run a live helper of its session runs under: the binding of an earlier lead run a helper
+// it left running still rides reads the new account in its row, and a usage frame on it is charged
+// to the new account the moment the lead's move returns, with no write of its own after; so does
+// the lead binding a helper rides whose parent helper has ended, and an older binding of the
+// moved lead's own run, which a copy asked before its relaunch rides, and the binding of an ended
+// lead run a side question's copy is still in flight on. An ended lead run's binding no agent or
+// copy rides stays. A helper charged to the old account between the two writes spends the limit
+// its lead left. Killed by the helpers' bindings moved in a later write or not at all, by a
+// helper's own run read in place of the run it runs under (it has no binding, so nothing rides),
+// by the walk up the parent runs dropped (the nested helper's lead stays), by the moved run's
+// own older binding left out, by the copies in flight left unread (the copy's binding stays), by
+// the cursors left on the old account, and by every binding of the session moved (the ended one
+// moves).
+#[tokio::test]
+async fn a_moved_binding_carries_the_bindings_its_helpers_ride_in_the_same_write() {
+    let harness = Harness::new().await;
+    let (old, to) = (
+        test_provider_account_id(),
+        ProviderAccountId::new("account-2".to_owned()).expect("the test's account id is valid"),
+    );
+    let ended = harness.bind(harness.run_in("completed")).await;
+    let earlier = harness.run_in("completed");
+    let left_running_on = harness.bind(earlier).await;
+    let nested_lead = harness.run_in("completed");
+    let nested_on = harness.bind(nested_lead).await;
+    let ended_parent = harness.helper(nested_lead, "helper-parent-ended", "completed");
+    harness.helper(ended_parent, "helper-nested", "running");
+    let copied_on = harness.bind(harness.run_in("completed")).await;
+    let copy = harness
+        .cursors
+        .hold_copy(harness.session_id, copied_on.clone());
+    let current = harness.run();
+    let before_relaunch = harness.bind(current).await;
+    let current_binding = harness.bind(current).await;
+    harness.helper(earlier, "helper-left-running", "running");
+    harness.helper(current, "helper-current", "running");
+
+    harness
+        .cursors
+        .move_account(current_binding.clone(), to.clone())
+        .await
+        .expect("the binding moves");
+
+    drop(copy);
+    for moved in [
+        &left_running_on,
+        &nested_on,
+        &before_relaunch,
+        &current_binding,
+        &copied_on,
+    ] {
+        assert_eq!(harness.stored_account(moved), to);
+        assert_eq!(harness.charged_account(moved), to);
+    }
+    assert_eq!(harness.stored_account(&ended), old);
+    assert_eq!(harness.charged_account(&ended), old);
+}
+
+// A bridged run pinned to another account keeps its binding there when its lead moves, and so
+// does the binding its helper rides: pinned means pinned. So does a run pinned to the very account
+// the lead leaves. Killed by the riders read off the account the lead moves to (the pinned run's
+// binding, not on it, moves), by every rider moved whatever its account, and by the pin left
+// unread (the run pinned to the lead's account moves with it).
+#[tokio::test]
+async fn a_run_pinned_to_another_account_stays_on_it_when_its_lead_moves() {
+    let harness = Harness::new().await;
+    let (pinned, to) = (
+        ProviderAccountId::new("account-pinned".to_owned()).expect("the test's account id"),
+        ProviderAccountId::new("account-2".to_owned()).expect("the test's account id"),
+    );
+    let lead = harness.run();
+    let lead_binding = harness.bind(lead).await;
+    let bridged = harness.running_bridged_run(lead);
+    let pinned_binding = harness.bind_on(bridged, pinned.clone()).await;
+    harness.helper(bridged, "helper-of-the-pinned-run", "running");
+    let pinned_here = harness.running_bridged_run(lead);
+    let pinned_here_binding = harness
+        .cursors
+        .create(
+            harness.session_id,
+            CreateRuntimeBindingInput {
+                spawn_config: RuntimeBindingSpawnConfig {
+                    is_account_pinned: true,
+                    ..spawn_config_on(test_provider_account_id())
+                },
+                ..binding_of(pinned_here)
+            },
+        )
+        .await
+        .expect("the binding is recorded")
+        .id;
+    harness.helper(pinned_here, "helper-of-the-run-pinned-here", "running");
+
+    harness
+        .cursors
+        .move_account(lead_binding.clone(), to.clone())
+        .await
+        .expect("the binding moves");
+
+    assert_eq!(harness.stored_account(&lead_binding), to);
+    assert_eq!(harness.stored_account(&pinned_binding), pinned);
+    assert_eq!(harness.charged_account(&pinned_binding), pinned);
+    assert_eq!(
+        harness.stored_account(&pinned_here_binding),
+        test_provider_account_id()
+    );
+    assert_eq!(
+        harness.charged_account(&pinned_here_binding),
+        test_provider_account_id()
+    );
 }

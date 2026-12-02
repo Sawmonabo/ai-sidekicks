@@ -18,7 +18,7 @@ use sidekicks_contracts::provider::driver::commands::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::BoundedVec;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PathRules, sign_in_move};
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::data_folder::{program_link_folder, tools_folder};
@@ -75,6 +75,7 @@ use crate::driver::claude::session::establishment::ClaudeSessionEstablishment;
 use crate::driver::claude::session::establishment::figures::ClaudeHeldFigures;
 use crate::driver::claude::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::driver::claude::session::idle_sleep::ClaudeIdleSleep;
+use crate::driver::claude::session::ignored_settings::ClaudeIgnoredSettings;
 use crate::driver::claude::session::inspector_reads::ClaudeInspectorReads;
 use crate::driver::claude::session::permission_level::ClaudeCommandSandboxCheck;
 use crate::driver::claude::session::permission_level::check_claude_command_sandbox;
@@ -176,37 +177,37 @@ impl ClaudeDriver {
             services,
             starts,
             launcher,
-            ClaudeSignInReader::system(),
+            ClaudeSignInReader::new(sign_in_move(), &services.spawner, &services.keychain_turn),
             check_claude_command_sandbox,
         )
     }
 
     /// The driver over the shared services, starting every process through `starts` and reading
-    /// sign-ins from `keychain`, a test's own, never the system's.
+    /// keychain items through `keychain`, a test's stand-in tool, never the system's.
     #[cfg(test)]
     pub(crate) fn with_starts(
         services: &DriverServices,
         starts: Arc<dyn ClaudeProcessStarts>,
-        keychain: sidekicks_platforms::CredentialStore,
+        keychain: Option<sidekicks_platforms::SignInMove>,
     ) -> Self {
         Self::with_test_sign_in(services, starts, keychain, check_claude_command_sandbox)
     }
 
     // The driver over the shared services, starting every process through `starts`, reading
-    // sign-ins from `keychain`, the test's own, and checking the command sandbox with
-    // `command_sandbox_check`.
+    // keychain items through `keychain`, the test's stand-in tool, and checking the command
+    // sandbox with `command_sandbox_check`.
     #[cfg(test)]
     fn with_test_sign_in(
         services: &DriverServices,
         starts: Arc<dyn ClaudeProcessStarts>,
-        keychain: sidekicks_platforms::CredentialStore,
+        keychain: Option<sidekicks_platforms::SignInMove>,
         command_sandbox_check: ClaudeCommandSandboxCheck,
     ) -> Self {
         Self::with_sign_in(
             services,
             starts,
             compose_claude_launcher(services),
-            ClaudeSignInReader::with_keychain(keychain),
+            ClaudeSignInReader::new(keychain, &services.spawner, &services.keychain_turn),
             command_sandbox_check,
         )
     }
@@ -304,7 +305,7 @@ impl ClaudeDriver {
     pub(crate) fn with_engine(
         services: &DriverServices,
         starts: Arc<dyn ClaudeProcessStarts>,
-        keychain: sidekicks_platforms::CredentialStore,
+        keychain: Option<sidekicks_platforms::SignInMove>,
         engine: &Arc<dyn RunHost>,
         dispatch: &Arc<dyn InboundDispatch>,
         command_sandbox_check: ClaudeCommandSandboxCheck,
@@ -434,7 +435,7 @@ impl ClaudeDriver {
             command_windows: Arc::clone(&command_windows),
             pricing: Arc::clone(&pricing),
         }));
-        let goals = Arc::new(ClaudeGoalCommands::default());
+        let goals = Arc::new(ClaudeGoalCommands::new(Arc::clone(&goal_endings)));
         let cuts = Arc::new(ClaudeConversationCuts {
             routes: Arc::clone(&routes),
             prompts: Arc::clone(&prompts),
@@ -556,6 +557,11 @@ impl ClaudeDriver {
                 idle_sleep,
                 inboxes,
                 context_readings,
+                ignored_settings: Arc::new(ClaudeIgnoredSettings::new(
+                    self.sources.spawner.clone(),
+                    Arc::clone(dispatch),
+                    &self.sources.data_folder,
+                )),
                 exports: Arc::clone(&self.exports),
                 inspector_reads: Arc::clone(&inspector_reads),
             });

@@ -15,12 +15,12 @@ use sidekicks_shell::orphan::guard::OrphanGuardError;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::scheduler::ScheduleError;
 use sidekicks_store::machine::local::LocalMachineError;
+use sidekicks_workspace::repo::mount::reattach::moved_captures::CaptureCarryError;
 use tokio::task::JoinError;
 
 use crate::bootstrap::SecureDefaultsError;
 use crate::daemon::artifact_methods::ArtifactMethodsError;
 use crate::daemon::configuration::ConfigurationError;
-use crate::daemon::crash::monitor::CrashMonitorError;
 use crate::daemon::machine_settings::file::MachineSettingsFileError;
 use crate::daemon::process::database::DatabaseFileOpenError;
 use crate::daemon::process::jobs::JobScheduleError;
@@ -53,18 +53,6 @@ pub(crate) enum DaemonStartError {
     /// The session token could not be minted.
     #[error("the session token could not be minted")]
     SessionToken(#[source] getrandom::Error),
-    /// The crash monitor could not start.
-    #[error("the crash monitor could not start")]
-    CrashMonitorStart(#[source] std::io::Error),
-    /// The crash monitor could not be reached.
-    #[error(transparent)]
-    CrashMonitorConnect(#[from] CrashMonitorError),
-    /// The connect to the crash monitor ended before it finished.
-    #[error("the connect to the crash monitor ended before it finished")]
-    CrashMonitorConnectEnded(#[source] tokio::task::JoinError),
-    /// The system refused the crash handler.
-    #[error("the crash handler could not be attached")]
-    CrashHandler(#[source] crash_handler::Error),
     /// The system's bound on a program's arguments could not be read.
     #[error("the system's bound on a program's arguments could not be read")]
     CommandArgumentLimit(#[source] std::io::Error),
@@ -159,6 +147,11 @@ pub(crate) enum DaemonStartError {
     /// The run queues could not be read to deliver what a stop left waiting.
     #[error("the run queues could not be recovered")]
     QueueRecovery(#[source] Box<QueueError>),
+    /// The records of the moved projects' captures a stop left uncarried could not be read, so
+    /// nothing may capture before they are; one record that cannot be made into a carry holds only
+    /// its own project's capture folders and does not fail the start.
+    #[error("the moved projects' captures still to carry could not be read")]
+    MovedCaptures(#[from] CaptureCarryError),
 }
 
 /// A start that failed: its error beside every failure of its release, and when the release

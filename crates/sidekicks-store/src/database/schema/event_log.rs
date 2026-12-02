@@ -11,7 +11,7 @@ use sidekicks_contracts::transcript::turn_attribution::{
 
 use crate::database::schema::{
     RUN_TERMINAL_EVENT_TYPES_SQL, SESSION_EVENTS_RUN_INDEX, SESSION_EVENTS_TABLE,
-    SESSION_EVENTS_TYPE_INDEX,
+    SESSION_EVENTS_TOOL_CALL_INDEX, SESSION_EVENTS_TYPE_INDEX,
 };
 use crate::database::sql_list::sql_list_of;
 use crate::events::session::skipped_ranges::DAMAGED_EVENTS_SKIPPED_TYPE;
@@ -113,8 +113,9 @@ CREATE INDEX idx_session_events_workflow_run
 CREATE INDEX idx_session_events_target_run
   ON {SESSION_EVENTS_TABLE}(session_id, target_run_id, sequence)
   WHERE target_run_id IS NOT NULL;
--- A tool call's completions, newest last, for the read of the patches it left out.
-CREATE INDEX idx_session_events_tool_call
+-- A tool call's completions, newest last, for the read of the patches it left out and the read of
+-- a run's newest call whose start named no subject, which takes its end's.
+CREATE INDEX {SESSION_EVENTS_TOOL_CALL_INDEX}
   ON {SESSION_EVENTS_TABLE}(session_id, tool_call_id, sequence)
   WHERE tool_call_id IS NOT NULL;
 -- A run's newest piece of one type under one message and block, which a later piece joins.

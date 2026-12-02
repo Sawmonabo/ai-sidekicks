@@ -36,6 +36,10 @@ pub(crate) const CLAUDE_HELPER_TOOL_NAME: &str = "Agent";
 /// The tool a lead or a helper sends a message to a helper with, which may resume it.
 pub(crate) const CLAUDE_MESSAGE_TOOL_NAME: &str = "SendMessage";
 
+/// The settings files whose change the daemon reads Claude Code's settings again after, by the
+/// source the change hook names: every one but the skills folder.
+const CLAUDE_SETTINGS_SOURCES_MATCHER: &str = "^(user|project|local|policy)_settings$";
+
 /// A hook the daemon registers, by what answers it; its callback id names it on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeHookCallback {
@@ -62,13 +66,15 @@ pub(crate) enum ClaudeHookCallback {
     CaptureAfterFailedTool,
     /// Forgets what a helper call asked for once the call fails, so no start will take it.
     HelperCallFailed,
+    /// Reads the settings Claude Code dropped again once a settings file changes.
+    SettingsChanged,
     /// Refuses a message call aimed at another session, pointing the model at `session_send`.
     PeerSend,
 }
 
 impl ClaudeHookCallback {
     /// Every hook, so a callback id is read back against each.
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::PauseBeforeTool,
         Self::PauseAfterBatch,
         Self::HelperLimit,
@@ -80,6 +86,7 @@ impl ClaudeHookCallback {
         Self::CaptureAfterTool,
         Self::CaptureAfterFailedTool,
         Self::HelperCallFailed,
+        Self::SettingsChanged,
         Self::PeerSend,
     ];
 
@@ -97,6 +104,7 @@ impl ClaudeHookCallback {
             Self::CaptureAfterTool => "sidekicks-capture-after-tool",
             Self::CaptureAfterFailedTool => "sidekicks-capture-after-failed-tool",
             Self::HelperCallFailed => "sidekicks-helper-call-failed",
+            Self::SettingsChanged => "sidekicks-settings-changed",
             Self::PeerSend => "sidekicks-peer-send",
         }
     }
@@ -131,8 +139,9 @@ impl ClaudeDialogKind {
 }
 
 /// The `initialize` request a session's process is brought up with: the daemon's hooks (a failed
-/// helper call's among them, which forgets what the call asked for, and the send hook on the
-/// message tool, which refuses a message to another session), the session's helper
+/// helper call's among them, which forgets what the call asked for, the send hook on the message
+/// tool, which refuses a message to another session, and a settings file's change, after which the
+/// dropped settings are read again), the session's helper
 /// definitions, the two dialogs the console draws, and the per-task stop the console offers, and
 /// the tool servers the daemon hosts in-process, by name, the daemon's own tool server's calls
 /// bounded only by Claude Code's own cap. The helper hold, on the helper and message tools, is
@@ -211,6 +220,10 @@ pub(crate) fn compose_claude_initialize_request(
             post_tool_batch: vec![unheld(None, ClaudeHookCallback::PauseAfterBatch)],
             permission_denied: vec![unheld(None, ClaudeHookCallback::PermissionDenied)],
             subagent_stop: vec![unheld(None, ClaudeHookCallback::HelperSteerAtStop)],
+            config_change: vec![unheld(
+                Some(CLAUDE_SETTINGS_SOURCES_MATCHER.to_owned()),
+                ClaudeHookCallback::SettingsChanged,
+            )],
         }),
         agents,
         supported_dialog_kinds: Some(

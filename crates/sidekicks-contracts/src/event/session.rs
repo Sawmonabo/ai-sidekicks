@@ -81,6 +81,7 @@ use crate::session::controls::events::{
     SessionSpendLimitReachedPayload,
 };
 use crate::session::convert::SessionConvertedPayload;
+use crate::session::directory::SessionPendingWorkingFolderChangedPayload;
 use crate::session::events::{
     SessionAdvisorChangedPayload, SessionCreatedPayload, SessionLifecycleChangePayload,
     SessionMarkChangePayload, SessionOutputStyleChangedPayload,
@@ -291,6 +292,10 @@ session_events! {
     /// `interrupted` record.
     AgentSubagentStopped(#[garde(dive)] SubagentLifecyclePayload) = "agent.subagent.stopped"
         => required,
+    /// Emitted when the provider moves a helper to the background, where it runs on past the
+    /// answer to the call that started it.
+    AgentSubagentBackgrounded(#[garde(dive)] SubagentLifecyclePayload)
+        = "agent.subagent.backgrounded" => required,
     /// Emitted when the provider process reports its start for a run; it moves no state.
     AgentRunProviderInitialized(AgentRunProviderInitializedPayload)
         = "agent.run.providerInitialized" => versioned,
@@ -424,6 +429,10 @@ session_events! {
     SessionBranchChanged(SessionBranchChangedPayload) = "session.branch.changed",
     /// Emitted when a worktree removal moves a session back to the repository root.
     SessionSweptToCheckout(SessionSweptToCheckoutPayload) = "session.sweptToCheckout",
+    /// Emitted with the working-folder move that waits for the session's run to end each time it
+    /// is left, replaced, canceled, applied, dropped or cleared by a worktree removal.
+    SessionPendingWorkingFolderChanged(SessionPendingWorkingFolderChangedPayload) =
+        "session.pendingWorkingFolder.changed",
     /// Emitted when an agent's provider binding is switched.
     AgentProviderBindingChanged(#[garde(dive)] AgentProviderBindingChangedPayload) =
         "agent.providerBinding.changed",
@@ -467,7 +476,8 @@ session_events! {
     /// Emitted when the provider's own output-style command changes the session's output style.
     SessionOutputStyleChanged(#[garde(dive)] SessionOutputStyleChangedPayload) =
         "session.outputStyle.changed",
-    /// Emitted on every session on a mount when the daemon's re-probe changes the mount's health.
+    /// Emitted on every session on a mount when the daemon's re-probe changes the mount's health,
+    /// and by a re-attach or a move naming the mount it replaced.
     RepoMountHealthChanged(#[garde(dive)] RepoMountHealthChangedPayload) =
         "repoMount.health.changed",
     /// Emitted when admission refuses an `agent.run.create`; no run or queue item is left.

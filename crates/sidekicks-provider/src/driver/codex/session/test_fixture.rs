@@ -40,6 +40,7 @@ use crate::driver::codex::delivery::frames::{
 };
 use crate::driver::codex::delivery::rows::CodexRowRun;
 use crate::driver::codex::hooks::tools::CodexHookTools;
+use crate::driver::codex::lifecycle::account_move::CodexBindingMove;
 use crate::driver::codex::lifecycle::intake::observe_codex_session_frame;
 use crate::driver::codex::lifecycle::intake::routed_frames::{
     CodexRoutedFramesIntake, apply_codex_routed_frames,
@@ -206,10 +207,11 @@ impl TestCodexSession {
             provider_accounts: Arc::new(PortRegistration::new("provider accounts")),
             pricing: Arc::clone(&pricing),
             tool_traces: Arc::new(PortRegistration::new("tool traces")),
+            line_shells: Arc::from(Vec::new()),
         }));
         let session_id = new_session_id();
         let lead_agent_id = new_agent_id();
-        let (inbound, receiver) = codex_session_inbound(session_id);
+        let (inbound, items) = test_session_queue(session_id);
         let slots = Arc::new(CodexSessionSlots::new());
         slots
             .claim_establishing(session_id)
@@ -225,16 +227,6 @@ impl TestCodexSession {
             pending_compactions.clone(),
         )
         .await;
-        let (items_sender, items) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            drain_codex_session_inbound(
-                receiver,
-                &mut ItemsToTest {
-                    items: items_sender,
-                },
-            )
-            .await;
-        });
         let config_forks = Arc::new(CodexConfigForks::new(
             Arc::clone(&slots),
             TaskTracker::new(),
@@ -330,6 +322,16 @@ impl TestCodexSession {
         }
     }
 
+    /// The payload of every session-wide event the session's frames appended, in order.
+    pub(crate) fn session_event_payloads(&self) -> Vec<Value> {
+        self.engine
+            .deliveries()
+            .into_iter()
+            .filter(|delivery| delivery.kind == "sessionEvent")
+            .filter_map(|delivery| delivery.payload)
+            .collect()
+    }
+
     /// Records a binding on conversation `conversation-1` and answers its id.
     pub(crate) async fn record_binding(&self) -> RuntimeBindingId {
         self.bindings
@@ -358,8 +360,17 @@ impl TestCodexSession {
     /// An establishment on the session's service and delivery, every conversation it composes
     /// running in `folder`'s `work` on the test's account, its command channels under `folder`.
     pub(crate) fn establishment(&self, folder: &Path) -> CodexSessionEstablishment {
+        self.establishment_on(folder, CodexServiceRegistry::holding(&self.scripted))
+    }
+
+    /// An establishment as [`Self::establishment`] makes it, its services `services`'.
+    pub(crate) fn establishment_on(
+        &self,
+        folder: &Path,
+        services: Arc<CodexServiceRegistry>,
+    ) -> CodexSessionEstablishment {
         CodexSessionEstablishment::new(CodexSessionEstablishmentDependencies {
-            services: CodexServiceRegistry::holding(&self.scripted),
+            services,
             spawn_contexts: one_folder::one_folder_spawn_contexts(folder.join("work")),
             execution_postures: Arc::new(ExecutionPostureService::new(
                 folder,
@@ -485,7 +496,22 @@ impl TestCodexTask {
             }
             CodexSessionInbound::HeldThread { .. }
             | CodexSessionInbound::SideQuestionReleased { .. }
-            | CodexSessionInbound::ExportedResponses(..) => {}
+            | CodexSessionInbound::ExportedResponses(..)
+            | CodexSessionInbound::SettingsReadingBegan => {}
+            // The test's task meters no spend, so the bindings move at once.
+            CodexSessionInbound::AccountMoved(account_move) => {
+                let record = &mut self.record;
+                CodexBindingMove::plan(
+                    record.session_id,
+                    Some((&mut record.provider_account_id, record.binding_id.as_ref())),
+                    account_move,
+                )
+                .land(
+                    &*self.calls.runs.bindings,
+                    &self.ports.session_account_moves,
+                )
+                .await;
+            }
             // A let-go is kept and answered; the record stays for the test to read.
             CodexSessionInbound::Lifecycle(CodexLifecycleCall::LetGo { exit, reply }) => {
                 self.let_go_exits.push(exit);
@@ -493,8 +519,7 @@ impl TestCodexTask {
             }
             CodexSessionInbound::Ask { .. }
             | CodexSessionInbound::AsksWithdrawn { .. }
-            | CodexSessionInbound::Lifecycle(_)
-            | CodexSessionInbound::AccountMoved(_) => {
+            | CodexSessionInbound::Lifecycle(_) => {
                 panic!(
                     "the test's service asks nothing and its driver calls nothing else of its own"
                 )
@@ -535,6 +560,27 @@ impl TestCodexTask {
             }
         }
     }
+}
+
+/// The queue of `session_id`, with each item it takes handed to the test as it comes.
+pub(crate) fn test_session_queue(
+    session_id: SessionId,
+) -> (
+    CodexSessionInboundSender,
+    mpsc::UnboundedReceiver<CodexSessionInbound>,
+) {
+    let (inbound, receiver) = codex_session_inbound(session_id);
+    let (items_sender, items) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        drain_codex_session_inbound(
+            receiver,
+            &mut ItemsToTest {
+                items: items_sender,
+            },
+        )
+        .await;
+    });
+    (inbound, items)
 }
 
 /// The record of `session_id`'s conversation [`TEST_THREAD`] at Ask on `scripted`'s service, led
@@ -792,6 +838,11 @@ impl CodexSessionInboundHandler for ItemsToTest {
 
     fn exported_responses(&mut self, responses: Vec<CodexExportedResponse>) -> BoxFuture<'_, ()> {
         self.hand(CodexSessionInbound::ExportedResponses(responses));
+        async {}.boxed()
+    }
+
+    // The test's session posts no notice, so the queue's tests read only what the service sent.
+    fn settings_reading_began(&mut self) -> BoxFuture<'_, ()> {
         async {}.boxed()
     }
 

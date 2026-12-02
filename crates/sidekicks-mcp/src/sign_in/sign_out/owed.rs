@@ -9,19 +9,25 @@
 //!   whose address no longer reads, as one whose variable lost its value, still owes that server,
 //!   and a remaining binding whose address no longer reads still names it. A read at another
 //!   address owes the old one, which the next settle signs out unless a binding still names it.
-//! - A removal between its record and its own settle is counted in memory by digest, and each
-//!   count stamps the server with the next removal's number. No settle clears or signs out a server
-//!   a removal is counted at, or one stamped since its scan began, so a settle that read a binding
-//!   before its removal landed never clears the record that removal needs. A stop loses only the
-//!   counts; the records stay for the next start.
+//! - A removal between its record and its own settle is counted in memory by digest. Its count,
+//!   its release once its write has answered, and each sign-in or sign-out press stamp the server
+//!   with the next number. No settle clears or signs out a server a removal is counted at, or one
+//!   stamped since its scan began, so a settle that read a binding before its removal landed never
+//!   clears the record that removal needs, and one that read a server unnamed before a binding was
+//!   added there never signs out the sign-in a press then made. A stop loses only the counts and
+//!   stamps; the records stay for the next start.
 //! - One settle runs at a time, on a task the sign-in service's stop ends: a request while one runs
 //!   has it run once more after, so a burst of presses costs two scans, and a removal waits for a
 //!   run that began after its write.
 //! - A record is decided under a lock every removal's count takes, released while the keychain
 //!   signs the server out, then taken again to clear the record unless a removal was counted since.
+//! - A press waits while a settle signs its server out, from the settle's check of the server to
+//!   the keychain's answer, and stamps it after, so no press is ended by a settle that checked
+//!   before it. Nothing is locked across the keychain call; a removal never waits on it.
 //! - No log line names an address, which may hold credentials.
 
 use std::collections::{HashMap, HashSet};
+use std::error::Error;
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::future::BoxFuture;
@@ -35,18 +41,25 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
-use crate::binding::store::{McpBindingKey, McpBindingStore, McpBindingStoreError};
+use crate::binding::store::{
+    McpBindingKey, McpBindingStore, McpBindingStoreError, move_last_declared_digest_statement,
+};
+use crate::client::tasks::McpServerEndpoint;
+use crate::command_receipts::{clear_unkept_endpoints_statement, move_endpoint_statement};
 use crate::errors::McpRefusal;
 use crate::mutation::service::CONFIG_UNREAD_WORDS;
 use crate::mutation::service::removal_sign_out::{McpRemovalSignOut, McpRemovalSignOutHold};
-use crate::sign_in::address_digest::{ServerAddressDigest, ServerAddressKeyError};
+use crate::sign_in::address_digest::{
+    MovedDigest, ServerAddressDigest, ServerAddressKey, ServerAddressKeyError, ServerDigestRows,
+};
 use crate::sign_in::server::SignInTargetReads;
 use crate::sign_in::service::SignInService;
 
-/// The statements the owed sign-outs' reads run: the list of records.
-pub const MCP_OWED_SIGN_OUT_STATEMENT_CAPACITY: usize = 1;
+/// The statements the owed sign-outs' reads run: the list of records and whether any binding
+/// holds a last declared digest.
+pub const MCP_OWED_SIGN_OUT_STATEMENT_CAPACITY: usize = 2;
 
 const LIST_OWED_SIGN_OUTS_SQL: &str =
     "SELECT server_address_digest FROM mcp_server_owed_sign_outs ORDER BY server_address_digest";
@@ -58,6 +71,40 @@ const RECORD_OWED_SIGN_OUT_SQL: &str = "INSERT INTO mcp_server_owed_sign_outs
 
 const CLEAR_OWED_SIGN_OUT_SQL: &str =
     "DELETE FROM mcp_server_owed_sign_outs WHERE server_address_digest = @server_address_digest";
+
+// The record at a moved sign-in's old digest, owed again at its new one; a record already there
+// is kept as it is.
+const MOVE_OWED_SIGN_OUT_SQL: &str = "INSERT INTO mcp_server_owed_sign_outs (server_address_digest)
+  SELECT @new_digest WHERE EXISTS (SELECT 1 FROM mcp_server_owed_sign_outs
+    WHERE server_address_digest = @old_digest)
+  ON CONFLICT (server_address_digest) DO NOTHING";
+
+const CLEAR_MOVED_OWED_SIGN_OUT_SQL: &str =
+    "DELETE FROM mcp_server_owed_sign_outs WHERE server_address_digest = @old_digest";
+
+// The admitted client at a moved sign-in's old digest, kept at its new one; a row already there is
+// kept as it is.
+const MOVE_ADMITTED_CLIENT_SQL: &str = "INSERT INTO mcp_server_admitted_clients
+    (server_address_digest, admitted_oauth_client, own_client_unfinished_at)
+  SELECT @new_digest, admitted_oauth_client, own_client_unfinished_at
+    FROM mcp_server_admitted_clients WHERE server_address_digest = @old_digest
+  ON CONFLICT (server_address_digest) DO NOTHING";
+
+const CLEAR_MOVED_ADMITTED_CLIENT_SQL: &str =
+    "DELETE FROM mcp_server_admitted_clients WHERE server_address_digest = @old_digest";
+
+const HAS_LAST_DECLARED_DIGEST_SQL: &str = "SELECT EXISTS (SELECT 1 FROM mcp_server_bindings
+  WHERE last_declared_address_digest IS NOT NULL)";
+
+// Under a new address key a binding's last declared digest that is none of `@kept_digests`, a JSON
+// array, names a server under the lost key, so it is cleared; the binding's next read writes it.
+const CLEAR_UNKEPT_LAST_DECLARED_SQL: &str = "UPDATE mcp_server_bindings
+  SET last_declared_address_digest = NULL
+  WHERE last_declared_address_digest NOT IN (SELECT value FROM json_each(@kept_digests))";
+
+// An admitted client under none of `@kept_digests` names a server under the lost key.
+const CLEAR_UNKEPT_ADMITTED_CLIENTS_SQL: &str = "DELETE FROM mcp_server_admitted_clients
+  WHERE server_address_digest NOT IN (SELECT value FROM json_each(@kept_digests))";
 
 /// Why an owed sign-out, or a binding's last declared address, was not read or kept.
 #[derive(Debug, thiserror::Error)]
@@ -108,10 +155,13 @@ enum SettleError {
 }
 
 /// The owed sign-outs' records in `mcp_server_owed_sign_outs`, keyed by digest, read through the
-/// daemon's read pool and written through its writer.
+/// daemon's read pool and written through its writer, with the bindings' addresses and last
+/// declared digests a new address key pairs the rows by.
 struct OwedSignOutStore {
     pool: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
+    targets: Arc<SignInTargetReads>,
+    bindings: McpBindingStore,
 }
 
 impl OwedSignOutStore {
@@ -137,6 +187,51 @@ impl OwedSignOutStore {
         self.write(CLEAR_OWED_SIGN_OUT_SQL, digest).await
     }
 
+    // Whether any binding holds a last declared digest.
+    async fn has_last_declared_digest(&self) -> Result<bool, OwedSignOutError> {
+        self.pool
+            .read(ReadLength::Short, |connection| {
+                Ok(connection
+                    .prepare_cached(HAS_LAST_DECLARED_DIGEST_SQL)?
+                    .query_row([], |row| row.get(0))?)
+            })
+            .await
+    }
+
+    // Each binding's last declared digest paired with `key`'s digest of the address it declares
+    // now; none where no binding holds one. A binding whose address does not read, and every one
+    // where the providers' read fails, gives none, so the rewrite clears its rows.
+    async fn binding_pairs(
+        &self,
+        key: &ServerAddressKey,
+    ) -> Result<Vec<MovedDigest>, OwedSignOutError> {
+        if !self.has_last_declared_digest().await? {
+            return Ok(Vec::new());
+        }
+        let addresses = match self.targets.read_remote_addresses().await {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "the MCP bindings' addresses could not be read under a new address key, so \
+                     the rows naming their servers are cleared"
+                );
+                return Ok(Vec::new());
+            }
+        };
+        let mut last_declared = LastDeclaredDigests::default();
+        let mut pairs = Vec::new();
+        for (binding, address) in addresses {
+            let Some(address) = address else {
+                continue;
+            };
+            if let Some(old) = last_declared.of(&self.bindings, &binding).await? {
+                pairs.push((old, key.digest(&address)));
+            }
+        }
+        Ok(pairs)
+    }
+
     async fn write(
         &self,
         sql: &'static str,
@@ -156,25 +251,150 @@ impl OwedSignOutStore {
     }
 }
 
+// Each row naming a server follows it to its new digest in this one write, by the moved sign-ins'
+// pairs and, for a server none of them names, each binding's: the owed sign-out, each binding's
+// last declared address, the server's admitted client and each task accepted on it, so no settle
+// reads a binding off the server and no client registers again. A binding's last declared address,
+// an admitted client and a task left at no new digest are cleared.
+impl ServerDigestRows for OwedSignOutStore {
+    fn rewrite_digests<'a>(
+        &'a self,
+        key: &'a ServerAddressKey,
+        moved: &'a [MovedDigest],
+    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+        Box::pin(async move {
+            let mut pairs = moved.to_vec();
+            for (old, new) in self.binding_pairs(key).await? {
+                if !pairs.iter().any(|(moved_old, _new)| *moved_old == old) {
+                    pairs.push((old, new));
+                }
+            }
+            let kept_digests = serde_json::Value::from(
+                pairs
+                    .iter()
+                    .map(|(_old, new)| new.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .to_string();
+            let mut statements: Vec<WriteStatement> = pairs
+                .iter()
+                .flat_map(|(old, new)| {
+                    [
+                        moved_digest_statement(MOVE_OWED_SIGN_OUT_SQL, old, Some(new)),
+                        moved_digest_statement(CLEAR_MOVED_OWED_SIGN_OUT_SQL, old, None),
+                        move_last_declared_digest_statement(old, new),
+                        moved_digest_statement(MOVE_ADMITTED_CLIENT_SQL, old, Some(new)),
+                        moved_digest_statement(CLEAR_MOVED_ADMITTED_CLIENT_SQL, old, None),
+                        move_endpoint_statement(
+                            &McpServerEndpoint::at_address(old),
+                            &McpServerEndpoint::at_address(new),
+                        ),
+                    ]
+                })
+                .collect();
+            statements.extend([
+                kept_digests_statement(CLEAR_UNKEPT_LAST_DECLARED_SQL, &kept_digests),
+                kept_digests_statement(CLEAR_UNKEPT_ADMITTED_CLIENTS_SQL, &kept_digests),
+                clear_unkept_endpoints_statement(&kept_digests),
+            ]);
+            self.writer.write(statements).await?;
+            Ok(())
+        })
+    }
+}
+
+// The statement `sql` run with `kept_digests`, a JSON array of digests under a new address key.
+fn kept_digests_statement(sql: &'static str, kept_digests: &str) -> WriteStatement {
+    WriteStatement {
+        sql: sql.into(),
+        bindings: StatementBindings::Named(vec![text_binding("@kept_digests", kept_digests)]),
+        expected_row_count: None,
+    }
+}
+
+// Each provider's bindings' last declared digests, read from the binding store once per provider.
+#[derive(Default)]
+struct LastDeclaredDigests(HashMap<ProviderId, HashMap<McpBindingKey, ServerAddressDigest>>);
+
+impl LastDeclaredDigests {
+    // The digest `binding` last read as, if one has, its provider's read from `bindings` the first
+    // time.
+    async fn of(
+        &mut self,
+        bindings: &McpBindingStore,
+        binding: &McpServerBindingRef,
+    ) -> Result<Option<ServerAddressDigest>, McpBindingStoreError> {
+        let provider = binding.provider();
+        if !self.0.contains_key(provider) {
+            let read = bindings.read_last_declared_digests(provider).await?;
+            self.0.insert(provider.clone(), read);
+        }
+        Ok(self
+            .0
+            .get(provider)
+            .and_then(|digests| digests.get(&McpBindingKey::of(binding)))
+            .cloned())
+    }
+}
+
+// The statement `sql` run for a moved sign-in's `old` digest and, where it takes one, its `new`.
+fn moved_digest_statement(
+    sql: &'static str,
+    old: &ServerAddressDigest,
+    new: Option<&ServerAddressDigest>,
+) -> WriteStatement {
+    let mut bindings = vec![text_binding("@old_digest", old.as_str())];
+    bindings.extend(new.map(|new| text_binding("@new_digest", new.as_str())));
+    WriteStatement {
+        sql: sql.into(),
+        bindings: StatementBindings::Named(bindings),
+        expected_row_count: None,
+    }
+}
+
 // The removals between their record and their own settle: how many are counted at each server,
-// and the number of the latest removal counted at each, which a settle compares with the number
-// it began at.
+// and the latest number each server was stamped with, by a removal's count or release or by a
+// press, which a settle compares with the number it began at.
 #[derive(Default)]
 struct RemovalsInFlight {
     counts: HashMap<ServerAddressDigest, usize>,
-    counted_at: HashMap<ServerAddressDigest, u64>,
+    stamped_at: HashMap<ServerAddressDigest, u64>,
     next: u64,
+    // The servers a settle is signing out, each with what wakes a press waiting on it.
+    signing_out: HashMap<ServerAddressDigest, Arc<Notify>>,
+}
+
+// A settle's sign-out of one server, marked from its check until it drops, which wakes every
+// press waiting there, the settle's task ended by the stop among the ways it drops.
+struct SigningOut {
+    in_flight: Arc<Mutex<RemovalsInFlight>>,
+    digest: ServerAddressDigest,
+}
+
+impl Drop for SigningOut {
+    fn drop(&mut self) {
+        if let Some(waiting) = lock(&self.in_flight).signing_out.remove(&self.digest) {
+            waiting.notify_waiters();
+        }
+    }
 }
 
 impl RemovalsInFlight {
+    // Stamps `digest`'s server with the next number, no earlier than any a running settle began at.
+    fn stamp(&mut self, digest: &ServerAddressDigest) {
+        let number = self.next;
+        self.next += 1;
+        self.stamped_at.insert(digest.clone(), number);
+    }
+
     // Whether a settle that began at `began` leaves `digest`'s record: a removal is counted there
-    // or was counted since the settle began.
+    // or the server was stamped since the settle began.
     fn holds(&self, digest: &ServerAddressDigest, began: u64) -> bool {
         self.counts.contains_key(digest)
             || self
-                .counted_at
+                .stamped_at
                 .get(digest)
-                .is_some_and(|counted| *counted >= began)
+                .is_some_and(|stamped| *stamped >= began)
     }
 }
 
@@ -190,8 +410,8 @@ struct SettleRuns {
 pub struct OwedSignOuts {
     this: Weak<Self>,
     sign_ins: Arc<SignInService>,
-    targets: SignInTargetReads,
-    records: OwedSignOutStore,
+    targets: Arc<SignInTargetReads>,
+    records: Arc<OwedSignOutStore>,
     bindings: McpBindingStore,
     /// The removals in flight, by digest.
     in_flight: Arc<Mutex<RemovalsInFlight>>,
@@ -207,22 +427,31 @@ pub struct OwedSignOuts {
 impl OwedSignOuts {
     /// The owed sign-outs signed out through `sign_ins`, the bindings' addresses read through
     /// `targets`, the records and each binding's last declared address read on `reads` and
-    /// written through `writer`.
+    /// written through `writer`. Under a new address key the records and every row naming a
+    /// server follow it to its new digest.
     pub fn new(
         sign_ins: Arc<SignInService>,
         targets: SignInTargetReads,
         reads: Arc<DatabaseReadPool>,
         writer: Arc<DatabaseWriter>,
     ) -> Arc<Self> {
+        let targets = Arc::new(targets);
+        let bindings = McpBindingStore::new(Arc::clone(&writer), Arc::clone(&reads));
+        let records = Arc::new(OwedSignOutStore {
+            pool: reads,
+            writer,
+            targets: Arc::clone(&targets),
+            bindings: bindings.clone(),
+        });
+        sign_ins
+            .custody
+            .follow_moves_with(Arc::clone(&records) as Arc<dyn ServerDigestRows>);
         Arc::new_cyclic(|this| Self {
             this: Weak::clone(this),
             sign_ins,
             targets,
-            records: OwedSignOutStore {
-                pool: Arc::clone(&reads),
-                writer: Arc::clone(&writer),
-            },
-            bindings: McpBindingStore::new(writer, reads),
+            records,
+            bindings,
             in_flight: Arc::default(),
             deciding: tokio::sync::Mutex::new(()),
             runs: Mutex::default(),
@@ -230,33 +459,55 @@ impl OwedSignOuts {
         })
     }
 
-    /// Keeps the digest of `address`, which `binding`'s whole address just read as, as the
-    /// binding's last declared one, owing the sign-out of the one it held where that differs, and
-    /// answers it. Fails with [`OwedSignOutError`] when the address key, the binding store or the
-    /// record does not read or keep, the column then left as it was.
+    /// Stamps the server `address` names, as a press does, so no settle that began earlier signs
+    /// it out; keeps its digest, which `binding`'s whole address just read as, as the binding's
+    /// last declared one, owing the sign-out of the one it held where that differs; and answers
+    /// it. Fails with [`OwedSignOutError`] when the address key, the binding store or the record
+    /// does not read or keep, the column then left as it was.
     pub(crate) async fn note_declared(
         &self,
         binding: &McpServerBindingRef,
         address: &McpServerAddress,
     ) -> Result<ServerAddressDigest, OwedSignOutError> {
         let digest = self.sign_ins.custody.digest(address).await?;
-        let last = self.read_last_declared(binding).await?;
-        self.keep_declared(binding, &digest, last.as_ref()).await?;
+        self.stamp_press(&digest).await;
+        self.keep_declared_digest(binding, &digest).await?;
         Ok(digest)
     }
 
     /// The digest of the server a sign-out of `binding` reaches: `address`'s, kept as the
     /// binding's last declared one, or where the address no longer reads, the one it last read
-    /// as; `None` where it never read. Fails with [`OwedSignOutError`] when the address key or the
-    /// binding store does not read or keep.
+    /// as; `None` where it never read. The server is stamped as [`Self::note_declared`] stamps it.
+    /// Fails with [`OwedSignOutError`] when the address key or the binding store does not read or
+    /// keep.
     pub(crate) async fn sign_out_digest(
         &self,
         binding: &McpServerBindingRef,
         address: Option<&McpServerAddress>,
     ) -> Result<Option<ServerAddressDigest>, OwedSignOutError> {
-        match address {
-            Some(address) => self.note_declared(binding, address).await.map(Some),
-            None => self.read_last_declared(binding).await,
+        if let Some(address) = address {
+            return self.note_declared(binding, address).await.map(Some);
+        }
+        let last = self.read_last_declared(binding).await?;
+        if let Some(last) = &last {
+            self.stamp_press(last).await;
+        }
+        Ok(last)
+    }
+
+    // Stamps `digest`'s server for a press, once no settle is signing it out.
+    async fn stamp_press(&self, digest: &ServerAddressDigest) {
+        loop {
+            let signed_out = {
+                let mut in_flight = lock(&self.in_flight);
+                let Some(waiting) = in_flight.signing_out.get(digest) else {
+                    in_flight.stamp(digest);
+                    return;
+                };
+                // Made under the lock, so the wake of a sign-out that ends next is not missed.
+                Arc::clone(waiting).notified_owned()
+            };
+            signed_out.await;
         }
     }
 
@@ -276,6 +527,17 @@ impl OwedSignOuts {
             .read_last_declared_digests(binding.provider())
             .await?
             .remove(&McpBindingKey::of(binding)))
+    }
+
+    // Writes `digest` as `binding`'s last declared one where the one it holds differs, as
+    // `keep_declared` writes it.
+    async fn keep_declared_digest(
+        &self,
+        binding: &McpServerBindingRef,
+        digest: &ServerAddressDigest,
+    ) -> Result<(), OwedSignOutError> {
+        let last = self.read_last_declared(binding).await?;
+        self.keep_declared(binding, digest, last.as_ref()).await
     }
 
     // Writes `digest` as `binding`'s last declared one where `last`, the one it holds, differs,
@@ -320,11 +582,20 @@ impl OwedSignOuts {
                     words: CONFIG_UNREAD_WORDS.to_owned(),
                 }
             })?;
+        // The removal's count stamps its server, and it never waits on a settle's sign-out.
         let digest = match declared {
-            Some(address) => self
-                .note_declared(binding, &address)
-                .await
-                .map_err(McpRefusal::from)?,
+            Some(address) => {
+                let digest = self
+                    .sign_ins
+                    .custody
+                    .digest(&address)
+                    .await
+                    .map_err(McpRefusal::from)?;
+                self.keep_declared_digest(binding, &digest)
+                    .await
+                    .map_err(McpRefusal::from)?;
+                digest
+            }
             None => match self
                 .read_last_declared(binding)
                 .await
@@ -345,14 +616,13 @@ impl OwedSignOuts {
         Ok(hold)
     }
 
-    // Counts a removal in flight at `digest`'s server, stamping it with the removal's number, and
-    // answers the hold that uncounts it.
+    // Counts a removal in flight at `digest`'s server, stamping it, and answers the hold that
+    // uncounts it and stamps it again, so a settle whose scan began before the removal's write
+    // landed, and read its binding still declared, leaves the record for the removal's own settle.
     fn count_in_flight(&self, digest: &ServerAddressDigest) -> McpRemovalSignOutHold {
         {
             let mut in_flight = lock(&self.in_flight);
-            let number = in_flight.next;
-            in_flight.next += 1;
-            in_flight.counted_at.insert(digest.clone(), number);
+            in_flight.stamp(digest);
             *in_flight.counts.entry(digest.clone()).or_default() += 1;
         }
         let in_flight = Arc::clone(&self.in_flight);
@@ -367,6 +637,7 @@ impl OwedSignOuts {
             if *count == 0 {
                 in_flight.counts.remove(&digest);
             }
+            in_flight.stamp(&digest);
         })
     }
 
@@ -430,36 +701,55 @@ impl OwedSignOuts {
     // clears each record a binding names and signs out and clears each other one, leaving those a
     // removal in flight or counted since the scan began holds and those the keychain refuses.
     async fn settle_records(&self) -> Result<(), SettleError> {
-        if self.records.list().await?.is_empty() {
-            return Ok(());
-        }
         let began = lock(&self.in_flight).next;
+        if !self.records.list().await?.is_empty() {
+            self.settle_listed(began).await?;
+        }
+        // A stamp older than this settle's start holds nothing for a later one.
+        lock(&self.in_flight)
+            .stamped_at
+            .retain(|_digest, stamped| *stamped >= began);
+        Ok(())
+    }
+
+    // Settles each record listed now, as a settle that began at `began`.
+    async fn settle_listed(&self, began: u64) -> Result<(), SettleError> {
         let named = self.read_named_digests().await?;
         for digest in self.records.list().await? {
-            {
+            let is_owed = !named.contains(&digest);
+            let signing_out = {
                 let _deciding = self.deciding.lock().await;
-                if lock(&self.in_flight).holds(&digest, began) {
+                let mut in_flight = lock(&self.in_flight);
+                if in_flight.holds(&digest, began) {
                     continue;
                 }
-            }
-            if !named.contains(&digest)
-                && let Err(refusal) = self.sign_ins.sign_out_at(&digest).await
-            {
-                tracing::warn!(
-                    error = &refusal as &(dyn std::error::Error + 'static),
-                    "the keychain kept an MCP sign-out a removal owes; the next settle tries again"
-                );
-                continue;
+                is_owed.then(|| {
+                    in_flight
+                        .signing_out
+                        .insert(digest.clone(), Arc::new(Notify::new()));
+                    SigningOut {
+                        in_flight: Arc::clone(&self.in_flight),
+                        digest: digest.clone(),
+                    }
+                })
+            };
+            if let Some(signing_out) = signing_out {
+                let signed_out = self.sign_ins.sign_out_at(&digest).await;
+                drop(signing_out);
+                if let Err(refusal) = signed_out {
+                    tracing::warn!(
+                        error = &refusal as &(dyn std::error::Error + 'static),
+                        "the keychain kept an MCP sign-out a removal owes; the next settle tries \
+                         again"
+                    );
+                    continue;
+                }
             }
             let _deciding = self.deciding.lock().await;
             if !lock(&self.in_flight).holds(&digest, began) {
                 self.records.clear(&digest).await?;
             }
         }
-        let mut in_flight = lock(&self.in_flight);
-        in_flight
-            .counted_at
-            .retain(|_digest, counted| *counted >= began);
         Ok(())
     }
 
@@ -472,8 +762,7 @@ impl OwedSignOuts {
             .address_key()
             .await
             .map_err(OwedSignOutError::from)?;
-        let mut last_declared: HashMap<ProviderId, HashMap<McpBindingKey, ServerAddressDigest>> =
-            HashMap::new();
+        let mut last_declared = LastDeclaredDigests::default();
         let mut named = HashSet::new();
         for (binding, address) in self
             .targets
@@ -481,19 +770,10 @@ impl OwedSignOuts {
             .await
             .map_err(SettleError::Addresses)?
         {
-            let provider = binding.provider();
-            if !last_declared.contains_key(provider) {
-                let read = self
-                    .bindings
-                    .read_last_declared_digests(provider)
-                    .await
-                    .map_err(OwedSignOutError::from)?;
-                last_declared.insert(provider.clone(), read);
-            }
             let last = last_declared
-                .get(provider)
-                .and_then(|digests| digests.get(&McpBindingKey::of(&binding)))
-                .cloned();
+                .of(&self.bindings, &binding)
+                .await
+                .map_err(OwedSignOutError::from)?;
             match address {
                 Some(address) => {
                     let digest = key.digest(&address);

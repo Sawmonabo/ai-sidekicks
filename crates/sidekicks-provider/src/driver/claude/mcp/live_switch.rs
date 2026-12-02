@@ -1,8 +1,8 @@
 //! A Claude Code session's own switch of its tool servers, kept with the session: the stored set
-//! its next spawn or resume starts with.
+//! its next spawn or resume starts with. The switch never writes Claude Code's own config, which
+//! every session of the account and project reads.
 
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::id::SessionId;
 
 use crate::driver::claude::lifecycle::ClaudeDriver;
 use crate::driver::contract::error::DriverError;
@@ -15,7 +15,6 @@ impl ClaudeDriver {
     /// Fails as the stored write fails.
     pub(crate) async fn switch_session_mcp_servers(
         &self,
-        _session_id: SessionId,
         run_id: RunId,
         tool_servers: Vec<SessionToolServer>,
     ) -> Result<McpSessionSwitch, DriverError> {

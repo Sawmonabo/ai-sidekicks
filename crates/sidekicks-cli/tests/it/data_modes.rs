@@ -1,7 +1,8 @@
 //! `sidekicks data erase` and `data restore` against the built daemon program's offline modes,
 //! each run under a home, temporary folder and runtime folder of the test's own. No erase acts,
 //! since a successful one would also empty this account's keychain items; a restore touches no
-//! keychain, so one leg lets it act.
+//! keychain, so one leg lets it act, on the store of a service started apart from the account
+//! through its launcher.
 
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -65,7 +66,7 @@ fn a_held_data_folder_refuses_the_erase_and_the_restore_with_78_and_keeps_its_fi
 #[test]
 fn a_restore_puts_the_backup_s_store_back_and_exits_0() {
     let folders = PrivateFolders::new();
-    let daemon = built_daemon_program();
+    let daemon = folders.write_isolated_daemon_launcher();
     let _ending = DaemonEnding::new(&folders);
     // The built daemon writes a store of this build's schema, which is all a restore accepts.
     let started = folders.run_sidekicks(&[

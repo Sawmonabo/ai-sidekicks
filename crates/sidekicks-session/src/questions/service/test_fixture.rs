@@ -281,6 +281,7 @@ impl Fixture {
 pub(super) fn choice_page() -> Value {
     json!({
         "text": "Which one?",
+        "kind": "choice",
         "options": [{ "label": "Alpha" }, { "label": "Beta" }],
         "severalAnswers": false,
         "secret": false,
@@ -380,6 +381,7 @@ pub async fn write_queued_answers(fixture: &Fixture) -> QueuedAnswers {
             "actor": "device-1",
             "deviceId": "device-1",
             "message": "Which one?\nAlpha",
+            "firstWords": "Which one? Alpha",
             "answersQuestionId": unwaited,
         })
     };

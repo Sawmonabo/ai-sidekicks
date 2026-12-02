@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_store::database::stored_column::optional_text_column;
+use sidekicks_store::database::stored_column::place_column;
 
 /// The statements [`read_run_checkout`] prepares on a pooled connection: the run's checkout and
 /// place.
@@ -45,8 +45,7 @@ pub fn read_run_checkout(
             Ok(RunCheckout {
                 execution_root: PathBuf::from(row.get::<_, String>(0)?),
                 checkout_root: PathBuf::from(row.get::<_, String>(1)?),
-                // The column holds the place's wire JSON.
-                place: optional_text_column(row, 2, |text| serde_json::from_str::<Place>(&text))?,
+                place: place_column(row, 2)?,
             })
         })
         .optional()

@@ -51,7 +51,6 @@ use sidekicks_session::service::SessionService;
 use sidekicks_shell::test_table::{TableFixture, table_fixture};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use sidekicks_std::scheduler::budget::ProcessorMeter;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::wal_truncation::WriteAheadLogTruncation;
@@ -64,6 +63,7 @@ use sidekicks_workspace::event_emitter::WorkspaceEventEmitter;
 use sidekicks_workspace::git::process::test_git_runner;
 use sidekicks_workspace::git::turn_snapshot::capture::GitFloorReports;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
+use sidekicks_workspace::git::worktree::occupancy::MountOccupancyReader;
 use sidekicks_workspace::managed::service::ManagedWorkspaceService;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::records::ProjectRecords;
@@ -198,6 +198,7 @@ pub(crate) async fn test_purge(
         Arc::new(WorkspaceEventEmitter::new(Arc::clone(&log.service))),
         RepoRootResolver::new(test_git_runner()),
         machine_id.clone(),
+        MountOccupancyReader::new(Arc::clone(&reads)),
     ));
     let (writes, _unread_writes) = mpsc::channel(64);
     let managed_workspaces = Arc::new(ManagedWorkspaceService::new(
@@ -481,18 +482,14 @@ async fn a_purge_ends_its_sessions_legs_and_drops_its_stop_intent_name(#[case] d
     let outcome = only_outcome(
         fixture
             .purge
-            .purge(
-                &[session_id],
-                PurgeCaller::DamagedHistory,
-                &ProcessorMeter::default(),
-            )
+            .purge(&[session_id], PurgeCaller::DamagedHistory)
             .await,
     );
 
     let closed = DriverCall::CloseSession(SessionCloseCause::Person);
     if does_leg_end {
         assert!(
-            matches!(outcome, SessionPurgeOutcome::Removed { .. }),
+            matches!(outcome, SessionPurgeOutcome::Removed),
             "the purge finishes, got {outcome:?}"
         );
         assert_eq!(*lock(&calls), [closed, DriverCall::PurgeSession]);

@@ -20,8 +20,9 @@ use serde_json::json;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::question::{
-    QuestionAnswer, QuestionAnswerInvalidReason, QuestionAskedPayload, QuestionId, QuestionPrompt,
-    QuestionResolveRequest, QuestionResolveResponse, QuestionResolveState,
+    QuestionAnswer, QuestionAnswerInvalidReason, QuestionAskedPayload, QuestionId, QuestionKind,
+    QuestionPrompt, QuestionResolveRequest, QuestionResolveResponse, QuestionResolveState,
+    read_typed_flag, read_typed_number,
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, UserMessageSentPayload};
@@ -39,6 +40,7 @@ use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::appender::SessionEventDraft;
 
+use crate::auto_title::message_first_words;
 use crate::driver_resolution::read_run_driver;
 use crate::questions::QuestionSettledState;
 use crate::questions::answer_text::compose_answer_text;
@@ -282,7 +284,8 @@ impl QuestionsService {
                 actor: FreeFormText::new(device_id.as_str().to_owned())
                     .expect("a device id is a short, printable actor"),
                 device_id: Some(device_id),
-                message,
+                first_words: message_first_words(message.as_str(), &[]),
+                message: message.into(),
                 origin: None,
                 answers_question_id: Some(question_id),
                 plan_message: None,
@@ -451,7 +454,8 @@ fn answer_invalid(
 // workflow wait holds (`is_wait_held`); a secret question takes only a secret or a skip, and only
 // it takes a secret; a path question takes only a path or a skip, and only it takes a path; picked
 // labels must be offered, one unless several are; typed text fits any question but a form field
-// whose options are its only values.
+// whose options are its only values, and on a number or yes-or-no question it must spell a value of
+// its kind.
 fn refused_answer(
     prompt: &QuestionPrompt,
     answer: &QuestionAnswer,
@@ -485,8 +489,31 @@ fn refused_answer(
                 None
             }
         }
-        QuestionAnswer::Typed { .. } => (!prompt.options.is_empty() && prompt.required.is_some())
-            .then_some(QuestionAnswerInvalidReason::TextOnChoice),
+        QuestionAnswer::Typed { .. } if !prompt.options.is_empty() && prompt.required.is_some() => {
+            Some(QuestionAnswerInvalidReason::TextOnChoice)
+        }
+        QuestionAnswer::Typed { text } => refused_typed_text(prompt.kind, text.as_str()),
+    }
+}
+
+// Why typed `text` is no value of a question of `kind`, by the kind's own refusal; `None` where it
+// is one, and for a kind that takes any text.
+fn refused_typed_text(kind: QuestionKind, text: &str) -> Option<QuestionAnswerInvalidReason> {
+    match kind {
+        QuestionKind::Number => read_typed_number(text)
+            .is_none()
+            .then_some(QuestionAnswerInvalidReason::NotANumber),
+        QuestionKind::Integer => match read_typed_number(text) {
+            None => Some(QuestionAnswerInvalidReason::NotANumber),
+            Some(number) if number.fract() != 0.0 => {
+                Some(QuestionAnswerInvalidReason::NotAWholeNumber)
+            }
+            Some(_) => None,
+        },
+        QuestionKind::Flag => read_typed_flag(text)
+            .is_none()
+            .then_some(QuestionAnswerInvalidReason::NotAFlag),
+        QuestionKind::Choice | QuestionKind::Text => None,
     }
 }
 
@@ -526,4 +553,55 @@ fn question_waiting_for_run(question_id: QuestionId) -> DomainError {
         RefusalCode::QuestionWaitingForRun,
     )
     .with_detail(json!({ "questionId": question_id }))
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::json;
+    use sidekicks_contracts::question::{
+        QuestionAnswer, QuestionAnswerInvalidReason, QuestionPrompt,
+    };
+
+    use super::refused_answer;
+
+    // A question with no range refuses typed text that is no value of its kind and takes one, by
+    // its kind alone, since a wrong answer would reach the provider as a value it did not ask
+    // for. Killed by reading a number question from its bounds, by dropping a kind's check, and
+    // by a whole number read as any number.
+    #[rstest]
+    #[case::words("number", "ten", Some(QuestionAnswerInvalidReason::NotANumber))]
+    #[case::a_number("number", "1.5", None)]
+    #[case::a_fraction_for_a_whole_number(
+        "integer",
+        "1.5",
+        Some(QuestionAnswerInvalidReason::NotAWholeNumber)
+    )]
+    #[case::words_for_a_whole_number(
+        "integer",
+        "ten",
+        Some(QuestionAnswerInvalidReason::NotANumber)
+    )]
+    #[case::a_whole_number("integer", "10", None)]
+    #[case::maybe_for_a_flag("flag", "maybe", Some(QuestionAnswerInvalidReason::NotAFlag))]
+    #[case::a_flag("flag", " true ", None)]
+    fn a_question_with_no_range_takes_only_a_value_of_its_kind(
+        #[case] kind: &str,
+        #[case] typed: &str,
+        #[case] refused: Option<QuestionAnswerInvalidReason>,
+    ) {
+        let prompt: QuestionPrompt = serde_json::from_value(json!({
+            "text": "How many retries?",
+            "kind": kind,
+            "options": [],
+            "severalAnswers": false,
+            "secret": false,
+        }))
+        .expect("a number question reads");
+        let answer: QuestionAnswer =
+            serde_json::from_value(json!({ "kind": "typed", "text": typed }))
+                .expect("typed text reads");
+
+        assert_eq!(refused_answer(&prompt, &answer, false), refused);
+    }
 }

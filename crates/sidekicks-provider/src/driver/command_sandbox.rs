@@ -1,5 +1,5 @@
-//! A provider's kernel sandbox for the commands it runs: what it needs from the computer on each
-//! operating system, and whether it runs on this one.
+//! A provider's command sandbox: what it needs from the computer on each operating system, and
+//! whether it can run on the running one, as the computer's facts tell.
 
 use std::path::{Path, PathBuf};
 

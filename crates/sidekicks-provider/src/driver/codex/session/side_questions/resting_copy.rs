@@ -98,6 +98,8 @@ impl CodexSideQuestions {
             &filing,
             &copy.working_directory,
         );
+        let switching = &question.service.dependencies().switching;
+        let lease = switching.lease_copy_turn(&question.service).await;
         let started = {
             let start = start_turn(
                 &copy.connection,
@@ -132,6 +134,7 @@ impl CodexSideQuestions {
             }
         };
         question.turn_id = Some(turn_id.clone());
+        question.turn_lease = Some(lease);
         self.tasks.spawn(answer_at_rest(
             Arc::clone(&self.dispatch),
             filing,

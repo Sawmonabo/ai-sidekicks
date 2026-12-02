@@ -37,6 +37,7 @@ use sidekicks_provider::driver::session_control::{
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_queue::provider_session::controls::SideQuestionSource;
 use sidekicks_queue::service::RunQueue;
+use sidekicks_session::run::binding_cursors::RunBindingCursors;
 
 use crate::ipc::handlers::driver::DriverMethodSources;
 
@@ -49,6 +50,8 @@ pub(crate) struct SessionControlMethods {
     pub(crate) provider_sessions: Arc<ProviderSessions>,
     /// Queues a review as a session's next item.
     pub(crate) run_queue: Arc<RunQueue>,
+    /// The bindings' cursors, which mark a side question's copy in flight on its binding.
+    pub(crate) binding_cursors: Arc<RunBindingCursors>,
 }
 
 /// Registers the five session controls over `methods`, each refusing by the codes its method lists,
@@ -145,6 +148,10 @@ async fn ask_side_question(
     };
     let side_question_id =
         SideQuestionId::try_from(mint_uuid_v7()).expect("a minted UUID is a side question id");
+    // The driver answers once the copy has ended, so the copy rides its binding until then.
+    let _copy = methods
+        .binding_cursors
+        .hold_copy(session_id, binding_id.clone());
     // The answer's text is dropped: the session's stream already drew it.
     let _drawn = driver
         .ask_side_question(AskSideQuestionParams {
@@ -225,14 +232,14 @@ mod tests {
     use std::sync::Arc;
 
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-    use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::text::FreeFormText;
     use sidekicks_ipc::registry::HandlerError;
+    use sidekicks_provider::account::registry::open_test_registry;
     use sidekicks_provider::driver::PROVIDERS;
     use sidekicks_provider::driver::capabilities::{DriverCapabilities, DriverCapabilityFlags};
     use sidekicks_provider::driver::contract::MockProviderDriver;
-    use sidekicks_provider::driver::test_registry::registry_of_first_provider;
+    use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
     use sidekicks_std::port_registration::PortRegistration;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::schema::session_directory::insert_session_row;
@@ -258,7 +265,7 @@ mod tests {
         let providers = registry_of_first_provider(Arc::new(driver));
         providers
             .record_capabilities(
-                &ProviderId::new(PROVIDERS[0].id.to_owned()).expect("a table id"),
+                &first_provider(),
                 DriverCapabilities {
                     flags: DriverCapabilityFlags::from_fn(|_| false),
                     contract_version: FreeFormText::new("1".to_owned()).expect("valid text"),
@@ -273,6 +280,12 @@ mod tests {
             providers: Arc::new(providers),
             read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
             price_list: Arc::new(PortRegistration::new("price list")),
+            // No account is read, so the homes' folder is never made.
+            accounts: Arc::new(
+                open_test_registry(&database, &database.path().with_file_name("data"))
+                    .await
+                    .0,
+            ),
         };
 
         let followed = follow_provider_commands(&sources, session_id).await;

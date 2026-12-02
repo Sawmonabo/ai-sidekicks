@@ -75,6 +75,10 @@ pub(crate) enum ClaudeEstablishmentError {
     /// The session's command channel could not be opened.
     #[error("the session's command channel could not be opened")]
     CommandChannel(#[source] io::Error),
+    /// The repository of the session's working folder, which places its project settings, could
+    /// not be read (`repoMount.rootResolutionFailed` with the read's reason).
+    #[error(transparent)]
+    RepositoryUnreadable(DomainError),
     /// The secret the process reaches the daemon's tool servers with could not be minted.
     #[error(transparent)]
     ToolServerSecret(#[from] ToolServerSecretError),
@@ -101,6 +105,7 @@ impl ClaudeEstablishmentError {
             | Self::LevelNotOffered(_)
             | Self::AxisNotOffered(_)
             | Self::CommandChannel(_)
+            | Self::RepositoryUnreadable(_)
             | Self::ToolServerSecret(_) => RecoveryCondition::RecoveryNeeded,
         }
     }
@@ -115,7 +120,8 @@ impl From<ClaudeEstablishmentError> for DriverError {
         match error {
             ClaudeEstablishmentError::Session(error) => error.into(),
             ClaudeEstablishmentError::Launch(error) => error.into(),
-            ClaudeEstablishmentError::LevelNotOffered(refusal) => Self::from(refusal),
+            ClaudeEstablishmentError::LevelNotOffered(refusal)
+            | ClaudeEstablishmentError::RepositoryUnreadable(refusal) => Self::from(refusal),
             ClaudeEstablishmentError::AxisNotOffered(invalid) => Self::from(invalid),
             error @ ClaudeEstablishmentError::Port(PortRegistrationError::NotRegistered(_)) => {
                 Self::from(provider_failure_refusal(

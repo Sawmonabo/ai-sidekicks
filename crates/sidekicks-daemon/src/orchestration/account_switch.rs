@@ -4,18 +4,27 @@
 //! session pinned to an account, or one that has not run, is left: its next run opens on the
 //! account it names or on the current one.
 //!
-//! - Everything a switch does runs under its provider's lock, from the refusals until every move
-//!   has landed, so a second switch on that provider waits for the first.
+//! - A switch runs under its provider's lock from the refusals until the driver has every move
+//!   landed or waiting for a turn to end, so a second switch on that provider waits until then;
+//!   one asked while the first's moves wait joins them in the driver, which lands the newest. It
+//!   decides whether a session whose move waits moves by the account that move heads for, so a
+//!   switch back onto the account the session still runs on names it too, and names the account
+//!   its binding stands on as the one it leaves, which a refused login hands back.
 //! - A dead target refuses before the mark moves or any session is sent anything: an account not
 //!   registered or being removed, a home that is gone, or a sign-in its stored reading says is
 //!   gone; so does an account with a sign-in or a reset in flight, whose home it is using. The
 //!   switch puts the account in flight in the same step that finds it free and holds it there until
-//!   every move has landed, letting it go with the provider's lock, so no sign-in or reset starts
-//!   in the home meanwhile and a second switch onto it, waiting on that lock, finds it free.
-//! - A lead lands at the provider's acknowledgment of its move with `agent.providerBinding.changed`
-//!   in place, or `agent.providerBinding.changeFailed` where the move failed; a first request the
-//!   provider then refuses for the new account's login hands the previous account back, recorded
-//!   by one `changeFailed`, which also records a hand-back that could not be made.
+//!   every move has landed, so no sign-in or reset starts in the home meanwhile; a second switch
+//!   onto the same account shares that hold.
+//! - A lead lands between its turns, when its process starts on the new account on Claude Code and
+//!   when the held login lands on Codex, with one `agent.providerBinding.changed` onto the account
+//!   the driver says it landed on, the driver's move of the lead's binding carrying each binding a
+//!   live or interrupted helper or bridged run of its session rides in the same write, so no helper
+//!   spends the account the lead left; or with `agent.providerBinding.changeFailed` where the move
+//!   failed. A move a newer switch replaced records nothing, since that switch records the landing.
+//!   A first request the provider then refuses for the new account's login hands the previous
+//!   account back, recorded by one `changeFailed`, which also records a hand-back that could not
+//!   be made.
 //! - The leads to move are read against each session's own binding, so a switch to the account
 //!   already current still moves a session a failed move left on another; a session whose lead
 //!   cannot be read is skipped and logged, and the rest move.
@@ -33,15 +42,10 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, join_all};
-use sidekicks_contracts::agent::provider_binding::{
-    AgentBindingContinuity, AgentBindingSwitchAccountState, AgentBindingSwitchFailureReason,
-    AgentBindingSwitchTarget, AgentProviderBindingChangeFailedPayload,
-    AgentProviderBindingChangedPayload,
-};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::methods::ProviderAccountNotAuthenticatedDetails;
@@ -59,7 +63,7 @@ use sidekicks_provider::account::readiness::derive_account_readiness;
 use sidekicks_provider::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 use sidekicks_provider::account::sign_in::{AccountsInFlight, InFlightGuard, ProviderSignInError};
 use sidekicks_provider::driver::contract::account::{
-    FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionToMove,
+    ProviderSwitchLegs, SessionAccountMove, SessionAccountMoveOutcome, SessionToMove,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ListModesParams;
@@ -70,17 +74,16 @@ use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::permission_level::read_session_permission_level;
 use sidekicks_session::run::agent::{SessionLead, read_provider_session_leads, read_session_lead};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::events::session::appender::{
-    SessionEventAppender, SessionEventDraft, SessionEventLinkage,
-};
+use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::orchestration::binding_switch::{account_state_of, mint_switch_id};
+use self::landing::append_settlement;
 
 /// The level control's own move of a session's level, which a switch takes a lead through when its
 /// new account cannot run the level it stands at.
@@ -137,6 +140,21 @@ pub(crate) struct AccountSwitchDeps {
 pub(crate) struct AccountSwitch {
     deps: AccountSwitchDeps,
     locks: KeyedLock<ProviderId>,
+    // The in-flight hold of each account a switch moves onto, shared by every switch onto it
+    // until the last one's moves land.
+    in_flight_holds: Mutex<HashMap<ProviderAccountId, Weak<InFlightGuard>>>,
+    // Each session whose move a switch handed its driver and has not seen settle, with the account
+    // it moves to, so a later switch decides by where the session is heading rather than where its
+    // lead's binding still stands.
+    held_moves: Mutex<HeldMoves>,
+}
+
+// The moves handed to the drivers and not yet settled, each under the number of the switch that
+// handed it, so a switch forgets only its own once they settle.
+#[derive(Default)]
+struct HeldMoves {
+    next_switch: u64,
+    targets: HashMap<SessionId, (u64, ProviderAccountId)>,
 }
 
 /// A switch that made its account current: the account as it now reads, whether the mark moved
@@ -165,7 +183,8 @@ struct LandingLead {
 }
 
 // One lead the switch moves: the lead as it lands, the conversation that moves with it and the
-// account that conversation runs on.
+// account that conversation's binding stands on, which the driver hands back after a refused
+// login.
 struct LeadToMove {
     landing: LandingLead,
     binding_id: RuntimeBindingId,
@@ -196,6 +215,8 @@ impl AccountSwitch {
         Self {
             deps,
             locks: KeyedLock::new(),
+            in_flight_holds: Mutex::default(),
+            held_moves: Mutex::default(),
         }
     }
 
@@ -276,7 +297,7 @@ impl AccountSwitch {
         &self,
         provider: ProviderId,
         account_id: ProviderAccountId,
-    ) -> Result<(SwitchPlan, MarkPlaced, InFlightGuard), HandlerError> {
+    ) -> Result<(SwitchPlan, MarkPlaced, Arc<InFlightGuard>), HandlerError> {
         let account = self.deps.accounts.read(account_id.clone()).await?;
         self.deps
             .account_reader
@@ -292,11 +313,7 @@ impl AccountSwitch {
             .with_detail(ProviderAccountNotAuthenticatedDetails { remedy })
             .into());
         }
-        let in_flight_guard = self
-            .deps
-            .accounts_in_flight
-            .begin(account_id.clone())
-            .ok_or(ProviderSignInError::InFlight)?;
+        let in_flight_guard = self.hold_in_flight(&account_id)?;
         // An account already current keeps the mark, and its sessions still on another move.
         let is_moved = !account.is_default;
         let (account, left) = if account.is_default {
@@ -354,8 +371,9 @@ impl AccountSwitch {
         }))
     }
 
-    // The leads on `provider` that follow its current account and whose conversation runs on an
-    // account other than `to`, each with its level; a session whose lead or level cannot be read is
+    // The leads on `provider` that follow its current account and whose conversation runs, or
+    // is being moved by a switch held in its driver, on an account other than `to`, each with its
+    // level and the account its binding stands on; a session whose lead or level cannot be read is
     // logged and left where it is.
     async fn read_leads_off(
         &self,
@@ -363,6 +381,11 @@ impl AccountSwitch {
         to: ProviderAccountId,
     ) -> Result<Vec<LeadToMove>, Box<dyn Error + Send + Sync>> {
         let damaged_from = Arc::clone(&self.deps.read_damaged_from_sequence);
+        let heading: HashMap<SessionId, ProviderAccountId> = lock(&self.held_moves)
+            .targets
+            .iter()
+            .map(|(session_id, (_switch, target))| (*session_id, target.clone()))
+            .collect();
         let leads = self
             .deps
             .reads
@@ -383,7 +406,7 @@ impl AccountSwitch {
                             continue;
                         };
                         let from = conversation.spawn_config.provider_account_id;
-                        if from == to {
+                        if heading.get(&standing.session_id).unwrap_or(&from) == &to {
                             continue;
                         }
                         let level =
@@ -411,15 +434,57 @@ impl AccountSwitch {
         Ok(leads)
     }
 
-    // Moves every lead of `plan` onto its account, grouped by the account each leaves, settling
-    // each at its acknowledgment, then lets the target's `in_flight_guard` go and frees the
-    // provider's lock, in that order, and answers the watch of each moved lead's first request on
-    // the new account, which ends once every one has settled.
+    // Puts `account_id` in flight for a switch onto it, sharing the hold of a switch onto it
+    // whose moves have not landed. Fails where a sign-in or a reset holds it.
+    fn hold_in_flight(
+        &self,
+        account_id: &ProviderAccountId,
+    ) -> Result<Arc<InFlightGuard>, ProviderSignInError> {
+        let mut holds = lock(&self.in_flight_holds);
+        if let Some(guard) = holds.get(account_id).and_then(Weak::upgrade) {
+            return Ok(guard);
+        }
+        let guard = Arc::new(
+            self.deps
+                .accounts_in_flight
+                .begin(account_id.clone())
+                .ok_or(ProviderSignInError::InFlight)?,
+        );
+        holds.insert(account_id.clone(), Arc::downgrade(&guard));
+        Ok(guard)
+    }
+
+    // Notes each of `leads` as heading for `to` while its move is held in the driver, under the
+    // number this switch is given, which it answers.
+    fn hold_moves(&self, leads: &[LeadToMove], to: &ProviderAccountId) -> u64 {
+        let mut held = lock(&self.held_moves);
+        let switch_number = held.next_switch;
+        held.next_switch += 1;
+        for lead in leads {
+            held.targets
+                .insert(lead.landing.session_id, (switch_number, to.clone()));
+        }
+        switch_number
+    }
+
+    // Lets a switch's in-flight hold go, under the lock a later switch shares holds through, so
+    // that switch finds either the hold or the account free.
+    fn let_go_in_flight(&self, guard: Option<Arc<InFlightGuard>>) {
+        let mut holds = lock(&self.in_flight_holds);
+        drop(guard);
+        holds.retain(|_, guard| guard.strong_count() > 0);
+    }
+
+    // Moves every lead of `plan` onto its account, grouped by the account each leaves, every group
+    // at once, freeing the provider's lock once the driver has each move landed or waiting and the
+    // target's `in_flight_guard` once every move landed, then settling each where the driver says
+    // it landed, and answers the watch of each moved lead's first request on the new account,
+    // which ends once every one has settled.
     async fn carry_out(
         self: &Arc<Self>,
         plan: SwitchPlan,
         actor: DeviceId,
-        in_flight_guard: Option<InFlightGuard>,
+        in_flight_guard: Option<Arc<InFlightGuard>>,
         hold: KeyHold<'_, ProviderId>,
     ) -> BoxFuture<'static, ()> {
         let SwitchPlan {
@@ -434,10 +499,11 @@ impl AccountSwitch {
                     "the provider moves no session between accounts, so its sessions stay"
                 );
             }
-            drop(in_flight_guard);
             drop(hold);
+            self.let_go_in_flight(in_flight_guard);
             return futures::future::ready(()).boxed();
         };
+        let switch_number = self.hold_moves(&leads, &to);
         let mut by_account: HashMap<ProviderAccountId, HashMap<SessionId, LeadToMove>> =
             HashMap::new();
         for lead in leads {
@@ -446,8 +512,9 @@ impl AccountSwitch {
                 .or_default()
                 .insert(lead.landing.session_id, lead);
         }
-        let mut first_requests = Vec::new();
-        for (from, mut leads) in by_account {
+        let mut acceptances = Vec::new();
+        let mut moving = Vec::new();
+        for (from, leads) in by_account {
             let sessions = leads
                 .values()
                 .map(|lead| SessionToMove {
@@ -455,26 +522,59 @@ impl AccountSwitch {
                     binding_id: lead.binding_id.clone(),
                 })
                 .collect();
-            for moved in legs
-                .move_sessions(from, to.clone(), sessions, actor.clone())
-                .await
-            {
+            let (accepted, is_accepted) = oneshot::channel();
+            acceptances.push(is_accepted);
+            let moves = legs.move_sessions(from, to.clone(), sessions, actor.clone(), accepted);
+            moving.push(async move { (leads, moves.await) });
+        }
+        // Every move landed: the target is let go before the lock where both end together, so a
+        // second switch onto it, waiting on that lock, finds it free.
+        let landed = async {
+            let moved = join_all(moving).await;
+            self.let_go_in_flight(in_flight_guard);
+            moved
+        };
+        // A second switch on the provider may begin once the driver holds every move.
+        let let_go_lock = async move {
+            join_all(acceptances).await;
+            drop(hold);
+        };
+        // Polled in this order, so the moves' end lets the target go first.
+        let (moved, ()) = futures::join!(landed, let_go_lock);
+        lock(&self.held_moves)
+            .targets
+            .retain(|_session_id, (switch, _target)| *switch != switch_number);
+        let mut first_requests = Vec::new();
+        for (mut leads, moves) in moved {
+            for moved in moves {
                 let (session_id, landing) = match moved {
-                    Ok(SessionAccountMove {
-                        session_id,
-                        first_request,
-                    }) => (session_id, Ok(first_request)),
+                    Ok(moved) => (moved.session_id, Ok(moved.outcome)),
                     Err((session_id, error)) => (session_id, Err(error)),
                 };
                 let Some(lead) = leads.remove(&session_id) else {
                     continue;
                 };
                 match landing {
-                    Ok(first_request) => {
+                    Ok(SessionAccountMoveOutcome::Landed {
+                        provider_account_id,
+                        first_request,
+                    }) => {
                         let watch = self
-                            .land(lead.landing, to.clone(), actor.clone(), first_request)
+                            .land(
+                                lead.landing,
+                                provider_account_id,
+                                actor.clone(),
+                                first_request,
+                            )
                             .await;
                         first_requests.push(watch);
+                    }
+                    Ok(SessionAccountMoveOutcome::Replaced { landed_on }) => {
+                        tracing::debug!(
+                            %session_id,
+                            landed_on = landed_on.as_str(),
+                            "a newer switch replaced a session's move and records its landing"
+                        );
                     }
                     Err(error) => {
                         self.record_failed(&lead.landing, &to, &actor, &error).await;
@@ -482,58 +582,7 @@ impl AccountSwitch {
                 }
             }
         }
-        // Let go before the lock, so a second switch onto the account waiting on it finds the
-        // account free.
-        drop(in_flight_guard);
-        drop(hold);
         join_all(first_requests).map(drop).boxed()
-    }
-
-    // A lead whose move landed on `to`, a switch's or one a driver reported: its settlement by
-    // `actor`, then its level moved where `to` cannot run it; answers the watch of its first
-    // request there, which records a hand-back.
-    async fn land(
-        self: &Arc<Self>,
-        lead: LandingLead,
-        to: ProviderAccountId,
-        actor: DeviceId,
-        first_request: BoxFuture<'static, Result<FirstRequestAfterMove, DriverError>>,
-    ) -> BoxFuture<'static, ()> {
-        self.record_changed(&lead, &to, &actor).await;
-        self.move_level_where_unavailable(&lead, &to).await;
-        Arc::clone(self).watch_first_request(lead, to, actor, first_request)
-    }
-
-    // Waits for a moved lead's first request on `to`: one the provider refused for the new
-    // account's login was handed the previous account back, which one `changeFailed` records. A
-    // hand-back that could not be made leaves the session on `to`, whose login is gone, so it is
-    // the same failure to the person, and its cause is logged.
-    fn watch_first_request(
-        self: Arc<Self>,
-        lead: LandingLead,
-        to: ProviderAccountId,
-        actor: DeviceId,
-        first_request: BoxFuture<'static, Result<FirstRequestAfterMove, DriverError>>,
-    ) -> BoxFuture<'static, ()> {
-        async move {
-            match first_request.await {
-                Ok(FirstRequestAfterMove::Ran | FirstRequestAfterMove::Unobserved) => return,
-                Ok(FirstRequestAfterMove::HandedBack) => {}
-                Err(error) => tracing::warn!(
-                    session_id = %lead.session_id,
-                    error = &error as &(dyn Error + 'static),
-                    "a refused login after an account switch could not be handed back"
-                ),
-            }
-            self.record_failed_with(
-                &lead,
-                &to,
-                &actor,
-                AgentBindingSwitchAccountState::ReauthRequired,
-            )
-            .await;
-        }
-        .boxed()
     }
 
     // Moves a lead at `reviewed` to `ask` where its model lists no `reviewed` on `to`, then posts
@@ -595,67 +644,6 @@ impl AccountSwitch {
         )
         .await;
     }
-
-    async fn record_changed(&self, lead: &LandingLead, to: &ProviderAccountId, actor: &DeviceId) {
-        append_settlement(
-            &self.deps.appender,
-            lead.session_id,
-            &binding_changed(lead.session_id, &lead.lead, to, actor),
-        )
-        .await;
-    }
-
-    async fn record_failed(
-        &self,
-        lead: &LandingLead,
-        to: &ProviderAccountId,
-        actor: &DeviceId,
-        error: &DriverError,
-    ) {
-        tracing::warn!(
-            session_id = %lead.session_id,
-            error = error as &(dyn Error + 'static),
-            "a session was not moved onto the account made current"
-        );
-        self.record_failed_with(lead, to, actor, account_state_of(error))
-            .await;
-    }
-
-    async fn record_failed_with(
-        &self,
-        lead: &LandingLead,
-        to: &ProviderAccountId,
-        actor: &DeviceId,
-        account_state: AgentBindingSwitchAccountState,
-    ) {
-        let session_id = lead.session_id;
-        append_settlement(
-            &self.deps.appender,
-            session_id,
-            &SessionEvent::AgentProviderBindingChangeFailed(
-                AgentProviderBindingChangeFailedPayload {
-                    switch_id: mint_switch_id(),
-                    reason: AgentBindingSwitchFailureReason::AccountUnavailable,
-                    account_state: Some(account_state),
-                    session_id,
-                    agent_id: lead.lead.agent_id,
-                    actor: actor.clone(),
-                    from: lead.lead.binding.clone(),
-                    // An account move sets only the account.
-                    attempted: AgentBindingSwitchTarget {
-                        provider_name: None,
-                        model_id: None,
-                        provider_account_id: Some(to.clone()),
-                        effort: None,
-                        output_speed: None,
-                        options: None,
-                        larger_window: None,
-                    },
-                },
-            ),
-        )
-        .await;
-    }
 }
 
 /// The record of each session a driver moved onto another account with no switch waiting on the
@@ -677,17 +665,23 @@ impl SessionAccountMoveRecord {
         }
     }
 
-    /// Reads `moved`'s session's lead and level, then lands it on `to` on a task of its own, by
-    /// `actor` or else this machine's own device, answering that task; `None`, logged, where the
-    /// switch is gone, as while the daemon stops, the lead or level cannot be read or the log
-    /// names no lead.
+    /// Reads `moved`'s session's lead and level, then lands it on the account its move names on a
+    /// task of its own, by `actor` or else this machine's own device, answering that task; `None`
+    /// for a move a newer one replaced, which that one records, and, logged, where the switch is
+    /// gone, as while the daemon stops, the lead or level cannot be read or the log names no lead.
     pub(crate) async fn land(
         &self,
         moved: SessionAccountMove,
-        to: ProviderAccountId,
         actor: Option<DeviceId>,
     ) -> Option<JoinHandle<()>> {
         let session_id = moved.session_id;
+        let SessionAccountMoveOutcome::Landed {
+            provider_account_id: to,
+            first_request,
+        } = moved.outcome
+        else {
+            return None;
+        };
         let Some(switch) = self.switch.upgrade() else {
             tracing::warn!(
                 %session_id,
@@ -731,7 +725,7 @@ impl SessionAccountMoveRecord {
         };
         let actor = actor.unwrap_or_else(|| self.machine_device_id.clone());
         Some(tokio::spawn(async move {
-            let watch = switch.land(lead, to, actor, moved.first_request).await;
+            let watch = switch.land(lead, to, actor, first_request).await;
             watch.await;
         }))
     }
@@ -742,59 +736,12 @@ impl SessionAccountMoveRecorder for SessionAccountMoveRecord {
     fn record_account_moved(
         &self,
         moved: SessionAccountMove,
-        provider_account_id: ProviderAccountId,
         actor: Option<DeviceId>,
     ) -> BoxFuture<'_, ()> {
         async move {
-            drop(self.land(moved, provider_account_id, actor).await);
+            drop(self.land(moved, actor).await);
         }
         .boxed()
-    }
-}
-
-// `agent.providerBinding.changed` for `session_id`'s `lead`, landed on `to` in place, by `actor`.
-fn binding_changed(
-    session_id: SessionId,
-    lead: &SessionLead,
-    to: &ProviderAccountId,
-    actor: &DeviceId,
-) -> SessionEvent {
-    let from = lead.binding.clone();
-    SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
-        switch_id: mint_switch_id(),
-        declared_losses: Vec::new(),
-        continuity: AgentBindingContinuity::InPlace,
-        session_id,
-        agent_id: lead.agent_id,
-        actor: actor.clone(),
-        // The lead still follows the current account: only where it landed moved.
-        to: from.clone(),
-        from,
-        landed_provider_account_id: to.clone(),
-    })
-}
-
-// Appends `event` to `session_id`'s log through `appender`; a failure is logged, since no caller is
-// left to answer by then.
-async fn append_settlement(
-    appender: &SessionEventAppender,
-    session_id: SessionId,
-    event: &SessionEvent,
-) {
-    let appended = match SessionEventDraft::of_session(session_id, event) {
-        Ok(draft) => appender
-            .append(draft, SessionEventLinkage::default())
-            .await
-            .map(|_receipt| ())
-            .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>),
-        Err(error) => Err(Box::new(error) as Box<dyn Error + Send + Sync>),
-    };
-    if let Err(error) = appended {
-        tracing::warn!(
-            %session_id,
-            error = &*error as &(dyn Error + 'static),
-            "an account move's settlement was not appended"
-        );
     }
 }
 
@@ -820,6 +767,8 @@ fn skip_unreadable(session_id: SessionId, error: &(dyn Error + 'static)) {
 #[derive(Debug, thiserror::Error)]
 #[error("the account switch ended before it answered")]
 struct SwitchEnded;
+
+mod landing;
 
 #[cfg(test)]
 mod tests;

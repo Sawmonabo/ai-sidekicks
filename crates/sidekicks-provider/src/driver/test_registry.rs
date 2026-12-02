@@ -39,6 +39,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_std::scheduler::test_wall_clock::TestWallClock;
+use sidekicks_store::credential_store::os::{KEYCHAIN_CALL_TIMEOUT, KeychainTurn};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_workspace::git::process::{GitLimits, GitRunner};
@@ -302,6 +303,7 @@ pub fn test_driver_services() -> DriverServices {
             ProcessTableReader::for_this_program().expect("this program's reader builds"),
         ),
         input_waits: Arc::new(SystemInputWaitReader { spawner }),
+        keychain_turn: KeychainTurn::new(KEYCHAIN_CALL_TIMEOUT),
         ports: Arc::new(DriverPorts::new()),
     }
 }
@@ -322,7 +324,7 @@ fn take_next_driver(_services: &DriverServices) -> Arc<dyn ProviderDriver> {
 /// The table's first provider, the one [`registry_of_first_provider`] registers; unlike the
 /// registry's own test provider, the table holds it.
 pub fn first_provider() -> ProviderId {
-    ProviderId::new(PROVIDERS[0].id.to_owned()).expect("a table id is a provider id")
+    PROVIDERS[0].provider_id()
 }
 
 /// A registry holding only the table's first provider, answered by `driver`. Called on a tokio

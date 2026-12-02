@@ -133,6 +133,14 @@ pub struct SettingsIgnoredAtLineNotice {
     )]
     #[schemars(with = "Never")]
     pub key: Option<Never>,
+    /// The provider's own words for what it ignored, quoted from its report, where it gave any.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+    pub text: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 }
 
 /// A provider started without part of its own settings, by a report naming a file and the key with
@@ -171,6 +179,14 @@ pub struct SettingsIgnoredAtKeyNotice {
     )]
     #[schemars(with = "Never")]
     pub line: Option<Never>,
+    /// The provider's own words for what it ignored, quoted from its report, where it gave any.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+    pub text: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 }
 
 /// Which kind of notice a provider warning came from: a warning, a deprecation notice, or the
@@ -288,6 +304,24 @@ pub enum SessionNotice {
         session_id: SessionId,
         /// The provider.
         provider: ProviderId,
+    },
+    /// The provider read its settings: with `file`, that file now loads cleanly and its
+    /// `settingsIgnored` notice ends; without one, a new start's reading began, or a start failed,
+    /// which ends every earlier `settingsIgnored` notice of the provider, and a reading posts again
+    /// each one it still finds; it also ends the provider's crash loop. Draws no row.
+    SettingsLoaded {
+        /// The session.
+        session_id: SessionId,
+        /// The provider whose settings were read.
+        provider: ProviderId,
+        /// The settings file that now loads cleanly, where the reading is of one file.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FilesystemPath")]
+        file: Option<FilesystemPath>,
     },
     /// The provider process ended too many times in a short window and the daemon stopped
     /// restarting it, with the exit code or the signal it ended on, the seconds it answered
@@ -440,6 +474,7 @@ impl SessionNotice {
             | Self::LevelMoved { .. }
             | Self::ProviderUpdated { .. }
             | Self::ProviderRestarted { .. }
+            | Self::SettingsLoaded { .. }
             | Self::FastOutputUnavailable { .. }
             | Self::ProviderMissing { .. }
             | Self::DistributionRemoved { .. }

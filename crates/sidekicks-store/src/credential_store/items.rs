@@ -1,6 +1,11 @@
 //! The daemon's secrets for one run: the place picked for them, the check that the place keeps what
 //! it is given, the one seal of a Linux plain file once systemd's credential service seals for it,
-//! and the erase of every item the app made.
+//! and the erase of every item this install made.
+//!
+//! In the operating system's store each service's items are filed under the service's name marked
+//! with a digest of the data folder's path, so two installs on one account, a second data folder or
+//! a developer's daemon, keep their items apart, and an erase removes only its own. The items file
+//! sits in the data folder, so its names carry no mark.
 //!
 //! - **The pick.** A start with a place record keeps its place. One without picks the operating
 //!   system's store on macOS and Windows, the plain file for a Mac's service running while the
@@ -34,11 +39,14 @@
 //!   weaker leaves the plain file accepted for the run, a first start then recording the plain file
 //!   for the seal's failure.
 //!
-//! Every call answers within its one time, its waits for the place and a check included; a call
-//! with no answer in that time reads `locked` from the operating system's store, where a prompt
-//! can hold it, and `unavailable` from either file. A sealed write that runs out of time may still
-//! land; the items file holds the item from its seal through the file write, so a retry waits for
-//! it and is never overwritten by it.
+//! A call waits for the place as for a turn, untimed, and then has its one time: a call with no
+//! answer in that time reads `locked` from the operating system's store, where a prompt can hold
+//! it, and `unavailable` from either file. A settle of the place keeps each step's own time: the
+//! operating system's store counts its calls' time from their turn there, and the probe and the
+//! open check take their share of a call's, so a call or a settle waiting behind another call's
+//! prompt is delayed, never refused. A sealed write that runs out of time may still land; the items
+//! file holds the item from its seal through the file write, so a retry waits for it and is never
+//! overwritten by it.
 
 mod erase;
 mod place_move;
@@ -49,7 +57,7 @@ mod status;
 mod tests;
 
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -68,8 +76,8 @@ use crate::credential_store::file::{
     FileSecretKeychain, ItemsForm, ItemsReadFailure, SecretItemsFile,
 };
 use crate::credential_store::os::{
-    CredentialStoreAccess, OsCredentialStore, OsSecretKeychain, SEAL_CHECK_TIMEOUT_DIVISOR,
-    SecretsOffer,
+    CredentialStoreAccess, KeychainTurn, OsCredentialStore, OsSecretKeychain,
+    SEAL_CHECK_TIMEOUT_DIVISOR, SecretsOffer,
 };
 use crate::credential_store::place;
 use crate::credential_store::seal::SecretSeal;
@@ -79,6 +87,22 @@ use crate::credential_store::{KeychainRefusal, SecretKeychain, holds_value};
 // The random bytes of the check's value and of its probe account's name.
 const PROBE_VALUE_BYTES: usize = 32;
 const PROBE_ACCOUNT_BYTES: usize = 8;
+
+// The bytes of the data folder's digest that mark an install's names in the operating system's
+// store.
+const INSTALL_MARK_BYTES: usize = 4;
+
+/// The name `service`'s items are filed under in the operating system's store for the install
+/// whose data folder is `data_folder`: the service's name, a dash and a digest of the folder's
+/// path, so the same folder always names the same items and another folder never does. The path is
+/// read by its components, so a doubled separator, a `.` segment or a trailing separator names the
+/// same items, and never resolved on disk, so a removed folder still names its items.
+pub fn os_service_name(data_folder: &Path, service: KeychainService) -> String {
+    let components: PathBuf = data_folder.components().collect();
+    let digest = blake3::hash(components.as_os_str().as_encoded_bytes());
+    let mark = base16ct::lower::encode_string(&digest.as_bytes()[..INSTALL_MARK_BYTES]);
+    format!("{}-{mark}", service.as_str())
+}
 
 /// What the daemon's start hands its secret items.
 pub struct SecretItemsStart {
@@ -96,12 +120,16 @@ pub struct SecretItemsStart {
 /// The daemon's secrets for one run; see the module doc. Built once at the start and shared by
 /// every feature, each through its own service's `ItemsKeychain`.
 pub struct SecretItems {
+    /// The data folder, whose path marks this install's names in the operating system's store.
+    data_folder: PathBuf,
     /// The place record's path.
     record_path: PathBuf,
     /// Whether this is a Mac's service running while the person is logged out.
     runs_while_logged_out: bool,
     /// What holds the secrets, in words for the service log.
     description: String,
+    /// The turn every call on the operating system's store takes, a provider's own included.
+    keychain_turn: KeychainTurn,
     /// The calls on the operating system's store, where the machine offers one.
     os_store: Option<Arc<OsCredentialStore>>,
     /// systemd's credential service, where the machine offers it.
@@ -142,19 +170,24 @@ impl SecretItems {
             call_timeout,
         } = start;
         let probe_account = format!("store-verify-{}", random_hex(PROBE_ACCOUNT_BYTES)?);
+        let keychain_turn = KeychainTurn::new(call_timeout);
         let (os_store, seal) = match access.offer() {
-            SecretsOffer::OperatingSystem(open) => {
-                (Some(OsCredentialStore::new(open, call_timeout)), None)
-            }
+            SecretsOffer::OperatingSystem(open) => (
+                Some(OsCredentialStore::new(open, keychain_turn.clone())),
+                None,
+            ),
             SecretsOffer::SealService(seal) => (None, Some(seal)),
+            SecretsOffer::PlainFile => (None, None),
         };
         let view = Arc::new(Mutex::new(PlaceView::default()));
         Ok(Arc::new(Self {
             record_path: place::record_path(&data_folder),
             runs_while_logged_out,
             description: access.description(),
+            keychain_turn,
             os_store,
             items_file: SecretItemsFile::new(&data_folder),
+            data_folder,
             seal,
             probe_account,
             call_timeout,
@@ -162,6 +195,12 @@ impl SecretItems {
             state: RwLock::new(PlaceState::new(Arc::clone(&view))),
             view,
         }))
+    }
+
+    /// The turn every call on the operating system's credential store takes, which a provider's
+    /// own calls on that store take too, so no call meets another's prompt.
+    pub fn keychain_turn(&self) -> KeychainTurn {
+        self.keychain_turn.clone()
     }
 
     /// The items filed under `service`, which a feature reads and writes through its
@@ -173,7 +212,7 @@ impl SecretItems {
             os: self
                 .os_store
                 .as_ref()
-                .map(|store| store.keychain(service.as_str())),
+                .map(|store| store.keychain(&os_service_name(&self.data_folder, service))),
             plain: self.items_file.keychain(service.as_str(), None),
             sealed: self.seal.as_ref().map(|seal| {
                 self.items_file
@@ -182,8 +221,12 @@ impl SecretItems {
         }
     }
 
-    // Serves one call within the call's time: waits for the place, settles it when it is not, then
-    // runs `call` on the keychain of the place while no move can start.
+    // Serves one call: waits for the place, settles it when it is not, then runs `call` on the
+    // keychain of the place while no move can start, a file's call within the call's time. The
+    // wait for the place is a turn, untimed, and a settle's steps each keep their own time: the
+    // operating system's store times its calls from their turn there and the seal service's
+    // probe and the sealed file's check take their share, so a call or a settle waiting behind
+    // another's prompt is delayed, never refused.
     async fn serve<'call, Answer: Send>(
         self: &'call Arc<Self>,
         keychain: &'call ItemsKeychain,
@@ -192,7 +235,7 @@ impl SecretItems {
         ) -> BoxFuture<'call, Result<Answer, KeychainRefusal>>
         + Send,
     ) -> Result<Answer, KeychainRefusal> {
-        let answer = tokio::time::timeout(self.call_timeout, async {
+        let answer = async {
             let (state, place) = loop {
                 let state = self.state.read().await;
                 match state.readiness() {
@@ -204,17 +247,18 @@ impl SecretItems {
                 let mut state = self.state.write().await;
                 self.settle_held(&mut state).await?;
             };
-            let answer = call(keychain.at(place)?).await;
+            let place_call = call(keychain.at(place)?);
+            let answer = if place == SecretsPlace::OperatingSystem {
+                place_call.await
+            } else {
+                tokio::time::timeout(self.call_timeout, place_call)
+                    .await
+                    .unwrap_or_else(|_elapsed| Err(self.out_of_time()))
+            };
             drop(state);
             answer
-        })
-        .await
-        .unwrap_or_else(|_elapsed| {
-            Err(KeychainRefusal::new(
-                self.timeout_cause(),
-                format!("the keychain gave no answer within {:?}", self.call_timeout),
-            ))
-        });
+        }
+        .await;
         if let Err(refusal) = &answer {
             tracing::warn!(
                 service = keychain.service.as_str(),
@@ -225,19 +269,23 @@ impl SecretItems {
         answer
     }
 
-    // The cause of a call that ran out of time: `locked` where the operating system's store held
+    // The refusal of a call that ran out of time: `locked` where the operating system's store held
     // it, since a prompt can, and `unavailable` from either file, which nothing unlocks. A call
     // that ran out before the place was picked counts the store this run would pick first.
-    fn timeout_cause(&self) -> KeychainRefusalCause {
+    fn out_of_time(&self) -> KeychainRefusal {
         let is_os_store = match PlaceView::read(&self.view).picked {
             Some(place) => place == SecretsPlace::OperatingSystem,
             None => self.os_store.is_some() && !self.runs_while_logged_out,
         };
-        if is_os_store {
+        let cause = if is_os_store {
             KeychainRefusalCause::Locked
         } else {
             KeychainRefusalCause::Unavailable
-        }
+        };
+        KeychainRefusal::new(
+            cause,
+            format!("the keychain gave no answer within {:?}", self.call_timeout),
+        )
     }
 
     // Reads the place record into `state` when this run has not read it yet.
@@ -360,8 +408,12 @@ impl SecretItems {
                     return Err(mismatch());
                 }
             }
-        } else {
+        } else if self.os_store.is_some() {
             SecretsPlace::OperatingSystem
+        } else {
+            SecretsPlace::PlainFile {
+                reason: DaemonSecretsPlainReason::NoSealService,
+            }
         };
         self.check_written(state, place).await?;
         self.record(state, place).await?;
@@ -561,7 +613,7 @@ impl SecretItems {
                 self.os_store
                     .as_ref()
                     .ok_or_else(not_offered)?
-                    .keychain(service.as_str()),
+                    .keychain(&os_service_name(&self.data_folder, service)),
             ),
             SecretsPlace::SealedFile => Box::new(
                 self.items_file

@@ -1,9 +1,9 @@
 //! The `--settings` document every Claude Code process starts with: how long Claude Code keeps a
 //! conversation, its agent view held off, every message from another session let in, a session's
 //! whole permission rules, its advisor and output style, the command sandbox at Sandboxed, and in
-//! its `env` the telemetry switches and Claude Code's own helper caps, lifted; for a process
-//! pre-approved nothing, no allow rule and no sandbox, the person's own deny rules carried beside
-//! the session's.
+//! its `env` the variables the app sets on every process, a session process's command variables
+//! and the telemetry switches; for a process pre-approved nothing, no allow rule and no sandbox,
+//! the person's own deny rules carried beside the session's.
 
 pub(crate) mod private_file;
 pub(crate) mod telemetry_switches;
@@ -19,8 +19,12 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_workspace::git::process::environment::{
+    GIT_TERMINAL_PROMPT_OFF, NO_PROMPT_ENVIRONMENT,
+};
 
 use crate::background_work::{BackgroundWorkForms, plain_background_work_forms};
+use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::delivery::commands::ClaudeCommandChannel;
 use crate::driver::claude::session::rules::{
     ClaudeRulesError, compose_claude_session_rule_lists, compose_path_content,
@@ -39,6 +43,10 @@ use crate::run::posture::{CredentialDenyPath, CredentialDenyPathKind};
 /// session's own history never disappears under it. Written at every start and in each account
 /// home.
 pub(crate) const CLAUDE_CLEANUP_PERIOD_DAYS: u32 = 36_500;
+
+/// The setting that holds how many days Claude Code keeps a conversation file, as its settings
+/// files and the retention notice name it.
+pub(crate) const CLAUDE_CLEANUP_PERIOD_SETTING: &str = "cleanupPeriodDays";
 
 /// The shell tool, which the background deny rules and the Reviewed ask rule name.
 pub(crate) const CLAUDE_SHELL_TOOL_NAME: &str = "Bash";
@@ -68,21 +76,6 @@ impl Serialize for CrossSessionInboundAccepted {
     }
 }
 
-/// Claude Code's own helper caps, each at its largest value, which every process a session starts
-/// carries: the daemon's pre-tool hook applies the person's limit to each helper's start, and
-/// nothing bounds how deep helpers nest. The document carries them in its `env`, which outranks an
-/// `env` in the person's own settings files.
-const CLAUDE_LIFTED_HELPER_CAPS: [(&str, &str); 2] = [
-    (
-        "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
-        "9223372036854775807",
-    ),
-    (
-        "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS",
-        "9223372036854775807",
-    ),
-];
-
 /// The `--settings` document. `advisor_model` is `""` when the session's advisor is off, which
 /// outranks the person's own advisor, and absent where no advisor was picked, so Claude Code's own
 /// settings resolve it; `output_style` is absent where the session chose none. A short process's
@@ -111,8 +104,9 @@ pub(crate) struct ClaudeSpawnSettings {
     /// Every hook of the person's off, written only where `true`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) disable_all_hooks: bool,
-    /// The variables Claude Code sets inside the process, over its starting environment.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    /// The variables Claude Code sets inside the process, over its starting environment and the
+    /// person's own settings files: the app's own on every process, a session process's command
+    /// variables, and the telemetry switches.
     pub(crate) env: BTreeMap<&'static str, String>,
     /// No exporter headers helper, written with the telemetry switches.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -139,9 +133,9 @@ impl fmt::Debug for ClaudeSpawnSettings {
 }
 
 impl ClaudeSpawnSettings {
-    /// A short process's document: the cleanup period, the agent view off and messages from other
-    /// sessions let in, with every hook of the person's off where `are_hooks_off`, and no rules,
-    /// advisor, style or sandbox.
+    /// A short process's document: the cleanup period, the agent view off, messages from other
+    /// sessions let in and the app's variables, with every hook of the person's off where
+    /// `are_hooks_off`, and no rules, advisor, style or sandbox.
     pub(crate) fn short_process(are_hooks_off: bool) -> Self {
         Self {
             cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
@@ -152,7 +146,7 @@ impl ClaudeSpawnSettings {
             output_style: None,
             sandbox: None,
             disable_all_hooks: are_hooks_off,
-            env: BTreeMap::new(),
+            env: compose_app_variables(),
             otel_headers_helper: None,
         }
     }
@@ -329,8 +323,9 @@ pub(crate) fn compose_claude_permissions(
 }
 
 /// The `--settings` document for a process at the session's current `posture`, advisor, output
-/// style and own rules, its commands reaching `command_channel` where one opened, pre-approved
-/// what `pre_approvals` keeps and with Claude Code's own helper caps lifted. Fails as
+/// style and own rules, its commands reaching `command_channel` where one opened, asking no one
+/// for a credential unless `can_ask_for_credentials`, pre-approved what `pre_approvals` keeps, and
+/// with every variable the app sets, whatever it pre-approves. Fails as
 /// [`compose_claude_permissions`] does.
 pub(crate) fn compose_claude_spawn_settings(
     request: &ClaudePermissionsRequest<'_>,
@@ -338,12 +333,18 @@ pub(crate) fn compose_claude_spawn_settings(
     advisor: &ClaudeSessionAdvisor,
     output_style: Option<&str>,
     command_channel: Option<&ClaudeCommandChannel>,
+    can_ask_for_credentials: bool,
     pre_approvals: ClaudePreApprovals<'_>,
 ) -> Result<ClaudeSpawnSettings, ClaudeRulesError> {
     let writable_roots = posture
         .map(ExecutionPosture::writable_roots)
         .unwrap_or_default();
     let level = posture.map(ExecutionPosture::permission_level);
+    let mut env = compose_app_variables();
+    env.extend(compose_command_variables(
+        command_channel,
+        can_ask_for_credentials,
+    ));
     let mut permissions = compose_claude_permissions(request, writable_roots, level)?;
     let sandbox = match pre_approvals {
         ClaudePreApprovals::Kept => (level == Some(PermissionLevel::Sandboxed))
@@ -364,12 +365,44 @@ pub(crate) fn compose_claude_spawn_settings(
         output_style: output_style.map(str::to_owned),
         sandbox,
         disable_all_hooks: false,
-        env: CLAUDE_LIFTED_HELPER_CAPS
-            .into_iter()
-            .map(|(name, value)| (name, value.to_owned()))
-            .collect(),
+        env,
         otel_headers_helper: None,
     })
+}
+
+// The variables the app sets on every Claude Code process, from its descriptor: in the
+// document's `env` they outrank an `env` in the person's own settings files, which would overwrite
+// them in the starting environment.
+fn compose_app_variables() -> BTreeMap<&'static str, String> {
+    DESCRIPTOR
+        .settings_environment
+        .iter()
+        .map(|(name, value)| (*name, (*value).to_owned()))
+        .collect()
+}
+
+// The variables a session process's commands run with: git kept from asking on a terminal, and
+// `command_channel`'s wrapper and askpass where one opened; for a process that may ask no one, the
+// variables that fail a git or ssh question at once. In the document's `env` they outrank an `env`
+// in the person's own settings files, which would unwrap the commands in the starting environment.
+fn compose_command_variables(
+    command_channel: Option<&ClaudeCommandChannel>,
+    can_ask_for_credentials: bool,
+) -> Vec<(&'static str, String)> {
+    if !can_ask_for_credentials {
+        return NO_PROMPT_ENVIRONMENT
+            .iter()
+            .map(|(name, value)| (*name, (*value).to_owned()))
+            .collect();
+    }
+    let (prompt_variable, prompt_off) = GIT_TERMINAL_PROMPT_OFF;
+    std::iter::once((prompt_variable, prompt_off.to_owned()))
+        .chain(
+            command_channel
+                .into_iter()
+                .flat_map(|channel| channel.environment().iter().cloned()),
+        )
+        .collect()
 }
 
 /// The command sandbox at Sandboxed, writable in `writable_roots` and in `command_channel`'s
@@ -413,7 +446,7 @@ fn path_rule(tool: &str, path: &str, glob: Option<&str>, path_rules: PathRules) 
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use serde_json::{Value, json};
@@ -429,11 +462,14 @@ mod tests {
     use crate::background_work::BackgroundWorkForms;
     use crate::driver::PROVIDERS;
     use crate::driver::claude::DESCRIPTOR;
+    use crate::driver::claude::spawn::environment::compose_claude_environment_without_home;
+    use crate::driver::claude::spawn::legs::compose_claude_memory_folders;
     use crate::pricing::receiver::TelemetryTarget;
     use crate::pricing::receiver::bearers::{TelemetryBearers, TelemetryHolderId};
     use crate::run::posture::{
         CredentialDenyPath, CredentialDenyPathKind, compose_execution_posture,
     };
+    use crate::spawn_environment::{ReservedEnvironmentNames, SessionEnvironment};
 
     // Killed by the derived `Debug`, which writes the export's `Authorization` value into any log
     // line or panic that prints the document.
@@ -490,13 +526,15 @@ mod tests {
 
     // Killed by dropping the memory allows or the `//` anchor, by a `Write(` rule Claude Code never
     // reads, by narrowing the allows to `.md` files, which would keep the agent from its other
-    // memory files, or by dropping the background deny rules at Sandboxed.
+    // memory files, by dropping either spelling of the folder from the composition, by allowing
+    // the folder at another level (Yolo beside Sandboxed among them), or by dropping the
+    // background deny rules at Sandboxed.
     #[test]
     fn sandboxed_allows_the_agent_memory_folder_and_denies_background_work() {
-        let memory_folders = [
-            PathBuf::from("/Users/alice/.claude/agent-memory"),
-            PathBuf::from("/Users/alice/.ai-sidekicks/agent-memory"),
-        ];
+        let memory_folders = compose_claude_memory_folders(
+            Path::new("/Users/alice/.claude"),
+            Path::new("/Users/alice/.ai-sidekicks"),
+        );
         let request = ClaudePermissionsRequest {
             credential_deny_paths: &[],
             memory_folders: &memory_folders,
@@ -531,9 +569,18 @@ mod tests {
                 .any(|rule| rule == "Bash(claude agents *)")
         );
 
+        for level in [
+            PermissionLevel::Readonly,
+            PermissionLevel::Ask,
+            PermissionLevel::Reviewed,
+            PermissionLevel::Yolo,
+        ] {
+            let document =
+                compose_claude_permissions(&request, &[], Some(level)).expect("the rules compose");
+            assert_eq!(document.allow, [] as [String; 0], "{level:?}");
+        }
         let reviewed = compose_claude_permissions(&request, &[], Some(PermissionLevel::Reviewed))
             .expect("the rules compose");
-        assert_eq!(reviewed.allow, [] as [String; 0]);
         assert_eq!(reviewed.ask, ["Bash(rm *)"]);
     }
 
@@ -564,6 +611,7 @@ mod tests {
                 &ClaudeSessionAdvisor::Unpicked,
                 None,
                 None,
+                true,
                 pre_approvals,
             )
             .expect("the settings compose");
@@ -595,6 +643,7 @@ mod tests {
                 &advisor,
                 None,
                 None,
+                true,
                 ClaudePreApprovals::Kept,
             )
             .expect("the settings compose");
@@ -638,6 +687,7 @@ mod tests {
                 &ClaudeSessionAdvisor::Unpicked,
                 None,
                 None,
+                true,
                 pre_approvals,
             )
             .expect("the settings compose")
@@ -668,12 +718,14 @@ mod tests {
         );
     }
 
-    // Every process a session starts lifts Claude Code's helper caps, since the daemon's hook holds
-    // its helpers to the person's limit. Killed by a document whose `env` drops a lifted cap or
-    // lowers it, which lets an `env` in the person's own settings files, or Claude Code's own 20,
-    // cap the session's helpers below the person's limit or where the person set none.
+    // Killed by a variable dropped from a session's, a copy's, a process pre-approved nothing's or
+    // a short process's document or given another value there, which lets an `env` in the person's
+    // own settings files set it (the helper caps lowered under the person's limit or to Claude
+    // Code's own 20, a dialog deadline armed, the build updated mid-session, git asking on a
+    // terminal, a copy's git or ssh question waiting on a credential helper), by a short process
+    // given a session's command variables, and by any of them also set in the starting environment.
     #[test]
-    fn a_sessions_processes_lift_claude_codes_helper_caps() {
+    fn every_process_sets_the_apps_variables_in_its_document_alone() {
         let request = ClaudePermissionsRequest {
             credential_deny_paths: &[],
             memory_folders: &[],
@@ -681,23 +733,74 @@ mod tests {
             path_rules: PathRules::Posix,
             background_work: &BackgroundWorkForms::of_providers(PROVIDERS),
         };
+        let session_env = |can_ask_for_credentials, pre_approvals| {
+            let settings = compose_claude_spawn_settings(
+                &request,
+                None,
+                &ClaudeSessionAdvisor::Unpicked,
+                None,
+                None,
+                can_ask_for_credentials,
+                pre_approvals,
+            )
+            .expect("the settings compose");
+            serde_json::to_value(settings).expect("the settings serialize")["env"].clone()
+        };
+        let apps_variables = json!({
+            "DISABLE_AUTOUPDATER": "1",
+            "DISABLE_UPDATES": "1",
+            "CLAUDE_AUTO_BACKGROUND_TASKS": "1",
+            "CLAUDE_CODE_HARBOR_KITE": "1",
+            "CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS": "0",
+            "BASH_MAX_TIMEOUT_MS": "2147483647",
+            "CLAUDE_CODE_QUESTION_PREVIEW_FORMAT": "markdown",
+            "CLAUDE_CODE_QUESTION_EXTENDED": "1",
+            "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "9223372036854775807",
+            "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": "9223372036854775807",
+        });
+        let with = |pairs: &[(&str, &str)]| {
+            let mut env = apps_variables.clone();
+            for (name, value) in pairs {
+                env[*name] = json!(value);
+            }
+            env
+        };
 
-        let settings = compose_claude_spawn_settings(
-            &request,
-            None,
-            &ClaudeSessionAdvisor::Off,
-            None,
-            None,
+        let no_prompt = with(&[
+            ("GIT_ASKPASS", ""),
+            ("GCM_INTERACTIVE", "never"),
+            ("SSH_ASKPASS_REQUIRE", "never"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+        ]);
+        for pre_approvals in [
             ClaudePreApprovals::Kept,
-        )
-        .expect("the settings compose");
-
+            ClaudePreApprovals::DenyRulesOnly(&[]),
+        ] {
+            assert_eq!(
+                session_env(true, pre_approvals),
+                with(&[("GIT_TERMINAL_PROMPT", "0")]),
+                "{pre_approvals:?}"
+            );
+            assert_eq!(
+                session_env(false, pre_approvals),
+                no_prompt,
+                "{pre_approvals:?}"
+            );
+        }
         assert_eq!(
-            serde_json::to_value(settings).expect("the settings serialize")["env"],
-            json!({
-                "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "9223372036854775807",
-                "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": "9223372036854775807",
-            })
+            serde_json::to_value(ClaudeSpawnSettings::short_process(true))
+                .expect("the settings serialize")["env"],
+            apps_variables
         );
+        let reserved_names = ReservedEnvironmentNames::of_providers(&[]);
+        let environment = compose_claude_environment_without_home(SessionEnvironment {
+            base: &[],
+            every_project_rows: &[],
+            project_rows: &[],
+            reserved_names: &reserved_names,
+            rules: PathRules::Posix,
+        })
+        .expect("the environment builds");
+        assert_eq!(environment, [] as [(String, String); 0]);
     }
 }

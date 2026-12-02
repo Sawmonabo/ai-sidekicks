@@ -20,6 +20,7 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::mutex_lock::lock;
@@ -39,6 +40,7 @@ use self::daemon_services::{
 use self::driver::{ScriptedDriver, create_params};
 use self::starts::SCRIPTED_BUILD_VERSION;
 use crate::background_work::BackgroundWorkForms;
+use crate::bounded_poll::poll_until;
 use crate::command::running_set::RunningCommandSets;
 use crate::driver::claude::delivery::requests::ClaudeInboundRequests;
 use crate::driver::claude::delivery::stream::ClaudeSessionStream;
@@ -140,6 +142,7 @@ pub(crate) fn scripted_live_session(
             advisor: ClaudeSessionAdvisor::Unpicked,
             output_style: None,
             command_channel: None,
+            can_ask_for_credentials: true,
         },
         initialize: ClaudeInitializeDeclaration::default(),
         command_choices: async move { choices }.boxed().shared(),
@@ -343,6 +346,25 @@ impl ScriptedSession {
             .split_off(self.start_requests)
     }
 
+    /// Waits until the start's first settings reading has posted its `settingsLoaded` notice, which
+    /// a session's first start since the daemon began always posts, so a test reads what comes
+    /// after the start apart from it.
+    pub(crate) async fn wait_for_start_settings_reading(&self) {
+        poll_until(
+            || self.engine.deliveries(),
+            |deliveries| {
+                deliveries.iter().any(|delivery| {
+                    delivery.session_id == Some(self.session_id)
+                        && delivery
+                            .payload
+                            .as_ref()
+                            .is_some_and(|payload| payload["kind"] == "settingsLoaded")
+                })
+            },
+        )
+        .await;
+    }
+
     /// Hands the reader's next stream frame over, as the process wrote it.
     pub(crate) fn frame(&self, frame: &Value) {
         hand_scripted_frame(&*self.listener, &self.start.routes, self.session_id, frame);
@@ -431,7 +453,7 @@ impl ScriptedSession {
             run_id,
             ClaudeChildRunRoute {
                 session_id: self.session_id,
-                agent_id: agent_id.to_owned(),
+                agent_id: SubagentId::new(agent_id.to_owned()).expect("a test helper id is an id"),
                 parent_run_id,
                 binding_id: binding_id("helper"),
                 is_refused: false,

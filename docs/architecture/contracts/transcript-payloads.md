@@ -289,6 +289,9 @@ interface ChildRunSummary {
   runId: RunId;
   parentRunId: RunId;
   state: RunState;
+  // the cause its newest agent.run.failed recorded, null unless it reads `failed` with one; a
+  // provider's own helper whose lead's process ended reads `leadProcessEnded`
+  failureCause: RunFailureCause | null;
   // on the incomplete arm this is a LOWER BOUND — the count this daemon currently holds, not the
   // child run's true total, which by definition it cannot know
   eventCount: number;
@@ -575,6 +578,16 @@ interface QuestionAskedPayload {
     // The question itself, and the agent's own heading shown as the summary line only where it sent
     // one.
     text: string;
+    // The kind of answer the question takes, as its provider sent it, never guessed from the other
+    // members: a pick among the options (with typed text beside them), typed text, a number, a
+    // whole number or a yes-or-no. Claude Code's question carries its own `kind`; a Codex question
+    // is a choice where it lists options and text where it lists none; a tool server's form field
+    // and a workflow form wait's field take their kind from their schema type, `integer` and `flag`
+    // only there; a workflow reply wait's page and a path question are `text`. Typed text for a
+    // `number` or `integer` question that is not a number is refused `notANumber`, a number that is
+    // not whole for an `integer` one `notAWholeNumber`, and text that is neither `true` nor `false`
+    // for a `flag` one `notAFlag`.
+    kind: "choice" | "text" | "number" | "integer" | "flag";
     heading?: string;
     // The question's own helper line, drawn faint under its text, where it sent one.
     description?: string;
@@ -595,12 +608,14 @@ interface QuestionAskedPayload {
     // flow, and the person's turn afterwards records only that a secret was answered.
     secret: boolean;
     // True on a workflow form's `path` field: the card draws `Browse…`, which opens the platform's
-    // folder chooser, and NO option rows, and the question takes only a path or a skip.
+    // folder chooser, and NO option rows, and the question takes only a path or a skip. A path
+    // question is never secret and its `kind` is `text`.
     path?: boolean;
     // Whether the form must have this field answered. A tool server's form field and a workflow
     // wait's question set it; on a question with options it refuses typed text, and a workflow
     // wait's question with it true takes no skip. `default`, `minimum` and `maximum` come from a
-    // form or a Claude Code number question. Each is present only where its source sets it.
+    // form or a Claude Code number question. Each is present only where its source sets it, and
+    // `minimum`, `maximum`, `step` and `unit` only on a `number` or `integer` question.
     required?: boolean;
     // The answer the field starts from: the label of the option it preselects (several labels on a
     // field of several picks), or a typed field's value in its own type. A label is always one of

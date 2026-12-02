@@ -40,7 +40,6 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::test_registry::registry_of_first_provider;
 use sidekicks_session::directory::run_activity::ProjectSessionActivityReader;
 use sidekicks_std::port_registration::PortRegistration;
-use sidekicks_std::scheduler::budget::ProcessorMeter;
 use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart};
 use sidekicks_store::credential_store::os::TestStoreAccess;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -116,7 +115,6 @@ async fn mcp_methods_over(
     let inventory = Arc::new(McpInventoryService::new(McpInventorySources {
         providers: Arc::clone(&providers),
         reads: Arc::clone(&reads),
-        meter: ProcessorMeter::default(),
         projects: Arc::clone(&projects),
         store,
         tracker: Arc::new(McpServerStatusTracker::new(

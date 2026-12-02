@@ -30,6 +30,7 @@ use sidekicks_contracts::session::controls::methods::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::text_cut::cut_to_code_points;
@@ -49,6 +50,7 @@ use crate::driver::codex::output_speed::read_codex_declared_tier;
 use crate::driver::codex::permission_level::{codex_repository_root, compose_codex_profile_name};
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::service::supervisor::routing::read_codex_frame_thread_id;
+use crate::driver::codex::service::supervisor::running_turns::CodexTurnLease;
 use crate::driver::codex::session::detached_conversation::stop_detached_turn;
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::session::establishment::mcp_read::send_with_stale_name_resend;
@@ -114,6 +116,8 @@ struct CodexSideQuestion {
     stop: CancellationToken,
     // The copy's turn, once its start answered.
     turn_id: Option<String>,
+    // The copy's turn counted among its service's running turns, once its start answered.
+    turn_lease: Option<CodexTurnLease>,
 }
 
 /// What one frame of a copy did.
@@ -158,6 +162,7 @@ impl CodexSideQuestion {
             answered,
             stop,
             turn_id: None,
+            turn_lease: None,
         }
     }
 
@@ -285,6 +290,11 @@ impl CodexSideQuestions {
         }
         service.register_side_question_thread(copy_thread_id.clone(), params.session_id);
         drop(claim);
+        let lease = service
+            .dependencies()
+            .switching
+            .lease_copy_turn(&service)
+            .await;
         let started = match assert_active_permission_profile(
             &reply,
             &read_only_profile,
@@ -311,7 +321,7 @@ impl CodexSideQuestions {
                 return Err(error);
             }
         };
-        self.keep_live_turn(&copy_thread_id, turn_id).await;
+        self.keep_live_turn(&copy_thread_id, turn_id, lease).await;
         Ok(answer)
     }
 
@@ -402,7 +412,7 @@ impl CodexSideQuestions {
 
     // Keeps the live copy's started turn `turn_id` in its entry; where a close or the driver's
     // shutdown stopped the copy while its turn started, stops the turn and lets the copy go.
-    async fn keep_live_turn(&self, copy_thread_id: &str, turn_id: String) {
+    async fn keep_live_turn(&self, copy_thread_id: &str, turn_id: String, lease: CodexTurnLease) {
         let stopped = {
             let mut questions = self.lock();
             // A copy whose turn already ended was let go as it ended.
@@ -410,6 +420,7 @@ impl CodexSideQuestions {
                 return;
             };
             question.turn_id = Some(turn_id);
+            question.turn_lease = Some(lease);
             if !question.stop.is_cancelled() {
                 return;
             }
@@ -686,6 +697,7 @@ fn unanswered(
             .and_then(|error| error.get(member))
             .and_then(Value::as_str)
             .filter(|words| !words.trim().is_empty())
+            .map(scrub_credentials)
     };
     let refusal = read_codex_error_kind(error)
         .filter(|kind| CODEX_POLICY_REFUSALS.contains(&kind.as_str()))
@@ -696,8 +708,8 @@ fn unanswered(
                 wire_handle(DESCRIPTOR.provider_id().as_str())
                     .expect("a provider's id is a wire handle")
             }),
-            sentence: words("message").map(failure_detail),
-            explanation: words("additionalDetails").map(failure_detail),
+            sentence: words("message").as_deref().map(failure_detail),
+            explanation: words("additionalDetails").as_deref().map(failure_detail),
             safety_category: wire_handle(&kind),
         });
     match refusal {

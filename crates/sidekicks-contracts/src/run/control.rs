@@ -93,7 +93,7 @@ pub struct ProcessExitWithCode {
     )]
     #[schemars(with = "Never")]
     pub silent_seconds: Option<Never>,
-    /// The last lines it printed.
+    /// The last lines it printed, as a terminal shows them.
     pub output_tail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
 }
 
@@ -120,7 +120,7 @@ pub struct ProcessExitWithSignal {
     )]
     #[schemars(with = "Never")]
     pub silent_seconds: Option<Never>,
-    /// The last lines it printed.
+    /// The last lines it printed, as a terminal shows them.
     pub output_tail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
 }
 
@@ -147,7 +147,7 @@ pub struct ProcessExitAfterSilence {
     )]
     #[schemars(with = "Never")]
     pub signal: Option<Never>,
-    /// The last lines it printed.
+    /// The last lines it printed, as a terminal shows them.
     pub output_tail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
 }
 
@@ -268,6 +268,14 @@ macro_rules! run_state_change_members {
             )]
             #[schemars(with = "Never")]
             pub process_exit: Option<Never>,
+            /// Never present outside `failed`.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            pub provider: Option<Never>,
             $($extra)*
         });
     };
@@ -281,7 +289,7 @@ macro_rules! run_state_change_members {
 
 run_state_change_members! {
     /// A transition into any state but `interrupted`, `stopped` or `failed`, which carries no
-    /// failure cause, process exit or trigger.
+    /// failure cause, process exit, provider or trigger.
     pub struct RunStateChangeMembers: not_failed {
         /// Never present outside `interrupted` and `stopped`.
         #[serde(
@@ -317,7 +325,8 @@ run_state_change_members! {
         pub trigger: Option<StopTrigger>,
     }
 
-    /// A transition into `failed`, with its typed cause and its provider process's own exit.
+    /// A transition into `failed`, with its typed cause, the provider whose process ended under it
+    /// and how that process ended.
     pub struct RunFailedStateChangeMembers: failed {
         /// The run's typed failure cause.
         #[serde(
@@ -328,7 +337,8 @@ run_state_change_members! {
         #[schemars(with = "RunFailureCause")]
         #[garde(dive)]
         pub failure_cause: Option<RunFailureCause>,
-        /// How the provider process ended under the turn, where it ended on its own.
+        /// How the provider process ended under the turn, where it ended on its own and how it
+        /// ended was read.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -336,6 +346,15 @@ run_state_change_members! {
         )]
         #[schemars(with = "ProcessExit")]
         pub process_exit: Option<ProcessExit>,
+        /// The provider whose process ended under the turn, on every end of a lead by that end,
+        /// with or without `processExit`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ProviderId")]
+        pub provider: Option<ProviderId>,
         /// Never present outside `interrupted` and `stopped`.
         #[serde(
             default,
@@ -348,9 +367,9 @@ run_state_change_members! {
 }
 
 /// One run state transition as `agent.run.subscribe` delivers it, tagged on its new state, with its
-/// new run version; only a transition into `failed` carries a failure cause or a process exit, and
-/// only one into `interrupted` or `stopped` carries the daemon's own trigger. `sessionId` is
-/// carried by the subscription's scope, not repeated per event.
+/// new run version; only a transition into `failed` carries a failure cause or a process exit with
+/// its provider, and only one into `interrupted` or `stopped` carries the daemon's own trigger.
+/// `sessionId` is carried by the subscription's scope, not repeated per event.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(tag = "newState", rename_all = "camelCase")]
 pub enum RunStateChangeEvent {
@@ -400,8 +419,8 @@ pub struct AgentRunRolledBackEvent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(untagged)]
 pub enum RunStateStreamEvent {
-    /// A state transition.
-    StateChange(#[garde(dive)] RunStateChangeEvent),
+    /// A state transition, boxed since it is several times the size of the other deliveries.
+    StateChange(#[garde(dive)] Box<RunStateChangeEvent>),
     /// A rollback.
     RolledBack(#[garde(skip)] AgentRunRolledBackEvent),
     /// The provider's safety hold or its release.

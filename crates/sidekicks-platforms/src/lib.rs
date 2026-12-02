@@ -136,6 +136,8 @@ mod sign_in_move;
 mod socket;
 mod spawner;
 #[cfg(any(test, feature = "test-support"))]
+mod stand_in_keychain;
+#[cfg(any(test, feature = "test-support"))]
 mod stand_in_program;
 mod standard_streams;
 #[cfg(any(test, feature = "test-support"))]
@@ -144,13 +146,10 @@ mod system_folder;
 mod system_locale;
 mod terminal;
 #[cfg(any(test, feature = "test-support"))]
-mod test_place;
-#[cfg(any(test, feature = "test-support"))]
 mod test_program;
 #[cfg(test)]
 mod thread_cpu_time;
 mod tool_memory_cap;
-mod tree_removal;
 #[cfg(not(target_os = "linux"))]
 mod user_namespace;
 mod volume;
@@ -192,8 +191,8 @@ pub use code_signature::{CodeSignatureError, SignatureCheck};
 pub use credential_store::blocking::BlockingCredentialStore;
 pub use credential_store::seal::{CredentialSeal, SealFailure, SealHeader, SealKey};
 pub use credential_store::{
-    CredentialStore, CredentialStoreError, SecretStoreOffer, StoreAccount, StoreOpener,
-    login_keychain, secret_store_offer,
+    CredentialStore, CredentialStoreError, KEYCHAIN_CALL_TIMEOUT, SecretStoreOffer, StoreAccount,
+    StoreOpener, secret_store_offer,
 };
 pub use entry_identity::{EntryIdentity, IdentifiedEntry, NotAnEntryIdentity};
 pub use environment_value_limits::EnvironmentValueLimits;
@@ -256,10 +255,7 @@ pub use linux::volume::read_volume;
 #[cfg(target_os = "linux")]
 pub use linux::windowless_app::launch_app_windowless;
 #[cfg(target_os = "linux")]
-pub use linux::{
-    CREDENTIAL_STORE_LIVES_IN_THE_DATA_FOLDER, SHOULD_MEMORY_MAP_READS, machine_name,
-    windows_drive_mounts,
-};
+pub use linux::{SHOULD_MEMORY_MAP_READS, machine_name, windows_drive_mounts};
 #[cfg(target_os = "linux")]
 pub use linux::{wake_watch::WakeWatch, wall_clock_timer::WallClockTimer};
 pub use machine_name::MachineNameError;
@@ -320,10 +316,7 @@ pub use macos::wake_helper::{WakeHelper, wake_helper};
 #[cfg(target_os = "macos")]
 pub use macos::windowless_app::launch_app_windowless;
 #[cfg(target_os = "macos")]
-pub use macos::{
-    CREDENTIAL_STORE_LIVES_IN_THE_DATA_FOLDER, SHOULD_MEMORY_MAP_READS, machine_name,
-    windows_drive_mounts,
-};
+pub use macos::{SHOULD_MEMORY_MAP_READS, machine_name, windows_drive_mounts};
 #[cfg(target_os = "macos")]
 pub use macos::{wake_watch::WakeWatch, wall_clock_timer::WallClockTimer};
 #[cfg(not(target_os = "macos"))]
@@ -377,7 +370,7 @@ pub use posix::current_user::{current_user_id, current_user_name};
 #[cfg(unix)]
 pub use posix::disk::{
     flush_file, flush_folder, flush_open_file, is_on_network_file_system, read_exact_at,
-    volume_free_bytes,
+    sqlite_temporary_folder, volume_free_bytes,
 };
 #[cfg(unix)]
 pub use posix::entry_identity::{entry_identity, open_file_identity};
@@ -486,7 +479,9 @@ pub use posix::thread_cpu_time::thread_cpu_time;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use posix::uptime::uptime_line;
 #[cfg(unix)]
-pub(crate) use posix::volume_folder::{create_user_folder_in, is_owned_by_user};
+pub(crate) use posix::volume_folder::create_user_folder_in;
+#[cfg(unix)]
+pub use posix::volume_folder::is_owned_by_user;
 #[cfg(unix)]
 pub use posix::xdg_data_folders::XDG_DEFAULT_DATA_FOLDERS;
 pub use powershell_literal::quote_powershell_literal;
@@ -535,6 +530,8 @@ pub use socket::connection::found_no_listener;
 pub use socket::path::{SocketPathEntry, SocketPathRefused};
 pub use spawner::Spawner;
 #[cfg(any(test, feature = "test-support"))]
+pub use stand_in_keychain::{StandInKeychain, run_keychain_tool_stand_in};
+#[cfg(any(test, feature = "test-support"))]
 pub use stand_in_program::{
     StandInAnswer, StandInHold, StandInProgram, read_recorded_arguments, write_stand_in_program,
 };
@@ -556,11 +553,8 @@ pub use terminal::{
     TerminalSignalRoute, TerminalStart, TerminalWake, TerminalWaker,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use test_place::ubuntu_place;
-#[cfg(any(test, feature = "test-support"))]
 pub use test_program::{harness_test_name, pass_through_start, terminal_taking_start};
 pub use tool_memory_cap::TOOL_MEMORY_CAP_ENFORCEABLE;
-pub use tree_removal::remove_tree_awaited;
 #[cfg(not(target_os = "linux"))]
 pub use user_namespace::can_create_user_namespace;
 pub use volume::{
@@ -608,8 +602,6 @@ pub use windows::command_wrapper::{
     take_inherited_secret, wait_for_exit, wait_for_terminal_command,
 };
 #[cfg(target_os = "windows")]
-pub use windows::credential_store::CREDENTIAL_STORE_LIVES_IN_THE_DATA_FOLDER;
-#[cfg(target_os = "windows")]
 pub use windows::ctrl_c::{CtrlCListener, ctrl_c, end_as_ctrl_c, wait_through_ctrl_c};
 #[cfg(target_os = "windows")]
 pub use windows::current_user::{current_user_id, current_user_name};
@@ -618,7 +610,8 @@ pub use windows::descriptor_path::read_descriptor_path;
 #[cfg(target_os = "windows")]
 pub use windows::disk::{
     FlushFailure, SHOULD_MEMORY_MAP_READS, flush_file, flush_folder, flush_open_file,
-    is_on_network_file_system, read_exact_at, volume_free_bytes, windows_drive_mounts,
+    is_on_network_file_system, read_exact_at, sqlite_temporary_folder, volume_free_bytes,
+    windows_drive_mounts,
 };
 #[cfg(target_os = "windows")]
 pub use windows::entry_identity::{entry_identity, open_file_identity};
@@ -746,7 +739,9 @@ pub use windows::terminal::{
 #[cfg(target_os = "windows")]
 pub use windows::thread_cpu_time::thread_cpu_time;
 #[cfg(target_os = "windows")]
-pub(crate) use windows::volume::folder::{create_user_folder_in, is_owned_by_user};
+pub(crate) use windows::volume::folder::create_user_folder_in;
+#[cfg(target_os = "windows")]
+pub use windows::volume::folder::is_owned_by_user;
 #[cfg(target_os = "windows")]
 pub use windows::volume::read_volume;
 #[cfg(target_os = "windows")]

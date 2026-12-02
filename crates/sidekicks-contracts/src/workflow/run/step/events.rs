@@ -263,8 +263,8 @@ workflow_step_event! {
 
 workflow_step_event! {
     /// `workflow.phase.waitingOnMemory`: the memory gate holds the step before it starts, written
-    /// on entry to the hold and every 30 seconds while it lasts; memory is the only pool, so the
-    /// payload names none.
+    /// on entry to the hold and every 30 seconds while it lasts; the gate weighs memory alone, so
+    /// the payload names nothing else.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub struct WorkflowPhaseWaitingOnMemoryPayload {

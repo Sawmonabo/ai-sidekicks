@@ -44,6 +44,7 @@ use crate::driver::codex::service::registry::CodexHomeResolver;
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::session::lifecycle_call::{CodexLifecycleCall, call_codex_lifecycle};
+use crate::driver::codex::session::recovery::build_move::CodexServiceRestart;
 use crate::driver::codex::session::side_questions::wait_for_side_question_answer;
 use crate::driver::codex::session::starting_level::read_codex_starting_level;
 use crate::driver::contract::error::DriverError;
@@ -264,10 +265,10 @@ impl CodexDriver {
 
     /// The models of the account the params name, else of Codex's current account, each with its
     /// windows from the catalog dump; once they are read, the reviewer's models are marked in use
-    /// on the price list. A catalog read that asks for a restart restarts the service and reads
-    /// once more. Refused `provider.account.notRegistered` or `provider.account.current.notSet`
-    /// with no account named and none to run on; fails as the service's start or the catalog read
-    /// fails.
+    /// on the price list. A catalog read that asks for a restart starts a second service beside it
+    /// on the build the program resolves to now and reads once more there. Refused
+    /// `provider.account.notRegistered` or `provider.account.current.notSet` with no account named
+    /// and none to run on; fails as the service's start or the catalog read fails.
     pub(crate) async fn list_models(
         &self,
         params: ListModelsParams,
@@ -276,7 +277,7 @@ impl CodexDriver {
             Some(provider_account_id) => provider_account_id,
             None => read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id()).await?,
         };
-        let service = self.registry.service_for(&provider_account_id).await?;
+        let mut service = self.registry.service_for(&provider_account_id).await?;
         let models = match read_service_models(&service).await {
             Err(DriverError::Internal(error))
                 if error
@@ -285,8 +286,10 @@ impl CodexDriver {
             {
                 self.parts()?
                     .recovery
-                    .restart_and_wait(&service, None)
+                    .restart_and_wait(&service, CodexServiceRestart::Beside(None))
                     .await?;
+                // The home's service is now the one started beside the first.
+                service = self.registry.service_for(&provider_account_id).await?;
                 read_service_models(&service).await?
             }
             read => read?,
@@ -332,7 +335,7 @@ impl CodexDriver {
 
     /// Removes the folders of MCP sign-ins a stopped daemon left. Fails as the removal fails.
     pub(crate) async fn remove_left_sign_in_folders(&self) -> Result<(), DriverError> {
-        sidekicks_platforms::remove_tree_awaited(&self.registry.mcp_sign_in_folder())
+        sidekicks_std::file::remove_tree_awaited(&self.registry.mcp_sign_in_folder())
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))
     }

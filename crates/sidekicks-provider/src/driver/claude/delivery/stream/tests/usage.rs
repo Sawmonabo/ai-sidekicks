@@ -97,13 +97,15 @@ async fn a_rate_limit_event_hands_the_accounts_quota_windows_to_the_usage_record
             vec![
                 ProviderQuotaWindow {
                     limit_id: "session".to_owned(),
-                    window_mins: 300,
+                    window_mins: Some(300),
+                    label: None,
                     used_percent: 25.0,
                     resets_at: at(1_790_125_200),
                 },
                 ProviderQuotaWindow {
                     limit_id: "weekly_all".to_owned(),
-                    window_mins: 10_080,
+                    window_mins: Some(10_080),
+                    label: None,
                     used_percent: 50.0,
                     resets_at: at(1_790_524_800),
                 },
@@ -278,11 +280,13 @@ fn priced_message(message_id: &str, model: &str, input: u64, output: u64) -> Val
     })
 }
 
-// Killed by pricing from `modelUsage`, which a resumed process starts at its earlier turns' totals
-// (5,100,000 first), by subtracting the previous result's figure (25,000 and 25,000), by pricing
-// in dollars rather than micro-dollars, by keeping the larger-window mark on an entry's model (each
-// turn priced from the table instead), and by charging a turn's rows to one account after its
-// account moved. The record writes one cost event per account a priced request's rows name.
+// Each result is priced at the spend it states since the previous one, shared among the accounts
+// its rows were charged to: 100,000 micro-dollars to the first account, then 150,000 split between
+// it and the account the binding moved to between two rows of the second result. Killed by pricing
+// from `modelUsage`, which a resumed process starts at its earlier turns' totals (5,100,000 first),
+// by subtracting the previous result's figure (25,000 and 25,000), by pricing in dollars rather
+// than micro-dollars, by keeping the larger-window mark on an entry's model (each turn priced from
+// the table instead), and by a result's spend charged whole to one account where its rows name two.
 #[tokio::test]
 async fn each_result_prices_the_spend_it_states_since_the_previous_result() {
     let scratch = tempfile::tempdir().expect("a scratch folder is made");

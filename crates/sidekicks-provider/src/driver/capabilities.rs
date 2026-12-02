@@ -1,6 +1,8 @@
-//! The capability flags a driver declares: the daemon's own gate on capability-bound calls, which
-//! no client reads. The daemon stores one row per flag, in this order, through its writer, so a
-//! cold start answers without asking the driver.
+//! The capability flags a driver declares: the daemon's own gate on capability-bound calls. No
+//! client reads the flags themselves; `provider.list` carries the two moves to the background as
+//! the section's own booleans, so a screen can gray the control before the press. The daemon
+//! stores one row per flag, in this order, through its writer, so a cold start answers without
+//! asking the driver.
 
 use std::collections::BTreeMap;
 
@@ -63,6 +65,10 @@ pub enum DriverCapabilityFlag {
     ProviderCommands,
     /// A faster-output mode the person sets and the provider declares a state for.
     OutputSpeed,
+    /// Moves a running command the agent waits on to the background.
+    CommandBackground,
+    /// Moves a helper of its own that a thread waits on to the background.
+    HelperBackground,
 }
 
 /// Each capability flag's value: every flag present, no other member.

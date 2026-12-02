@@ -29,7 +29,10 @@ use crate::mutation::receipts::tests::idempotency_key;
 use crate::mutation::service::removal_sign_out::McpRemovalSignOut as _;
 use crate::mutation::service::tests::{ScriptedServer, WriteHook, delete, scripted_driver};
 use crate::mutation::service::{McpMutationService, McpMutationSources};
-use crate::sign_in::address_digest::{ServerAddressDigest, ServerAddressKey};
+use crate::sign_in::address_digest::{
+    ADDRESS_KEY_ACCOUNT, ServerAddressDigest, ServerAddressKey, ServerAddressKeys,
+};
+use crate::sign_in::admitted_client::AdmittedClientStore;
 use crate::sign_in::server::tests::{
     TestSources, answer_address_read, docs_binding, driver_declaring, remote_declaration,
     test_sources,
@@ -227,7 +230,7 @@ async fn a_refused_keychain_leaves_the_removal_landed_and_its_sign_out_owed() {
     .await;
     harness
         .platform_store
-        .refuse_next_call(KeychainService::McpSignIns.as_str(), digest.as_str());
+        .refuse_next_call(&harness.sign_in_service_name, digest.as_str());
 
     let removed = removal
         .mutations
@@ -533,6 +536,92 @@ async fn no_row_or_keychain_account_holds_a_signed_in_address() {
     );
 }
 
+// A re-key with no kept sign-in to move still moves each binding's last declared address and its
+// server's admitted client to the new key's digest of the address the binding declares, and a
+// binding whose address no longer reads keeps neither, so no row is left at a digest the lost key
+// made. Killed by the rewrite skipped where no sign-in moved and by the bindings left unpaired
+// (both leave the rows at the old digests, the mark unread at the new one), and by an unpaired
+// row kept.
+#[tokio::test]
+async fn a_re_key_with_no_kept_sign_in_leaves_no_row_at_an_old_digest() {
+    let docs_address = McpServerAddress::new("https://docs.example.test/mcp").expect("an address");
+    let notes_address =
+        McpServerAddress::new("https://notes.example.test/mcp").expect("an address");
+    let mut docs = driver_declaring(vec![remote_declaration(
+        &docs_binding(),
+        docs_address.as_str(),
+    )]);
+    answer_address_read(
+        &mut docs,
+        Ok(McpServerAddressReading::Declared(docs_address.clone())),
+    );
+    let mut notes = driver_declaring(vec![remote_declaration(
+        &notes_binding(),
+        notes_address.as_str(),
+    )]);
+    answer_address_read(&mut notes, Ok(McpServerAddressReading::Unreadable));
+    let harness = harness().await;
+    let removal = removal_over(vec![Arc::new(docs), Arc::new(notes)], &harness).await;
+    let admitted_clients = AdmittedClientStore::new(
+        Arc::clone(&removal.sources.reads),
+        Arc::clone(&removal.sources.writer),
+    );
+    let mut old_digests = Vec::new();
+    for (binding, address) in [
+        (docs_binding(), &docs_address),
+        (notes_binding(), &notes_address),
+    ] {
+        let digest = removal
+            .owed
+            .note_declared(&binding, address)
+            .await
+            .expect("the address is kept");
+        admitted_clients
+            .mark_own_client_unfinished(&digest)
+            .await
+            .expect("the mark is kept");
+        old_digests.push(digest);
+    }
+
+    harness
+        .keychain
+        .remove(ADDRESS_KEY_ACCOUNT)
+        .await
+        .expect("the key is lost");
+    let next_life = ServerAddressKeys::new(Arc::clone(&harness.keychain));
+    next_life.follow_moves_with(Arc::clone(&removal.owed.records) as _);
+    let key = next_life.read().await.expect("a new key is made");
+
+    let new_docs = key.digest(&docs_address);
+    assert_eq!(
+        removal
+            .owed
+            .read_last_declared(&docs_binding())
+            .await
+            .expect("the binding reads"),
+        Some(new_docs.clone())
+    );
+    assert_eq!(
+        removal
+            .owed
+            .read_last_declared(&notes_binding())
+            .await
+            .expect("the binding reads"),
+        None
+    );
+    let admitted = admitted_clients
+        .read(&new_docs)
+        .await
+        .expect("the mark reads");
+    assert!(admitted.is_some_and(|admitted| admitted.is_own_client_unfinished));
+    for old in &old_digests {
+        assert_eq!(
+            admitted_clients.read(old).await.expect("the mark reads"),
+            None
+        );
+    }
+}
+
 // A removal that lands while a settle's scan runs, the scan having read its binding still
 // declared, keeps its record through that settle and is signed out by the run its own settle
 // asks for. Killed by a settle that checks only the removals counted now: the scan's stale reading
@@ -610,6 +699,93 @@ async fn a_removal_landing_during_a_scan_keeps_its_record_for_its_own_settle() {
         removed
     };
     let ((), removed) = tokio::join!(outside, landing);
+
+    assert!(removed.is_ok(), "the removal lands");
+    assert!(!is_held(&harness, &server).await);
+    assert_eq!(received_revocations(&server).await.len(), 1);
+    assert_eq!(
+        records(&removal.owed).await,
+        Vec::<ServerAddressDigest>::new()
+    );
+}
+
+// A removal counted before a settle began, whose write lands and whose hold drops while that
+// settle's scan holds its binding still declared, keeps its record through that settle and is
+// signed out by its own. Killed by a release that does not stamp the server: the earlier settle
+// clears the record from its stale reading and the item stays.
+#[tokio::test]
+async fn a_removal_released_during_an_earlier_settles_scan_still_signs_out() {
+    let (server, harness, _authorizer) = signed_in(StatusCode::OK, None, None).await;
+    let (scan_reached, release_scan) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (reached_by_driver, release_for_driver) =
+        (Arc::clone(&scan_reached), Arc::clone(&release_scan));
+    let is_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed_for_driver = Arc::clone(&is_armed);
+    let mut notes = driver_declaring(vec![remote_declaration(
+        &notes_binding(),
+        "https://notes.example.test/mcp",
+    )]);
+    notes
+        .expect_read_mcp_server_addresses()
+        .returning(move |requests| {
+            let blocks = armed_for_driver.swap(false, std::sync::atomic::Ordering::SeqCst);
+            let (reached, release) = (
+                Arc::clone(&reached_by_driver),
+                Arc::clone(&release_for_driver),
+            );
+            async move {
+                if blocks {
+                    reached.notify_one();
+                    release.notified().await;
+                }
+                requests
+                    .iter()
+                    .map(|_request| {
+                        Ok(McpServerAddressReading::Declared(
+                            McpServerAddress::new("https://notes.example.test/mcp")
+                                .expect("an address"),
+                        ))
+                    })
+                    .collect()
+            }
+            .boxed()
+        });
+    let (write_reached, go_write) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (reached_by_write, go_for_write) = (Arc::clone(&write_reached), Arc::clone(&go_write));
+    let waiting: WriteHook = Arc::new(move || {
+        let (reached, go) = (Arc::clone(&reached_by_write), Arc::clone(&go_for_write));
+        async move {
+            reached.notify_one();
+            go.notified().await;
+        }
+        .boxed()
+    });
+    let removal = removal_over(
+        vec![
+            docs_driver(&server, Some(address(&server)), waiting),
+            Arc::new(notes),
+        ],
+        &harness,
+    )
+    .await;
+
+    let removed = removal
+        .mutations
+        .delete(delete(&first_provider(), &idempotency_key(), "docs"));
+    let earlier = async {
+        write_reached.notified().await;
+        is_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        removal.owed.settle_after_request().await;
+    };
+    let landing = async {
+        scan_reached.notified().await;
+        go_write.notify_one();
+        while !lock(&removal.owed.in_flight).counts.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        release_scan.notify_one();
+    };
+    let (removed, (), ()) = tokio::join!(removed, earlier, landing);
 
     assert!(removed.is_ok(), "the removal lands");
     assert!(!is_held(&harness, &server).await);

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_platforms::PathRules;
@@ -39,13 +40,15 @@ use crate::driver::claude::spawn::legs::{
 };
 use crate::driver::claude::spawn::settings::ClaudePreApprovals;
 use crate::driver::contract::error::DriverError;
-use crate::driver::session_control::{NameSessionParams, SubagentPolicy, run_naming_pass_until};
+use crate::driver::session_control::{
+    NameSessionParams, NamingFirstMessage, SessionToolServer, SubagentPolicy, run_naming_pass_until,
+};
 use crate::outbound_text::{OutboundText, OutboundTextOrigin};
 use crate::port::usage_sink::MeteredUsageOwner;
 
-/// The model a naming pass runs on when no process of the session is live: the small model
-/// Claude Code's own title pass runs on.
-const CLAUDE_NAMING_MODEL: &str = "haiku";
+/// The model a process on a session with no live process runs on, a naming pass's among them: the
+/// small model Claude Code's own title pass runs on.
+const CLAUDE_RESTING_PROCESS_MODEL: &str = "haiku";
 
 /// How long a whole naming pass may run, its title verb and its one-turn pass together: as long
 /// as one request to the process may wait.
@@ -116,7 +119,15 @@ async fn draw_claude_title(
     let legs = if let Some(live) = live {
         super::controls::one_turn_legs(live, None, None)
     } else {
-        compose_naming_legs(sources, params.session_id, account.clone(), None).await?
+        compose_resting_legs(
+            sources,
+            params.session_id,
+            account.clone(),
+            None,
+            None,
+            None,
+        )
+        .await?
     };
     let charge = ClaudeOneTurnCharge {
         session_id: params.session_id,
@@ -183,22 +194,33 @@ pub(crate) async fn stored_claude_conversation(
     provider_session_id: String,
     conversation_home: Option<&Path>,
 ) -> Result<ClaudeEndedConversation, DriverError> {
-    let legs =
-        compose_naming_legs(sources, session_id, provider_account_id, conversation_home).await?;
+    let legs = compose_resting_legs(
+        sources,
+        session_id,
+        provider_account_id,
+        conversation_home,
+        None,
+        None,
+    )
+    .await?;
     Ok(ClaudeEndedConversation {
         provider_session_id,
         spawn_environment: legs.spawn_environment,
     })
 }
 
-// The legs of a naming pass on a session with no live process: its folder and the home of
-// `provider_account_id`'s account, or `conversation_home` where one is given, the small model, no
-// tools and no level, since the pass's one turn asks for nothing.
-async fn compose_naming_legs(
+/// The legs of a process on a session with no live process: its folder and the home of
+/// `provider_account_id`'s account, or `conversation_home` where one is given, the small model and
+/// no helper, since no turn the person asked for runs on it, with `tool_servers` and
+/// `execution_posture` where the process reaches the session's servers. Fails as the session's
+/// folder, its stored settings or the legs cannot be composed.
+pub(crate) async fn compose_resting_legs(
     sources: &ClaudeSpawnSources,
     session_id: SessionId,
     provider_account_id: ProviderAccountId,
     conversation_home: Option<&Path>,
+    tool_servers: Option<Vec<SessionToolServer>>,
+    execution_posture: Option<ExecutionPosture>,
 ) -> Result<ClaudeSpawnBoundLegs, DriverError> {
     let no_rows: ProviderRowValues = Record::default();
     let context = resolve_claude_spawn_context(
@@ -214,11 +236,10 @@ async fn compose_naming_legs(
     build_claude_spawn_bound_legs(
         ClaudeSpawnLegsRequest {
             session_id,
-            model: CLAUDE_NAMING_MODEL.to_owned(),
-            execution_posture: None,
-            // The naming pass starts no helper.
+            model: CLAUDE_RESTING_PROCESS_MODEL.to_owned(),
+            execution_posture,
             subagent_policy: Some(SubagentPolicy::Disabled {}),
-            tool_servers: None,
+            tool_servers,
             output_schema: None,
             on_mcp_server_status: None,
             command_channel: None,
@@ -268,9 +289,16 @@ async fn run_naming_turn(
         .await
 }
 
-// What the session is about, as its first exchange shows it.
-fn compose_naming_description(first_message: &str, first_reply: &str) -> String {
-    format!("The person wrote:\n{first_message}\n\nThe reply began:\n{first_reply}")
+// What the session is about, as its first exchange shows it; a message of files alone is said to
+// be files, so its stand-in words are not read as the person's.
+fn compose_naming_description(first_message: &NamingFirstMessage, first_reply: &str) -> String {
+    let opening = match first_message {
+        NamingFirstMessage::Words(words) => format!("The person wrote:\n{words}"),
+        NamingFirstMessage::FilesAlone(carried) => {
+            format!("The person sent files with no words: {carried}.")
+        }
+    };
+    format!("{opening}\n\nThe reply began:\n{first_reply}")
 }
 
 // The one-turn pass's message.

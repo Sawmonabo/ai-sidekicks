@@ -31,6 +31,9 @@ use crate::thread_frame_router::{ThreadFrameFamilyClass, ThreadScopedFrameCapabi
 /// helper's.
 pub(crate) const CODEX_THREAD_STARTED_METHOD: &str = "thread/started";
 
+/// The `thread/goal/updated` method, which reports a conversation's goal as it now stands.
+pub(crate) const CODEX_THREAD_GOAL_UPDATED_METHOD: &str = "thread/goal/updated";
+
 /// The `thread/tokenUsage/updated` method, metered by the usage accountant.
 pub(crate) const CODEX_THREAD_TOKEN_USAGE_METHOD: &str = "thread/tokenUsage/updated";
 
@@ -125,8 +128,6 @@ pub(crate) enum CodexInboundMethod {
     ItemCommandExecutionRequestApproval,
     ItemFileChangeRequestApproval,
     ItemPermissionsRequestApproval,
-    ExecCommandApproval,
-    ApplyPatchApproval,
     AttestationGenerate,
     AccountChatgptAuthTokensRefresh,
     ThreadStarted,
@@ -204,8 +205,6 @@ impl CodexInboundMethod {
             Self::ItemCommandExecutionRequestApproval => "item/commandExecution/requestApproval",
             Self::ItemFileChangeRequestApproval => "item/fileChange/requestApproval",
             Self::ItemPermissionsRequestApproval => "item/permissions/requestApproval",
-            Self::ExecCommandApproval => "execCommandApproval",
-            Self::ApplyPatchApproval => "applyPatchApproval",
             Self::AttestationGenerate => "attestation/generate",
             Self::AccountChatgptAuthTokensRefresh => "account/chatgptAuthTokens/refresh",
             Self::ThreadStarted => CODEX_THREAD_STARTED_METHOD,
@@ -225,7 +224,7 @@ impl CodexInboundMethod {
             Self::ServerRequestResolved => "serverRequest/resolved",
             Self::HookCompleted => "hook/completed",
             Self::SkillsChanged => CODEX_SKILLS_CHANGED_METHOD,
-            Self::ThreadGoalUpdated => "thread/goal/updated",
+            Self::ThreadGoalUpdated => CODEX_THREAD_GOAL_UPDATED_METHOD,
             Self::ThreadGoalCleared => "thread/goal/cleared",
             Self::AccountRateLimitsUpdated => "account/rateLimits/updated",
             Self::McpServerStartupStatusUpdated => CODEX_MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD,
@@ -266,19 +265,18 @@ impl CodexInboundMethod {
     fn row(self) -> CodexFrameRow {
         use CodexFrameReading::{Emits, EmitsEvent, Reads};
         match self {
-            // Server requests. The approval methods, `execCommandApproval` and `applyPatchApproval`
-            // among them, are the approval card; a question and a tool server's question are the
-            // questions card, Codex's own approval of a tool-server call splitting off by its kind;
-            // `item/tool/call` is a daemon tool's call.
+            // Server requests. The approval methods are the approval card; a question and a tool
+            // server's question are the questions card, Codex's own approval of a tool-server call
+            // splitting off by its kind; `item/tool/call` is a daemon tool's call.
             Self::ItemToolCall => request(ASK, Emits(NormalizedEventKind::ToolStart)),
             Self::ItemToolRequestUserInput | Self::McpServerElicitationRequest => {
                 request(ASK, Emits(NormalizedEventKind::UserInputRequest))
             }
             Self::ItemCommandExecutionRequestApproval
             | Self::ItemFileChangeRequestApproval
-            | Self::ItemPermissionsRequestApproval
-            | Self::ExecCommandApproval
-            | Self::ApplyPatchApproval => request(ASK, Emits(NormalizedEventKind::ApprovalRequest)),
+            | Self::ItemPermissionsRequestApproval => {
+                request(ASK, Emits(NormalizedEventKind::ApprovalRequest))
+            }
             Self::AttestationGenerate => request(
                 CONNECTION,
                 Reads("declined at negotiation, so it is refused on the transport"),

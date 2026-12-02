@@ -165,6 +165,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_turn_claude_code_starts_itself_runs_on_its_own_run_or_is_interrupted() {
         let session = ScriptedSession::new().await;
+        session.wait_for_start_settings_reading().await;
+        let start_calls = session.engine.calls().len();
+        let start_deliveries = session.engine.deliveries().len();
         for frame in turn() {
             session.frame(&frame);
         }
@@ -174,7 +177,7 @@ mod tests {
             .engine
             .first_daemon_turn_run()
             .expect("the turn's run opens");
-        let calls = session.engine.calls();
+        let calls = session.engine.calls().split_off(start_calls);
         assert_eq!(
             calls.first(),
             Some(&EngineCall::StartDaemonTurn(run_id)),
@@ -185,6 +188,7 @@ mod tests {
             session
                 .engine
                 .deliveries()
+                .split_off(start_deliveries)
                 .iter()
                 .all(|delivery| delivery.binding_id == Some(binding_id("daemon-turn")))
         );

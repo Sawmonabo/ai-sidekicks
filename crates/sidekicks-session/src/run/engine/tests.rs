@@ -232,6 +232,7 @@ pub(crate) async fn send(
             "actor": "device-1",
             "deviceId": "device-1",
             "message": "Go on",
+            "firstWords": "Go on",
         },
     }))
     .expect("the test writes a sent message");
@@ -373,7 +374,7 @@ pub(crate) fn continue_request(
 ) -> RunContinueRequest {
     RunContinueRequest {
         turn: turn_start(run_id, start_driver),
-        opening_words: FreeFormText::new("Go on.".to_owned()).expect("a test message"),
+        opening_words: Some(FreeFormText::new("Go on.".to_owned()).expect("a test message")),
     }
 }
 

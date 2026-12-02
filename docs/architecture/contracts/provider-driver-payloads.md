@@ -229,7 +229,8 @@ interface ListProviderCommandsParams {
 
 // The DRIVER-FACING params of `listModels`. The daemon names the session and its own bound account
 // for the session's own provider, and neither for every other provider, which reads its default
-// account.
+// account. For a list no session asks for it names no session and each registered account of the
+// provider in turn, or no account for a provider that has none.
 interface ListModelsParams {
   sessionId: SessionId | null;
   providerAccountId: ProviderAccountId | null;
@@ -254,13 +255,33 @@ interface ProviderReadFailure {
   providerFailureDetail?: string;
 }
 
-// `provider.model.list {sessionId}` answers one outcome per installed provider, the session's own
-// provider first and then the provider table's order; a provider whose bare command name no search
-// found is not installed and has no entry. Each entry is its catalog or the failure its read
-// answered, so one provider's outage never hides another's models and a failure never reads as an
-// empty catalog.
+// The request of `provider.model.list`: the session whose model control reads the catalog, or no
+// session for a page that has none, such as Settings › General's `Commit and pull request text`.
+interface ProviderModelListRequest {
+  sessionId?: SessionId;
+}
+
+// `provider.model.list` answers one outcome per installed provider in the provider table's order,
+// the order the Provider accounts page lists providers. With `sessionId` the session's own provider
+// comes first, read against the session's own bound account, and every other provider against its
+// default account. Without it no provider is put first, and each is read against every account
+// registered for it at once, the reads merged into one catalog: each row once, by its id and
+// window, the default account's rows first, and at most one row marked `isDefault`, the default
+// account's own mark, since a generation with no session runs on that account; a row any other
+// account lists carries no mark, and none is marked where the default account's read failed or the
+// provider has no default account. The entry lists whenever one account's read listed, naming in
+// `unreadAccounts` each account whose read failed, with that read's failure, absent where every
+// account was read; it fails only when no account's read listed, with the default account's
+// failure where it has one. A provider whose bare command name no search found is not installed
+// and has no entry. Each entry is its catalog or the failure its read answered, so one provider's
+// outage never hides another's models and a failure never reads as an empty catalog. The models
+// are in the provider's own order, and a model the provider hides is never listed.
 type ProviderModelReport =
-  | { providerName: ProviderId; models: ProviderModel[] }
+  | {
+      providerName: ProviderId;
+      models: ProviderModel[];
+      unreadAccounts?: { providerAccountId: ProviderAccountId; failure: ProviderReadFailure }[];
+    }
   | { providerName: ProviderId; failure: ProviderReadFailure };
 
 interface ProviderModelListResponse {
@@ -521,7 +542,7 @@ interface ResumeSessionParams {
   // a capability one: a resume that re-resolved "whichever account is current now" would move a
   // live run's spend onto an account it was never admitted against, mid-run, with the receipt's
   // per-paying-account key still claiming the original. Moving the current account moves a live
-  // SESSION in place at its next request, the cost splitting at the provider's acknowledgment —
+  // SESSION between its turns, each turn's cost staying on the account the turn ran on —
   // never by re-resolving this stamp at a resume. The session's own total keeps counting across
   // that move: the requests before it stay under the account they ran on, the requests after it
   // under the new one, and the receipt carries both as account rows summing to one total. Read back
@@ -652,7 +673,7 @@ interface InterruptPayload {
 
 interface ApplyInterventionResponse {
   // the complete driver-level vocabulary — `rejected` / `expired` are orchestration-layer verdicts
-  // rendered around driver dispatch, never driver-returned (Spec-004 §Required Behavior; normative
+  // rendered around driver dispatch, never driver-returned (Spec-004 §Required Behavior; the
   // mapping in queue-and-intervention-model.md §Driver Result To Lifecycle Mapping)
   status: "applied" | "degraded";
   // names the fallback the orchestration layer took, present only on `degraded`
@@ -709,29 +730,26 @@ type MoveSessionToForkResult =
 // `session.goal.cleared`, never a status (Spec-005; [Spec-014 §Session
 // Goals](../../specs/014-multi-agent-orchestration.md#session-goals)). Durable truth is those
 // events; driver-held state is never the recovery source.
+// Addressing is the session alone: the goal goes to the session's lead conversation, and the
+// driver reaches the agent's live binding itself, opening the session when no process runs it, so
+// a session that has never run (no binding, no run) takes a goal too.
 interface SetSessionGoalParams {
   sessionId: SessionId;
-  // Leg addressing: the goal goes to the target agent's live binding, and `run` → bindings is
-  // 1:many in the store (store-minted surrogate ids; e.g. a posture relaunch mints a new binding
-  // for the same run) — so the BINDING is the leg key. The driver resolves its provider session
-  // from the binding it established at createSession/resumeSession (DriverResumeResult already
-  // returns bindingId); runId rides along for run-scoped context and telemetry.
-  bindingId: string;
-  runId: RunId;
-  goalText: string;
+  goalText: string; // the condition as typed
 }
 
 interface ClearSessionGoalParams {
   sessionId: SessionId;
-  bindingId: string; // leg key — the same leg addressing as SetSessionGoalParams
-  runId: RunId;
 }
 
 type DriverGoalResult =
-  // `applied` = the provider took the goal for the target agent (both V1 legs deliver it natively)
-  // — a fallback narrative on a successful application is unrepresentable.
+  // `applied` = the provider took the change for the target agent, and for a set a turn works on
+  // the goal, the one running or the one the goal starts (both V1 legs deliver it natively) — a
+  // fallback narrative on a successful application is unrepresentable.
   | { status: "applied" } // success carries no fallback field
-  | { status: "degraded"; fallbackAction?: string }; // the provider did not take the goal
+  // `degraded` = it did not, Codex answering a set whose turn never starts within the turn start's
+  // time limit included; the goal stays as it was.
+  | { status: "degraded"; fallbackAction?: string };
 
 // Return shape of `ProviderDriver.resumeSession()`. Discriminated union over `status` makes
 // silent-replacement structurally inexpressible: the failure variant has no `bindingId`, so a

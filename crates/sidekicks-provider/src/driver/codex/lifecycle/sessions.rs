@@ -211,8 +211,9 @@ impl CodexDriver {
         Ok(self.parts()?.rewind.read_target(&params).await?)
     }
 
-    /// Moves every session on the driver's services onto the build that replaced the running one;
-    /// none is live before the session pieces are composed.
+    /// Moves the sessions of each of the driver's services not serving the installed build onto
+    /// it; run at every check, so a service a failed move left behind moves at the next. None is
+    /// live before the session pieces are composed.
     pub(crate) fn move_to_provider_build(&self, change: &ProviderBuildChange) {
         if let Some(parts) = self.parts.get() {
             parts.recovery.move_to_provider_build(change);
@@ -252,6 +253,9 @@ impl CodexDriver {
         };
         let session_id = params.session_id;
         parts.provider_commands.forget_session(session_id);
+        for service in self.registry.services() {
+            service.forget_session_reading(&session_id);
+        }
         parts.hand_off.forget_session(session_id);
         parts.peer_delivery.forget_session(session_id);
         // Before the claim, which refuses run control while it holds the slot; a transition in

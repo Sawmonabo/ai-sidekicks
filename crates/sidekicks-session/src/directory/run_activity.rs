@@ -84,6 +84,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::AgentSubagentStarted
         | SessionEventType::AgentSubagentCompleted
         | SessionEventType::AgentSubagentStopped
+        | SessionEventType::AgentSubagentBackgrounded
         | SessionEventType::AgentCommandEnded
         | SessionEventType::AgentQueueItemCreated
         | SessionEventType::AgentQueueItemAdmitted
@@ -140,6 +141,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::RepoMountHealthChanged
         | SessionEventType::SessionBranchChanged
         | SessionEventType::SessionSweptToCheckout
+        | SessionEventType::SessionPendingWorkingFolderChanged
         | SessionEventType::TerminalControlChanged
         | SessionEventType::CloudTaskUpdated
         | SessionEventType::ApprovalRequested

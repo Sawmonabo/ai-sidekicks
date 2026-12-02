@@ -117,11 +117,13 @@ pub(crate) const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         options: AgentBindingSwitchBoundary::TurnBoundary,
         larger_window: AgentBindingSwitchBoundary::TurnBoundary,
     },
-    process_environment: &[
+    // Each goes in the `env` of the process's `--settings` document.
+    settings_environment: &[
         // Its two update switches, so the build recorded at start is the one that runs.
         ("DISABLE_AUTOUPDATER", "1"),
         ("DISABLE_UPDATES", "1"),
-        // A tool-server call or a helper still running after 120 s moves to the background.
+        // A tool-server call, or a helper started in the foreground, still running after 120 s
+        // moves to the background.
         ("CLAUDE_AUTO_BACKGROUND_TASKS", "1"),
         // Set, the variable decides the cross-session inbox, so a remote flag cannot close it.
         ("CLAUDE_CODE_HARBOR_KITE", "1"),
@@ -133,6 +135,16 @@ pub(crate) const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         // asks text and number questions under a title; unset, a process asks neither.
         ("CLAUDE_CODE_QUESTION_PREVIEW_FORMAT", "markdown"),
         ("CLAUDE_CODE_QUESTION_EXTENDED", "1"),
+        // Claude Code's own helper caps are lifted: the daemon applies the person's limit itself,
+        // and nothing bounds how deep helpers nest.
+        (
+            "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
+            "9223372036854775807",
+        ),
+        (
+            "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS",
+            "9223372036854775807",
+        ),
     ],
     launch_environment_names: &[],
     // The account's configuration home, its credential store, and the scratch folder the daemon

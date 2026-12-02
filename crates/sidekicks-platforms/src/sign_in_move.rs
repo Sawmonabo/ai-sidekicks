@@ -2,7 +2,9 @@
 //! its caller: into files at mode `0600` when the service runs while its account is logged out,
 //! where the keychain is locked, and back into the keychain when that ends. Each sign-in is
 //! written at its destination, read back, and only then deleted from its source, so a move stopped
-//! partway finishes on the next call in the same direction. macOS supplies the move in its own
+//! partway finishes on the next call in the same direction. The same keychain tool the move runs
+//! reads and deletes one sign-in's item for a provider's driver, so the item is reached the way its
+//! provider reaches it and never by the daemon's own signature. macOS supplies the move in its own
 //! module; on any other system, where a provider keeps its sign-in in a file already,
 //! [`SignInMove`] has no value, so [`sign_in_move`] answers `None` there and nothing else is
 //! called.
@@ -40,6 +42,15 @@ pub enum SignInMoveError {
         #[source]
         refusal: KeychainItemRefusal,
     },
+    /// The sign-in is too long for the one line the keychain tool reads an add from, so it stays
+    /// where it is: it is never sent to the tool as arguments, which every process can read.
+    #[error("the sign-in for the keychain item {service} for {account} is too long to write")]
+    TooLongForTheKeychainTool {
+        /// The item's service.
+        service: String,
+        /// The item's account.
+        account: String,
+    },
     /// The sign-in's file could not be read, removed or flushed.
     #[error("the sign-in file could not be used")]
     File(#[source] io::Error),
@@ -58,6 +69,9 @@ pub enum SignInMoveError {
     /// child ended.
     #[error("a step of the sign-in move outlasted its bound, so the move stopped")]
     Overran,
+    /// The task that ran the move ended before the move finished.
+    #[error("the sign-in move's task ended before the move finished")]
+    Stopped(#[source] tokio::task::JoinError),
     /// The move was refused after the sign-in's copy was written, and the copy stays at its
     /// destination for the reason `cause` names.
     #[error(
@@ -93,10 +107,11 @@ pub enum CopyLeftCause {
     Overran,
 }
 
-/// Why the keychain refused a call on a sign-in's item, as the keychain tool's exit answers it.
+/// Why the keychain refused a call on an item, as the keychain tool's exit answers it.
 #[derive(Debug, thiserror::Error)]
 pub enum KeychainItemRefusal {
-    /// The login keychain is locked, as it is while the account is logged out.
+    /// The login keychain is locked, as it is while the account is logged out, or the prompt it
+    /// raised was dismissed.
     #[error("the login keychain is locked")]
     Locked,
     /// The account has no login keychain to hold the item.
@@ -112,6 +127,10 @@ pub enum KeychainItemRefusal {
     /// cannot carry.
     #[error("the item's name holds a line break or a NUL")]
     UnwritableName,
+    /// The keychain tool gave no answer within the call's bound, as while a prompt stays open,
+    /// so it was ended.
+    #[error("the keychain tool gave no answer in time")]
+    Unanswered,
 }
 
 /// The sign-in move on a system with none built: the type has no value, so no method is ever
@@ -144,6 +163,28 @@ impl SignInMove {
 
     /// Removes a stopped move's leftovers; never called, since no value exists.
     pub fn remove_leftovers(&self, _sign_in_files: &[PathBuf]) -> Vec<io::Error> {
+        match *self {}
+    }
+
+    /// Reads a keychain item; never called, since no value exists.
+    pub async fn read_item(
+        &self,
+        _spawner: &crate::Spawner,
+        _service: &str,
+        _account: &str,
+        _bound: std::time::Duration,
+    ) -> Result<Option<secrecy::zeroize::Zeroizing<Vec<u8>>>, KeychainItemRefusal> {
+        match *self {}
+    }
+
+    /// Deletes a keychain item; never called, since no value exists.
+    pub async fn delete_item(
+        &self,
+        _spawner: &crate::Spawner,
+        _service: &str,
+        _account: &str,
+        _bound: std::time::Duration,
+    ) -> Result<bool, KeychainItemRefusal> {
         match *self {}
     }
 }

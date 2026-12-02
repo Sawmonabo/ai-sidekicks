@@ -16,6 +16,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::driver::codex::DESCRIPTOR;
@@ -273,12 +274,13 @@ impl SessionUsageFiling {
 pub(crate) struct CopyTurnFailure(String);
 
 impl CopyTurnFailure {
-    /// The words of Codex's `error` for the turn, else the copy's own.
+    /// The words of Codex's `error` for the turn with any credential they quote masked, else the
+    /// copy's own.
     pub(crate) fn of(error: Option<&Value>) -> Self {
         let words = error
             .and_then(|error| error.get("message"))
             .and_then(Value::as_str)
             .filter(|words| !words.trim().is_empty());
-        Self(words.unwrap_or(NO_ANSWER_DETAIL).to_owned())
+        Self(words.map_or_else(|| NO_ANSWER_DETAIL.to_owned(), scrub_credentials))
     }
 }

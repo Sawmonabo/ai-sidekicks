@@ -23,6 +23,7 @@ use sidekicks_contracts::provider::account::sign_in::{
 };
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::{ChildEnd, NO_BROWSER_OPENER, can_open_browser, wrap_child_command};
+use sidekicks_std::terminal_text::strip_terminal_controls;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Take};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
@@ -41,7 +42,7 @@ use crate::driver::claude::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessHome, compose_claude_scratch_folder,
 };
 use crate::driver::claude::spawn::launch::control_only::{
-    ClaudeSignInSources, probe_claude_sign_in,
+    CLAUDE_SUBSCRIPTION_SOURCE, ClaudeSignInSources, probe_claude_sign_in,
 };
 use crate::driver::claude::spawn::one_shot_command::compose_claude_subcommand_arguments;
 use crate::driver::contract::account::{
@@ -221,12 +222,15 @@ pub(super) async fn observe_claude_sign_in(
     ))
 }
 
-// The kind of sign-in the sources name, as `claude auth status` reads them: a claude.ai token is
-// a subscription, a helper's token or key comes from elsewhere, any other token is a pasted one,
-// any other named key an API key; `None` is signed out.
+// The kind of sign-in the sources name, as `claude auth status` reads them: a claude.ai
+// subscription or token is a subscription, a helper's token or key comes from elsewhere, any other
+// token is a pasted one, any other named key an API key; `None` is signed out.
 fn read_claude_sign_in_mode(sources: &ClaudeSignInSources) -> Option<ProviderAuthMode> {
+    if sources.has_subscription() {
+        return Some(ProviderAuthMode::OauthSubscription);
+    }
     match sources.token_source() {
-        Some("claude.ai") => Some(ProviderAuthMode::OauthSubscription),
+        Some(CLAUDE_SUBSCRIPTION_SOURCE) => Some(ProviderAuthMode::OauthSubscription),
         Some("apiKeyHelper") => Some(ProviderAuthMode::External),
         Some(_) => Some(ProviderAuthMode::OauthToken),
         None => match sources.api_key_source() {
@@ -294,7 +298,7 @@ async fn start_flow(
     let read = tokio::time::timeout(ADDRESS_WAIT, read_address_line(&mut output, &mut scan)).await;
     let address = match read {
         Ok(Ok(Some(line))) => {
-            read_sign_in_address(&strip_terminal_controls(&line), &hosts_of(hosts))
+            read_sign_in_address(strip_terminal_controls(&line).trim(), &hosts_of(hosts))
                 .ok_or(ClaudeSignInError::AddressRefused)
         }
         Ok(Ok(None)) | Err(_) => Err(ClaudeSignInError::NoAddress),
@@ -405,23 +409,6 @@ impl OutputScan {
         let keep = marker_len.saturating_sub(1);
         let excess = self.pending.len().saturating_sub(keep);
         self.pending.drain(..excess);
-    }
-}
-
-// The text of `line` as a terminal shows it: its printed characters, every control sequence and
-// operating-system command (the link wrapper among them) left out, then trimmed.
-fn strip_terminal_controls(line: &[u8]) -> String {
-    let mut shown = ShownText(String::with_capacity(line.len()));
-    vte::Parser::new().advance(&mut shown, line);
-    shown.0.trim().to_owned()
-}
-
-/// The characters a terminal prints, gathered as the parser hands them over.
-struct ShownText(String);
-
-impl vte::Perform for ShownText {
-    fn print(&mut self, character: char) {
-        self.0.push(character);
     }
 }
 
@@ -652,7 +639,7 @@ impl Flow {
 
 // Keeps `line` in `last_error` where it holds text once its terminal controls are left out.
 fn keep_error_line(line: &[u8], last_error: &mut Option<ErrorReason>) {
-    if let Some(reason) = bound_provider_words(&strip_terminal_controls(line)) {
+    if let Some(reason) = bound_provider_words(strip_terminal_controls(line).trim()) {
         *last_error = Some(reason);
     }
 }

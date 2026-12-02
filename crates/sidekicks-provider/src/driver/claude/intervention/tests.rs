@@ -5,7 +5,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -41,7 +41,7 @@ fn steer(
         expected_run_version: SafeInt::new(0).expect("zero is a run version"),
         client_idempotency_key: *message_id,
         payload: SteerPayload {
-            content: FreeFormText::new(text.to_owned()).expect("a test message fits"),
+            content: MessageText::new(text.to_owned()).expect("a test message fits"),
             attachments,
             skills: Vec::new(),
             expected_turn_id: None,
@@ -713,14 +713,21 @@ async fn a_released_send_now_settles_its_runs_choice_behind_the_frames_queued_be
             answer: json!({"behavior": "cancelled"}),
         })
     );
+    // Each delivery's kind, a notice's by its own kind, since the start posts one of its own.
     let kinds: Vec<_> = session
         .engine
         .deliveries()
         .into_iter()
-        .map(|delivery| delivery.kind)
+        .map(|delivery| match delivery.payload {
+            Some(notice) if delivery.kind == "sessionNotice" => notice["kind"]
+                .as_str()
+                .expect("a notice names its kind")
+                .to_owned(),
+            _ => delivery.kind.to_owned(),
+        })
         .collect();
-    let queued = kinds.iter().position(|kind| *kind == "sessionNotice");
-    let settled = kinds.iter().rposition(|kind| *kind == "unstampedRow");
+    let queued = kinds.iter().position(|kind| kind == "providerWarning");
+    let settled = kinds.iter().rposition(|kind| kind == "unstampedRow");
     assert!(
         matches!((queued, settled), (Some(queued), Some(settled)) if queued < settled),
         "{kinds:?}"

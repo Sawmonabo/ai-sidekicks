@@ -237,6 +237,20 @@ impl ClaudeInterventions {
         lock(&self.routing_bands).insert(session_id, band);
     }
 
+    /// The tool call a thread of `session_id` waits on for the helper `subagent_id`, while one
+    /// waits on it in the foreground.
+    pub(crate) fn awaited_helper_call(
+        &self,
+        session_id: SessionId,
+        subagent_id: &str,
+    ) -> Option<String> {
+        let band = lock(&self.routing_bands).get(&session_id).cloned()?;
+        lock(&band)
+            .router
+            .call_awaiting_child(subagent_id)
+            .map(str::to_owned)
+    }
+
     /// The thread of `session_id`'s stream that made the daemon's tool call `call_id`; `None` when
     /// the stream made no such call, or answered it already.
     pub(crate) fn daemon_tool_call_thread(
@@ -379,7 +393,7 @@ impl ClaudeInterventions {
         {
             return Ok(applied());
         }
-        lock(&self.pauses).hold_interrupted_helper(&route.session_id, &route.agent_id);
+        lock(&self.pauses).hold_interrupted_helper(&route.session_id, route.agent_id.as_str());
         let command_ids = self
             .writer
             .start

@@ -8,7 +8,8 @@ use serde_json::json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::folders::RepoMountRequest;
-use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId};
+use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId};
+use sidekicks_contracts::repo::workspace::WorkspaceBindRequest;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::directory::{
@@ -27,6 +28,8 @@ use sidekicks_workspace::execution_root::test_fixture::{
     ExecutionRootFixture, MOUNT_ID, SESSION_ID,
 };
 use sidekicks_workspace::git::process::test_git_runner;
+use sidekicks_workspace::git::turn_snapshot::capture::GitFloorReports;
+use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::git::worktree::creation::{LiveRunFolder, LiveRunFolderReader};
 use sidekicks_workspace::git::worktree::event_emitter::WorktreeEventEmitter;
 use sidekicks_workspace::git::worktree::removal::{WorktreeSessionSweep, WorktreeSweep};
@@ -77,6 +80,7 @@ impl Fixture {
         let roots = ExecutionRootFixture::with(schema_parts(), test_git_runner()).await;
         let folders = Arc::new(SessionWorkingFolders::new(SessionWorkingFoldersDeps {
             reads: Arc::clone(&roots.reads),
+            event_log: Arc::clone(&roots.log.service),
             writer: Arc::clone(&roots.log.writer),
             execution_roots: Arc::clone(&roots.service),
             worktree_events: Arc::new(WorktreeEventEmitter::new(Arc::clone(&roots.log.service))),
@@ -225,6 +229,24 @@ impl Fixture {
             .expect("the test reads a row")
     }
 
+    // Each `session.pendingWorkingFolder.changed` the session's log holds, by the folder it names.
+    fn pending_changes_of(&self, session_id: &str) -> Vec<Option<String>> {
+        let mut statement = self
+            .roots
+            .rows
+            .prepare(
+                "SELECT json_extract(payload, '$.pendingWorkingFolder.path') FROM session_events \
+                 WHERE session_id = ?1 AND type = 'session.pendingWorkingFolder.changed' \
+                 ORDER BY sequence",
+            )
+            .expect("the changes are read");
+        statement
+            .query_map([session_id], |row| row.get(0))
+            .expect("the changes are read")
+            .collect::<rusqlite::Result<Vec<Option<String>>>>()
+            .expect("the changes are read")
+    }
+
     // Each `session.sweptToCheckout` the session's log holds, by whether it cleared a pending move.
     fn sweeps_of(&self, session_id: &str) -> Vec<bool> {
         let mut statement = self
@@ -259,7 +281,8 @@ fn path_text(folder: &Path) -> String {
 #[tokio::test]
 async fn a_move_while_a_run_is_live_waits_for_the_runs_end() {
     // Catches a move made at once while a run is live: the workspace would leave the repository
-    // while the run still works there.
+    // while the run still works there. Catches a change to the held move that no event carries, or
+    // one carried twice: a window other than the asking one would draw a move that is not held.
     let fixture = Fixture::new().await;
     let workspace_id = fixture.ready_at_repository().await;
     let feature = fixture.roots.add_tree("feature").await;
@@ -297,7 +320,15 @@ async fn a_move_while_a_run_is_live_waits_for_the_runs_end() {
         None,
         "the current folder clears the held move"
     );
+    assert_eq!(
+        fixture.set(&fixture.roots.repository).await,
+        SessionWorkingFolderDisposition::Applied
+    );
 
+    assert_eq!(
+        fixture.set(&feature).await,
+        SessionWorkingFolderDisposition::Pending
+    );
     assert_eq!(
         fixture.set(&feature).await,
         SessionWorkingFolderDisposition::Pending
@@ -307,6 +338,17 @@ async fn a_move_while_a_run_is_live_waits_for_the_runs_end() {
     assert_eq!(moved.state, "ready");
     assert_eq!(moved.bound_root, Some(path_text(&feature)));
     assert_eq!(fixture.pending(SESSION_ID), None);
+    assert_eq!(
+        fixture.pending_changes_of(SESSION_ID),
+        vec![
+            Some(path_text(&feature)),
+            Some(path_text(&other)),
+            None,
+            Some(path_text(&feature)),
+            None,
+        ],
+        "each change to the held move is emitted once, with the move held after it"
+    );
 }
 
 /// A live workflow run holds no move: the session moves at once, and the run's context keeps the
@@ -541,6 +583,19 @@ async fn a_removed_trees_sweep_passes_over_a_bound_session_until_its_run_ends() 
     let tree = PathBuf::from(tree);
     let run_id = fixture.bind_running_run().await;
     insert_session_row(&fixture.roots.rows, OTHER_SESSION_ID, None, None);
+    // A move is held for the asking session's own workspace, whose mount its sweep names.
+    let other_workspace_id = fixture
+        .roots
+        .workspaces
+        .bind(&WorkspaceBindRequest {
+            session_id: SessionId::new(OTHER_SESSION_ID).expect("the id is a UUID"),
+            repo_mount_id: RepoMountId::new(MOUNT_ID).expect("the id is a UUID"),
+            execution_mode: ExecutionMode::BoundRoot,
+            directory: None,
+        })
+        .await
+        .expect("the other session binds")
+        .workspace_id;
     fixture
         .roots
         .rows
@@ -548,7 +603,11 @@ async fn a_removed_trees_sweep_passes_over_a_bound_session_until_its_run_ends() 
             "UPDATE sessions \
              SET pending_working_folder = ?1, pending_working_folder_workspace_id = ?2 \
              WHERE id = ?3",
-            params![tree.to_string_lossy(), OTHER_WORKSPACE_ID, OTHER_SESSION_ID],
+            params![
+                tree.to_string_lossy(),
+                other_workspace_id.text().as_str(),
+                OTHER_SESSION_ID
+            ],
         )
         .expect("the other session holds a move into the tree");
     fixture
@@ -626,6 +685,10 @@ async fn a_live_workflow_run_is_named_by_a_carrys_and_a_reattachs_refusal() {
     );
 
     let roots = &fixture.roots;
+    let packing = Arc::new(CapturePacking::new(
+        test_git_runner(),
+        Arc::new(GitFloorReports::default()),
+    ));
     let reattach = RepoMountReattachService::new(RepoMountReattachServiceDeps {
         writer: Arc::clone(&roots.log.writer),
         reads: Arc::clone(&roots.reads),
@@ -635,6 +698,14 @@ async fn a_live_workflow_run_is_named_by_a_carrys_and_a_reattachs_refusal() {
         worktree_events: Arc::new(WorktreeEventEmitter::new(Arc::clone(&roots.log.service))),
         resolver: RepoRootResolver::new(test_git_runner()),
         holders,
+        packing: Arc::clone(&packing),
+        data_folder: roots.scratch.path().join("data"),
+        common_folder_columns: Vec::new(),
+        attach_notice: Arc::default(),
+        health: roots.mount_health(
+            Arc::new(WorkspaceEventEmitter::new(Arc::clone(&roots.log.service))),
+            packing,
+        ),
     });
     roots.replace_repository().await;
     let refused = reattach

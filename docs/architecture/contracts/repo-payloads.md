@@ -13,7 +13,8 @@ type VcsType = "git";
 // Derived projection, never persisted — Spec-007 §Repo Mount Health (V1 Definition).
 // "identityMismatch": root reachable but the re-derived common directory no longer equals the
 // attach-persisted anchor (repo_mounts.metadata.commonDir); "unreachable" takes precedence;
-// re-attach (`repoMount.reattach`) is the recovery while the folder is still a git repository.
+// re-attach (`repoMount.reattach`) is the recovery while the folder is still a git repository, and
+// a move (`repoMount.move`) follows the repository to a picked folder from either lost state.
 // checkedAt: ISO-8601 instant of the probe that produced the verdict.
 type RepoMountHealth =
   | { status: "healthy" | "unreachable"; checkedAt: string }
@@ -25,12 +26,42 @@ type RepoMountHealth =
       isRepository: boolean;
       checkedAt: string;
     };
-// repoMount.health.changed — sent by the daemon's re-probe on the stream of every session on the
-// mount whenever the verdict changes; the session's lost-folder banner reads it (Spec-007 §Fallback
-// Behavior).
+// Why a moved repository's captures are held: "accessDenied" when the service may not read a
+// folder the move names, which granting it clears; "folderUnresolved" when that folder does not
+// resolve for another reason; "recordUnreadable" when the service's stored folder or record of
+// the project's folders does not read.
+type CapturesHeldCause = "accessDenied" | "folderUnresolved" | "recordUnreadable";
+// A moved repository's captures that cannot be carried to its new folder yet: no capture of the
+// project is taken, so nothing done in it can be undone, until they are (Spec-007 §Repo Mount
+// Health (V1 Definition)).
+interface CapturesHeld {
+  cause: CapturesHeldCause;
+  // The folder that holds them; absent for "recordUnreadable", and where the folder's path is
+  // longer than a path the wire carries.
+  folder?: string;
+}
+// repoMount.health.changed — sent on the stream of every session on the mount whenever the
+// verdict, or what holds its captures, changes: by the daemon's re-probe, or by the ask that finds
+// a held carry's cause or folder changed; and, for a mount a committed re-attach or move made,
+// with the new mount's first verdict, which the re-probe's pass of the new mount sends right after
+// the commit; the session's lost-folder banner reads it (Spec-007 §Fallback Behavior).
 interface RepoMountHealthChangedPayload {
   repoMountId: RepoMountId;
   health: RepoMountHealth;
+  // Present while the moved repository's captures are held, beside any `health`; the change that
+  // drops it is the hold's end.
+  capturesHeld?: CapturesHeld;
+  // The mount a re-attach (`repoMount.reattach`) or a move (`repoMount.move`) turned `detached` to
+  // make this one; present only on that first verdict, once on each session the commit moved onto
+  // the new mount, the ended mount's sessions, so the banner drawn for the ended mount ends on this
+  // fact. The commit's write records the first verdict as owed, and a pass whose send fails or that
+  // a stop cuts off leaves it owed, so a later pass sends it to each session whose log holds no
+  // health of the new mount. Where the ended mount was itself made by a re-attach or a move whose
+  // first verdict a session never got, it names, for that session, the nearest earlier mount on
+  // that chain whose health its log holds, the one its banner was drawn for. A session bound to the
+  // new mount after the commit was on none of them: its first verdict carries no
+  // `replacedRepoMountId`. Absent on every other verdict.
+  replacedRepoMountId?: RepoMountId;
 }
 
 // RepoMountAttach — a mount belongs to the machine, not to one session: attach makes the project's
@@ -71,6 +102,7 @@ interface RepoMountReadResponse {
   vcsType: VcsType;
   state: RepoMountState;
   health: RepoMountHealth; // derived projection (defined above), never persisted
+  capturesHeld?: CapturesHeld; // present while the moved repository's captures are held
   attachedAt: string;
   origin: RepoMountOrigin;
   displayName?: ProjectName; // its project's name; absent on a chat's own workspace, which belongs to no project
@@ -104,6 +136,25 @@ interface RepoMountDetachResponse {
 // in the project. Its `RepoMountRequest` names the mount reading identityMismatch.
 interface RepoMountReattachResponse {
   repoMountId: RepoMountId; // the new mount
+}
+
+// RepoMountMove — the banner's `Open folder…` on a mount reading unreachable or identityMismatch
+// (Spec-007 §Repo Mount Health). Where the picked folder's repository holds the first commit the
+// attach recorded (repo_mounts.metadata.rootCommit), it commits as a re-attach does with the new
+// row at the picked root: git's `worktree repair` points the daemon's worktrees at the moved
+// repository, and the project's folder and every workspace path inside the old root follow the new
+// root. Refused with repoMount.repositoryDiffers when the folder holds another repository (the
+// screen then attaches it as its own project), repoMount.repositoryUnknown when the mount recorded
+// no first commit, repoMount.reattachRefused (reason identityMatches) on a healthy mount,
+// repoMount.rootResolutionFailed (also when git's worktree repair does not finish),
+// repoMount.distributionNotFound,
+// repoMount.alreadyAttached when another mount holds the repository or the folder, or
+// repoMount.reattachConflict while a run is live anywhere in the project. Answers a
+// `RepoMountReattachResponse`.
+interface RepoMountMoveRequest {
+  repoMountId: RepoMountId; // the lost mount
+  localPath: string; // the picked folder, as repoMount.attach takes it
+  place?: WslPlace; // the distribution a Linux path was given in; absent on macOS and Linux
 }
 
 // WorkspaceBind — binds one session to its project's mount and to where it works: a worktree of its
@@ -158,6 +209,7 @@ Plan-006's repo-attachment and workspace-binding surface is exposed as `repoMoun
 | `workspace.list` | `query` | `WorkspaceListRequest` | `WorkspaceListResponse` |
 | `repoMount.detach` | `mutation` | `RepoMountRequest` | `RepoMountDetachResponse` |
 | `repoMount.reattach` | `mutation` | `RepoMountRequest` | `RepoMountReattachResponse` |
+| `repoMount.move` | `mutation` | `RepoMountMoveRequest` | `RepoMountReattachResponse` |
 | `repoMount.list` | `query` | `EmptyPayload` | `RepoMountListResponse` |
 | `machine.folder.list` | `query` | `MachineFolderListRequest` | `MachineFolderListResponse` |
 | `project.subscribe` | `subscription` | `EmptyPayload` | `ProjectList` (stream) |
@@ -174,7 +226,7 @@ Plan-006's repo-attachment and workspace-binding surface is exposed as `repoMoun
 | `project.clone.folder.read` | `query` | `EmptyPayload` | `ProjectCloneFolderReadResponse` |
 | `project.largeFile.pull` | `mutation` | `ProjectCloneRequest` | `EmptyPayload` |
 
-The Rust types live in `crates/sidekicks-contracts/src/repo/folders.rs` (`repoMount.attach`, `repoMount.read`, `repoMount.list`, `machine.folder.list`, `repoMount.detach`, `repoMount.reattach`), `crates/sidekicks-contracts/src/repo/workspace.rs` (`workspace.bind`, `workspace.list`), `crates/sidekicks-contracts/src/project.rs` (the `project.*` methods) and `crates/sidekicks-contracts/src/repo/clone.rs` (`project.clone.start`, its card, its questions, its folder and `project.largeFile.pull`), the generated TypeScript at the matching `.ts` paths under `packages/contracts/src/`, per the api-payload-contracts.md §Source-of-Truth Policy; `crates/sidekicks-contracts/src/repo/methods.rs` declares every method of this table in the method table.
+The Rust types live in `crates/sidekicks-contracts/src/repo/folders.rs` (`repoMount.attach`, `repoMount.read`, `repoMount.list`, `machine.folder.list`, `repoMount.detach`, `repoMount.reattach`, `repoMount.move`), `crates/sidekicks-contracts/src/repo/workspace.rs` (`workspace.bind`, `workspace.list`), `crates/sidekicks-contracts/src/project.rs` (the `project.*` methods) and `crates/sidekicks-contracts/src/repo/clone.rs` (`project.clone.start`, its card, its questions, its folder and `project.largeFile.pull`), the generated TypeScript at the matching `.ts` paths under `packages/contracts/src/`, per the api-payload-contracts.md §Source-of-Truth Policy; `crates/sidekicks-contracts/src/repo/methods.rs` declares every method of this table in the method table.
 
 **The folders the service can reach.** `repoMount.list {}` lists every folder the service can reach, each with its `path` in its place's own form, its `place` (absent on macOS and Linux; on Windows `"windows"` or `{distro}`, since a Linux path alone cannot tell two distributions apart), its origin (`attached`, `managed` or `worktree`) and how many sessions use it; a project's worktrees follow their project's folder and its place. `project.subscribe` rows carry the same `place`, fixed at attach, and `repoMount.attach`'s and `repoMount.read`'s answers carry the mount's `place`, the place both its paths are written in. `repoMount.attach` takes the picked path, `{localPath, place?}`, where `place` is a distribution, `{distro}`, given only with a Linux path given in that distribution and absent wherever the path's own form says, Windows itself among them; the daemon decides the mount's place from them: a drive path, `/mnt/<drive>` given inside a distribution included, is Windows; a `\\wsl.localhost\<distro>\…` or `\\wsl$\<distro>\…` path, or a Linux path given from inside a distribution, is that distribution; a folder in a WSL 1 distribution is refused `repoMount.distributionNeedsWsl2`, and a path in a distribution not on this computer `repoMount.distributionNotFound` (error-contracts.md §Repo Mount). `machine.folder.list` lists the machine's folders in place for another device. `machine.folder.list` takes one folder, `{place?, path?, filter?, showHidden?}`, which opens that place's home folder when no path is given, its `place` a distribution, `{distro}`, and absent for Windows itself and on macOS and Linux; or `{top: true}`, the top level of a Windows computer, which starts no distribution; macOS and Linux have no top level and refuse `{top: true}` with `machine.folder.topLevel.notOffered`. The top level answers `{top: true, entries}`: the Windows drives first, `{kind: "drive", path}`, then one entry per WSL 2 distribution, `{kind: "distribution", place: {distro}}`, drawn `Ubuntu (WSL)`, which opens with `machine.folder.list {place: {distro}}` on its home folder, listed through its WSL server. A folder answers `{place?, path, segments, entries, more}`, its segments `{kind: "top"}` or `{kind: "folder", name, path}`: on Windows the first is `top`, so the device can go back up and change drive or distribution; macOS and Linux have no top segment. The answer's `place` is absent on macOS and Linux. A folder's answer carries the folder in view as the service writes its path, the path's segments from the top down (the last is the folder in view, each pressable to go back), every folder in it with its `name`, its `path` and whether it `isRepository`, and `more: true` when the filter would narrow further. The entries come in the machine's language order with numbers read by value (`build-9` before `build-10`). The service may page the entries or load them incrementally, and no folder is unreachable from it. A place naming a WSL 1 distribution is refused `repoMount.distributionNeedsWsl2`, and one naming a distribution not on this computer `repoMount.distributionNotFound`.
 
@@ -198,7 +250,7 @@ The Rust types live in `crates/sidekicks-contracts/src/worktree/lifecycle.rs` (`
 
 **The base list is `project.branch.list {repoMountId}`,** the one ordered list both base pickers draw: the default branch, then the branches this project's last picks came from, most recent first, then the rest by their newest commit. Each branch carries `ahead` and `behind` against its upstream, absent when it has none, and `heldBy`, the worktree that has it checked out, which the create form's list grays: its name always, and its `worktreeId` only for a tree the app made, so the project's own checkout and a tree the person made carry the name alone. `countsAsOf` is present when the last background fetch failed and says when the figures were last true.
 
-**The setup card is `worktree.setup.subscribe {worktreeId}`.** Each emission is the whole card for one tree: its state and every step in run order across the three stages (making the tree, the project's own setup steps, warming what the session reads first), each with its label, its state, its elapsed time once it has run, and its error and the tail of its output when it failed. The steps are kept, so the card reads the same after leaving the session and coming back. A tree with no card to show — its setup did not run since the daemon started, or it has none — gets one emission in state `notRun` with no steps. `worktree.setup.retry {worktreeId}` runs the failed step and the ones after it.
+**The setup card is `worktree.setup.subscribe {worktreeId}`.** Each emission is the whole card for one tree: its state and every step in run order across the three stages (making the tree, the project's own setup steps, warming what the session reads first), each with its label, its state, its elapsed time once it has run, and its error and the tail of its output, as a terminal shows it, when it failed. The steps are kept, so the card reads the same after leaving the session and coming back. A tree with no card to show — its setup did not run since the daemon started, or it has none — gets one emission in state `notRun` with no steps. `worktree.setup.retry {worktreeId}` runs the failed step and the ones after it.
 
 **The worktree-candidate read is `worktree.status.read`, widened rather than joined by a sibling.** The switcher's rows need ahead, behind, dirtiness and occupancy per candidate directory; those members are on that read's own worktree rows. The read is keyed by project, `{projectId, sessionId?}`, and lists every worktree git lists for the repository, each row carrying its folder `path`, the path `session.workingFolder.update {sessionId, path}` takes: a tree the app made (`madeBy: "app"`) adds its record — its id, base, state and who made it — and a tree the person made (`madeBy: "person"`) carries none and has no removal. One read rather than two is the contract, not a convenience: a switcher composing its rows from a status read and a separate counts read could draw a directory as free while another read called it occupied, and the trash lock is exactly the affordance that must never be wrong.
 

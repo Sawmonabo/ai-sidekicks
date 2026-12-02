@@ -76,10 +76,10 @@ pub(crate) enum CaptureStartFailure {
 
 /// Checks the git for the project at `place` against the features the capture needs, checks the
 /// supplied checkout against the live tree, finds whether it is sparse, takes its lock in
-/// `checkout_lock` and opens, or makes, its capture folder, in that order, so nothing is written
-/// before every check passes; a folder it makes is recorded in `packing` as made. Fails with
-/// `BelowFloor` when the git lacks a feature, reporting it once per place and feature through
-/// `floor_reports`, and with the failed step otherwise.
+/// `checkout_lock` and opens, or makes, its capture folder through `packing`, in that order, so
+/// nothing is written before every check passes; a folder it makes is recorded in `packing` as
+/// made. Fails with `BelowFloor` when the git lacks a feature, reporting it once per place and
+/// feature through `floor_reports`, and with the failed step otherwise.
 pub(crate) async fn hold_checkout<'lock>(
     git: &GitRunner,
     place: Option<&Place>,
@@ -114,7 +114,7 @@ pub(crate) async fn hold_checkout<'lock>(
     })?;
     let hold = checkout_lock.acquire(checkout_key).await;
     let capture_folder =
-        CaptureFolder::open_or_create(git, place, roots.owner_folder, &git_common_folder)
+        CaptureFolder::open_or_create(git, place, packing, roots.owner_folder, &git_common_folder)
             .await
             .map_err(|failure| {
                 CaptureStartFailure::Failed(Step::OpenCaptureFolder, failure.into())

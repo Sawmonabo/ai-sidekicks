@@ -7,10 +7,11 @@ use futures::future::join_all;
 use tokio::sync::oneshot;
 
 use crate::driver::codex::service::supervisor::CodexService;
-use crate::driver::codex::service::supervisor::start::read_codex_loaded_threads;
+use crate::driver::codex::service::supervisor::start::{
+    is_thread_unloaded, read_codex_loaded_threads,
+};
 use crate::driver::codex::service::supervisor::transition::CodexServiceAvailability;
 use crate::driver::codex::session::errors::CodexError;
-use crate::driver::codex::transport::diagnostics::CodexTransportDiagnostic;
 
 impl CodexService {
     /// Waits until the service no longer holds `thread_id` loaded: each `thread/closed` is
@@ -33,24 +34,13 @@ impl CodexService {
         }
     }
 
-    // Whether the service no longer holds `thread_id` loaded; a read that fails leaves it to the
-    // resume, which Codex refuses while the conversation is still written elsewhere.
+    // Whether the service no longer holds `thread_id` loaded, as [`is_thread_unloaded`] reads it.
     async fn is_unloaded(&self, thread_id: &str) -> bool {
         let Ok(connection) = self.connection() else {
             // A service that stopped holds nothing loaded.
             return true;
         };
-        match read_codex_loaded_threads(&connection).await {
-            Ok(loaded) => !loaded.iter().any(|loaded| loaded == thread_id),
-            Err(error) => {
-                CodexTransportDiagnostic::ConversationUnloadUnconfirmed {
-                    thread_id: thread_id.to_owned(),
-                    error: Box::new(error),
-                }
-                .report();
-                true
-            }
-        }
+        is_thread_unloaded(&connection, thread_id).await
     }
 
     /// The conversations started in a terminal that the service has loaded: every loaded one less

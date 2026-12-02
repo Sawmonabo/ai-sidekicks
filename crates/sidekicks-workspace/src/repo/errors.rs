@@ -97,13 +97,33 @@ pub enum RepoRefusal {
         /// The managed mount.
         repo_mount_id: RepoMountId,
     },
-    /// A re-attach of a mount that does not read `identityMismatch`, so there is nothing to
-    /// recover (`repoMount.reattachRefused`).
+    /// A re-attach of a mount that does not read `identityMismatch`, or a move of one that is not
+    /// lost, so there is nothing to recover (`repoMount.reattachRefused`).
     #[error(
         "repo mount {} still holds the repository attached there",
         .repo_mount_id
     )]
     ReattachRefused {
+        /// The mount asked for; named in the message, not in the detail.
+        repo_mount_id: RepoMountId,
+    },
+    /// A move to a picked folder that does not hold the mount's repository
+    /// (`repoMount.repositoryDiffers`).
+    #[error(
+        "repo mount {} cannot move: the picked folder does not hold its repository",
+        .repo_mount_id
+    )]
+    RepositoryDiffers {
+        /// The mount asked for; named in the message, not in the detail.
+        repo_mount_id: RepoMountId,
+    },
+    /// A move of a mount that recorded no first commit to know its repository by
+    /// (`repoMount.repositoryUnknown`).
+    #[error(
+        "repo mount {} cannot move: it recorded no first commit to know its repository by",
+        .repo_mount_id
+    )]
+    RepositoryUnknown {
         /// The mount asked for; named in the message, not in the detail.
         repo_mount_id: RepoMountId,
     },
@@ -238,6 +258,12 @@ impl From<RepoRefusal> for DomainError {
                     reason: RepoMountReattachRefusedReason::IdentityMatches,
                 })),
             ),
+            RepoRefusal::RepositoryDiffers { repo_mount_id: _ } => {
+                (RefusalCode::RepoMountRepositoryDiffers, None)
+            }
+            RepoRefusal::RepositoryUnknown { repo_mount_id: _ } => {
+                (RefusalCode::RepoMountRepositoryUnknown, None)
+            }
             RepoRefusal::ReattachConflict {
                 running_session_id,
                 running_holder,

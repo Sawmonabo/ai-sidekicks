@@ -84,6 +84,10 @@ impl CodexSessionInboundHandler for SessionFrames {
     fn exported_responses(&mut self, _responses: Vec<CodexExportedResponse>) -> BoxFuture<'_, ()> {
         async {}.boxed()
     }
+
+    fn settings_reading_began(&mut self) -> BoxFuture<'_, ()> {
+        async {}.boxed()
+    }
 }
 
 // Holds `THREAD` for a session with a queue attached, answering the first list read with one
