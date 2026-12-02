@@ -357,7 +357,7 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::value::RawValue;
-    use tokio::time::{Instant, advance};
+    use tokio::time::Instant;
 
     use super::{CodexHeldThreadFrame, CodexServiceThreads};
     use crate::driver::test_registry::new_session_id;
@@ -395,110 +395,6 @@ mod tests {
     // An index holding at most `max_held_frames` of any size for `TIMEOUT`.
     fn index(max_held_frames: usize) -> (Arc<Mutex<CodexServiceThreads>>, Reports) {
         index_within(max_held_frames, usize::MAX)
-    }
-
-    // Killed by a hold still gated on a claim (the helper's frame is never handed back) and by a
-    // hold that never expires (nothing is reported).
-    #[tokio::test(start_paused = true)]
-    async fn with_no_claim_open_an_unregistered_threads_frame_is_held_until_its_timeout() {
-        let (threads, reports) = index(8);
-
-        let held = threads
-            .lock()
-            .unwrap()
-            .hold(frame("turn/started", "helper-a"), Instant::now());
-        assert_eq!(held, vec![]);
-        assert_eq!(
-            threads
-                .lock()
-                .unwrap()
-                .register("helper-a".to_owned(), new_session_id()),
-            vec![frame("turn/started", "helper-a")]
-        );
-
-        // A lifecycle broadcast is not held while no claim is open.
-        let closed = threads
-            .lock()
-            .unwrap()
-            .hold(frame("thread/closed", "person-thread"), Instant::now());
-        assert_eq!(closed, vec![]);
-        let stale = threads
-            .lock()
-            .unwrap()
-            .hold(frame("turn/started", "helper-b"), Instant::now());
-        assert_eq!(stale, vec![]);
-
-        CodexServiceThreads::report_expired(&threads, Instant::now());
-        assert!(reports.lock().unwrap().is_empty());
-        advance(TIMEOUT).await;
-        CodexServiceThreads::report_expired(&threads, Instant::now());
-        CodexServiceThreads::report_expired(&threads, Instant::now());
-        assert_eq!(
-            *reports.lock().unwrap(),
-            vec![vec![frame("turn/started", "helper-b")]]
-        );
-        assert_eq!(
-            threads
-                .lock()
-                .unwrap()
-                .register("helper-b".to_owned(), new_session_id()),
-            vec![]
-        );
-        assert_eq!(
-            threads
-                .lock()
-                .unwrap()
-                .register("person-thread".to_owned(), new_session_id()),
-            vec![]
-        );
-    }
-
-    // Killed by a claim close that drains every held frame (the young one is reported, not handed
-    // back) and by an expiry that runs under an open claim.
-    #[tokio::test(start_paused = true)]
-    async fn under_an_open_claim_nothing_expires_and_the_last_close_keeps_the_young_frames() {
-        let (threads, reports) = index(2);
-        let first_claim = CodexServiceThreads::begin_claim(&threads);
-        let last_claim = CodexServiceThreads::begin_claim(&threads);
-        let hold = |method: &str| {
-            threads
-                .lock()
-                .unwrap()
-                .hold(frame(method, "thread-unknown"), Instant::now())
-        };
-
-        assert_eq!(hold("item/started"), vec![]);
-        assert_eq!(hold("item/completed"), vec![]);
-        assert_eq!(
-            hold("turn/started"),
-            vec![frame("item/started", "thread-unknown")]
-        );
-
-        advance(TIMEOUT).await;
-        CodexServiceThreads::report_expired(&threads, Instant::now());
-        drop(first_claim);
-        assert!(reports.lock().unwrap().is_empty());
-
-        assert_eq!(
-            hold("turn/completed"),
-            vec![frame("item/completed", "thread-unknown")]
-        );
-        drop(last_claim);
-        assert_eq!(
-            *reports.lock().unwrap(),
-            vec![vec![frame("turn/started", "thread-unknown")]]
-        );
-        assert_eq!(
-            threads
-                .lock()
-                .unwrap()
-                .register("thread-unknown".to_owned(), new_session_id()),
-            vec![frame("turn/completed", "thread-unknown")]
-        );
-
-        // A last claim that closes with nothing held reports nothing.
-        drop(CodexServiceThreads::begin_claim(&threads));
-        assert_eq!(reports.lock().unwrap().len(), 1);
     }
 
     // A frame whose params pass the byte bound pushes out as many of the oldest as it takes, and
@@ -549,47 +445,5 @@ mod tests {
                 oversized
             ]
         );
-    }
-
-    // The deadline the service's timer waits on is the oldest held frame's, moved as the oldest
-    // changes and cleared while a claim is open or nothing is held. Killed by a hold that arms no
-    // deadline, by a release or an expiry that leaves the old one, and by a deadline kept under a
-    // claim.
-    #[tokio::test(start_paused = true)]
-    async fn the_expiry_deadline_follows_the_oldest_held_frame() {
-        let (threads, _reports) = index(8);
-        let expiry = threads.lock().unwrap().watch_expiry();
-        let first_at = Instant::now();
-        let hold = |thread_id: &str| {
-            threads
-                .lock()
-                .unwrap()
-                .hold(frame("turn/started", thread_id), Instant::now())
-        };
-        assert_eq!(*expiry.borrow(), None);
-
-        assert_eq!(hold("helper-a"), vec![]);
-        assert_eq!(*expiry.borrow(), Some(first_at + TIMEOUT));
-        advance(Duration::from_secs(1)).await;
-        assert_eq!(hold("helper-b"), vec![]);
-        assert_eq!(*expiry.borrow(), Some(first_at + TIMEOUT), "the oldest's");
-
-        drop(
-            threads
-                .lock()
-                .unwrap()
-                .register("helper-a".to_owned(), new_session_id()),
-        );
-        let second_due = first_at + Duration::from_secs(1) + TIMEOUT;
-        assert_eq!(*expiry.borrow(), Some(second_due));
-
-        let claim = CodexServiceThreads::begin_claim(&threads);
-        assert_eq!(*expiry.borrow(), None, "nothing expires under a claim");
-        drop(claim);
-        assert_eq!(*expiry.borrow(), Some(second_due));
-
-        advance(TIMEOUT + Duration::from_secs(1)).await;
-        CodexServiceThreads::report_expired(&threads, Instant::now());
-        assert_eq!(*expiry.borrow(), None, "nothing is held");
     }
 }

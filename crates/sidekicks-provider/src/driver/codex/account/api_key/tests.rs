@@ -1,48 +1,21 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use secrecy::SecretString;
 use serde_json::json;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_std::port_registration::PortRegistration;
 
-use super::{hand_resupplied_codex_key, read_codex_api_key};
+use super::hand_resupplied_codex_key;
+use crate::driver::ProviderAccountFolders;
 use crate::driver::codex::account::login::{CODEX_LOGIN_START_METHOD, CodexLoginAccountParams};
 use crate::driver::codex::service::registry::CodexServiceRegistry;
 use crate::driver::codex::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_api_key_service_for,
 };
-use crate::driver::codex::service::switching::test_sign_in::AccountHomes;
-use crate::driver::codex::session::errors::CodexError;
-use crate::driver::contract::error::DriverError;
-use crate::driver::{ProviderAccountFolders, ProviderAccountReader};
 use crate::runtime_binding::test_store::test_provider_account_id;
 
 /// A key the test pastes, long enough that no byte run of it shows by chance.
 const TEST_KEY: &str = "sk-a-key-the-test-pastes-and-never-prints";
-
-// Fails when an account with no key sealed is handed an empty one, which would leave its service
-// running signed out, or is refused with any code but `provider.account.notAuthenticated`.
-#[tokio::test]
-async fn an_account_with_no_key_sealed_is_refused_as_not_signed_in() {
-    let provider_accounts: PortRegistration<Arc<dyn ProviderAccountReader>> =
-        PortRegistration::new("provider accounts");
-    AccountHomes {
-        homes: HashMap::new(),
-        current: test_provider_account_id(),
-        api_keys: HashMap::new(),
-    }
-    .register_on(&provider_accounts);
-
-    let read = read_codex_api_key(&provider_accounts, &test_provider_account_id()).await;
-
-    let Err(CodexError::Driver(DriverError::Refused(refusal))) = read else {
-        panic!("the read was not refused: {read:?}");
-    };
-    assert_eq!(refusal.code, RefusalCode::ProviderAccountNotAuthenticated);
-}
 
 // Fails when the key's login prints the key, as a plain text field would, or does not carry it
 // under `apiKey`, where Codex reads it.

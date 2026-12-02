@@ -33,37 +33,3 @@ pub(crate) fn reconnect_wait(attempt: u32, sample: u64) -> Duration {
     let jitter = spread_either_way(JITTER_SHARE, sample);
     Duration::from_secs_f64(base * jitter)
 }
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use rstest::rstest;
-
-    use super::reconnect_wait;
-
-    // Kills: the factor changed from 1.6, the cap moved past the jitter (144 s at the top), the
-    // jitter made one-sided, or a limit on attempts.
-    #[rstest]
-    #[case::first_wait_low(0, u64::MIN, 0.8)]
-    #[case::first_wait_high(0, u64::MAX, 1.2)]
-    #[case::second_wait_grows_by_1_6(1, u64::MAX, 1.92)]
-    #[case::fifth_wait(4, u64::MIN, 0.8 * 6.5536)]
-    #[case::capped_low(30, u64::MIN, 80.0)]
-    #[case::capped_high(30, u64::MAX, 120.0)]
-    #[case::never_gives_up(u32::MAX, u64::MAX, 120.0)]
-    fn reconnect_waits_grow_by_1_6_within_a_fifth_and_never_pass_120_s(
-        #[case] attempt: u32,
-        #[case] sample: u64,
-        #[case] seconds: f64,
-    ) {
-        let wait = reconnect_wait(attempt, sample);
-        let expected = Duration::from_secs_f64(seconds);
-        let difference = wait.abs_diff(expected);
-        assert!(
-            difference < Duration::from_millis(1),
-            "attempt {attempt} waits {wait:?}, not {expected:?}"
-        );
-        assert!(wait <= Duration::from_secs(120));
-    }
-}

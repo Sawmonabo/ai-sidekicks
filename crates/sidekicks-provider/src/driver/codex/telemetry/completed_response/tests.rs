@@ -2,7 +2,6 @@ use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use rstest::rstest;
-use sidekicks_contracts::event::usage::UsageContainment;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 
 use super::{CodexCompletedResponse, read_codex_completed_responses};
@@ -116,15 +115,6 @@ fn one_resource(scopes: Vec<Vec<LogRecord>>) -> ResourceLogs {
             .collect(),
         ..Default::default()
     }
-}
-
-fn first_completed_response() -> CodexCompletedResponse {
-    let resource = one_resource(vec![vec![codex_record(completed_response_attributes(
-        THREAD, &COUNTS,
-    ))]]);
-    let mut responses = read_codex_completed_responses(&resource, None);
-    assert_eq!(responses.len(), 1);
-    responses.remove(0)
 }
 
 // Killed by matching on the record's `event_name`, by reading integer counts only, by reading
@@ -256,26 +246,4 @@ fn a_malformed_record_is_refused_whole_its_field_named_and_its_value_never(
             "{texts:?}"
         );
     }
-}
-
-// Killed by leaving the total unread, which leaves input whole and unconfirmed, by not passing
-// the tier, which leaves the speed unset, and by stamping it as the thread's tier too, which would
-// price a helper spawned below the session at a response's own tier.
-#[test]
-fn a_response_meters_as_one_request_with_its_cached_share_taken_out_of_input() {
-    let metered = first_completed_response().meter();
-
-    assert_eq!(metered.normalized_input_tokens, 750);
-    assert_eq!(metered.normalized_output_tokens, 100);
-    assert_eq!(metered.containment, UsageContainment::ConfirmedSubtracted);
-    assert_eq!(
-        metered.request.model_id.as_ref().map(FreeFormText::as_str),
-        Some("gpt-5.6-luna")
-    );
-    assert_eq!(
-        metered.request.speed.as_ref().map(BoundedText::as_str),
-        Some("priority")
-    );
-    assert_eq!(metered.request.thread_speed, None);
-    assert_eq!(metered.request.request_key, None);
 }

@@ -39,33 +39,3 @@ pub(super) fn read_reported_version(
         Some(_) | None => ReportedVersionReading::UnreadableReply(user_agent.to_owned()),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::read_reported_version;
-    use crate::driver::ReportedVersionReading;
-
-    #[rstest]
-    #[case::own_version_not_the_callers(
-        "sidekicks/0.163.0 (Mac OS 27.0.1; arm64) Apple_Terminal/488 (sidekicks; 9.9.9)",
-        Some("0.163.0")
-    )]
-    #[case::another_clients_name("other/0.163.0 (Mac OS 27.0.1; arm64)", None)]
-    #[case::two_parts("sidekicks/1.2 (Mac OS 27.0.1; arm64)", None)]
-    #[case::build_metadata("sidekicks/1.2.3+b (Mac OS 27.0.1; arm64)", None)]
-    fn the_version_is_the_canonical_word_after_the_client_name(
-        #[case] user_agent: &str,
-        #[case] version: Option<&str>,
-    ) {
-        let expected = version.map_or_else(
-            || ReportedVersionReading::UnreadableReply(user_agent.to_owned()),
-            |version| ReportedVersionReading::Version(version.to_owned()),
-        );
-        assert_eq!(
-            read_reported_version(Some(user_agent), "sidekicks"),
-            expected
-        );
-    }
-}

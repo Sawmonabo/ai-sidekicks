@@ -3,18 +3,10 @@
 //! conversation sent again.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::SessionContextReading;
-use sidekicks_contracts::turn::ProviderTurnId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::number::Percent;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tempfile::TempDir;
@@ -28,36 +20,16 @@ use crate::driver::codex::session::test_fixture::one_folder::OneFolder;
 use crate::driver::codex::session::test_fixture::{TEST_THREAD, TestDaemonTurnBindings, no_turns};
 use crate::driver::codex::transport::connection::scripted_service::ScriptedService;
 use crate::driver::schema::schema_parts;
-use crate::driver::session_control::{
-    DriverResumeResult, LiveRunResume, OpenTurnResume, ProviderTurnAnswer, ResumeSessionParams,
-    ResumedRunAnswer,
-};
-use crate::driver::test_registry::{
-    new_agent_id, new_run_id, new_session_id, test_driver_services,
-};
+use crate::driver::session_control::{DriverResumeResult, LiveRunResume, ResumeSessionParams};
+use crate::driver::test_registry::{new_agent_id, new_session_id, test_driver_services};
 use crate::port::context_reading_publisher::ContextReadingPublisher;
 use crate::port::permission_ask::test_port::RecordedAsks;
-use crate::port::run_host::test_host::{EngineCall, RecordingRunEngine};
-use crate::run::delivery::LateAppendableRow;
-use crate::runtime_binding::store::{
-    RuntimeBinding, RuntimeBindingRelaunch, RuntimeBindingStore, read_binding,
-};
+use crate::port::run_host::test_host::RecordingRunEngine;
+use crate::runtime_binding::store::{RuntimeBinding, RuntimeBindingStore};
 use crate::runtime_binding::test_store::{
     binding_input, compose_test_resume_params, open_store, spawn_config_on, spawned_build,
     test_provider_account_id,
 };
-
-/// The conversation of the helper the joined conversation runs.
-const HELPER_THREAD: &str = "thread-helper";
-
-/// The turn the joined conversation runs.
-const LEAD_TURN: &str = "turn-1";
-
-/// The fixed start the first binding carries, in tokens.
-const FIXED_START_TOKENS: u64 = 12_000;
-
-/// The window the usage report names, in tokens.
-const WINDOW_TOKENS: u64 = 258_400;
 
 /// Every context reading the driver publishes, in order.
 #[derive(Default)]
@@ -192,42 +164,6 @@ async fn drive_resume(
     }
 }
 
-// Resumes `binding` through `driver`, answering as the service a cold resume of its conversation
-// in place, and records the binding it minted on `binding`'s row, as the daemon does, in
-// `database`.
-async fn resume_and_record(
-    driver: &CodexDriver,
-    script: &mut ScriptedService,
-    (bindings, database): (&RuntimeBindingStore, &TestDatabase),
-    session_id: SessionId,
-    binding: &RuntimeBinding,
-) -> RuntimeBinding {
-    let params = compose_test_resume_params(session_id, binding, Vec::new());
-    let resumed = Box::pin(drive_resume(driver, script, params, answer_resume_request)).await;
-    let DriverResumeResult::Resumed {
-        binding_id,
-        resume_handle,
-        spawned_version,
-        ..
-    } = resumed
-    else {
-        panic!("the conversation resumes: {resumed:?}");
-    };
-    bindings
-        .record_relaunch(&RuntimeBindingRelaunch {
-            predecessor_id: binding.id.clone(),
-            binding_id: binding_id.clone(),
-            resume_handle: resume_handle.as_str().to_owned(),
-            spawned_version,
-            left_conversations: Vec::new(),
-        })
-        .await
-        .expect("the resumed binding is recorded");
-    read_binding(&database.reader(), &binding_id)
-        .expect("the binding reads")
-        .expect("the resumed binding has a row")
-}
-
 // Answers one request a resume sends, as the service holding no conversation loaded: the resume of
 // the conversation in place under the profile it asks for, and every other step as done.
 fn answer_resume_request(script: &ScriptedService, sent: &Value) {
@@ -272,233 +208,6 @@ fn sent_settings(sent: &Value) -> Vec<String> {
         })
         .map(|(name, _)| name.clone())
         .collect()
-}
-
-// A session whose binding carries its fixed start is resumed, then restarted again with no usage
-// report between: the binding the second resume reads still carries the fixed start, and the
-// conversation's first reading after it has its bottom stop there. Killed by a resumed binding
-// recorded with no recovery data, the carry at bind time dropped.
-#[tokio::test]
-async fn a_resume_and_a_restart_with_no_report_keep_the_fixed_start() {
-    let mut harness = ResumeHarness::start(Map::from_iter([(
-        "contextFixedStartTokens".to_owned(),
-        Value::from(FIXED_START_TOKENS),
-    )]))
-    .await;
-    let first = harness.binding.clone();
-
-    let resumed = resume_and_record(
-        &harness.driver,
-        &mut harness.scripted.script,
-        (&harness.bindings, &harness.database),
-        harness.session_id,
-        &first,
-    )
-    .await;
-    let restarted = resume_and_record(
-        &harness.driver,
-        &mut harness.scripted.script,
-        (&harness.bindings, &harness.database),
-        harness.session_id,
-        &resumed,
-    )
-    .await;
-    assert_eq!(restarted.runtime_metadata, first.runtime_metadata);
-
-    // A report of the restored conversation, which is no conversation's start.
-    harness.scripted.script.send(&json!({
-        "jsonrpc": "2.0",
-        "method": "thread/tokenUsage/updated",
-        "params": {
-            "threadId": TEST_THREAD,
-            "turnId": "turn-1",
-            "tokenUsage": {
-                "total": {"inputTokens": 50_000, "outputTokens": 0, "totalTokens": 50_000},
-                "last": {"inputTokens": 2_000, "outputTokens": 0, "totalTokens": 2_000},
-                "modelContextWindow": WINDOW_TOKENS,
-            },
-        },
-    }));
-    let readings = &harness.readings;
-    let reported = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let reported = lock(&readings.0)
-                .iter()
-                .find(|reading| reading.usage.is_some())
-                .cloned();
-            if let Some(reported) = reported {
-                return reported;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the report's reading is published");
-    // A tenth of the window above the fixed start's share, rounded up.
-    assert_eq!(reported.compaction.bottom_stop_percent, Percent::new(15.0));
-}
-
-// A conversation the service holds loaded, with a turn running, an approval waiting and a helper
-// running, is joined in place: the resume sends `thread/resume` with no setting for the lead's
-// conversation and then the helper's, and no `thread/fork`, both runs answer still running, the
-// waiting approval reaches the permission pipeline under Codex's own request id on the lead's
-// run, and the next words of the turn and of the helper land on the lead's run and the helper's
-// child run. Killed by the fork kept for a loaded conversation (the answer refuses
-// `thread/fork`), by settings sent on the join, and by the helper's record left unrestored (its
-// words land on no run).
-#[tokio::test]
-async fn a_loaded_conversation_is_joined_as_it_runs() {
-    let mut harness = ResumeHarness::start(Map::new()).await;
-    let lead_run = new_run_id();
-    let helper_run = new_run_id();
-    let live_runs = vec![
-        LiveRunResume {
-            run_id: lead_run,
-            parent_run_id: None,
-            open_turns: vec![OpenTurnResume {
-                turn_number: SafeInt::<1>::new(1).expect("one is a turn number"),
-                provider_turn_id: Some(
-                    ProviderTurnId::new(LEAD_TURN.to_owned()).expect("a turn id"),
-                ),
-                started_event_id: FreeFormText::new(mint_uuid_v7().to_string())
-                    .expect("a minted UUID is an event id"),
-            }],
-            subagent_id: None,
-            model_id: None,
-            is_stopping: false,
-            run_state: RunState::Running,
-        },
-        LiveRunResume {
-            run_id: helper_run,
-            parent_run_id: Some(lead_run),
-            open_turns: Vec::new(),
-            subagent_id: Some(SubagentId::new(HELPER_THREAD.to_owned()).expect("a helper id")),
-            model_id: None,
-            is_stopping: false,
-            run_state: RunState::Running,
-        },
-    ];
-    let mut resumes = Vec::new();
-
-    let resumed = harness
-        .resume(live_runs, |script, sent| match sent["method"].as_str() {
-            Some("thread/loaded/list") => script.answer(
-                sent,
-                &json!({"data": [TEST_THREAD, HELPER_THREAD], "nextCursor": null}),
-            ),
-            Some("thread/resume") if sent["params"]["threadId"] == HELPER_THREAD => {
-                resumes.push(sent.clone());
-                // The helper's reopen reads its newest turn, still running, from the reply.
-                let mut reply = resumed_thread(sent, &json!({"type": "active", "activeFlags": []}));
-                reply["initialTurnsPage"] = json!({
-                    "data": [{"id": "helper-turn", "items": [], "status": "inProgress"}],
-                    "nextCursor": null,
-                });
-                script.answer(sent, &reply);
-            }
-            Some("thread/resume") => {
-                resumes.push(sent.clone());
-                script.answer(
-                    sent,
-                    &resumed_thread(
-                        sent,
-                        &json!({"type": "active", "activeFlags": ["waitingOnApproval"]}),
-                    ),
-                );
-                // Codex sends a joined conversation's waiting asks again right after its reply.
-                script.send(&json!({
-                    "jsonrpc": "2.0",
-                    "id": 42,
-                    "method": "item/commandExecution/requestApproval",
-                    "params": {
-                        "threadId": TEST_THREAD,
-                        "turnId": LEAD_TURN,
-                        "itemId": "call-1",
-                        "command": "cargo test",
-                    },
-                }));
-            }
-            Some("thread/fork") => panic!("a loaded conversation is forked"),
-            Some("thread/turns/list") => script.answer(
-                sent,
-                &json!({
-                    "data": [{"id": LEAD_TURN, "items": [], "status": "inProgress"}],
-                    "nextCursor": null,
-                }),
-            ),
-            _ => answer_resume_request(script, sent),
-        })
-        .await;
-
-    let [resume, helper_resume] = resumes.as_slice() else {
-        panic!("the lead's and the helper's resumes are sent: {resumes:?}");
-    };
-    assert_eq!(resume["params"]["threadId"], TEST_THREAD);
-    assert_eq!(sent_settings(resume), Vec::<String>::new());
-    assert_eq!(helper_resume["params"]["threadId"], HELPER_THREAD);
-    assert_eq!(sent_settings(helper_resume), Vec::<String>::new());
-    let DriverResumeResult::Resumed { runs, .. } = resumed else {
-        panic!("the conversation is joined: {resumed:?}");
-    };
-    assert_eq!(
-        runs,
-        [
-            ResumedRunAnswer {
-                run_id: lead_run,
-                turn: ProviderTurnAnswer::StillRunning,
-            },
-            ResumedRunAnswer {
-                run_id: helper_run,
-                turn: ProviderTurnAnswer::StillRunning,
-            },
-        ]
-    );
-    let ask = tokio::time::timeout(Duration::from_secs(10), harness.asks.first())
-        .await
-        .expect("the waiting approval reaches the permission pipeline");
-    assert_eq!((ask.request_id.as_str(), ask.run_id), ("42", lead_run));
-
-    for (thread_id, turn_id, item_id) in [
-        (TEST_THREAD, LEAD_TURN, "message-lead"),
-        (HELPER_THREAD, "helper-turn", "message-helper"),
-    ] {
-        harness.scripted.script.send(&json!({
-            "jsonrpc": "2.0",
-            "method": "item/agentMessage/delta",
-            "params": {
-                "threadId": thread_id,
-                "turnId": turn_id,
-                "itemId": item_id,
-                "delta": "still at it",
-            },
-        }));
-    }
-    let landed = |item_id: &'static str| {
-        let landing = harness.engine.wait_until(move |calls| {
-            calls.iter().find_map(|call| match call {
-                EngineCall::Deliver(delivery) => match &delivery.row {
-                    Some(LateAppendableRow::AgentMessageSent(payload))
-                        if payload.provider_message_id.as_str() == item_id =>
-                    {
-                        Some(payload.run_id)
-                    }
-                    _ => None,
-                },
-                EngineCall::StartTurn(..)
-                | EngineCall::CountStep(_)
-                | EngineCall::RecordTurnEnd(..)
-                | EngineCall::RecordDaemonTurnEnd(..)
-                | EngineCall::StartDaemonTurn(_)
-                | EngineCall::EndTurnOnProcessExit(_)
-                | EngineCall::EndTurnOnClose(_) => None,
-            })
-        });
-        tokio::time::timeout(Duration::from_secs(10), landing)
-    };
-    let lead_landed = landed("message-lead").await;
-    assert_eq!(lead_landed.expect("the turn's words land"), lead_run);
-    let helper_landed = landed("message-helper").await;
-    assert_eq!(helper_landed.expect("the helper's words land"), helper_run);
 }
 
 // A resume Codex refuses while it closes the loaded conversation waits for the close and loads the

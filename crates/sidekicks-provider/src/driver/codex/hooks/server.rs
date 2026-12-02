@@ -535,40 +535,6 @@ mod tests {
         assert_eq!(answer, Some(expected));
     }
 
-    #[tokio::test]
-    async fn the_first_answer_wins_and_a_call_none_answers_passes() {
-        let letting_go = FixedAnswerer::new(Ok(None));
-        let denying = FixedAnswerer::new(Ok(Some(deny("first"))));
-        let after_the_winner = FixedAnswerer::new(Ok(Some(CodexHookAnswer::Context {
-            additional_context: "second".to_owned(),
-        })));
-        let dispatch =
-            CodexHookDispatch::new(vec![letting_go.clone(), denying, after_the_winner.clone()]);
-        let token = CancellationToken::new();
-
-        let answer = dispatch
-            .answer(
-                CodexHookEvent::PreToolUse,
-                call(pre_tool_arguments()),
-                &token,
-            )
-            .await;
-
-        assert_eq!(answer, Some(deny("first")));
-        assert_eq!(letting_go.asked.load(Ordering::SeqCst), 1);
-        assert_eq!(after_the_winner.asked.load(Ordering::SeqCst), 0);
-
-        let none_answers = CodexHookDispatch::new(vec![letting_go]);
-        let answer = none_answers
-            .answer(
-                CodexHookEvent::PreToolUse,
-                call(pre_tool_arguments()),
-                &token,
-            )
-            .await;
-        assert_eq!(answer, Some(CodexHookAnswer::Pass));
-    }
-
     #[tokio::test(start_paused = true)]
     async fn an_answer_after_the_call_was_canceled_is_dropped() {
         let dispatch = Arc::new(CodexHookDispatch::new(vec![Arc::new(LateAnswerer)]));

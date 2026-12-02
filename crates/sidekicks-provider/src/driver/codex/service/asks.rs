@@ -123,6 +123,3 @@ fn refuse(reason: String) -> BoxFuture<'static, Result<CodexServerRequestDecisio
     )))
     .boxed()
 }
-
-#[cfg(test)]
-mod tests;

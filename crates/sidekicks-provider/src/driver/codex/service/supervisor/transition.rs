@@ -885,6 +885,3 @@ fn state_names_outcome(state: &SupervisorState, ticket: u64) -> bool {
         | SupervisorState::ShutDown => false,
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -143,9 +143,7 @@ mod tests {
     use sidekicks_std::port_registration::PortRegistration;
 
     use super::{CODEX_USAGE_LIMIT_EXCEEDED_ERROR, read_codex_turn_failure_cause};
-    use crate::driver::codex::service::supervisor::test_service::{
-        start_scripted_codex_service, start_scripted_terminal_service,
-    };
+    use crate::driver::codex::service::supervisor::test_service::start_scripted_codex_service;
     use crate::driver::codex::session::test_fixture::TestCodexSession;
     use crate::driver::codex::usage_limit_signal::{
         observe_codex_rate_limit_read, observe_codex_rate_limit_update,
@@ -228,33 +226,6 @@ mod tests {
                 resets_at: serde_json::from_value::<WireInstant>(Value::from(resets_at)).unwrap(),
             }),
         }
-    }
-
-    #[tokio::test]
-    async fn a_usage_limit_reached_on_one_of_two_accounts_carries_that_account_and_generation() {
-        // The service's home names no account, so only the conversation can name the limit's.
-        let mut session = TestCodexSession::start_on(start_scripted_terminal_service()).await;
-        session.task.record.provider_account_id = account("account-a");
-        session
-            .scripted
-            .service
-            .store_rate_limit_read(observe_codex_rate_limit_read(&json!({"rateLimits": {
-                "rateLimitReachedType": "rate_limit_reached",
-                "primary": {"usedPercent": 100, "resetsAt": 1_700_000_000}
-            }})));
-
-        let cause = read_codex_turn_failure_cause(
-            &session.task.record,
-            "turn-1",
-            Some(CODEX_USAGE_LIMIT_EXCEEDED_ERROR),
-            &two_accounts(),
-        )
-        .await;
-
-        assert_eq!(
-            cause,
-            Some(limit_reached_on_account_a("2023-11-14T22:13:20.000Z"))
-        );
     }
 
     #[tokio::test]

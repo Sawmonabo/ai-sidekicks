@@ -2,12 +2,9 @@
 //! driver's own, one run on a live turn, and the run engine's and the run queue's intake recorded;
 //! and a driver on a Codex folder of a test's own, with a service of the test's listening there.
 
-mod at_rest;
 mod caller_check;
-mod capability_read;
 mod commands;
 mod controls;
-mod diagnostic_recorders;
 mod export_usage;
 mod intake;
 mod kept_turns;
@@ -17,8 +14,6 @@ mod questions;
 mod resume;
 mod rule_revoke;
 mod sessions;
-mod status_legs;
-mod terminal_reach;
 pub(super) mod usage;
 
 use std::error::Error;

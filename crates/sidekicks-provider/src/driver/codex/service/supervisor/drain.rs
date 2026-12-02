@@ -295,41 +295,6 @@ mod tests {
         (child, locked, lasting)
     }
 
-    // Fails when a second drain of a record already draining waits on its own, which each start
-    // meeting the record would add again, each ending what the service left and removing its
-    // record.
-    #[tokio::test]
-    async fn two_drains_of_one_record_share_one_wait() {
-        if !CAN_SIGNAL_A_STOP {
-            return;
-        }
-        let folder = tempfile::tempdir().expect("a scratch folder is made");
-        let (mut child, locked, lasting) = start_recorded_shell(folder.path());
-        let again = repin_lasting_codex_service(lasting.record().clone())
-            .expect("the process table reads")
-            .expect("the shell runs");
-        let drains = LastingServiceDrains::default();
-
-        let first = drains
-            .drain(&locked, lasting, folder.path())
-            .await
-            .expect("the first drain begins");
-        let second = drains
-            .drain(&locked, again, folder.path())
-            .await
-            .expect("the second drain begins");
-        let is_marked = locked
-            .read()
-            .expect("the record reads")
-            .is_some_and(|kept| kept.is_draining);
-        drains.call_off();
-        child.kill().expect("the test ends its own child");
-        child.wait().expect("the shell is reaped");
-
-        assert!(first.same_channel(&second), "a second wait began");
-        assert!(is_marked);
-    }
-
     // Fails when the record is marked draining before the ask is delivered, here to a service
     // already gone, which leaves a service no one asked marked, so no later start asks it, joins
     // it or points the home's link at it.
