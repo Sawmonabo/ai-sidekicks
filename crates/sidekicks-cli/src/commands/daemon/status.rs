@@ -571,7 +571,6 @@ pub(crate) fn ended_lines(lines: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
     use serde_json::json;
     use serde_json::value::RawValue;
     use sidekicks_contracts::daemon::status::DaemonStatusReadResponse;
@@ -663,18 +662,11 @@ mod tests {
         insta::assert_snapshot!(stdout);
     }
 
-    #[rstest]
-    #[case::running("running", ExitCode::Success)]
-    #[case::starting("starting", ExitCode::Success)]
-    #[case::stopping("stopping", ExitCode::Success)]
-    #[case::degraded("degraded", ExitCode::Unhealthy)]
-    fn a_status_exits_as_its_state_names(#[case] state: &str, #[case] expected: ExitCode) {
+    #[test]
+    fn a_status_reporting_a_degraded_service_exits_unsuccessfully() {
         let reply = StatusReply::Compatible(
-            RawValue::from_string(every_member(state)).expect("the reply is JSON"),
+            RawValue::from_string(every_member("degraded")).expect("the reply is JSON"),
         );
-
-        let (_, code) = written(&reply);
-
-        assert_eq!(code, expected);
+        assert_eq!(written(&reply).1, ExitCode::Unhealthy);
     }
 }

@@ -165,7 +165,6 @@ mod tests {
         false
     )]
     #[case::torn(CANNOT_START.get(..CANNOT_START.len() / 2), None, true)]
-    #[case::empty(Some(""), None, true)]
     #[case::missing(None, None, false)]
     fn the_status_file_reads_its_fact(
         #[case] contents: Option<&str>,

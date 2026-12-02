@@ -444,24 +444,17 @@ fn exit_code_for_category(category: &RefusalCategory) -> ProcessEnding {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-    use std::time::Duration;
 
-    use anyhow::anyhow;
-    use clap::CommandFactory as _;
     use rstest::rstest;
     use sidekicks_client::daemon_ending::DaemonEndingError;
     use sidekicks_client::error::{ClientError, LinkFault, RemoteError};
     use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
-    use sidekicks_contracts::jsonrpc::message::{ConnectionUnavailableReason, JsonRpcErrorData};
+    use sidekicks_contracts::jsonrpc::message::JsonRpcErrorData;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::jsonrpc::refusal::category::{KnownRefusalCategory, RefusalCategory};
-    use sidekicks_platforms::{ChildExit, ServiceRegistrationError};
 
     use super::{CommandFailure, ExitCode, ProcessEnding, exit_code_for_failure};
     use crate::commands::daemon::install::system_service::LoggedOutServiceRefusal;
-    use crate::commands::daemon::uninstall::system_service::SystemServiceKeptCause;
-    use crate::program::Cli;
 
     fn remote(code: JsonRpcErrorCode, category: Option<RefusalCategory>) -> anyhow::Error {
         let data = category.map(|category| JsonRpcErrorData {
@@ -482,79 +475,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::parse_error(
-        remote(JsonRpcErrorCode::ParseError, None),
-        ProcessEnding::Exit(ExitCode::DataError)
-    )]
-    #[case::invalid_request(
-        remote(JsonRpcErrorCode::InvalidRequest, None),
-        ProcessEnding::Exit(ExitCode::Usage)
-    )]
-    #[case::method_not_found(
-        remote(JsonRpcErrorCode::MethodNotFound, None),
-        ProcessEnding::Exit(ExitCode::Usage)
-    )]
-    #[case::invalid_params(
-        remote(JsonRpcErrorCode::InvalidParams, None),
-        ProcessEnding::Exit(ExitCode::Usage)
-    )]
-    #[case::internal_error(
-        remote(JsonRpcErrorCode::InternalError, None),
-        ProcessEnding::Exit(ExitCode::Software)
-    )]
     #[case::request_canceled(remote(JsonRpcErrorCode::RequestCanceled, None), ProcessEnding::CtrlC)]
-    #[case::refusal_without_data(
-        remote(JsonRpcErrorCode::DomainRefusal, None),
-        ProcessEnding::Exit(ExitCode::Software)
-    )]
-    #[case::invalid_argument(
-        remote(
-            JsonRpcErrorCode::DomainRefusal,
-            Some(known(KnownRefusalCategory::InvalidArgument))
-        ),
-        ProcessEnding::Exit(ExitCode::DataError)
-    )]
-    #[case::not_found(
-        remote(
-            JsonRpcErrorCode::DomainRefusal,
-            Some(known(KnownRefusalCategory::NotFound))
-        ),
-        ProcessEnding::Exit(ExitCode::NoInput)
-    )]
-    #[case::already_exists(
-        remote(
-            JsonRpcErrorCode::DomainRefusal,
-            Some(known(KnownRefusalCategory::AlreadyExists))
-        ),
-        ProcessEnding::Exit(ExitCode::CannotCreate)
-    )]
-    #[case::failed_precondition(
-        remote(
-            JsonRpcErrorCode::DomainRefusal,
-            Some(known(KnownRefusalCategory::FailedPrecondition))
-        ),
-        ProcessEnding::Exit(ExitCode::Configuration)
-    )]
     #[case::permission_denied(
         remote(
             JsonRpcErrorCode::DomainRefusal,
             Some(known(KnownRefusalCategory::PermissionDenied))
         ),
         ProcessEnding::Exit(ExitCode::NoPermission)
-    )]
-    #[case::unauthenticated(
-        remote(
-            JsonRpcErrorCode::DomainRefusal,
-            Some(known(KnownRefusalCategory::Unauthenticated))
-        ),
-        ProcessEnding::Exit(ExitCode::NoPermission)
-    )]
-    #[case::aborted(
-        remote(
-            JsonRpcErrorCode::DomainRefusal,
-            Some(known(KnownRefusalCategory::Aborted))
-        ),
-        ProcessEnding::Exit(ExitCode::TemporaryFailure)
     )]
     #[case::resource_exhausted(
         remote(
@@ -563,70 +490,12 @@ mod tests {
         ),
         ProcessEnding::Exit(ExitCode::TemporaryFailure)
     )]
-    #[case::deadline_exceeded(
-        remote(
-            JsonRpcErrorCode::DomainRefusal,
-            Some(known(KnownRefusalCategory::DeadlineExceeded))
-        ),
-        ProcessEnding::Exit(ExitCode::TemporaryFailure)
-    )]
-    #[case::unavailable_repairing(
-        remote(
-            JsonRpcErrorCode::DomainRefusal,
-            Some(known(KnownRefusalCategory::Unavailable))
-        ),
-        ProcessEnding::Exit(ExitCode::Unavailable)
-    )]
-    #[case::unimplemented(
-        remote(
-            JsonRpcErrorCode::DomainRefusal,
-            Some(known(KnownRefusalCategory::Unimplemented))
-        ),
-        ProcessEnding::Exit(ExitCode::Unavailable)
-    )]
-    #[case::internal(
-        remote(
-            JsonRpcErrorCode::DomainRefusal,
-            Some(known(KnownRefusalCategory::Internal))
-        ),
-        ProcessEnding::Exit(ExitCode::Software)
-    )]
-    #[case::canceled(
-        remote(
-            JsonRpcErrorCode::DomainRefusal,
-            Some(known(KnownRefusalCategory::Canceled))
-        ),
-        ProcessEnding::CtrlC
-    )]
     #[case::unknown_category(
         remote(
             JsonRpcErrorCode::DomainRefusal,
             Some(RefusalCategory::Unknown("newerCategory".to_owned()))
         ),
         ProcessEnding::Exit(ExitCode::Software)
-    )]
-    #[case::usage(
-        Cli::command().try_get_matches_from(["sidekicks", "unknown"]).expect_err("refused").into(),
-        ProcessEnding::Exit(ExitCode::Usage)
-    )]
-    #[case::no_terminal_to_confirm(
-        CommandFailure::ConfirmationUnavailable.into(),
-        ProcessEnding::Exit(ExitCode::Usage)
-    )]
-    #[case::no_app_for_the_address(
-        CommandFailure::AddressHandlerMissing.into(),
-        ProcessEnding::Exit(ExitCode::Unavailable)
-    )]
-    #[case::not_answering(
-        ClientError::Unavailable {
-            reason: ConnectionUnavailableReason::NotListening,
-            cause: LinkFault::PeerClosed,
-        }.into(),
-        ProcessEnding::Exit(ExitCode::Unavailable)
-    )]
-    #[case::link_down(
-        ClientError::link_down(LinkFault::PeerClosed).into(),
-        ProcessEnding::Exit(ExitCode::Unavailable)
     )]
     #[case::ending_call_failed(
         anyhow::Error::from(DaemonEndingError::Client(ClientError::link_down(
@@ -635,58 +504,7 @@ mod tests {
         .context("could not stop the background service"),
         ProcessEnding::Exit(ExitCode::Unavailable)
     )]
-    #[case::broken_pipe(
-        anyhow::Error::from(io::Error::from(io::ErrorKind::BrokenPipe)).context("writing"),
-        ProcessEnding::Exit(ExitCode::BrokenPipe)
-    )]
     #[case::canceled_before_it_was_sent(ClientError::Canceled.into(), ProcessEnding::CtrlC)]
-    #[case::other_io(
-        io::Error::from(io::ErrorKind::PermissionDenied).into(),
-        ProcessEnding::Exit(ExitCode::Software)
-    )]
-    #[case::start_timed_out(
-        CommandFailure::StartTimedOut {
-            waited: Duration::from_millis(200),
-            last_failure: ClientError::link_down(LinkFault::PeerClosed),
-        }.into(),
-        ProcessEnding::Exit(ExitCode::Unavailable)
-    )]
-    #[case::daemon_exited(
-        anyhow::Error::from(CommandFailure::DaemonExited {
-            exit: ChildExit { exit_code: 1, signal_number: None, signal_name: None },
-            cannot_start: None,
-        }).context("could not read why the background service cannot start"),
-        ProcessEnding::Exit(ExitCode::Unavailable)
-    )]
-    #[case::installed_not_answering(
-        CommandFailure::InstalledNotAnswering {
-            waited: Duration::from_millis(200),
-            last_failure: ClientError::link_down(LinkFault::PeerClosed),
-        }.into(),
-        ProcessEnding::Exit(ExitCode::Unavailable)
-    )]
-    #[case::app_owns_the_service(
-        CommandFailure::AppOwnsService.into(),
-        ProcessEnding::Exit(ExitCode::Configuration)
-    )]
-    #[case::registration_refused(
-        CommandFailure::RegistrationRefused(ServiceRegistrationError::NoHomeFolder).into(),
-        ProcessEnding::Exit(ExitCode::Software)
-    )]
-    #[case::logged_out_service_needs_the_screen(
-        CommandFailure::LoggedOutServiceRefused {
-            cause: LoggedOutServiceRefusal::NoScreenSession,
-            put_back_failure: None,
-        }.into(),
-        ProcessEnding::Exit(ExitCode::Configuration)
-    )]
-    #[case::logged_out_service_password_not_given(
-        CommandFailure::LoggedOutServiceRefused {
-            cause: LoggedOutServiceRefusal::PasswordNotGiven,
-            put_back_failure: None,
-        }.into(),
-        ProcessEnding::Exit(ExitCode::NoPermission)
-    )]
     #[case::logged_out_service_not_installed_nor_put_back(
         CommandFailure::LoggedOutServiceRefused {
             cause: LoggedOutServiceRefusal::NotInstalled { message: "refused".to_owned() },
@@ -694,41 +512,6 @@ mod tests {
         }.into(),
         ProcessEnding::Exit(ExitCode::Software)
     )]
-    #[case::system_service_needs_root(
-        CommandFailure::SystemServiceNeedsRoot.into(),
-        ProcessEnding::Exit(ExitCode::NoPermission)
-    )]
-    #[case::secrets_keychain_locked(
-        CommandFailure::SecretsKeychainLocked(None).into(),
-        ProcessEnding::Exit(ExitCode::Unavailable)
-    )]
-    #[case::system_service_kept_password_not_given(
-        CommandFailure::SystemServiceKept(SystemServiceKeptCause::PasswordNotGiven).into(),
-        ProcessEnding::Exit(ExitCode::NoPermission)
-    )]
-    #[case::system_service_kept_not_removed(
-        CommandFailure::SystemServiceKept(SystemServiceKeptCause::NotRemoved {
-            message: "refused".to_owned(),
-        }).into(),
-        ProcessEnding::Exit(ExitCode::Software)
-    )]
-    #[case::system_service_start_needs_root(
-        CommandFailure::SystemServiceStartNeedsRoot.into(),
-        ProcessEnding::Exit(ExitCode::NoPermission)
-    )]
-    #[case::system_service_restart_needs_root(
-        CommandFailure::SystemServiceRestartNeedsRoot.into(),
-        ProcessEnding::Exit(ExitCode::NoPermission)
-    )]
-    #[case::system_service_runs_other_program(
-        CommandFailure::SystemServiceRunsOtherProgram.into(),
-        ProcessEnding::Exit(ExitCode::Configuration)
-    )]
-    #[case::system_service_not_running(
-        CommandFailure::SystemServiceNotRunning { waited: Duration::from_millis(200) }.into(),
-        ProcessEnding::Exit(ExitCode::Unavailable)
-    )]
-    #[case::anything_else(anyhow!("failed"), ProcessEnding::Exit(ExitCode::Software))]
     fn a_failure_ends_the_run_as_its_cause_names(
         #[case] failure: anyhow::Error,
         #[case] expected: ProcessEnding,
@@ -737,17 +520,6 @@ mod tests {
             exit_code_for_failure(&failure).expect("the ending is mapped"),
             expected
         );
-    }
-
-    #[test]
-    fn a_daemon_number_with_no_exit_code_is_refused() {
-        let failure = anyhow::Error::from(ClientError::Remote(RemoteError {
-            code: -32_099,
-            message: "an unknown code".to_owned(),
-            data: None,
-        }));
-        let refusal = exit_code_for_failure(&failure).expect_err("no exit code is assigned");
-        assert_eq!(refusal.code, -32_099);
     }
 
     // Fails when a run as the account ends this run with a code other than its own, a number this

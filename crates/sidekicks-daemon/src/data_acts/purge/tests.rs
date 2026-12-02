@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use futures::FutureExt as _;
-use rstest::rstest;
 use rusqlite::{Connection, params};
 use serde_json::json;
 use sidekicks_approval::rules::{APPROVAL_RULES_STATEMENT_CAPACITY, ApprovalRules};
@@ -406,39 +405,44 @@ enum DriverCall {
     PurgeSession,
 }
 
-// A purge of a damaged session that is still active ends its provider leg, the person the cause,
-// before it deletes the provider's conversations, and once its rows are gone drops its name from
-// the stop intent, keeping every other name; a leg that will not end refuses the purge with every
-// row and every name kept. Killed by the leg loop dropped or run after the delete, by the name's
-// drop missing, and by a failed leg swallowed.
-#[rstest]
-#[case::the_leg_ends_first(true)]
-#[case::a_leg_that_will_not_end(false)]
 #[tokio::test]
-async fn a_purge_ends_its_sessions_legs_and_drops_its_stop_intent_name(#[case] does_leg_end: bool) {
+async fn a_purge_keeps_rows_and_stop_intent_until_its_provider_steps_succeed() {
     let calls: Arc<Mutex<Vec<DriverCall>>> = Arc::default();
     let mut driver = MockProviderDriver::new();
-    driver.expect_close_session().returning({
+    driver.expect_close_session().times(3).returning({
         let calls = Arc::clone(&calls);
         move |params| {
-            lock(&calls).push(DriverCall::CloseSession(params.cause));
+            let mut calls = lock(&calls);
+            calls.push(DriverCall::CloseSession(params.cause));
+            let is_first_close = calls.len() == 1;
             async move {
-                if does_leg_end {
-                    Ok(())
-                } else {
+                if is_first_close {
                     Err(DriverError::Internal(Box::new(io::Error::other(
                         "the leg would not end",
                     ))))
+                } else {
+                    Ok(())
                 }
             }
             .boxed()
         }
     });
-    driver.expect_purge_session().returning({
+    driver.expect_purge_session().times(2).returning({
         let calls = Arc::clone(&calls);
         move |_params| {
-            lock(&calls).push(DriverCall::PurgeSession);
-            async { Ok(()) }.boxed()
+            let mut calls = lock(&calls);
+            calls.push(DriverCall::PurgeSession);
+            let is_first_delete = calls.len() == 3;
+            async move {
+                if is_first_delete {
+                    Err(DriverError::Internal(Box::new(io::Error::other(
+                        "the provider did not delete the conversation",
+                    ))))
+                } else {
+                    Ok(())
+                }
+            }
+            .boxed()
         }
     });
     let fixture = purge_fixture_over(Arc::new(registry_of_first_provider(Arc::new(driver)))).await;
@@ -450,14 +454,14 @@ async fn a_purge_ends_its_sessions_legs_and_drops_its_stop_intent_name(#[case] d
     store_session(&reader, session_id, SessionState::Active);
     append_event(&fixture.log, session_id, "Read").await;
     let run_id = mint_uuid_v7().to_string();
-    reader
+    connection
         .execute(
             "INSERT INTO runs (run_id, session_id, state, run_version)
              VALUES (?1, ?2, 'completed', 1)",
             params![run_id, session_id.text().as_str()],
         )
         .expect("the test writes the run");
-    reader
+    connection
         .execute(
             "INSERT INTO runtime_bindings
                (id, run_id, provider_name, contract_version, cli_version_raw, resume_handle,
@@ -479,46 +483,60 @@ async fn a_purge_ends_its_sessions_legs_and_drops_its_stop_intent_name(#[case] d
         .await
         .expect("the intent names the sessions");
 
-    let outcome = only_outcome(
-        fixture
-            .purge
-            .purge(&[session_id], PurgeCaller::DamagedHistory)
-            .await,
-    );
-
-    let closed = DriverCall::CloseSession(SessionCloseCause::Person);
-    if does_leg_end {
-        assert!(
-            matches!(outcome, SessionPurgeOutcome::Removed),
-            "the purge finishes, got {outcome:?}"
-        );
-        assert_eq!(*lock(&calls), [closed, DriverCall::PurgeSession]);
-        assert_eq!(state_of(&reader, session_id), None);
-        assert_eq!(
-            stop_intent.read().await,
-            Some(StopIntent::Sessions(BTreeSet::from([other_session_id]))),
-            "only the purged session's name is dropped"
-        );
-    } else {
-        assert!(
-            matches!(
+    for caller in [PurgeCaller::DamagedHistory, PurgeCaller::Retention] {
+        let outcome = only_outcome(fixture.purge.purge(&[session_id], caller).await);
+        match caller {
+            PurgeCaller::DamagedHistory => assert!(matches!(
                 outcome,
                 SessionPurgeOutcome::Refused(SessionPurgeError::Legs(SessionChangeError::Driver(
                     _
                 )))
-            ),
-            "the leg refuses the purge, got {outcome:?}"
-        );
-        assert_eq!(*lock(&calls), [closed]);
+            )),
+            PurgeCaller::Retention => assert!(matches!(
+                outcome,
+                SessionPurgeOutcome::Refused(SessionPurgeError::Conversations(_))
+            )),
+            PurgeCaller::UnfinishedCreate => unreachable!("the test only uses two purge callers"),
+        }
         assert_eq!(
             state_of(&reader, session_id).as_deref(),
             Some(<&'static str>::from(SessionState::PurgeRequested))
         );
         assert_eq!(event_count(&reader, session_id), 1);
+        assert!(receipts(&reader).is_empty());
         assert_eq!(
             stop_intent.read().await,
-            Some(StopIntent::Sessions(named)),
+            Some(StopIntent::Sessions(named.clone())),
             "a refused purge keeps every name"
         );
     }
+
+    let outcome = only_outcome(
+        fixture
+            .purge
+            .purge(&[session_id], PurgeCaller::Retention)
+            .await,
+    );
+    assert!(
+        matches!(outcome, SessionPurgeOutcome::Removed),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        *lock(&calls),
+        [
+            DriverCall::CloseSession(SessionCloseCause::Person),
+            DriverCall::CloseSession(SessionCloseCause::Person),
+            DriverCall::PurgeSession,
+            DriverCall::CloseSession(SessionCloseCause::Person),
+            DriverCall::PurgeSession,
+        ]
+    );
+    assert_eq!(state_of(&reader, session_id), None);
+    assert_eq!(event_count(&reader, session_id), 0);
+    assert_eq!(receipts(&reader), vec![(session_id.to_string(), 0, 0)]);
+    assert_eq!(
+        stop_intent.read().await,
+        Some(StopIntent::Sessions(BTreeSet::from([other_session_id]))),
+        "only the purged session's name is dropped"
+    );
 }

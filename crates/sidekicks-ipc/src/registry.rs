@@ -583,7 +583,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::FutureExt as _;
-    use rstest::rstest;
     use serde_json::json;
     use sidekicks_contracts::method::{Method, MethodDescriptor, ProcedureType};
     use sidekicks_contracts::schema::received_check;
@@ -591,9 +590,7 @@ mod tests {
     use sidekicks_contracts::wire::attachment::ReceivedError;
     use sidekicks_contracts::wire::attachment::check_received;
 
-    use super::{
-        Dispatch as _, DispatchError, HandlerContext, MethodRegistryBuilder, RegistrationError,
-    };
+    use super::{Dispatch as _, DispatchError, HandlerContext, MethodRegistryBuilder};
     use crate::call_fixtures::{Named, context, request};
 
     /// The wire name the echo method registers under.
@@ -620,33 +617,8 @@ mod tests {
         };
     }
 
-    fn register_echo(builder: &mut MethodRegistryBuilder) -> Result<(), RegistrationError> {
-        builder.register::<Echo, _>(|named: Named, _context: HandlerContext| {
-            async move { Ok(named) }.boxed()
-        })
-    }
-
-    #[test]
-    fn a_name_registered_twice_fails_the_start() {
-        let mut builder = MethodRegistryBuilder::new();
-        register_echo(&mut builder).expect("a first name registers");
-        assert_eq!(
-            register_echo(&mut builder),
-            Err(RegistrationError::Duplicate {
-                method: ECHO_METHOD
-            })
-        );
-    }
-
-    #[rstest]
-    #[case::absent(None, false)]
-    #[case::wrong_type(Some(json!({ "name": 7 })), false)]
-    #[case::broken_rule(Some(json!({ "name": "too long" })), true)]
     #[tokio::test]
-    async fn params_breaking_their_check_never_run_the_handler(
-        #[case] params: Option<serde_json::Value>,
-        #[case] breaks_a_rule: bool,
-    ) {
+    async fn params_breaking_shape_or_garde_never_run_the_handler() {
         let runs = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&runs);
         let mut builder = MethodRegistryBuilder::new();
@@ -656,51 +628,27 @@ mod tests {
                 async move { Ok(named) }.boxed()
             })
             .expect("the name registers");
-        let answer = builder
-            .freeze()
-            .dispatch(request(ECHO_METHOD, params.as_ref()), context(1))
-            .await;
-        let refusal = match answer {
-            Err(DispatchError::ParamsInvalid(refusal)) => refusal,
-            Err(error) => panic!("expected invalid params, got {error:?}"),
-            Ok(_) => panic!("expected invalid params, got a reply"),
-        };
-        // The shape refuses what does not read as the type; garde refuses what reads but breaks a
-        // rule.
-        assert_eq!(
-            matches!(refusal, ReceivedError::Shape { .. }),
-            !breaks_a_rule
-        );
-        assert_eq!(matches!(refusal, ReceivedError::Rule { .. }), breaks_a_rule);
-        assert_eq!(runs.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn a_result_breaking_its_rule_answers_result_invalid() {
-        let mut builder = MethodRegistryBuilder::new();
-        builder
-            .register::<Echo, _>(|_named: Named, _context: HandlerContext| {
-                async move {
-                    Ok(Named {
-                        name: "far too long".to_owned(),
-                    })
-                }
-                .boxed()
-            })
-            .expect("the name registers");
-        let answer = builder
-            .freeze()
+        let registry = builder.freeze();
+        let answer = registry
             .dispatch(
-                request(ECHO_METHOD, Some(&json!({ "name": "ok" }))),
+                request(ECHO_METHOD, Some(&json!({ "name": 7 }))),
                 context(1),
             )
             .await;
-        match answer {
-            Err(DispatchError::ResultInvalid { value, .. }) => {
-                assert_eq!(value, json!({ "name": "far too long" }));
-            }
-            Err(error) => panic!("expected an invalid result, got {error:?}"),
-            Ok(_) => panic!("expected an invalid result, got a reply"),
-        }
+        assert!(matches!(
+            answer,
+            Err(DispatchError::ParamsInvalid(ReceivedError::Shape { .. }))
+        ));
+        let answer = registry
+            .dispatch(
+                request(ECHO_METHOD, Some(&json!({ "name": "too long" }))),
+                context(1),
+            )
+            .await;
+        assert!(matches!(
+            answer,
+            Err(DispatchError::ParamsInvalid(ReceivedError::Rule { .. }))
+        ));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 }

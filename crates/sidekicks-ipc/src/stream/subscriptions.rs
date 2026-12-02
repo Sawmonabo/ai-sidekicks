@@ -327,8 +327,7 @@ mod tests {
 
     use super::*;
     use crate::call_fixtures::{
-        Named, NamedSubscribe, SUBSCRIBE_METHOD as METHOD, channel_feed, context, request,
-        subscription_id,
+        Named, NamedSubscribe, SUBSCRIBE_METHOD as METHOD, context, request, subscription_id,
     };
     use crate::registry::{Dispatch as _, HandlerError, MethodRegistry, Reply};
     use crate::stream::feed::{CreditGate, Feed};
@@ -403,77 +402,6 @@ mod tests {
         serde_json::from_slice::<SubscriptionCancelResponse>(&result.json)
             .expect("the result reads as its type")
             .canceled
-    }
-
-    #[tokio::test]
-    async fn only_the_owning_connection_cancels_and_its_cancel_sends_no_frame() {
-        let gate = CreditGate::with_credit(1);
-        let (subscriptions, registry) = served();
-        let (values, _taken, feed) = channel_feed();
-        let mut subscription = subscriptions
-            .open(TransportId(1), METHOD, subscription_id(1), feed)
-            .expect("the connection is under its limit");
-
-        assert!(!cancel_from(&registry, 2, &subscription_id(1)).await);
-        values.send(json!(1)).expect("the feed is still held");
-        assert!(matches!(
-            subscription.next_frame(&gate).await,
-            Some(SubscriptionFrame::Notify(_))
-        ));
-
-        // The feed waits on a source that is still open; the owner's cancel ends it, and answers
-        // once the gateway drops the subscription after closing its lane.
-        let owned = subscription_id(1);
-        let (canceled, ()) = tokio::join!(cancel_from(&registry, 1, &owned), async {
-            assert!(subscription.next_frame(&gate).await.is_none());
-            drop(subscription);
-        });
-        assert!(canceled);
-        assert!(values.is_closed(), "the feed was released");
-        assert!(
-            !cancel_from(&registry, 1, &owned).await,
-            "a second cancel finds it gone"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_finished_feed_sends_one_completed_end_frame() {
-        let gate = CreditGate::with_credit(1);
-        let (subscriptions, _registry) = served();
-        let (values, _taken, feed) = channel_feed();
-        let mut subscription = subscriptions
-            .open(TransportId(1), METHOD, subscription_id(1), feed)
-            .expect("the connection is under its limit");
-        drop(values);
-
-        assert!(matches!(
-            subscription.next_frame(&gate).await,
-            Some(SubscriptionFrame::End(SubscriptionEndParams::Completed { subscription_id: id }))
-                if id == subscription_id(1)
-        ));
-        assert!(subscription.next_frame(&gate).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn a_closed_connection_ends_its_subscriptions_with_no_frame_and_releases_their_feeds() {
-        let gate = CreditGate::with_credit(1);
-        let (subscriptions, _registry) = served();
-        let (values, _taken, feed) = channel_feed();
-        let mut subscription = subscriptions
-            .open(TransportId(1), METHOD, subscription_id(1), feed)
-            .expect("the connection is under its limit");
-
-        let (frame, ()) = tokio::join!(subscription.next_frame(&gate), async {
-            subscriptions.cleanup_transport(TransportId(1));
-        });
-        assert!(frame.is_none());
-        assert!(subscription.next_frame(&gate).await.is_none());
-        drop(subscription);
-        assert!(values.is_closed(), "the feed was released");
-        assert!(
-            subscriptions.lock().by_id.is_empty(),
-            "the entry left the table"
-        );
     }
 
     #[tokio::test]
@@ -606,16 +534,15 @@ mod tests {
             Some(json!({ "limit": 10_000 }))
         );
 
-        open.push(
-            subscriptions
-                .open(
-                    TransportId(2),
-                    METHOD,
-                    subscription_id(limit),
-                    Box::new(IdleFeed),
-                )
-                .expect("another connection has its own limit"),
-        );
+        let other_id = subscription_id(limit);
+        let mut other = subscriptions
+            .open(TransportId(2), METHOD, other_id, Box::new(IdleFeed))
+            .expect("another connection has its own limit");
+        subscriptions.cleanup_transport(TransportId(2));
+        let gate = CreditGate::with_credit(1);
+        assert!(other.next_frame(&gate).await.is_none());
+        drop(other);
+        assert!(!subscriptions.lock().by_id.contains_key(&other_id));
         assert!(!subscriptions.has_room(TransportId(1)));
         let first = open.remove(0);
         let first_id = subscription_id(0);

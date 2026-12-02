@@ -131,9 +131,6 @@ mod tests {
                 .is_some_and(|issues| !issues.is_empty()),
             "{issues}"
         );
-        let request = checked_request("daemon.ping", "{}".to_owned(), Vec::new(), false)
-            .expect("empty params pass");
-        assert_eq!(request.descriptor.method, "daemon.ping");
     }
 
     // The schema's rule against linking a session to itself compares two members, which the

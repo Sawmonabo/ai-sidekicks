@@ -3,6 +3,7 @@
 //! a second time settles unavailable, and one whose caller went away is never sent again.
 
 use std::pin::pin;
+use std::time::Duration;
 
 use serde_json::json;
 use sidekicks_client::error::ClientError;
@@ -15,109 +16,90 @@ use tokio_util::sync::CancellationToken;
 use crate::helpers::{open_link, raw_request};
 
 #[tokio::test(start_paused = true)]
-async fn a_keyed_call_in_flight_at_a_drop_is_sent_again_on_the_next_link() {
+async fn a_reconnect_replays_live_keyed_calls_once_before_held_work() {
     let client = JsonRpcClient::new();
     let (_first_link, mut daemon) = open_link(&client).await;
     let never = CancellationToken::new();
-    let keyed_params = json!({ "clientIdempotencyKey": "key-1", "title": "kept" });
-    let mut keyed = pin!(client.call_raw(
-        raw_request(&SessionCreate::DESCRIPTOR, &keyed_params),
-        &never
+    let first_params = json!({ "clientIdempotencyKey": "key-1", "title": "kept" });
+    let second_params = json!({ "clientIdempotencyKey": "key-2" });
+    let mut first = pin!(client.call_raw(
+        raw_request(&SessionCreate::DESCRIPTOR, &first_params),
+        &never,
     ));
+    let second = client.call_raw(
+        raw_request(&SessionCreate::DESCRIPTOR, &second_params),
+        &never,
+    );
+    let abandoned = client.call_raw(
+        raw_request(
+            &SessionCreate::DESCRIPTOR,
+            &json!({ "clientIdempotencyKey": "abandoned" }),
+        ),
+        &never,
+    );
     let unkeyed = client.call_raw(
         raw_request(&SessionRead::DESCRIPTOR, &json!({ "sessionId": "s" })),
         &never,
     );
     let first_send = daemon.next_message().await;
-    assert_eq!(first_send["params"], keyed_params);
+    assert_eq!(first_send["params"], first_params);
+    let second_send = daemon.next_message().await;
+    assert_eq!(second_send["params"], second_params);
+    assert_eq!(
+        daemon.next_message().await["params"]["clientIdempotencyKey"],
+        "abandoned"
+    );
     assert_eq!(daemon.next_message().await["method"], "session.read");
 
+    drop(abandoned);
     drop(daemon);
     assert!(
         matches!(unkeyed.await, Err(ClientError::Unavailable { .. })),
         "an unkeyed call settles at the drop"
     );
     assert!(
-        futures::poll!(&mut keyed).is_pending(),
+        futures::poll!(&mut first).is_pending(),
         "a keyed call waits for the next link"
     );
 
-    let held = client.call_raw(
-        raw_request(&SessionRead::DESCRIPTOR, &json!({ "held": true })),
-        &never,
-    );
+    let held_params = json!({ "held": true });
+    let held = client.call_raw(raw_request(&SessionRead::DESCRIPTOR, &held_params), &never);
     let (_second_link, mut daemon) = open_link(&client).await;
-    let resent = daemon.next_message().await;
-    assert_eq!(resent["method"], "session.create");
-    assert_eq!(
-        resent["params"], keyed_params,
-        "the resend carries the same params"
-    );
-    assert_ne!(resent["id"], first_send["id"], "the resend takes a new id");
-    assert_eq!(
-        daemon.next_message().await["params"],
-        json!({ "held": true }),
-        "the call held during the drop goes after the resend"
-    );
+    let first_replay = daemon.next_message().await;
+    let second_replay = daemon.next_message().await;
+    for (replayed, params, initial) in [
+        (&first_replay, &first_params, &first_send),
+        (&second_replay, &second_params, &second_send),
+    ] {
+        assert_eq!(replayed["method"], "session.create");
+        assert_eq!(&replayed["params"], params);
+        assert_ne!(
+            replayed["id"], initial["id"],
+            "a replay takes a new wire id"
+        );
+    }
+    assert_eq!(daemon.next_message().await["params"], held_params);
+    daemon
+        .assert_no_message_within(Duration::from_secs(5))
+        .await;
 
     daemon
-        .answer(&resent["id"], json!({ "answeredBy": "the second link" }))
+        .answer(
+            &first_replay["id"],
+            json!({ "answeredBy": "the second link" }),
+        )
         .await;
-    let reply = keyed.await.expect("the resent call is answered");
+    let reply = first.await.expect("the first resent call is answered");
     assert_eq!(reply.json.get(), r#"{"answeredBy":"the second link"}"#);
-    drop(held);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_keyed_call_lost_a_second_time_settles_unavailable() {
-    let client = JsonRpcClient::new();
-    let (_first_link, mut daemon) = open_link(&client).await;
-    let never = CancellationToken::new();
-    let keyed_params = json!({ "clientIdempotencyKey": "key-2" });
-    let mut keyed = pin!(client.call_raw(
-        raw_request(&SessionCreate::DESCRIPTOR, &keyed_params),
-        &never
-    ));
-    assert_eq!(daemon.next_message().await["params"], keyed_params);
 
     drop(daemon);
-    let (_second_link, mut daemon) = open_link(&client).await;
-    assert_eq!(
-        daemon.next_message().await["params"],
-        keyed_params,
-        "the first loss sends it again"
-    );
-    assert!(futures::poll!(&mut keyed).is_pending());
-
-    drop(daemon);
+    assert!(matches!(held.await, Err(ClientError::Unavailable { .. })));
     assert!(
-        matches!(keyed.await, Err(ClientError::Unavailable { .. })),
-        "the second loss settles it"
+        matches!(second.await, Err(ClientError::Unavailable { .. })),
+        "the second loss settles the remaining keyed call"
     );
     let (_third_link, mut daemon) = open_link(&client).await;
     daemon
-        .assert_no_message_within(std::time::Duration::from_secs(5))
-        .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_keyed_call_whose_caller_went_away_in_flight_is_not_sent_again() {
-    let client = JsonRpcClient::new();
-    let (_first_link, mut daemon) = open_link(&client).await;
-    let never = CancellationToken::new();
-    let keyed = client.call_raw(
-        raw_request(
-            &SessionCreate::DESCRIPTOR,
-            &json!({ "clientIdempotencyKey": "key-3" }),
-        ),
-        &never,
-    );
-    assert_eq!(daemon.next_message().await["method"], "session.create");
-
-    drop(keyed);
-    drop(daemon);
-    let (_second_link, mut daemon) = open_link(&client).await;
-    daemon
-        .assert_no_message_within(std::time::Duration::from_secs(5))
+        .assert_no_message_within(Duration::from_secs(5))
         .await;
 }

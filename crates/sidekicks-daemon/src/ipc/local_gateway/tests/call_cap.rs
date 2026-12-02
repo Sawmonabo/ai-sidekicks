@@ -31,56 +31,69 @@ async fn hold_calls(connection: &mut Connection, ids: std::ops::RangeInclusive<u
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_call_past_the_cap_is_refused_before_any_gate_while_slotless_calls_go_through() {
+async fn the_call_cap_precedes_dispatch_restores_credit_and_applies_per_connection() {
     let harness = harness();
     let mut connection = harness.connect(1 << 20);
-    hold_calls(&mut connection, 1..=100).await;
+    let spent = hold_calls(&mut connection, 1..=100).await;
+    settle().await;
+    let mut second = harness.connect(1 << 20);
+    second.client.send(&call(1, "test.read", &json!({}))).await;
+    assert_eq!(
+        second.client.answer().await["result"],
+        json!({ "method": "test.read" }),
+        "the other connection still has capacity"
+    );
 
-    // A handshake past the cap is refused for the cap and never reaches the negotiation gate.
-    let handshake = json!({
-        "jsonrpc": "2.0",
-        "id": 101,
-        "method": "connection.initialize",
-        "params": { "protocolVersion": CURRENT_PROTOCOL_VERSION, "sessionToken": SESSION_TOKEN },
+    // The refused handshake spends the rest of lane 0's credit.
+    let rest = usize::try_from(INITIAL_LANE_CREDIT).expect("fits") - spent;
+    let mut params = json!({
+        "protocolVersion": CURRENT_PROTOCOL_VERSION, "sessionToken": SESSION_TOKEN, "pad": "",
     });
-    connection.client.send(&handshake).await;
+    let unpadded = encoded_bytes(&call(101, "connection.initialize", &params));
+    params["pad"] = json!("p".repeat(rest - unpadded));
+    connection
+        .client
+        .send(&call(101, "connection.initialize", &params))
+        .await;
+    assert_eq!(connection.client.outgoing.available(LaneId::CONTROL), 0);
     assert_call_limit(&connection.client.answer().await, 101);
     assert!(
         harness
             .script
             .dispatched("connection.initialize")
-            .is_empty(),
-        "the refused call was never dispatched"
+            .is_empty()
+    );
+    assert_eq!(
+        connection.client.outgoing.available(LaneId::CONTROL),
+        INITIAL_LANE_CREDIT
     );
 
-    let cancel = json!({ "subscriptionId": subscription_id(99) });
-    connection
-        .client
-        .send(&call(102, "$/subscription/cancel", &cancel))
-        .await;
-    let answer = connection.client.answer().await;
-    assert_eq!(answer["result"], json!({ "canceled": false }), "{answer}");
-    connection
-        .client
-        .send(&call(103, "daemon.stop", &json!({})))
-        .await;
-    let answer = connection.client.answer().await;
-    assert_eq!(
-        answer["result"],
-        json!({ "method": "daemon.stop" }),
-        "{answer}"
-    );
-    connection
-        .client
-        .send(&call(104, "daemon.ping", &json!({})))
-        .await;
-    let answer = connection.client.answer().await;
-    assert_eq!(
-        answer["result"],
-        json!({ "method": "daemon.ping" }),
-        "{answer}"
-    );
+    for (id, method, params, expected) in [
+        (
+            102,
+            "$/subscription/cancel",
+            json!({ "subscriptionId": subscription_id(99) }),
+            json!({ "canceled": false }),
+        ),
+        (
+            103,
+            "daemon.stop",
+            json!({}),
+            json!({ "method": "daemon.stop" }),
+        ),
+        (
+            104,
+            "daemon.ping",
+            json!({}),
+            json!({ "method": "daemon.ping" }),
+        ),
+    ] {
+        connection.client.send(&call(id, method, &params)).await;
+        assert_eq!(connection.client.answer().await["result"], expected);
+    }
     assert_eq!(harness.script.dispatched("test.wait").len(), 100);
+    connection.client.send(&cancel_request(1)).await;
+    assert_eq!(connection.client.answer().await["id"], json!(1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -127,33 +140,6 @@ async fn a_canceled_calls_slot_frees_only_once_its_answer_is_cut() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refused_calls_credit_returns_so_a_cancel_is_still_read() {
-    let harness = harness();
-    let mut connection = harness.connect(1 << 20);
-    let spent = hold_calls(&mut connection, 1..=100).await;
-
-    // Call 101 spends the rest of lane 0's credit.
-    let rest = usize::try_from(INITIAL_LANE_CREDIT).expect("fits") - spent;
-    let unpadded = encoded_bytes(&call(101, "test.read", &json!({ "pad": "" })));
-    let padded = call(
-        101,
-        "test.read",
-        &json!({ "pad": "p".repeat(rest - unpadded) }),
-    );
-    connection.client.send(&padded).await;
-    assert_eq!(connection.client.outgoing.available(LaneId::CONTROL), 0);
-
-    assert_call_limit(&connection.client.answer().await, 101);
-    assert_eq!(
-        connection.client.outgoing.available(LaneId::CONTROL),
-        INITIAL_LANE_CREDIT,
-        "every message's credit came back, the refused call's too"
-    );
-    connection.client.send(&cancel_request(1)).await;
-    assert_eq!(connection.client.answer().await["id"], json!(1));
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_subscribe_calls_slot_frees_with_its_acknowledgment() {
     let harness = harness();
     let mut connection = harness.connect(1 << 20);
@@ -174,23 +160,6 @@ async fn a_subscribe_calls_slot_frees_with_its_acknowledgment() {
         json!({ "method": "test.read" }),
         "{answer}"
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn each_connection_holds_its_own_calls() {
-    let harness = harness();
-    let mut first = harness.connect(1 << 20);
-    let mut second = harness.connect(1 << 20);
-    hold_calls(&mut first, 1..=100).await;
-    settle().await;
-    hold_calls(&mut second, 1..=100).await;
-    second
-        .client
-        .send(&call(101, "test.read", &json!({})))
-        .await;
-
-    assert_call_limit(&second.client.answer().await, 101);
-    assert_eq!(harness.script.dispatched("test.wait").len(), 200);
 }
 
 #[tokio::test(start_paused = true)]

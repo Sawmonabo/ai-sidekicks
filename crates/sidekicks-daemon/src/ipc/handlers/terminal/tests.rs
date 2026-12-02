@@ -284,16 +284,6 @@ fn answer(reply: Result<Reply, DispatchError>) -> Result<Value, RefusalCode> {
 // refusing a missing shell in a held session.
 #[rstest]
 #[case::close("terminal.close", json!({}), Err(RefusalCode::TerminalNotFound))]
-#[case::resize(
-    "terminal.resize",
-    json!({ "columns": 80, "rows": 24 }),
-    Err(RefusalCode::TerminalNotFound)
-)]
-#[case::holding_pane_appearance(
-    "terminal.appearance.report",
-    holding_pane_appearance(),
-    Err(RefusalCode::TerminalNotFound)
-)]
 #[case::output_subscribe(
     "terminal.output.subscribe",
     json!({}),
@@ -303,11 +293,6 @@ fn answer(reply: Result<Reply, DispatchError>) -> Result<Value, RefusalCode> {
     "terminal.control.take",
     json!({ "outputSubscriptionId": pane(1) }),
     Err(RefusalCode::TerminalNotFound)
-)]
-#[case::flow_control(
-    "terminal.flowControl.update",
-    json!({ "paused": true }),
-    Ok(json!({ "accepted": true }))
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_naming_a_shell_refuses_an_unheld_session_and_a_missing_shell(

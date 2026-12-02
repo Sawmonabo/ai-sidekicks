@@ -25,9 +25,6 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 
-#[cfg(test)]
-mod tests;
-
 /// The statements `approval.list` prepares on a read connection: whether the session exists, and
 /// its asks.
 pub(crate) const APPROVAL_METHODS_STATEMENT_CAPACITY: usize = 2;

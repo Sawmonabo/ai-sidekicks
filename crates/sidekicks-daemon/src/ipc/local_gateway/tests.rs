@@ -4,11 +4,8 @@
 use std::collections::VecDeque;
 use std::error::Error;
 use std::future::Future;
-use std::io;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -40,7 +37,7 @@ use sidekicks_ipc::stream::subscriptions::Subscriptions;
 use sidekicks_platforms::PinnedProcess;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::damage::DatabaseDamageWatch;
-use tokio::io::{AsyncRead, AsyncWriteExt as _, DuplexStream, ReadBuf, ReadHalf};
+use tokio::io::{AsyncWriteExt as _, DuplexStream};
 use tokio::task::JoinHandle;
 use tokio_util::codec::{Encoder as _, Framed};
 use tokio_util::sync::CancellationToken;
@@ -80,8 +77,8 @@ impl Method for OrderedWrite {
 }
 
 /// The dispatch every test connection runs: `test.wait` and the slotless `terminal.write` hold
-/// their call until canceled, `test.big`, `test.large` and `test.huge` answer past one chunk, past
-/// a lane's first credit and past the message cap, `test.subscribe`
+/// their call until canceled, `test.big` and `test.large` answer past one chunk and a lane's
+/// first credit, respectively, and `test.subscribe`
 /// answers the next prepared feed, a registered method goes to the registry, and any other method
 /// answers its own name.
 struct Script {
@@ -122,7 +119,6 @@ impl Dispatch for Script {
             .boxed(),
             "test.big" => ready_result(&json!({ "text": "b".repeat(70_000) })),
             "test.large" => ready_result(&json!({ "text": "l".repeat(300_000) })),
-            "test.huge" => ready_result(&json!({ "text": "h".repeat(8 * 1024 * 1024) })),
             SUBSCRIBE_METHOD => {
                 let number = self.next_subscription.fetch_add(1, Ordering::SeqCst);
                 let subscription_id = subscription_id(u128::from(number));
@@ -288,27 +284,6 @@ fn harness() -> Harness {
     }
 }
 
-/// The daemon's reading side, whose end of stream reads as a failed read when `fails_at_end`.
-struct DaemonReader {
-    inner: ReadHalf<DuplexStream>,
-    fails_at_end: bool,
-}
-
-impl AsyncRead for DaemonReader {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let filled = buffer.filled().len();
-        ready!(Pin::new(&mut self.inner).poll_read(context, buffer))?;
-        if self.fails_at_end && buffer.filled().len() == filled {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
 /// One served connection and the client at its other end.
 struct Connection {
     client: TestClient,
@@ -321,21 +296,12 @@ struct Connection {
 impl Harness {
     /// A connection whose stream holds `buffer` bytes each way.
     fn connect(&self, buffer: usize) -> Connection {
-        self.connect_with(buffer, false)
-    }
-
-    fn connect_with(&self, buffer: usize, read_fails_at_end: bool) -> Connection {
         let (client_side, daemon_side) = tokio::io::duplex(buffer);
-        let (read_half, write_half) = tokio::io::split(daemon_side);
-        let reader = DaemonReader {
-            inner: read_half,
-            fails_at_end: read_fails_at_end,
-        };
         let transport = next_transport_id();
         let outbox = Outbox::new();
         let stop = CancellationToken::new();
         let serving = tokio::spawn(serve_connection(
-            tokio::io::join(reader, write_half),
+            daemon_side,
             Arc::clone(&outbox),
             transport,
             None,

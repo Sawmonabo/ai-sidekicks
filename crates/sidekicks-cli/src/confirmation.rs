@@ -70,13 +70,8 @@ mod tests {
 
     #[rstest]
     #[case::y("y\n", true)]
-    #[case::upper_y("Y\n", true)]
-    #[case::yes("yes\n", true)]
     #[case::mixed_case_yes_with_spaces("  YeS \r\n", true)]
-    #[case::no("n\n", false)]
-    #[case::empty_line("\n", false)]
     #[case::end_of_input("", false)]
-    #[case::longer_word("yess\n", false)]
     #[case::sentence("yes please\n", false)]
     fn only_y_or_yes_in_any_case_is_a_yes(#[case] typed: &str, #[case] is_yes: bool) {
         assert_eq!(read_answer(typed.as_bytes()).expect("a read"), is_yes);

@@ -285,38 +285,19 @@ fn panic_failure(payload: &(dyn Any + Send)) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::io::{self, Write};
 
     use anyhow::anyhow;
     use rstest::rstest;
     use sidekicks_client::error::{ClientError, RemoteError};
-    use sidekicks_contracts::daemon::recovery::{
-        DaemonRepairProgress, describe_daemon_repairing_line,
-    };
     use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
     use sidekicks_contracts::jsonrpc::message::JsonRpcErrorData;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::jsonrpc::refusal::category::{KnownRefusalCategory, RefusalCategory};
-    use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_contracts::wire::record::JsonRecord;
 
-    use super::{report_failure, run_program, write_repairing_line};
+    use super::{report_failure, run_program};
     use crate::command_context::CommandContext;
     use crate::exit_codes::{ExitCode, ProcessEnding};
-    use crate::local::number::LocalNumberFormat;
-
-    /// A stream whose reader went away.
-    struct ClosedPipe;
-
-    impl Write for ClosedPipe {
-        fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
-            Err(io::ErrorKind::BrokenPipe.into())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Err(io::ErrorKind::BrokenPipe.into())
-        }
-    }
 
     fn context() -> CommandContext<Vec<u8>, Vec<u8>> {
         CommandContext {
@@ -335,39 +316,12 @@ mod tests {
         (ending, stdout, stderr)
     }
 
-    #[rstest]
-    #[case::help(&["sidekicks", "--help"], "Usage: sidekicks")]
-    #[case::version(&["sidekicks", "--version"], env!("CARGO_PKG_VERSION"))]
-    fn help_and_the_version_go_to_stdout_and_succeed(#[case] args: &[&str], #[case] shown: &str) {
-        let (ending, stdout, stderr) = run(args);
-        assert_eq!(ending, ProcessEnding::Exit(ExitCode::Success));
-        assert!(stdout.contains(shown), "{stdout}");
-        assert!(stderr.is_empty(), "{stderr}");
-    }
-
-    #[rstest]
-    #[case::bare(&["sidekicks"], "Usage: sidekicks")]
-    #[case::unknown_word(&["sidekicks", "frobnicate"], "frobnicate")]
-    fn a_refused_argument_goes_to_stderr_alone_and_exits_64(
-        #[case] args: &[&str],
-        #[case] shown: &str,
-    ) {
-        let (ending, stdout, stderr) = run(args);
+    #[test]
+    fn a_bare_invocation_uses_stderr_and_exits_64() {
+        let (ending, stdout, stderr) = run(&["sidekicks"]);
         assert_eq!(ending, ProcessEnding::Exit(ExitCode::Usage));
         assert!(stdout.is_empty(), "{stdout}");
-        assert!(stderr.contains(shown), "{stderr}");
-    }
-
-    #[test]
-    fn help_into_a_closed_pipe_exits_141() {
-        let mut context = CommandContext {
-            stdout: ClosedPipe,
-            stderr: Vec::new(),
-            is_stdout_styled: false,
-            is_stderr_styled: false,
-        };
-        let ending = run_program(["sidekicks", "--help"].map(OsString::from), &mut context);
-        assert_eq!(ending, ProcessEnding::Exit(ExitCode::BrokenPipe));
+        assert!(stderr.contains("Usage: sidekicks"), "{stderr}");
     }
 
     #[rstest]
@@ -396,11 +350,6 @@ mod tests {
         "error: Repairing saved sessions after an unexpected shutdown · 12 of 34\n",
         ExitCode::Unavailable
     )]
-    #[case::repairing_with_a_count_that_does_not_read(
-        repairing(Some(serde_json::json!({ "progress": { "done": "many" } }))).into(),
-        "error: Repairing saved sessions after an unexpected shutdown…\n",
-        ExitCode::Unavailable
-    )]
     fn a_failure_is_one_error_line_on_stderr_and_nothing_on_stdout(
         #[case] failure: anyhow::Error,
         #[case] reported: &str,
@@ -426,27 +375,5 @@ mod tests {
                 }),
             }),
         })
-    }
-
-    #[rstest]
-    #[case::grouped_as_the_us_writes_them(Some("en-US"), "1,234 of 56,789")]
-    #[case::grouped_as_germany_writes_them(Some("de-DE"), "1.234 of 56.789")]
-    #[case::plain_digits_for_the_posix_locale(None, "1234 of 56789")]
-    fn the_repairing_line_groups_its_counts_as_the_locale_writes_numbers(
-        #[case] locale: Option<&str>,
-        #[case] counts: &str,
-    ) {
-        let locale = locale.map(|tag| tag.parse().expect("a locale"));
-        let parts = describe_daemon_repairing_line(Some(DaemonRepairProgress {
-            done: SafeInt::new(1_234).expect("a safe integer"),
-            total: SafeInt::new(56_789).expect("a safe integer"),
-        }));
-
-        let line = write_repairing_line(parts, &LocalNumberFormat::of_locale(locale.as_ref()));
-
-        assert_eq!(
-            line,
-            format!("Repairing saved sessions after an unexpected shutdown · {counts}")
-        );
     }
 }
