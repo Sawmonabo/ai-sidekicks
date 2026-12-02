@@ -294,6 +294,11 @@ fn answer(reply: Result<Reply, DispatchError>) -> Result<Value, RefusalCode> {
     json!({ "outputSubscriptionId": pane(1) }),
     Err(RefusalCode::TerminalNotFound)
 )]
+#[case::flow_control(
+    "terminal.flowControl.update",
+    json!({ "paused": true }),
+    Ok(json!({ "accepted": true }))
+)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_naming_a_shell_refuses_an_unheld_session_and_a_missing_shell(
     #[case] method: &str,
