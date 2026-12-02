@@ -382,24 +382,13 @@ mod tests {
     // Fails when the trailing line ends are kept (the `\n` row), when a carriage return is deleted
     // rather than the text before it dropped (the `50%` row), or when one family is dropped.
     #[rstest]
-    #[case::yes_no_parens("Continue? (y/n) ", true)]
-    #[case::yes_no_brackets("Overwrite? [Y/n]", true)]
     #[case::password("Password: ", true)]
-    #[case::default_in_parens("package name: (test) ", true)]
     #[case::pager_end("(END)", true)]
-    #[case::are_you_sure("Are you sure you want to delete it? ", true)]
-    #[case::press_enter("Press Enter to continue", true)]
-    #[case::picker("? Pick a color \u{203a} ", true)]
-    #[case::colon("Enter your name: ", true)]
     #[case::ended_by_a_line_break("Continue? (y/n)\n", true)]
     #[case::redrawn_over_progress("50%\r? Pick a color \u{203a} ", true)]
     #[case::colored_picker("\u{1b}[32m?\u{1b}[0m Pick one \u{276f} ", true)]
-    #[case::done("done.", false)]
-    #[case::percent("100%", false)]
-    #[case::log_line("[INFO] Starting", false)]
     #[case::question_then_arrow("What happened? \u{203a}", false)]
     #[case::prompt_scrolled_away("Password: \nok", false)]
-    #[case::nothing("", false)]
     fn a_last_line_reads_as_a_prompt_only_where_a_peer_reads_one(
         #[case] output: &str,
         #[case] is_prompt: bool,

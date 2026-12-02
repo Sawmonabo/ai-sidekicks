@@ -5,7 +5,6 @@ use std::time::{Duration, SystemTime};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use rstest::rstest;
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountHealthState, ProviderAccountNotification,
     ProviderSignInOutcome,
@@ -39,117 +38,67 @@ fn generation(value: u64) -> CredentialGeneration {
     CredentialGeneration::new(value).expect("a test generation")
 }
 
-// What the account's stored health is after the reads.
-#[derive(Clone, Copy, Debug)]
-enum Stored {
-    // The registration's observation, untouched.
-    Unchanged,
-    // This state, observed at the last read.
-    AtLastRead(ProviderAccountHealthState),
-}
-
-// Cadence reads, each a hold's length past the last: what each answer stores as the health, where
-// the ladder stands and that no background write moves the generation. Killed by a refused or
-// unanswered read stored as a reading (the health reads signed in at the read's time), by the
-// ladder not climbing or not cleared, by a login gone held on the ladder, by `indeterminate` at
-// the first refusal or never, by a background write that moves the generation, and by a read
-// that rewrote the row not published as the account it now is, or one that wrote nothing
-// published.
-#[rstest]
-#[case::figures_clear_the_ladder(
-    vec![Some(ProviderObservation::RefusedInBand), Some(ProviderObservation::Figures(figures()))],
-    Stored::AtLastRead(ProviderAccountHealthState::Authenticated),
-    0
-)]
-#[case::one_refusal_holds_and_stores_nothing(
-    vec![Some(ProviderObservation::RefusedInBand)],
-    Stored::Unchanged,
-    1
-)]
-#[case::a_second_refusal_cannot_tell(
-    vec![Some(ProviderObservation::RefusedInBand), Some(ProviderObservation::RefusedInBand)],
-    Stored::AtLastRead(ProviderAccountHealthState::Indeterminate),
-    2
-)]
-#[case::a_sign_in_gone_is_never_held(
-    vec![Some(ProviderObservation::SignInGone)],
-    Stored::AtLastRead(ProviderAccountHealthState::ReauthRequired),
-    0
-)]
-#[case::a_token_s_scope_stores_nothing(
-    vec![Some(ProviderObservation::OutOfScope), Some(ProviderObservation::OutOfScope)],
-    Stored::Unchanged,
-    0
-)]
-#[case::one_unanswered_read_stores_nothing(
-    vec![Some(ProviderObservation::Unanswered)],
-    Stored::Unchanged,
-    0
-)]
-#[case::a_second_read_with_no_answer_cannot_tell(
-    vec![Some(ProviderObservation::Unanswered), None],
-    Stored::AtLastRead(ProviderAccountHealthState::Indeterminate),
-    0
-)]
-#[case::a_sign_in_refused_on_the_way_cannot_tell_at_once(
-    vec![Some(ProviderObservation::SignInRefusedBeforeAnswer)],
-    Stored::AtLastRead(ProviderAccountHealthState::Indeterminate),
-    1
-)]
 #[tokio::test]
-async fn each_answer_stores_its_health_and_ladder_place_and_never_moves_the_generation(
-    #[case] answers: Vec<Option<ProviderObservation>>,
-    #[case] stored: Stored,
-    #[case] rung: u32,
-) {
+async fn limits_reads_update_health_and_throttling_without_moving_the_generation() {
+    use ProviderAccountHealthState::{Authenticated, Indeterminate, ReauthRequired};
+    use ProviderObservation::{
+        Figures, OutOfScope, RefusedInBand, SignInGone, SignInRefusedBeforeAnswer, Unanswered,
+    };
+
+    let readings = [
+        (Some(RefusedInBand), None, 1),
+        (Some(RefusedInBand), Some(Indeterminate), 2),
+        (Some(Figures(figures())), Some(Authenticated), 0),
+        (Some(OutOfScope), None, 0),
+        (Some(Unanswered), None, 0),
+        (None, Some(Indeterminate), 0),
+        (Some(Figures(figures())), Some(Authenticated), 0),
+        (Some(SignInRefusedBeforeAnswer), Some(Indeterminate), 1),
+        (Some(Figures(figures())), Some(Authenticated), 0),
+        (Some(SignInGone), Some(ReauthRequired), 0),
+    ];
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
-    let read_count = answers.len();
     let fixture = Fixture::open(
         &database,
         data_folder.path(),
         new_clock(),
-        ScriptedLegs::answering(answers),
+        ScriptedLegs::answering(readings.iter().map(|(answer, _, _)| answer.clone())),
     )
     .await;
     let account = fixture.register().await;
-    let mut last = None;
-    for _ in 0..read_count {
-        fixture.clock.advance(Duration::from_mins(61));
-        last = Some(read_reading(
-            fixture.read(&account, ReadAsker::Cadence).await,
-        ));
-    }
-    let last = last.expect("at least one read");
+    let mut expected_health = account.health.clone();
+    let mut published = Vec::new();
 
-    let read = fixture
-        .registry
-        .read(account.account_id.clone())
-        .await
-        .expect("the account reads");
-    let expected = match stored {
-        Stored::Unchanged => account.health.clone(),
-        Stored::AtLastRead(state) => Some(HealthObservation {
-            state,
-            observed_at: last.read_at.clone(),
-        }),
-    };
-    assert_eq!(read.health, expected);
-    assert_eq!(read.credential_generation, generation(1));
-    let published = match stored {
-        Stored::Unchanged => Vec::new(),
-        Stored::AtLastRead(_) => vec![ProviderAccountNotification::AccountChanged {
-            account: read.to_provider_account(),
-        }],
-    };
-    assert_eq!(fixture.notifications.published(), published);
-    let hold = fixture
-        .registry
-        .read_hold(account.account_id.clone())
-        .await
-        .expect("the ladder reads");
-    assert_eq!(hold.rung, rung);
-    assert_eq!(fixture.legs.reads(), read_count);
+    for (index, (answer, health, rung)) in readings.into_iter().enumerate() {
+        fixture.clock.advance(Duration::from_mins(61));
+        let last = read_reading(fixture.read(&account, ReadAsker::Cadence).await);
+        let read = fixture
+            .registry
+            .read(account.account_id.clone())
+            .await
+            .expect("the account reads");
+
+        if let Some(state) = health {
+            expected_health = Some(HealthObservation {
+                state,
+                observed_at: last.read_at,
+            });
+            published.push(ProviderAccountNotification::AccountChanged {
+                account: read.to_provider_account(),
+            });
+        }
+        assert_eq!(read.health, expected_health, "{answer:?}");
+        assert_eq!(read.credential_generation, generation(1), "{answer:?}");
+        assert_eq!(fixture.notifications.published(), published, "{answer:?}");
+        let hold = fixture
+            .registry
+            .read_hold(account.account_id.clone())
+            .await
+            .expect("the ladder reads");
+        assert_eq!(hold.rung, rung, "{answer:?}");
+        assert_eq!(fixture.legs.reads(), index + 1);
+    }
 }
 
 // A hold set before a restart still holds the reopened store's observer, which answers the wait

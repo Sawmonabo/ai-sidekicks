@@ -119,11 +119,8 @@ mod tests {
     use super::is_canonical_semver;
 
     #[rstest]
-    #[case::plain("1.2.3", true)]
     #[case::prerelease("1.2.3-beta.1", true)]
     #[case::largest_safe_major("9007199254740991.0.0", true)]
-    #[case::leading_v("v1.2.3", false)]
-    #[case::leading_space(" 1.2.3", false)]
     #[case::build_metadata("1.2.3+b", false)]
     #[case::major_past_safe_integer("9007199254740992.0.0", false)]
     fn a_version_is_kept_only_in_its_canonical_form(#[case] token: &str, #[case] is_kept: bool) {

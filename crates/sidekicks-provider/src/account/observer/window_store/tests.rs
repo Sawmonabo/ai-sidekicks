@@ -1,4 +1,3 @@
-use rstest::rstest;
 use rusqlite::params;
 use serde_json::json;
 use sidekicks_contracts::event::envelope::{DAEMON_SCOPE_SENTINEL_SESSION_ID, EventOccurredAt};
@@ -201,96 +200,51 @@ fn row(
     )
 }
 
-// The readings in order, written as each append writes them, leave the rows; a rebuild of the
-// sentinel session's log leaves the same rows, and a rebuild of another session touches none.
-// Killed by a whole set that keeps a window it does not name, by a push that deletes one it does
-// not name, by ordering on arrival (an older reading displaces a newer one), by a tie that a push
-// wins, by the high-water guard dropped (a lower reading inside one reset is stored), by the guard
-// freezing a window that reset, and by a clear that deletes every session's rows or none.
-#[rstest]
-#[case::a_whole_read_replaces_the_set(
-    vec![
-        push(
-            1,
-            vec![
-                window("session", FIVE_HOURS, 10.0, None),
-                window("weekly_all", WEEK, 5.0, None),
-            ],
-        ),
-        whole(2, vec![window("session", FIVE_HOURS, 20.0, None)]),
-    ],
-    vec![row("session", FIVE_HOURS, 20.0, None, 2, "probe")]
-)]
-#[case::a_push_merges_into_the_set(
-    vec![
-        whole(
-            1,
-            vec![
-                window("session", FIVE_HOURS, 10.0, None),
-                window("weekly_all", WEEK, 5.0, None),
-            ],
-        ),
-        push(2, vec![window("weekly_all", WEEK, 6.0, None)]),
-    ],
-    vec![
-        row("session", FIVE_HOURS, 10.0, None, 1, "probe"),
-        row("weekly_all", WEEK, 6.0, None, 2, "run"),
-    ]
-)]
-#[case::an_older_reading_never_displaces_a_newer_one(
-    vec![
-        push(5, vec![window("session", FIVE_HOURS, 40.0, Some(RESET))]),
-        push(3, vec![window("session", FIVE_HOURS, 70.0, Some(NEXT_RESET))]),
-        whole(4, vec![window("session", FIVE_HOURS, 90.0, Some(NEXT_RESET))]),
-    ],
-    vec![row("session", FIVE_HOURS, 40.0, Some(RESET), 5, "run")]
-)]
-#[case::on_a_tie_the_limits_read_wins(
-    vec![
-        whole(5, vec![window("session", FIVE_HOURS, 40.0, None)]),
-        push(5, vec![window("session", FIVE_HOURS, 45.0, None)]),
-        push(6, vec![window("weekly_all", WEEK, 1.0, None)]),
-        push(6, vec![window("weekly_all", WEEK, 2.0, None)]),
-    ],
-    vec![
-        row("session", FIVE_HOURS, 40.0, None, 5, "probe"),
-        row("weekly_all", WEEK, 1.0, None, 6, "run"),
-    ]
-)]
-#[case::a_same_window_reading_never_moves_backward(
-    vec![
-        push(1, vec![window("session", FIVE_HOURS, 80.0, Some(RESET))]),
-        whole(2, vec![window("session", FIVE_HOURS, 30.0, Some(RESET))]),
-    ],
-    vec![row("session", FIVE_HOURS, 80.0, Some(RESET), 1, "run")]
-)]
-#[case::a_reset_window_starts_low(
-    vec![
-        push(1, vec![window("session", FIVE_HOURS, 80.0, Some(RESET))]),
-        push(2, vec![window("session", FIVE_HOURS, 3.0, Some(NEXT_RESET))]),
-    ],
-    vec![row("session", FIVE_HOURS, 3.0, Some(NEXT_RESET), 2, "run")]
-)]
-fn each_reading_leaves_the_newest_window_and_a_rebuild_leaves_the_same(
-    #[case] readings: Vec<Reading>,
-    #[case] expected: Vec<StoredRow>,
-) {
+#[test]
+fn a_whole_read_replaces_only_older_windows_and_replays_the_same_on_rebuild() {
     let log = log_with_account();
-    let envelopes: Vec<_> = readings.iter().flat_map(file).collect();
+    let session = |used, reset| window("session", FIVE_HOURS, used, Some(reset));
+    let weekly = |used| window("weekly_all", WEEK, used, None);
+    let session_row =
+        |used, reset, second, source| row("session", FIVE_HOURS, used, Some(reset), second, source);
+    let weekly_row = row("weekly_all", WEEK, 7.0, None, 6, "run");
+    let mut envelopes = Vec::new();
+    let mut save = |reading| {
+        let next = file(&reading);
+        append(&log, &next);
+        envelopes.extend(next);
+    };
 
-    append(&log, &envelopes);
-    let live = rows(&log);
+    save(push(5, vec![session(40.0, RESET), weekly(6.0)]));
+    save(push(6, vec![weekly(7.0)]));
+    save(whole(4, vec![session(90.0, NEXT_RESET)]));
+    assert_eq!(
+        rows(&log),
+        [session_row(40.0, RESET, 5, "run"), weekly_row.clone()]
+    );
+
+    save(whole(5, vec![session(45.0, RESET)]));
+    save(push(5, vec![session(50.0, RESET)]));
+    assert_eq!(
+        rows(&log),
+        [session_row(45.0, RESET, 5, "probe"), weekly_row]
+    );
+
+    save(whole(7, vec![session(30.0, RESET)]));
+    assert_eq!(rows(&log), [session_row(45.0, RESET, 5, "probe")]);
+    save(push(8, vec![session(3.0, NEXT_RESET)]));
+    let expected = [session_row(3.0, NEXT_RESET, 8, "run")];
+    assert_eq!(rows(&log), expected);
+
     run_write_statements(
         &log.writer,
         &UsageWindowsProjection.clear_statements(&log.session_id),
     );
-    let after_other_clear = rows(&log);
-    rebuild(&log, &envelopes);
-
-    assert_eq!(live, expected);
     assert_eq!(
-        after_other_clear, expected,
+        rows(&log),
+        expected,
         "another session's clear keeps the windows"
     );
+    rebuild(&log, &envelopes);
     assert_eq!(rows(&log), expected, "a rebuild leaves the live rows");
 }

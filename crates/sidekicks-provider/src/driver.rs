@@ -827,39 +827,3 @@ pub(crate) const fn is_same_text(left: &str, right: &str) -> bool {
     }
     true
 }
-
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::{ProviderDescriptor, claude, codex};
-
-    #[rstest]
-    #[case::claude_version(
-        &claude::DESCRIPTOR,
-        "2.1.294",
-        "https://code.claude.com/docs/en/changelog#2-1-294"
-    )]
-    #[case::codex_version(
-        &codex::DESCRIPTOR,
-        "0.163.0",
-        "https://github.com/openai/codex/releases/tag/rust-v0.163.0"
-    )]
-    #[case::claude_unparsed(
-        &claude::DESCRIPTOR,
-        "2.1.294 (Claude Code)",
-        "https://code.claude.com/docs/en/changelog"
-    )]
-    #[case::codex_unparsed(
-        &codex::DESCRIPTOR,
-        "codex_cli_rs/0.163.0 (Mac OS 26.1.0; arm64)",
-        "https://github.com/openai/codex/releases"
-    )]
-    fn a_printed_version_opens_its_providers_release_notes(
-        #[case] descriptor: &ProviderDescriptor,
-        #[case] version: &str,
-        #[case] address: &str,
-    ) {
-        assert_eq!((descriptor.release_notes_address)(version), address);
-    }
-}

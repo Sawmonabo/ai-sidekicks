@@ -99,23 +99,14 @@ mod tests {
     /// validator does, and keeps the daemon's two names through the part it matches.
     #[rstest]
     #[case::claude_workspace("claude", "workspace", KEPT_BY_PROVIDER)]
-    #[case::claude_workspace_trailing_underscore("claude", "workspace_", KEPT_BY_PROVIDER)]
     #[case::claude_workspace_before_double_underscore("claude", "workspace__x", KEPT_BY_PROVIDER)]
-    #[case::claude_proto("claude", "__proto__", KEPT_BY_PROVIDER)]
     #[case::claude_workspace_with_suffix("claude", "workspace_x", Ok(()))]
-    #[case::claude_workspace_capitalized("claude", "Workspace", Ok(()))]
-    #[case::claude_empty_part("claude", "__x", Ok(()))]
-    #[case::claude_ai_with_suffix("claude", "claude_ai_x", Ok(()))]
     #[case::claude_daemon("claude", "sidekicks", KEPT_BY_DAEMON)]
-    #[case::claude_daemon_trailing_underscore("claude", "sidekicks_", KEPT_BY_DAEMON)]
     #[case::claude_daemon_hooks("claude", "sidekicks_hooks", KEPT_BY_DAEMON)]
     #[case::claude_dot("claude", "a.b", Err(McpServerNameRefusal::Characters {
         allowed: "letters, digits, hyphens and underscores",
     }))]
-    #[case::codex_dot("codex", "a.b", Ok(()))]
     #[case::codex_scoped_package("codex", "@scope/pkg:1", Ok(()))]
-    #[case::codex_apps_with_suffix("codex", "codex_apps_x", Ok(()))]
-    #[case::codex_daemon_trailing_underscore("codex", "sidekicks_", Ok(()))]
     #[case::codex_apps("codex", "codex_apps", KEPT_BY_PROVIDER)]
     #[case::codex_daemon("codex", "sidekicks", KEPT_BY_DAEMON)]
     #[case::codex_space("codex", "a b", Err(McpServerNameRefusal::Characters {

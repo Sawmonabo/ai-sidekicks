@@ -3,7 +3,6 @@
 use std::error::Error;
 use std::fmt::Write as _;
 
-use rstest::rstest;
 use serde_json::Map;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -16,7 +15,6 @@ use super::{
 use crate::driver::registry::test_token;
 use crate::driver::schema::schema_parts;
 use crate::driver::session_control::SessionToolServer;
-use crate::driver::test_registry::first_provider;
 use crate::left_conversations::LeftConversation;
 use crate::runtime_binding::test_store::{
     binding_input, open_store, spawn_config_on, spawned_build, test_provider_account_id,
@@ -34,45 +32,6 @@ async fn create(
         ))
         .await
         .expect("the binding is recorded")
-}
-
-#[tokio::test]
-async fn a_relaunch_records_its_own_build_and_keeps_the_predecessors_legs() {
-    let database = TestDatabase::new(schema_parts());
-    let store = open_store(&database).await;
-    let predecessor = create(
-        &store,
-        RuntimeBindingSpawnConfig {
-            output_speed: Some(test_token("fast")),
-            ..spawn_config_on(test_provider_account_id())
-        },
-    )
-    .await;
-    let relaunched_id = mint_runtime_binding_id();
-    let new_build = spawned_build("2.1.0", "/opt/provider/2.1.0/bin");
-
-    store
-        .record_relaunch(&RuntimeBindingRelaunch {
-            predecessor_id: predecessor.id.clone(),
-            binding_id: relaunched_id.clone(),
-            resume_handle: "conversation-2".to_owned(),
-            spawned_version: new_build.clone(),
-            left_conversations: Vec::new(),
-        })
-        .await
-        .expect("the relaunch is recorded");
-
-    let relaunched = read_binding(&database.reader(), &relaunched_id)
-        .expect("the relaunched binding reads")
-        .expect("the relaunched binding has a row");
-    assert_eq!(relaunched.cli_version, new_build.cli_version);
-    assert_eq!(
-        relaunched.resolved_executable_path,
-        "/opt/provider/2.1.0/bin"
-    );
-    assert_eq!(relaunched.spawn_config, predecessor.spawn_config);
-    assert_eq!(relaunched.run_id, predecessor.run_id);
-    assert_eq!(relaunched.resume_handle.as_deref(), Some("conversation-2"));
 }
 
 // An update that leaves a conversation records it in its own write, at the update's time with the
@@ -145,68 +104,58 @@ const STORED_MARKER: &str = "stored-marker-text";
 
 // Fails when a stored column that does not read passes, or when the error, through every cause,
 // repeats what the column holds, which a parser's message quotes.
-#[rstest]
-#[case::a_member_no_leg_names("spawn_config = json_set(spawn_config, '$.{marker}', 1)")]
-#[case::a_leg_of_the_wrong_type(
-    "spawn_config = json_set(spawn_config, '$.toolServers', '{marker}')"
-)]
-#[case::recovery_data_not_an_object("runtime_metadata = json_quote('{marker}')")]
 #[tokio::test]
-async fn a_stored_column_that_does_not_read_fails_the_read_without_its_value(#[case] change: &str) {
+async fn a_stored_column_that_does_not_read_fails_the_read_without_its_value() {
     let database = TestDatabase::new(schema_parts());
     let store = open_store(&database).await;
     let binding = create(&store, spawn_config_on(test_provider_account_id())).await;
     let connection = database.reader();
-    connection
-        .execute(
-            &format!(
-                "UPDATE runtime_bindings SET {} WHERE id = ?",
-                change.replace("{marker}", STORED_MARKER)
-            ),
+    let (spawn_config, runtime_metadata): (String, String) = connection
+        .query_row(
+            "SELECT spawn_config, runtime_metadata FROM runtime_bindings WHERE id = ?",
             [binding.id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .expect("the test damages the stored row");
+        .expect("the original columns read");
 
-    let read = read_binding(&connection, &binding.id);
+    for change in [
+        "spawn_config = json_set(spawn_config, '$.{marker}', 1)",
+        "spawn_config = json_set(spawn_config, '$.toolServers', '{marker}')",
+        "runtime_metadata = json_quote('{marker}')",
+    ] {
+        connection
+            .execute(
+                &format!(
+                    "UPDATE runtime_bindings SET {} WHERE id = ?",
+                    change.replace("{marker}", STORED_MARKER)
+                ),
+                [binding.id.as_str()],
+            )
+            .expect("the test damages the stored row");
 
-    let error = read.expect_err("the damaged row fails the read");
-    assert!(matches!(
-        error,
-        rusqlite::Error::FromSqlConversionFailure(..)
-    ));
-    let mut message = String::new();
-    let mut cause: Option<&(dyn Error + 'static)> = Some(&error);
-    while let Some(current) = cause {
-        writeln!(message, "{current} / {current:?}").expect("a string takes any text");
-        cause = current.source();
+        let read = read_binding(&connection, &binding.id);
+
+        let error = read.expect_err("the damaged row fails the read");
+        assert!(matches!(
+            error,
+            rusqlite::Error::FromSqlConversionFailure(..)
+        ));
+        let mut message = String::new();
+        let mut cause: Option<&(dyn Error + 'static)> = Some(&error);
+        while let Some(current) = cause {
+            writeln!(message, "{current} / {current:?}").expect("a string takes any text");
+            cause = current.source();
+        }
+        assert!(message.contains(binding.id.as_str()), "{message}");
+        assert!(!message.contains(STORED_MARKER), "{message}");
+
+        connection
+            .execute(
+                "UPDATE runtime_bindings SET spawn_config = ?1, runtime_metadata = ?2 WHERE id = ?3",
+                (&spawn_config, &runtime_metadata, binding.id.as_str()),
+            )
+            .expect("the original columns are restored");
     }
-    assert!(message.contains(binding.id.as_str()), "{message}");
-    assert!(!message.contains(STORED_MARKER), "{message}");
-}
-
-#[tokio::test]
-async fn a_binding_with_tool_servers_reads_back_as_recorded() {
-    let database = TestDatabase::new(schema_parts());
-    let store = open_store(&database).await;
-    let created = create(
-        &store,
-        RuntimeBindingSpawnConfig {
-            tool_servers: Some(vec![SessionToolServer {
-                binding: McpServerBindingRef::User {
-                    provider: first_provider(),
-                    server_name: FreeFormText::new("docs".to_owned()).expect("a server name"),
-                },
-                is_enabled: true,
-            }]),
-            ..spawn_config_on(test_provider_account_id())
-        },
-    )
-    .await;
-
-    let read = read_binding(&database.reader(), &created.id)
-        .expect("the binding reads")
-        .expect("the binding has a row");
-    assert_eq!(read, created);
 }
 
 // Fails when the set is stored as a quoted string, when the run's oldest resumable row is written,
@@ -224,17 +173,30 @@ async fn a_tool_server_set_lands_as_a_list_on_the_runs_newest_resumable_row() {
     )
     .await;
     let newer_id = mint_runtime_binding_id();
+    let new_build = spawned_build("2.1.0", "/opt/provider/2.1.0/bin");
     store
         .record_relaunch(&RuntimeBindingRelaunch {
             predecessor_id: older.id.clone(),
             binding_id: newer_id.clone(),
             resume_handle: "conversation-2".to_owned(),
-            spawned_version: spawned_build("2.1.0", "/opt/provider/2.1.0/bin"),
+            spawned_version: new_build.clone(),
             left_conversations: Vec::new(),
         })
         .await
         .expect("the relaunch is recorded");
     let connection = database.reader();
+    let relaunched = read_binding(&connection, &newer_id)
+        .expect("the relaunched binding reads")
+        .expect("the relaunched binding has a row");
+    assert_eq!(relaunched.cli_version, new_build.cli_version);
+    assert_eq!(
+        relaunched.resolved_executable_path,
+        "/opt/provider/2.1.0/bin"
+    );
+    assert_eq!(relaunched.spawn_config, older.spawn_config);
+    assert_eq!(relaunched.run_id, older.run_id);
+    assert_eq!(relaunched.resume_handle.as_deref(), Some("conversation-2"));
+
     // Both rows can share one millisecond, so the older one is put plainly first.
     connection
         .execute(

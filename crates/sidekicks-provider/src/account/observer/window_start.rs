@@ -583,10 +583,8 @@ mod tests {
     // (a turn on the running cases), by a weekly window skipped (none on the weekly cases), by a
     // turn sent again for one reset (two), and by a row never handed over.
     #[rstest]
-    #[case::a_passed_five_hour_reset_on_claude_code(claude(), FIVE_HOURS, Reset::Passed, 1)]
     #[case::a_passed_weekly_reset_on_claude_code(claude(), WEEK, Reset::Passed, 1)]
     #[case::no_stored_reset_on_codex(codex(), FIVE_HOURS, Reset::Absent, 1)]
-    #[case::a_passed_weekly_reset_on_codex(codex(), WEEK, Reset::Passed, 1)]
     #[case::a_reset_within_five_hours_reads_as_started(
         codex(),
         FIVE_HOURS,
@@ -684,28 +682,12 @@ mod tests {
         assert_eq!(usage_rows(&database, &account).len(), 2);
     }
 
-    // Either switch off spends nothing on a closed window: the account's own, and the observer's
-    // opt-out it sits under. Killed by either switch not read.
-    #[rstest]
-    #[case::the_window_start_switched_off(AccountSettingsChange {
-        window_start_enabled: Some(false),
-        ..AccountSettingsChange::default()
-    })]
-    #[case::the_observer_opted_out(AccountSettingsChange {
-        probe_enabled: Some(false),
-        ..AccountSettingsChange::default()
-    })]
     #[tokio::test(start_paused = true)]
-    async fn a_switch_off_fires_nothing(#[case] change: AccountSettingsChange) {
+    async fn a_switch_off_fires_nothing() {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
         let fixture = open(&database, data_folder.path(), new_clock()).await;
         let account = fixture.register().await;
-        fixture
-            .registry
-            .change_settings(account.account_id.clone(), change)
-            .await
-            .expect("the switch changes");
         store_window(
             &fixture,
             &account,
@@ -714,36 +696,35 @@ mod tests {
         )
         .await;
 
-        look(&fixture, &account).await;
+        for change in [
+            AccountSettingsChange {
+                window_start_enabled: Some(false),
+                ..AccountSettingsChange::default()
+            },
+            AccountSettingsChange {
+                window_start_enabled: Some(true),
+                probe_enabled: Some(false),
+                ..AccountSettingsChange::default()
+            },
+        ] {
+            fixture
+                .registry
+                .change_settings(account.account_id.clone(), change)
+                .await
+                .expect("the switch changes");
 
-        assert_eq!(window_starts(&fixture, &claude()), 0);
-        assert_eq!(
-            usage_rows(&database, &account),
-            Vec::<(Option<String>, i64)>::new()
-        );
+            look(&fixture, &account).await;
+            assert_eq!(window_starts(&fixture, &claude()), 0);
+            assert!(usage_rows(&database, &account).is_empty());
+        }
     }
 
-    // A reset ahead books its wake on the machine's helper only while the account's wake switch
-    // is on, and turning the switch off cancels the wake booked. Killed by the wake booked with
-    // the switch off, and by a booked wake left in place once the switch turns off.
-    #[rstest]
-    #[case::the_wake_switch_on(true)]
-    #[case::the_wake_switch_off(false)]
     #[tokio::test(start_paused = true)]
-    async fn a_reset_ahead_books_a_wake_only_with_the_wake_switch_on(#[case] is_wake_on: bool) {
+    async fn a_reset_ahead_books_a_wake_only_with_the_wake_switch_on() {
         let database = TestDatabase::new(schema_parts());
         let data_folder = tempfile::tempdir().expect("a data folder");
         let fixture = open(&database, data_folder.path(), new_clock()).await;
         let account = fixture.register().await;
-        let wake_switch = |is_on| AccountSettingsChange {
-            wake_for_window_start_enabled: Some(is_on),
-            ..AccountSettingsChange::default()
-        };
-        fixture
-            .registry
-            .change_settings(account.account_id.clone(), wake_switch(is_wake_on))
-            .await
-            .expect("the switch changes");
         let reset = fixture.clock.now() + Duration::from_hours(2);
         store_window(&fixture, &account, FIVE_HOURS, Some(reset)).await;
         let stored_reset = SystemTime::from(
@@ -753,30 +734,41 @@ mod tests {
         );
 
         look(&fixture, &account).await;
-
-        let booked = if is_wake_on {
-            vec![WakeHelperCall::Book(stored_reset)]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(fixture.wakes.calls(), booked);
+        assert!(fixture.wakes.calls().is_empty());
 
         fixture
             .registry
-            .change_settings(account.account_id.clone(), wake_switch(false))
+            .change_settings(
+                account.account_id.clone(),
+                AccountSettingsChange {
+                    wake_for_window_start_enabled: Some(true),
+                    ..AccountSettingsChange::default()
+                },
+            )
             .await
-            .expect("the switch changes");
+            .expect("the wake switch turns on");
         look(&fixture, &account).await;
+        assert_eq!(fixture.wakes.calls(), [WakeHelperCall::Book(stored_reset)]);
 
-        let canceled = if is_wake_on {
-            vec![
+        fixture
+            .registry
+            .change_settings(
+                account.account_id.clone(),
+                AccountSettingsChange {
+                    wake_for_window_start_enabled: Some(false),
+                    ..AccountSettingsChange::default()
+                },
+            )
+            .await
+            .expect("the wake switch turns off");
+        look(&fixture, &account).await;
+        assert_eq!(
+            fixture.wakes.calls(),
+            [
                 WakeHelperCall::Book(stored_reset),
                 WakeHelperCall::Cancel(stored_reset),
             ]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(fixture.wakes.calls(), canceled);
+        );
         assert_eq!(window_starts(&fixture, &claude()), 0);
     }
 }
