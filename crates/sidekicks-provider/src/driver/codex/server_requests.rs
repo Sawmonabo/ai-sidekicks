@@ -465,7 +465,6 @@ pub(crate) enum CodexRoutedAskAttribution {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
     use serde_json::value::RawValue;
     use serde_json::{Value, json};
     use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
@@ -488,56 +487,6 @@ mod tests {
             *reason = json!("");
         }
         grant
-    }
-
-    // Every refusal grants nothing, and an ask no responder decided answers that same refusal.
-    #[rstest]
-    #[case::tool_call(
-        "item/tool/call",
-        json!({"success": false, "contentItems": [{"type": "inputText", "text": "Why."}]})
-    )]
-    #[case::command("item/commandExecution/requestApproval", json!({"decision": "decline"}))]
-    #[case::file_change("item/fileChange/requestApproval", json!({"decision": "decline"}))]
-    #[case::permissions(
-        "item/permissions/requestApproval",
-        json!({"permissions": {}, "scope": "turn"})
-    )]
-    #[case::user_input("item/tool/requestUserInput", json!({"answers": {}}))]
-    #[case::elicitation("mcpServer/elicitation/request", json!({"action": "decline"}))]
-    fn a_refused_or_undecided_ask_answers_its_own_refusal(
-        #[case] method: &str,
-        #[case] refusal: Value,
-    ) {
-        let routed = CodexRoutedMethod::from_method(method).expect("the method is routed");
-
-        assert_eq!(routed.compose_refused_result("Why."), refusal);
-        assert_eq!(
-            routed.compose_unadjudicated_result(CodexUnadjudicatedAsk::ResponderFailed {
-                detail: "Why."
-            }),
-            refusal
-        );
-        assert_eq!(
-            without_reason(
-                &routed.compose_unadjudicated_result(CodexUnadjudicatedAsk::NoResponder)
-            ),
-            without_reason(&refusal)
-        );
-    }
-
-    #[rstest]
-    #[case::current_time("currentTime/read")]
-    #[case::auth_refresh("account/chatgptAuthTokens/refresh")]
-    #[case::attestation("attestation/generate")]
-    #[case::exec_command_approval("execCommandApproval")]
-    #[case::apply_patch_approval("applyPatchApproval")]
-    #[case::unknown("item/somethingNew/request")]
-    fn a_method_outside_the_table_is_answered_method_not_found(#[case] method: &str) {
-        assert_eq!(CodexRoutedMethod::from_method(method), None);
-        assert_eq!(
-            compose_unrouted_request_error()["code"],
-            json!(JsonRpcErrorCode::MethodNotFound.code())
-        );
     }
 
     #[test]

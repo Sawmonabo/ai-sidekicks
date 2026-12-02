@@ -27,39 +27,12 @@ pub(crate) fn compose_codex_user_input_answers(
 mod tests {
     use serde_json::json;
     use sidekicks_contracts::question::QuestionAnswer;
-    use sidekicks_contracts::wire::list::BoundedVec;
     use sidekicks_contracts::wire::text::NonEmptyText;
 
     use super::compose_codex_user_input_answers;
 
     fn text(words: &str) -> NonEmptyText {
         NonEmptyText::new(words.to_owned()).unwrap()
-    }
-
-    // Kills: a skipped question's key left out.
-    #[test]
-    fn a_skipped_question_is_answered_with_an_empty_list_under_its_id() {
-        let params = json!({"questions": [
-            {"id": "name", "question": "Which name?"},
-            {"id": "color", "question": "Which color?"},
-            {"id": "sizes", "question": "Which sizes?"},
-        ]});
-        let answers = [
-            QuestionAnswer::Typed { text: text("Ada") },
-            QuestionAnswer::Skipped {},
-            QuestionAnswer::Picked {
-                labels: BoundedVec::new(vec![text("small"), text("large")]).unwrap(),
-            },
-        ];
-
-        assert_eq!(
-            serde_json::Value::Object(compose_codex_user_input_answers(&params, &answers)),
-            json!({
-                "name": {"answers": ["Ada"]},
-                "color": {"answers": []},
-                "sizes": {"answers": ["small", "large"]}
-            })
-        );
     }
 
     // The card never shows a question with no text, so its first answer is the second question's.

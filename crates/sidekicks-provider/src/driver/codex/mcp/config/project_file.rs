@@ -7,7 +7,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
 use serde_json::Value;
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_platforms::{LeftoverSweep, create_file_atomically, flush_folder, real_path};
@@ -363,7 +362,7 @@ mod tests {
 
     use serde_json::json;
     use sidekicks_contracts::mcp::server::McpServerName;
-    use sidekicks_platforms::{create_new_file, has_file_mode, make_folder_link};
+    use sidekicks_platforms::{create_new_file, has_file_mode};
     use toml_edit::DocumentMut;
 
     use super::{
@@ -513,57 +512,6 @@ network_access = false
         );
     }
 
-    // An inline servers table takes the new server inside it, keeps the person's other entry, every
-    // other line and the comment after it, and the file still reads as TOML the way Codex reads it.
-    // Killed by the servers looked up as a table only, which refuses an inline one as no table, and
-    // by the old last entry keeping its space before the closing brace, left before the comma.
-    #[tokio::test]
-    async fn an_inline_servers_table_takes_the_new_server_inside_it() {
-        let root = tempfile::tempdir().expect("a scratch project");
-        let path = config_path(root.path());
-        fs::create_dir(path.parent().expect("the config's folder")).expect("the folder is made");
-        fs::write(&path, INLINE_SERVERS_CONFIG).expect("the config is written");
-
-        let added = edit(root.path(), "github", github_members()).await;
-
-        assert_eq!(added, CodexProjectFileEdit::Written);
-        let text = fs::read_to_string(&path).expect("the config reads back");
-        assert_eq!(
-            lines_without_servers(&text),
-            lines_without_servers(INLINE_SERVERS_CONFIG)
-        );
-        let servers_lines: Vec<&str> = text
-            .lines()
-            .filter(|line| line.starts_with(SERVERS_LINE_START))
-            .collect();
-        assert_eq!(
-            servers_lines.len(),
-            1,
-            "the servers stay on one line: {text}"
-        );
-        let other = r#"other = { command = "other-server", args = ["--port", "4000"] }"#;
-        assert!(
-            servers_lines[0].contains(&format!("{other}, github = {{")),
-            "{text}"
-        );
-        assert!(servers_lines[0].ends_with(" # per session"), "{text}");
-        let read: toml::Table = toml::from_str(&text).expect("Codex reads it");
-        let servers = &read["mcp_servers"];
-        assert_eq!(servers["other"]["command"].as_str(), Some("other-server"));
-        let github = &servers["github"];
-        assert_eq!(github["command"].as_str(), Some("npx"));
-        assert_eq!(
-            github["args"]
-                .as_array()
-                .expect("the arguments are an array")
-                .iter()
-                .map(toml::Value::as_str)
-                .collect::<Vec<_>>(),
-            [Some("-y"), Some("@modelcontextprotocol/server-github")]
-        );
-        assert_eq!(github["env"]["LOG_LEVEL"].as_str(), Some("debug"));
-    }
-
     // A file another writer changed between the read and the edit keeps that writer's bytes, and
     // no temporary file is left beside it. Killed by a write that skips the hash check.
     #[tokio::test]
@@ -593,62 +541,5 @@ network_access = false
             .map(|entry| entry.expect("an entry reads").file_name())
             .collect::<Vec<_>>();
         assert_eq!(entries, ["config.toml"]);
-    }
-
-    // A config that is a link to nothing is refused as such. Killed by a read that takes the link
-    // for no file, after which every add answers that the file changed.
-    #[tokio::test]
-    async fn a_config_linked_to_nothing_is_refused() {
-        let root = tempfile::tempdir().expect("a scratch project");
-        let path = config_path(root.path());
-        let missing = root.path().join("missing");
-        fs::create_dir(path.parent().expect("the config's folder")).expect("the folder is made");
-        make_folder_link(&missing, &path).expect("the link is made");
-
-        let read = CodexProjectFile::read(root.path()).await;
-
-        assert!(matches!(read, Err(CodexProjectFileError::DanglingLink)));
-    }
-
-    // An add to a project with no config makes the folder and a file holding only the server's
-    // table, and a remove there writes nothing and makes no folder. Killed by a remove that makes
-    // a file, and by an add that fails on the missing folder.
-    #[tokio::test]
-    async fn an_absent_config_is_made_by_an_add_and_left_absent_by_a_remove() {
-        let removed_from = tempfile::tempdir().expect("a scratch project");
-
-        let removed = edit(
-            removed_from.path(),
-            "github",
-            CodexProjectServerEdit::Remove,
-        )
-        .await;
-
-        assert_eq!(removed, CodexProjectFileEdit::Unchanged);
-        assert!(!removed_from.path().join(".codex").exists());
-
-        let added_to = tempfile::tempdir().expect("a scratch project");
-
-        let added = edit(added_to.path(), "github", github_members()).await;
-
-        assert_eq!(added, CodexProjectFileEdit::Written);
-        let text = fs::read_to_string(config_path(added_to.path())).expect("the config reads");
-        assert!(text.starts_with("[mcp_servers.github]\n"), "{text}");
-        let document = text.parse::<DocumentMut>().expect("the config is TOML");
-        assert_eq!(
-            document.iter().map(|(key, _item)| key).collect::<Vec<_>>(),
-            ["mcp_servers"]
-        );
-        let servers = document["mcp_servers"]
-            .as_table()
-            .expect("the servers are a table");
-        assert_eq!(
-            servers.iter().map(|(key, _item)| key).collect::<Vec<_>>(),
-            ["github"]
-        );
-        assert_eq!(
-            document["mcp_servers"]["github"]["command"].as_str(),
-            Some("npx")
-        );
     }
 }

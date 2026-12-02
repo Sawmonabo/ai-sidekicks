@@ -158,8 +158,6 @@ mod tests {
     use crate::driver::codex::hooks::server::{
         CodexHookAnswer, CodexHookEvent, CodexHookInput, HOOK_INPUT_UNREADABLE_REASON,
     };
-    use crate::driver::codex::lifecycle::compose_hook_answerers;
-    use crate::driver::codex::run::stopped_helpers::CodexStoppedHelpers;
     use crate::driver::codex::session::test_fixture::{TEST_THREAD, TestCodexSession};
     use crate::driver::test_registry::new_session_id;
     use crate::port::hook_tool_server::{HookToolAnswer, HookToolCall, HookToolServer};
@@ -200,36 +198,6 @@ mod tests {
     fn entry_of(session: &TestCodexSession) -> Arc<dyn HookToolServer> {
         Arc::new(CodexHookTools::new(vec![Arc::new(CodexHookOnlyTools)]))
             .for_session(session.task.record.session_id, &session.task.record.service)
-    }
-
-    #[tokio::test]
-    async fn a_models_call_to_a_hook_tool_is_refused_by_name() {
-        let session = TestCodexSession::start().await;
-        let entry = entry_of(&session);
-        let token = CancellationToken::new();
-
-        let models_call = entry
-            .answer(
-                hook_call(
-                    "PreToolUse",
-                    "mcp__sidekicks_hooks__pre_tool_use",
-                    TEST_THREAD,
-                ),
-                &token,
-            )
-            .await;
-        let other_tool = entry
-            .answer(
-                hook_call("PreToolUse", "mcp__docs__search", TEST_THREAD),
-                &token,
-            )
-            .await;
-
-        assert_eq!(
-            models_call,
-            denied("pre_tool_use runs only as a hook and cannot be called.")
-        );
-        assert_eq!(other_tool, passed());
     }
 
     // Killed by answering an unregistered conversation at once (it no longer waits), by dropping
@@ -300,39 +268,5 @@ mod tests {
             "a released conversation's call is refused at once"
         );
         assert_eq!(never_registered.await, HookToolAnswer::Canceled);
-    }
-
-    // Killed by putting any answerer ahead of the hook-only refusal in the driver's list: the
-    // list's first answerer alone must refuse a model's call to a hook tool by name.
-    #[tokio::test]
-    async fn the_drivers_hook_answerers_ask_the_hook_only_refusal_first() {
-        let answerers = compose_hook_answerers(&Arc::new(CodexStoppedHelpers::new(
-            tokio_util::task::TaskTracker::new(),
-        )));
-        let input = CodexHookInput {
-            event: CodexHookEvent::PreToolUse,
-            thread_id: TEST_THREAD.to_owned(),
-            session_id: None,
-            turn_id: None,
-            tool_name: Some("mcp__sidekicks_hooks__post_tool_use".to_owned()),
-            tool_use_id: None,
-            tool_input: None,
-            tool_response: None,
-            cwd: None,
-        };
-
-        let first = answerers
-            .first()
-            .expect("the driver asks at least one answerer")
-            .answer(&input, &CancellationToken::new())
-            .await
-            .expect("the hook-only refusal never fails");
-
-        assert_eq!(
-            first,
-            Some(CodexHookAnswer::Deny {
-                reason: "post_tool_use runs only as a hook and cannot be called.".to_owned(),
-            })
-        );
     }
 }

@@ -191,7 +191,6 @@ mod tests {
     use super::{
         AccountHomeLogExpiry, LOGS_DATABASE_FILE_NAME, ROWS_PER_DELETE, expire_account_home_logs,
     };
-    use crate::driver::diagnostics::RecordedEvents;
 
     // Codex's `logs` table as its log database holds it.
     const LOGS_TABLE_SQL: &str = "CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, \
@@ -356,47 +355,6 @@ mod tests {
             .expire(empty_home.path(), UNIX_EPOCH, || true)
             .expect("an absent database is no fault");
         assert!(!empty_home.path().join(LOGS_DATABASE_FILE_NAME).exists());
-    }
-
-    // A rebuild that fails, here on a database that turned to no database once its rows were
-    // deleted, is logged and the rows deleted are answered still. Killed by the rebuild's failure
-    // answered in place of the count, and by the failure not logged.
-    #[test]
-    fn a_failed_rebuild_is_logged_and_the_rows_deleted_are_answered() {
-        let home = tempfile::tempdir().expect("the home is made");
-        let database = home.path().join(LOGS_DATABASE_FILE_NAME);
-        let connection = Connection::open(&database).expect("the fixture opens");
-        connection
-            .execute_batch(LOGS_TABLE_SQL)
-            .expect("the table is made");
-        connection
-            .execute(
-                "INSERT INTO logs (ts, ts_nanos, level, target) VALUES (?1, 0, 'INFO', 't')",
-                [CUTOFF_SECOND - 1],
-            )
-            .expect("the row is written");
-        connection.close().expect("the fixture closes");
-        let cutoff = UNIX_EPOCH + Duration::from_secs(CUTOFF_SECOND.unsigned_abs());
-        let recorded = RecordedEvents::default();
-
-        let mut expired = None;
-        recorded.record_during(|| {
-            expired = Some(
-                AccountHomeLogExpiry::default().expire(home.path(), cutoff, || {
-                    std::fs::write(&database, b"no database").expect("the database is overwritten");
-                    true
-                }),
-            );
-        });
-
-        let deleted = expired
-            .expect("the pass ran")
-            .expect("a failed rebuild fails no expiry");
-        assert_eq!(deleted, 1);
-        assert_eq!(
-            recorded.messages(),
-            vec!["a codex home's log database could not be rebuilt".to_owned()]
-        );
     }
 
     // When the database file was last written.

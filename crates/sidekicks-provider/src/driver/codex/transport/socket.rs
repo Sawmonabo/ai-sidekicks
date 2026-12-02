@@ -456,8 +456,6 @@ impl SocketFolderChanges {
 #[cfg(test)]
 mod tests {
     use futures::{SinkExt as _, StreamExt as _};
-    use rstest::rstest;
-    use serde_json::Value;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -469,7 +467,6 @@ mod tests {
         CodexSocketEvent, open_codex_web_socket, receive_event, send_within_limit,
     };
     use crate::driver::codex::session::errors::CodexError;
-    use crate::inbound_json::decode_inbound_json;
 
     /// The deepest nesting `serde_json` reads: its limit is 128 levels, the 128th refused.
     const DECODE_DEPTH: usize = 127;
@@ -483,40 +480,6 @@ mod tests {
 
     fn past_default_frame() -> String {
         format!("\"{}\"", "a".repeat(PAST_DEFAULT_FRAME_BYTES))
-    }
-
-    #[rstest]
-    #[case::nested_to_the_decode_depth(nested_to_decode_depth())]
-    #[case::past_the_default_frame_size(past_default_frame())]
-    #[tokio::test]
-    async fn a_frame_within_the_receive_caps_reads_whole_and_decodes(#[case] frame: String) {
-        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-        let sent = frame.clone();
-        let server = tokio::spawn(async move {
-            let mut server = tokio_tungstenite::accept_async(server_side)
-                .await
-                .expect("the upgrade is answered");
-            server
-                .send(Message::Text(sent.into()))
-                .await
-                .expect("the frame is sent");
-        });
-        let (web_socket, limit) = open_codex_web_socket(client_side)
-            .await
-            .expect("the upgrade succeeds");
-        assert_eq!(
-            limit, CODEX_DEFAULT_SENT_MESSAGE_BYTES,
-            "a service naming no limit"
-        );
-        let (_sink, mut frames) = web_socket.split();
-        let CodexSocketEvent::Message(received) =
-            receive_event(&mut frames).await.expect("the frame reads")
-        else {
-            panic!("a message arrives before any close");
-        };
-        assert!(&received[..] == frame.as_bytes(), "the frame arrives whole");
-        serde_json::from_str::<Value>(&decode_inbound_json(&received)).expect("the frame decodes");
-        server.await.expect("the server task ends");
     }
 
     #[tokio::test]

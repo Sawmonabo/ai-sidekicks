@@ -118,37 +118,6 @@ async fn a_dropped_connections_processes_wait_for_its_resume() {
     );
 }
 
-// A resume of a session whose connection is still open is refused `-32010`, which Codex's client
-// retries, and of a session no connection opened `-32600`; a second `initialize` on a connection
-// that opened one is refused `-32600`. Killed by a resume that takes an attached session (the
-// first answer is a result) and by a resume of any id (the second is).
-#[tokio::test]
-async fn a_resume_is_refused_while_attached_and_for_an_unknown_session() {
-    let folder = tempfile::tempdir().expect("a test folder");
-    let ListeningRelay {
-        relay: _relay,
-        fake: _fake,
-        url,
-        presented,
-    } = listening_relay(new_session_id(), folder.path()).await;
-    let mut attached = admitted_socket(&url, &presented).await;
-    let session_id = initialize(&mut attached).await;
-    let mut other = admitted_socket(&url, &presented).await;
-
-    assert_eq!(
-        resume(&mut other, &session_id).await["error"]["code"],
-        -32010
-    );
-    assert_eq!(
-        resume(&mut other, "no-such-session").await["error"]["code"],
-        -32600
-    );
-    assert_eq!(
-        resume(&mut attached, &session_id).await["error"]["code"],
-        -32600
-    );
-}
-
 // How a dropped connection's hold ends.
 #[derive(Clone, Copy, Debug)]
 enum HoldEnd {

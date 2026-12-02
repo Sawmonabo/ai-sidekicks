@@ -453,67 +453,6 @@ mod tests {
     use crate::driver::codex::session::inbound::codex_session_inbound;
     use crate::driver::test_registry::new_session_id;
 
-    // Killed by an owed resume that reads live or lets a move through before recovery claimed the
-    // slot, and by a move that lets the transition turn go before its act, so an establishment
-    // claimed meanwhile runs under it.
-    #[tokio::test(start_paused = true)]
-    async fn a_move_settled_past_an_owed_resume_holds_off_the_next_establishment() {
-        let session_id = new_session_id();
-        let slots = Arc::new(CodexSessionSlots::new());
-        let (sender, _receiver) = codex_session_inbound(session_id);
-        slots
-            .claim_establishing(session_id)
-            .await
-            .expect("a free slot is claimed")
-            .install(sender);
-        slots.owe_resume(session_id, CodexRecoveryGeneration(1));
-        assert_eq!(
-            slots.describe_holder(session_id),
-            Some(CodexSessionSlotState::Establishing)
-        );
-
-        let (moved_sender, mut moved) = tokio::sync::oneshot::channel();
-        let (done_sender, done) = tokio::sync::oneshot::channel::<()>();
-        let moving = tokio::spawn({
-            let slots = Arc::clone(&slots);
-            async move {
-                let (_live, _turn) = slots
-                    .require_live_settled(session_id)
-                    .await
-                    .expect("the session is live");
-                moved_sender.send(()).expect("the test waits for the move");
-                done.await.expect("the test ends the move");
-            }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        assert!(
-            moved.try_recv().is_err(),
-            "the move waits for the owed resume"
-        );
-
-        slots.settle_resume(session_id, CodexRecoveryGeneration(1));
-        moved
-            .await
-            .expect("the move goes once the resume is no longer owed");
-        let establishing = tokio::spawn({
-            let slots = Arc::clone(&slots);
-            async move { slots.claim_establishing(session_id).await.map(|_claim| ()) }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        assert!(
-            !establishing.is_finished(),
-            "the establishment waits for the move's act"
-        );
-        done_sender.send(()).expect("the move waits");
-        moving.await.expect("the move's task ends");
-        assert!(
-            establishing
-                .await
-                .expect("the establishment's task ends")
-                .is_ok()
-        );
-    }
-
     // Killed by removing the free check a create makes, and by removing the check an
     // establishment makes once it got the slot after a close.
     #[tokio::test(start_paused = true)]

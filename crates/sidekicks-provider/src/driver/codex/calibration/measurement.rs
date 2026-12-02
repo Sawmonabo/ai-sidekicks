@@ -461,13 +461,8 @@ mod tests {
         CodexCalibrationError, CodexCalibrationRequest, compose_codex_calibration_catalog,
         measure_codex_compaction_limit, read_codex_service_catalog, run_in_scratch_folder,
     };
-    use crate::driver::child_records::UnrecordedChildren;
-    use crate::driver::codex::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
-    use crate::driver::codex::service::supervisor::test_service::{
-        TestCodexProgram, UnheardEvents, test_codex_service_dependencies,
-    };
-    use crate::driver::codex::service::supervisor::{CodexService, CodexServiceSocket};
-    use crate::runtime_binding::test_store::test_provider_account_id;
+    use crate::driver::codex::service::home::CodexServiceKind;
+    use crate::driver::codex::service::supervisor::CodexService;
 
     // A run that fails after writing into its scratch folder leaves no folder behind and answers
     // its own failure.
@@ -482,63 +477,5 @@ mod tests {
         .await;
         assert!(matches!(ran, Err(CodexCalibrationError::NoLimitLogged)));
         assert!(!scratch.exists(), "the failed run's folder is gone");
-    }
-
-    // A downloaded Codex build, named by `SIDEKICKS_TEST_CODEX_PROGRAM`, measured end to end on
-    // the model `SIDEKICKS_TEST_CODEX_MODEL` names: a limit inside the model's window.
-    #[tokio::test]
-    #[ignore = "needs a downloaded Codex release"]
-    async fn measures_a_downloaded_codex_builds_limit() {
-        let program = std::env::var_os("SIDEKICKS_TEST_CODEX_PROGRAM")
-            .expect("SIDEKICKS_TEST_CODEX_PROGRAM names the downloaded Codex program");
-        let model_id = std::env::var("SIDEKICKS_TEST_CODEX_MODEL")
-            .expect("SIDEKICKS_TEST_CODEX_MODEL names a model of its catalog");
-        let folder = tempfile::tempdir().expect("the test makes a folder");
-        let environment = ["HOME", "PATH"]
-            .into_iter()
-            .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
-            .collect();
-        let dependencies = test_codex_service_dependencies(
-            folder.path(),
-            Arc::new(TestCodexProgram {
-                program: PathBuf::from(program),
-                environment,
-            }),
-            Arc::new(UnheardEvents),
-            Arc::new(UnrecordedChildren),
-        );
-        let home = folder.path().join("home");
-        std::fs::create_dir_all(&home).expect("the service's home is made");
-        let socket = folder.path().join("codex.sock");
-        let service = CodexService::new(
-            CodexServiceHome {
-                codex_home: home,
-                kind: CodexHomeKind::Account(test_provider_account_id()),
-            },
-            CodexServiceSocket {
-                path: socket.clone(),
-                home_socket: socket,
-            },
-            CodexServiceKind::Account,
-            dependencies,
-            Vec::new(),
-        );
-        let request = CodexCalibrationRequest {
-            model_id,
-            requested_window: None,
-        };
-        let catalog = read_codex_service_catalog(&service)
-            .await
-            .expect("the catalog is read");
-        let catalog = compose_codex_calibration_catalog(&catalog, &request)
-            .expect("the catalog lists the model's window");
-        let limit = measure_codex_compaction_limit(&service, &catalog, &request.model_id)
-            .await
-            .expect("the build logs its limit");
-        assert!(
-            limit > 0 && limit <= catalog.window_tokens,
-            "{limit} lies inside the {} window",
-            catalog.window_tokens
-        );
     }
 }

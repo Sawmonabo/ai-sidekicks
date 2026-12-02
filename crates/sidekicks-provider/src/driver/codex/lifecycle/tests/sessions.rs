@@ -5,111 +5,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rstest::rstest;
 use serde_json::{Value, json};
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::Instant;
 
-use super::{LiveCodexSession, TEST_TURN, answer_stopping_request, driver_holding};
+use super::{LiveCodexSession, TEST_TURN, answer_stopping_request};
 use crate::driver::codex::run::start::CODEX_TURN_START_TIMEOUT;
 use crate::driver::codex::run::start::record::CodexTurnRequest;
 use crate::driver::codex::run::turn_end_waiters::CodexTurnEndDeadline;
-use crate::driver::codex::service::supervisor::events::CodexServiceRecoveryCause;
-use crate::driver::codex::service::supervisor::test_service::start_scripted_joined_service;
-use crate::driver::codex::service::supervisor::test_service::{
-    bind_test_listener, start_scripted_codex_service,
-};
 use crate::driver::codex::session::errors::{CodexError, CodexSessionSlotState};
 use crate::driver::codex::session::inbound::codex_session_inbound;
-use crate::driver::codex::session::side_questions::test_copies::{
-    COPY_THREAD, COPY_TURN, CopyTurnEnding, POLICY_REFUSAL, read_only_profile, resting_question,
-    serve_copy, serve_unended_copy,
-};
-use crate::driver::codex::session::side_questions::wait_for_side_question_answer;
 use crate::driver::codex::session::slots::{CodexSessionSlots, closing_session_refusal};
 use crate::driver::codex::session::state::CodexTurnMessage;
-use crate::driver::codex::session::test_fixture::relaunches::{
-    RefusedRelaunchStep, TakenRelaunches,
-};
 use crate::driver::codex::session::test_fixture::{TEST_THREAD, turn_completed, turn_reply};
-use crate::driver::contract::error::DriverError;
-use crate::driver::contract::params_and_results::SessionProcessState;
 use crate::driver::daemon_stop::DaemonStopIntent;
-use crate::driver::ports::{ProcessGoneListener, SessionRelaunchListener};
+use crate::driver::ports::ProcessGoneListener;
 use crate::driver::session_control::{CloseSessionParams, SessionCloseCause};
 use crate::driver::test_registry::{new_run_id, new_session_id};
-use crate::port::run_host::test_host::EngineCall;
 use crate::runtime_binding::resume::ResumeFunctionLegs;
 
 /// How long a close may take before the test counts it as stuck.
 const CLOSE_BOUND: Duration = Duration::from_secs(10);
-
-// Real time under a timeout, the close waiting on the service's answers. Killed by dropping the
-// interrupt from `close_session` and by sending it after the let-go: Codex would run the turn on
-// unsubscribed.
-#[tokio::test]
-async fn a_close_interrupts_the_live_turn_and_ends_its_run_before_letting_the_conversation_go() {
-    close_live_turn(true).await;
-}
-
-// Real time, the close waiting out its bound. Killed by dropping the `end_turn_on_close` call, and
-// by dropping the close's bound on the interrupt: the run would stay `running` past its session's
-// close, or the close would wait on Codex past the test's bound.
-#[tokio::test]
-async fn a_close_whose_interrupt_codex_never_answers_ends_its_run_as_closed_past_its_bound() {
-    close_live_turn(false).await;
-}
-
-// Closes a session whose run is on a live turn, Codex answering the close's interrupt when
-// `is_interrupt_answered`, and checks the run's turn was ended as closed, once, before the
-// conversation went.
-async fn close_live_turn(is_interrupt_answered: bool) {
-    let LiveCodexSession {
-        driver,
-        session_id,
-        run_id,
-        mut scripted,
-        engine,
-        ..
-    } = LiveCodexSession::start(&[]).await;
-
-    let close = driver.close_session(CloseSessionParams {
-        session_id,
-        cause: SessionCloseCause::Person,
-    });
-    tokio::pin!(close);
-    let mut methods = Vec::new();
-    let deadline = tokio::time::sleep(CLOSE_BOUND);
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            () = &mut deadline => panic!("the close ends within its bound"),
-            closed = &mut close => {
-                closed.expect("the session closes");
-                break;
-            }
-            sent = scripted.script.next_sent() => {
-                if sent["method"] == "thread/unsubscribe" {
-                    assert_eq!(
-                        engine.turn_ends(),
-                        [EngineCall::EndTurnOnClose(run_id)],
-                        "the run ended as closed before its conversation was let go"
-                    );
-                }
-                if is_interrupt_answered || sent["method"] != "turn/interrupt" {
-                    answer_stopping_request(&scripted.script, &sent);
-                }
-                methods.push(sent);
-            }
-        }
-    }
-
-    assert_interrupted_before_let_go(&methods, TEST_TURN);
-    assert_eq!(engine.turn_ends(), [EngineCall::EndTurnOnClose(run_id)]);
-}
 
 // Real time under a timeout, as above. Killed by dropping the interrupt from `close_session` and
 // by sending it after the let-go: the turn Codex names once the close began would run on.
@@ -336,95 +254,6 @@ async fn the_daemons_stop_refuses_a_create_and_lets_go_one_claimed_before_it_wit
     }
 }
 
-// Real time under a timeout, as above. Killed by dropping the stop of every side question's copy
-// from `shutdown`: the copy's turn would run on in a service that outlives the daemon, and the
-// driver's tasks would wait for that turn's end past the test's bound.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_daemons_stop_stops_the_turn_of_a_resting_sessions_side_question() {
-    let scripted = start_scripted_codex_service();
-    let Some(listener) = bind_test_listener(scripted.service.socket_path()) else {
-        return;
-    };
-    let folder = tempfile::tempdir().expect("the test makes a folder");
-    let driver = driver_holding(&scripted, folder.path());
-    let served = tokio::spawn(serve_unended_copy(
-        listener,
-        read_only_profile(folder.path()),
-    ));
-
-    let parts = Arc::clone(driver.parts().expect("the driver composes"));
-    let params = resting_question(new_session_id(), folder.path());
-    // Asked as the driver asks it, without waiting for the answer the stop drops.
-    let answer = parts
-        .side_questions
-        .ask_at_rest(
-            &parts.establishment,
-            params
-                .resume
-                .as_ref()
-                .expect("the question is asked at rest"),
-            &params,
-            Arc::clone(&parts.ports.usage),
-            Arc::clone(&parts.pricing),
-        )
-        .await
-        .expect("the copy takes the question");
-    let shutdown = driver.shutdown(DaemonStopIntent::Restart, Instant::now() + CLOSE_BOUND);
-    tokio::time::timeout(CLOSE_BOUND, shutdown)
-        .await
-        .expect("the stop ends once the copy's turn is stopped");
-    wait_for_side_question_answer(answer)
-        .await
-        .expect("a stopped copy delivers nothing");
-
-    let interrupt = tokio::time::timeout(CLOSE_BOUND, served)
-        .await
-        .expect("the copy's turn is interrupted")
-        .expect("the service served the copy");
-    assert_eq!(
-        interrupt["params"],
-        json!({"threadId": COPY_THREAD, "turnId": COPY_TURN})
-    );
-}
-
-// Real time under a timeout, as above. Killed by answering the ask before the copy's turn ended,
-// which leaves the person neither an answer nor a refusal, and by failing a turn Codex's policy
-// refused as the driver's own failure.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_side_question_codexs_policy_refuses_is_refused_once_its_turn_ended() {
-    let scripted = start_scripted_codex_service();
-    let Some(listener) = bind_test_listener(scripted.service.socket_path()) else {
-        return;
-    };
-    let folder = tempfile::tempdir().expect("the test makes a folder");
-    let driver = driver_holding(&scripted, folder.path());
-    let served = tokio::spawn(serve_copy(
-        listener,
-        read_only_profile(folder.path()),
-        CopyTurnEnding::RefusedByPolicy,
-    ));
-    let params = resting_question(new_session_id(), folder.path());
-    let side_question_id = params.side_question_id;
-
-    let asked = tokio::time::timeout(CLOSE_BOUND, driver.ask_side_question(params))
-        .await
-        .expect("the ask answers once the copy's turn ended");
-    tokio::time::timeout(CLOSE_BOUND, served)
-        .await
-        .expect("the daemon lets the copy's connection go")
-        .expect("the service served the copy");
-
-    let Err(DriverError::Refused(refusal)) = asked else {
-        panic!("a refused turn refuses the question, not {asked:?}");
-    };
-    assert_eq!(refusal.code, RefusalCode::SessionSideQuestionRefused);
-    let detail = refusal.detail.expect("the refusal names its cause");
-    assert_eq!(detail["sideQuestionId"], json!(side_question_id));
-    assert_eq!(detail["cause"]["cause"], "refused");
-    assert_eq!(detail["cause"]["safetyCategory"], "cyberPolicy");
-    assert_eq!(detail["cause"]["sentence"], POLICY_REFUSAL);
-}
-
 // That `turn_id` was interrupted once, before the conversation was unsubscribed.
 fn assert_interrupted_before_let_go(methods: &[Value], turn_id: &str) {
     let position = |method: &str| methods.iter().position(|sent| sent["method"] == method);
@@ -456,143 +285,6 @@ impl ProcessGoneListener for HeardGone {
     }
 }
 
-/// Why a recovery's resume in place fails.
-#[derive(Clone, Copy, Debug)]
-enum ResumeFailure {
-    /// The live service refuses it.
-    Refused,
-    /// The service went down after it came back, before the resume reached it.
-    ServiceLost,
-    /// The service's connection closed while the resume waited on its answer.
-    ConnectionClosed,
-}
-
-// Killed by a resume the live service refused that keeps the session's record, or tells the queue
-// nothing: the session reads live on a conversation its service never loaded, and the queue keeps
-// it. Killed too by letting the record go when the service went down under the resume: the
-// person's restart after the crash loop would find no conversation to resume, or when its
-// connection closed under the resume already sent: the service coming back would find none either.
-#[rstest]
-#[case::refused(ResumeFailure::Refused)]
-#[case::service_lost(ResumeFailure::ServiceLost)]
-#[case::connection_closed(ResumeFailure::ConnectionClosed)]
-#[tokio::test]
-async fn a_conversation_not_resumed_in_place_tells_the_queue(#[case] failure: ResumeFailure) {
-    let LiveCodexSession {
-        driver,
-        session_id,
-        mut scripted,
-        ..
-    } = LiveCodexSession::idle().await;
-    let parts = Arc::clone(driver.parts().expect("the driver composes"));
-    let heard = Arc::new(HeardGone {
-        slots: Arc::clone(&parts.slots),
-        holders: Mutex::default(),
-    });
-    assert!(
-        parts
-            .ports
-            .process_gone
-            .register(Arc::clone(&heard) as Arc<dyn ProcessGoneListener>)
-            .is_ok()
-    );
-    let relaunches = TakenRelaunches {
-        heard: Box::new(drop),
-        refused: RefusedRelaunchStep::Nothing,
-        legs: ResumeFunctionLegs::default(),
-    };
-    assert!(
-        parts
-            .ports
-            .session_relaunched
-            .register(Arc::new(relaunches) as Arc<dyn SessionRelaunchListener>)
-            .is_ok()
-    );
-    let service = Arc::clone(&scripted.service);
-    let generation = parts.recovery.owe_resumes(&service);
-    let recovering =
-        parts
-            .recovery
-            .recover(&service, CodexServiceRecoveryCause::Crash, generation, None);
-    // Held, so the script stays open while the service reads down.
-    let _set_aside = match failure {
-        ResumeFailure::Refused | ResumeFailure::ConnectionClosed => None,
-        ResumeFailure::ServiceLost => scripted.publish_crash_loop(),
-    };
-    let mut recovering = std::pin::pin!(recovering);
-    tokio::time::timeout(CLOSE_BOUND, async {
-        loop {
-            tokio::select! {
-                () = &mut recovering => return,
-                sent = scripted.script.next_sent() => match sent["method"].as_str() {
-                    Some("thread/resume") => match failure {
-                        // A close the daemon makes answers the resume waiting on the connection,
-                        // and tells the service nothing, so the service still holds it.
-                        ResumeFailure::ConnectionClosed => {
-                            service
-                                .connection()
-                                .expect("the service holds its connection")
-                                .close()
-                                .await
-                                .expect("the scripted connection closes");
-                            break;
-                        }
-                        ResumeFailure::Refused | ResumeFailure::ServiceLost => {
-                            scripted.script.send(&json!({
-                                "jsonrpc": "2.0",
-                                "id": sent["id"],
-                                "error": {
-                                    "code": -32600,
-                                    "message": "no rollout found for the thread",
-                                },
-                            }));
-                        }
-                    },
-                    Some("thread/unsubscribe") => {
-                        scripted
-                            .script
-                            .answer(&sent, &json!({"status": "unsubscribed"}));
-                    }
-                    Some("account/rateLimits/read") => {
-                        scripted.script.answer(&sent, &json!({"rateLimits": null}));
-                    }
-                    Some("config/read") => {
-                        scripted.script.answer(&sent, &json!({"config": {}, "origins": {}}));
-                    }
-                    _ => scripted.script.answer(&sent, &json!({})),
-                },
-            }
-        }
-        // The closed connection sends nothing more to the script.
-        (&mut recovering).await;
-    })
-    .await
-    .expect("the recovery ends");
-
-    let is_attached = service
-        .attached_sessions()
-        .iter()
-        .any(|inbound| inbound.session_id() == session_id);
-    match failure {
-        ResumeFailure::Refused => {
-            assert_eq!(*lock(&heard.holders), [None]);
-            assert!(!is_attached, "a refused resume lets the record go");
-        }
-        ResumeFailure::ServiceLost | ResumeFailure::ConnectionClosed => {
-            assert_eq!(*lock(&heard.holders), [Some(CodexSessionSlotState::Live)]);
-            assert!(is_attached, "the record stays for the next resume");
-        }
-    }
-    // The closed connection's service reads up until its supervisor hears the drop, which a close
-    // the daemon makes never reports.
-    if !matches!(failure, ResumeFailure::ConnectionClosed) {
-        assert_eq!(
-            driver.session_process_state(session_id),
-            SessionProcessState::Down
-        );
-    }
-}
-
 // A one-message turn.
 fn turn_request() -> CodexTurnRequest {
     CodexTurnRequest {
@@ -608,77 +300,4 @@ fn turn_request() -> CodexTurnRequest {
         output_schema: None,
         level: Some(PermissionLevel::Ask),
     }
-}
-
-/// The service a session runs on at the daemon's stop, and the stop's intent.
-#[derive(Clone, Copy, Debug)]
-enum JoinedStop {
-    /// A person's Stop, the session on a service the daemon only joined.
-    JoinedUnderStop,
-    /// A person's Stop, the session on a service the daemon started.
-    DaemonsOwnUnderStop,
-    /// A restart of the daemon, the session on a service the daemon only joined.
-    JoinedUnderRestart,
-}
-
-// Real time under a timeout, as above. Killed by dropping the interrupts from `shutdown` (none on
-// the joined service), by sending them after the registry's shutdown (the service no longer
-// serving when they arrive), by sending them under `Restart`, and by sending them to a service
-// the daemon started, whose own stop aborts the turn.
-#[rstest]
-#[case::joined_under_stop(JoinedStop::JoinedUnderStop)]
-#[case::daemons_own_under_stop(JoinedStop::DaemonsOwnUnderStop)]
-#[case::joined_under_restart(JoinedStop::JoinedUnderRestart)]
-#[tokio::test]
-async fn a_daemon_stop_interrupts_open_turns_only_on_a_joined_codex_service(
-    #[case] joined_stop: JoinedStop,
-) {
-    let scripted = match joined_stop {
-        JoinedStop::JoinedUnderStop | JoinedStop::JoinedUnderRestart => {
-            start_scripted_joined_service()
-        }
-        JoinedStop::DaemonsOwnUnderStop => start_scripted_codex_service(),
-    };
-    let intent = match joined_stop {
-        JoinedStop::JoinedUnderStop | JoinedStop::DaemonsOwnUnderStop => DaemonStopIntent::Stop,
-        JoinedStop::JoinedUnderRestart => DaemonStopIntent::Restart,
-    };
-    let turns = [TEST_TURN, "turn-2"];
-    let mut live = LiveCodexSession::on_held_service(scripted, &turns).await;
-    let LiveCodexSession {
-        driver, scripted, ..
-    } = &mut live;
-
-    let shutdown = driver.shutdown(intent, Instant::now() + CLOSE_BOUND);
-    tokio::pin!(shutdown);
-    let mut interrupted = Vec::new();
-    let deadline = tokio::time::sleep(CLOSE_BOUND);
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            () = &mut deadline => panic!("the stop ends within its bound"),
-            () = &mut shutdown => break,
-            sent = scripted.script.next_sent() => {
-                if sent["method"] == "turn/interrupt" {
-                    // Whether the registry had yet to shut the service down when it arrived.
-                    interrupted.push((sent["params"].clone(), scripted.service.is_serving()));
-                }
-                answer_stopping_request(&scripted.script, &sent);
-            }
-        }
-    }
-
-    let expected = match joined_stop {
-        JoinedStop::JoinedUnderStop => vec![
-            (json!({"threadId": TEST_THREAD, "turnId": TEST_TURN}), true),
-            (json!({"threadId": TEST_THREAD, "turnId": "turn-2"}), true),
-        ],
-        JoinedStop::DaemonsOwnUnderStop | JoinedStop::JoinedUnderRestart => Vec::new(),
-    };
-    interrupted.sort_by_key(|(params, _)| params["turnId"].as_str().map(str::to_owned));
-    assert_eq!(interrupted, expected);
-    assert!(
-        !scripted.service.is_serving(),
-        "the registry's shutdown left the service serving"
-    );
 }

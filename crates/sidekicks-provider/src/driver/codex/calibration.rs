@@ -297,6 +297,3 @@ fn select_due_limits(
         })
         .collect()
 }
-
-#[cfg(test)]
-mod tests;

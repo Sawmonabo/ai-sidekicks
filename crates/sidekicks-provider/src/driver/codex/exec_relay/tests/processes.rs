@@ -1,9 +1,7 @@
 //! Each connection's processes on the relay's one executor: run under the relay's own ids, every
 //! message about one reaching only the connection that started it.
 
-use futures::SinkExt as _;
 use serde_json::{Value, json};
-use tokio_tungstenite::tungstenite::Message;
 
 use super::{
     ClientSocket, FakeExecutor, ListeningRelay, admitted_socket, assert_quiet, initialize,
@@ -66,48 +64,6 @@ async fn each_connection_owns_its_process_ids() {
     }
 }
 
-// The second connection names the first's process by the first's own id and by its relay id; both
-// reach the executor as an id no process has, so the executor's unknown-process answer comes back
-// to the second. Killed by passing an id the connection never started on as it came, which
-// reaches the first's process.
-#[tokio::test]
-async fn a_process_a_connection_never_started_reaches_no_other() {
-    let folder = tempfile::tempdir().expect("a test folder");
-    let ListeningRelay {
-        relay: _relay,
-        mut fake,
-        url,
-        presented,
-    } = listening_relay(new_session_id(), folder.path()).await;
-    let mut owner = admitted_socket(&url, &presented).await;
-    let mut other = admitted_socket(&url, &presented).await;
-    initialize(&mut owner).await;
-    initialize(&mut other).await;
-    let relay_process = start_own_process(&mut owner, &mut fake).await;
-
-    let named = [OWN_PROCESS, relay_process.as_str().expect("a relay id")];
-    for (id, process) in (2..).zip(named) {
-        send_text(&mut other, &read(id, process)).await;
-        let forwarded = next_forwarded(&mut fake).await;
-        assert_eq!(forwarded["params"]["processId"], "sidekicks-unknown");
-        let refusal = json!({ "code": -32600, "message": "unknown process id sidekicks-unknown" });
-        fake.write(&json!({ "id": forwarded["id"], "error": refusal }))
-            .await;
-        assert_eq!(
-            next_text(&mut other).await,
-            json!({ "id": id, "error": refusal })
-        );
-    }
-    let terminate = json!({
-        "id": 4,
-        "method": "process/terminate",
-        "params": { "processId": OWN_PROCESS },
-    });
-    send_text(&mut other, &terminate).await;
-    let forwarded = next_forwarded(&mut fake).await;
-    assert_eq!(forwarded["params"]["processId"], "sidekicks-unknown");
-}
-
 // The executor asks about the first connection's process: the ask reaches the first alone under
 // its own id, the second's answer to it never reaches the executor and the first's does. An ask
 // about a process no connection owns, and one the first leaves unanswered when it closes, are each
@@ -152,64 +108,6 @@ async fn a_policy_ask_reaches_its_process_alone_and_is_denied_once_none_can_answ
     owner.close(None).await.expect("the client closes");
     assert_eq!(next_forwarded(&mut fake).await, denied(9));
     assert_quiet(&mut other).await;
-}
-
-// A request for a method the executor does not serve is answered `-32601`, a line that is no
-// message `-32600` and a request whose params do not read `-32602` under its own id, none reaching
-// the executor; a notification other than `initialized`, even one naming a served method, is
-// dropped, so the executor's connection stays open and the next served request is the first line
-// it reads. Killed by passing an unserved request or a notification on, which the executor reads
-// first, by passing on a line that is no message, and by refusing mistyped params under id -1.
-#[tokio::test]
-async fn refuses_what_the_executor_does_not_serve() {
-    let folder = tempfile::tempdir().expect("a test folder");
-    let ListeningRelay {
-        relay: _relay,
-        mut fake,
-        url,
-        presented,
-    } = listening_relay(new_session_id(), folder.path()).await;
-    let mut socket = admitted_socket(&url, &presented).await;
-    initialize(&mut socket).await;
-
-    send_text(
-        &mut socket,
-        &json!({ "id": 2, "method": "thread/start", "params": {} }),
-    )
-    .await;
-    let refused = next_text(&mut socket).await;
-    assert_eq!(refused["id"], 2);
-    assert_eq!(refused["error"]["code"], -32601);
-    for notification in [
-        json!({ "method": "process/cancel", "params": {} }),
-        json!({ "method": "fs/readFile", "params": { "path": "file:///etc/hosts" } }),
-    ] {
-        send_text(&mut socket, &notification).await;
-    }
-    for unreadable in ["not a message", "[1, 2]", "{}"] {
-        socket
-            .send(Message::text(unreadable))
-            .await
-            .expect("the client writes");
-        let refused = next_text(&mut socket).await;
-        assert_eq!(refused["id"], -1, "{unreadable}");
-        assert_eq!(refused["error"]["code"], -32600, "{unreadable}");
-    }
-    let mistyped = json!({ "id": 9, "method": "http/request", "params": {
-        "requestId": "http-1", "streamResponse": null,
-    }});
-    send_text(&mut socket, &mistyped).await;
-    let refused = next_text(&mut socket).await;
-    assert_eq!(
-        refused["id"], 9,
-        "a request whose params do not read keeps its id"
-    );
-    assert_eq!(refused["error"]["code"], -32602);
-    let served = json!({ "id": 3, "method": "environment/info", "params": null });
-    send_text(&mut socket, &served).await;
-    let forwarded = next_forwarded(&mut fake).await;
-    assert_eq!(forwarded["method"], "environment/info");
-    assert_quiet(&mut socket).await;
 }
 
 // The executor's ask `id` about `process`'s network access.

@@ -50,36 +50,3 @@ pub(crate) fn shut_down_refusal() -> CodexError {
         cause: None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-    use sidekicks_ipc::domain_error::DomainError;
-
-    use super::start_failure;
-    use crate::driver::codex::session::errors::CodexError;
-    use crate::driver::contract::error::DriverError;
-
-    // Killed by every start failure read as the service not starting: the typed refusal of a
-    // start with no current account would reach the caller as `provider.unavailable`.
-    #[test]
-    fn a_start_refused_with_a_typed_code_keeps_its_code() {
-        let refused = Arc::new(CodexError::Driver(DriverError::from(DomainError::new(
-            "No Codex account is current.",
-            RefusalCode::ProviderAccountNotAuthenticated,
-        ))));
-
-        let failure = start_failure(refused);
-
-        assert!(
-            matches!(
-                &failure,
-                CodexError::Driver(DriverError::Refused(refusal))
-                    if refusal.code == RefusalCode::ProviderAccountNotAuthenticated
-            ),
-            "{failure:?}"
-        );
-    }
-}

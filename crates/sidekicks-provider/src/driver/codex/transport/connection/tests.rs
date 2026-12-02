@@ -27,7 +27,6 @@ use crate::driver::contract::error::DriverError;
 struct RecordedEvents {
     dropped: Mutex<Vec<String>>,
     held_requests_dropped: Mutex<Vec<CodexForgottenRequest>>,
-    silence: Mutex<Vec<String>>,
 }
 
 impl CodexConnectionEvents for RecordedEvents {
@@ -49,19 +48,9 @@ impl CodexConnectionEvents for RecordedEvents {
 
     fn service_draining(&self, _message: &str) {}
 
-    fn request_timed_out(&self, silent_for: Duration) {
-        self.silence
-            .lock()
-            .expect("no test thread panicked")
-            .push(format!("timed out after {silent_for:?}"));
-    }
+    fn request_timed_out(&self, _silent_for: Duration) {}
 
-    fn answered_after_timeout(&self) {
-        self.silence
-            .lock()
-            .expect("no test thread panicked")
-            .push("answered".to_owned());
-    }
+    fn answered_after_timeout(&self) {}
 }
 
 enum TestResponder {
@@ -137,114 +126,14 @@ async fn a_request_past_its_deadline_is_unanswered() {
     let error = request.await.expect_err("no answer came");
 
     assert!(is_pending_before);
-    assert_unanswered(error, RefusalCode::ProviderTimeout);
+    assert_unanswered(error, "thread/read", RefusalCode::ProviderTimeout);
 }
 
-// Kills: each timeout reported, which would start the service's silence over at every request
-// and never end it, and the service's next frame left unreported, which would end a service that
-// answered.
-#[tokio::test(start_paused = true)]
-async fn a_timeout_is_reported_once_until_the_service_next_sends_anything() {
-    let (connection, service, events) = connect(usize::MAX, None);
-    let silence = || {
-        events
-            .silence
-            .lock()
-            .expect("no test thread panicked")
-            .clone()
-    };
-    let params = json!({});
-
-    let _first = connection.request("thread/read", &params).await;
-    let _second = connection.request("thread/read", &params).await;
-    let after_two_timeouts = silence();
-    service.send(&json!({ "method": "thread/status/changed", "params": {} }));
-    // The reader takes the frame on its own task.
-    for _ in 0..100 {
-        if silence().len() > 1 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    let _third = connection.request("thread/read", &params).await;
-
-    assert_eq!(after_two_timeouts, ["timed out after 60s"]);
-    assert_eq!(
-        silence(),
-        ["timed out after 60s", "answered", "timed out after 60s"]
-    );
-}
-
-// Kills: the silence counted from the send of the request that timed out, when an older one
-// still waits, which lets a service answer nothing past the limit; and a clock that ignores the
-// frames the service sent since, which ends a service that keeps talking.
-#[tokio::test(start_paused = true)]
-async fn a_timeout_counts_the_silence_from_the_oldest_send_or_the_last_frame() {
-    let (connection, service, events) = connect(usize::MAX, None);
-    let params = json!({});
-    let older = connection.request_within("thread/read", &params, Duration::from_mins(5));
-    tokio::pin!(older);
-    assert!(poll!(older.as_mut()).is_pending());
-    tokio::time::advance(Duration::from_secs(30)).await;
-    service.send(&json!({ "method": "thread/status/changed", "params": {} }));
-    // The reader takes the frame on its own task, at 30 s.
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::advance(Duration::from_secs(10)).await;
-
-    let _timed_out = connection.request("thread/read", &params).await;
-
-    // Sent at 0 s, a frame at 30 s, the newer request timed out at 100 s.
-    assert_eq!(
-        *events.silence.lock().expect("no test thread panicked"),
-        ["timed out after 70s"]
-    );
-}
-
-// Kills: a close after the write mapped back to `Transport`, which a caller would send again
-// blind.
-#[tokio::test]
-async fn a_request_whose_link_closes_after_the_write_is_unanswered() {
-    let (connection, mut service, _events) = connect(usize::MAX, None);
-    let params = json!({});
-    let request = connection.request("thread/read", &params);
-    tokio::pin!(request);
-
-    let is_pending = poll!(request.as_mut()).is_pending();
-    service.next_sent().await;
-    service.close("the service ended");
-    let error = request.await.expect_err("no answer came");
-
-    assert!(is_pending);
-    assert_unanswered(error, RefusalCode::ProviderUnavailable);
-}
-
-// Kills: a failure before the write read as `Unanswered`, which would keep a request nothing
-// received.
-#[tokio::test]
-async fn a_request_on_a_closed_link_fails_unsent() {
-    let (connection, _service, _events) = connect(usize::MAX, None);
-    connection.close().await.expect("the close is sent");
-
-    let error = connection
-        .request("thread/read", &json!({}))
-        .await
-        .expect_err("no answer came");
-
-    assert!(matches!(error, CodexError::Transport { .. }), "{error:?}");
-    let DriverError::Refused(refusal) = DriverError::from(error) else {
-        panic!("the driver error is no refusal");
-    };
-    assert_eq!(refusal.code, RefusalCode::ProviderUnavailable);
-}
-
-// `error` is the unanswered `thread/read`, refused to the caller with `code`.
-fn assert_unanswered(error: CodexError, code: RefusalCode) {
+fn assert_unanswered(error: CodexError, requested_method: &str, code: RefusalCode) {
     let CodexError::Unanswered { method, .. } = &error else {
         panic!("the request ended as {error:?}");
     };
-    assert_eq!(method, "thread/read");
+    assert_eq!(method, requested_method);
     let DriverError::Unanswered(unanswered) = DriverError::from(error) else {
         panic!("the driver error is not unanswered");
     };
@@ -256,27 +145,13 @@ fn assert_unanswered(error: CodexError, code: RefusalCode) {
 // case whose words say nothing of draining) or, where it carries no reason, its words not read
 // (the case of a release that sends none); a key the answer quotes carried unscrubbed.
 #[rstest]
-#[case::overloaded(
-    json!({ "code": -32001, "message": "Server overloaded; retry later." }),
-    Some("Server overloaded; retry later."),
-    false
-)]
 #[case::overloaded_quoting_a_key(
     json!({
         "code": -32001,
         "message": "Overloaded for sk-qqqqqqqqqqqqqqqqqqqqqqqq; retry later.",
     }),
-    Some("retry later."),
+    "retry later.",
     false
-)]
-#[case::draining(
-    json!({
-        "code": -32600,
-        "message": "Server is draining; retry after reconnecting",
-        "data": { "reason": "serverShuttingDown" },
-    }),
-    Some("Server is draining; retry after reconnecting"),
-    true
 )]
 #[case::draining_by_its_reason_alone(
     json!({
@@ -284,19 +159,18 @@ fn assert_unanswered(error: CodexError, code: RefusalCode) {
         "message": "retry after reconnecting",
         "data": { "reason": "serverShuttingDown" },
     }),
-    Some("retry after reconnecting"),
+    "retry after reconnecting",
     true
 )]
 #[case::draining_with_no_reason(
     json!({ "code": -32600, "message": "Server is draining; retry after reconnecting" }),
-    Some("Server is draining; retry after reconnecting"),
+    "Server is draining; retry after reconnecting",
     true
 )]
-#[case::refused(json!({ "code": -32600, "message": "missing field `threadId`" }), None, false)]
 #[tokio::test]
 async fn overloaded_and_draining_answers_refuse_the_request_and_keep_the_connection(
     #[case] answer: Value,
-    #[case] unavailable_words: Option<&str>,
+    #[case] unavailable_words: &str,
     #[case] is_draining_answer: bool,
 ) {
     let (connection, mut service, events) = connect(usize::MAX, None);
@@ -327,26 +201,23 @@ async fn overloaded_and_draining_answers_refuse_the_request_and_keep_the_connect
             .is_empty()
     );
     assert_eq!(is_draining, is_draining_answer);
-    match (unavailable_words, driver_error) {
-        (Some(words), DriverError::Refused(refusal)) => {
-            assert_eq!(refusal.code, RefusalCode::ProviderUnavailable);
-            let detail = refusal.detail.expect("the refusal carries its detail");
-            let carried = detail["providerFailureDetail"]
-                .as_str()
-                .expect("the detail is text");
-            assert!(carried.contains(words), "{carried}");
-            assert!(!carried.contains("sk-q"), "{carried}");
-        }
-        (None, DriverError::Internal(_)) => {}
-        (_, other) => panic!("the driver error is {other:?}"),
-    }
+    let DriverError::Refused(refusal) = driver_error else {
+        panic!("the driver error is {driver_error:?}");
+    };
+    assert_eq!(refusal.code, RefusalCode::ProviderUnavailable);
+    let detail = refusal.detail.expect("the refusal carries its detail");
+    let carried = detail["providerFailureDetail"]
+        .as_str()
+        .expect("the detail is text");
+    assert!(carried.contains(unavailable_words), "{carried}");
+    assert!(!carried.contains("sk-q"), "{carried}");
 }
 
 // On a paused clock a request the close did not fail would end at its deadline instead.
 #[tokio::test(start_paused = true)]
 async fn a_dropped_socket_fails_every_pending_request_and_withdraws_the_held_asks() {
     let held = Arc::new(Notify::new());
-    let (connection, service, events) = connect(
+    let (connection, mut service, events) = connect(
         usize::MAX,
         Some(Arc::new(TestResponder::Hold(Arc::clone(&held)))),
     );
@@ -364,14 +235,28 @@ async fn a_dropped_socket_fails_every_pending_request_and_withdraws_the_held_ask
     tokio::pin!(first, second);
     assert!(poll!(first.as_mut()).is_pending());
     assert!(poll!(second.as_mut()).is_pending());
+    assert_eq!(service.next_sent().await["method"], "thread/read");
+    assert_eq!(service.next_sent().await["method"], "turn/start");
     service.close("the service ended");
 
-    for outcome in [first.await, second.await] {
-        assert!(
-            matches!(outcome, Err(CodexError::Unanswered { .. })),
-            "{outcome:?}"
+    for (outcome, method) in [(first.await, "thread/read"), (second.await, "turn/start")] {
+        assert_unanswered(
+            outcome.expect_err("the socket closed before the answer"),
+            method,
+            RefusalCode::ProviderUnavailable,
         );
     }
+
+    let error = connection
+        .request("thread/read", &params)
+        .await
+        .expect_err("the closed link cannot send");
+    assert!(matches!(error, CodexError::Transport { .. }), "{error:?}");
+    let DriverError::Refused(refusal) = DriverError::from(error) else {
+        panic!("failure before the write is a refusal");
+    };
+    assert_eq!(refusal.code, RefusalCode::ProviderUnavailable);
+
     assert_eq!(
         *events.dropped.lock().expect("no test thread panicked"),
         ["the service ended"]

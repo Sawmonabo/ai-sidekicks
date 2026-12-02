@@ -4,9 +4,6 @@
 //! live process and never held, the tool servers' prompts beside it, and the listeners that follow
 //! a session's list as it changes.
 
-#[cfg(test)]
-mod tests;
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

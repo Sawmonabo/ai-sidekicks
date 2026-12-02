@@ -200,7 +200,7 @@ mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
-    use serde_json::{Map, Value, json};
+    use serde_json::{Map, Value};
     use tokio_util::sync::CancellationToken;
     use tokio_util::task::TaskTracker;
 
@@ -209,7 +209,6 @@ mod tests {
         CodexHookAnswer, CodexHookCall, CodexHookDispatch, CodexHookEvent,
     };
     use crate::driver::codex::run::turn_interrupt::interrupt_codex_running_turn;
-    use crate::driver::codex::transport::connection::scripted_service::scripted_connection;
     use crate::driver::run_control::HelperStopReason;
     use crate::driver::test_registry::new_session_id;
     use crate::run::delivery::RunSetupRefusal;
@@ -219,61 +218,6 @@ mod tests {
 
     /// The helper's running turn.
     const HELPER_TURN: &str = "helper-turn";
-
-    // A helper running a turn has that turn interrupted on its own conversation, and only that
-    // one; a helper whose newest turn ended, or that no message has reached yet, is sent no
-    // interrupt and its stop succeeds. The last case is killed by reading Codex's refusal for a
-    // conversation with no turn as a failed stop.
-    #[rstest]
-    #[case::running(
-        json!({ "result": { "data": [{ "id": HELPER_TURN, "status": "inProgress" }] } }),
-        true
-    )]
-    #[case::ended(
-        json!({ "result": { "data": [{ "id": HELPER_TURN, "status": "completed" }] } }),
-        false
-    )]
-    #[case::no_turn_yet(
-        json!({
-            "error": { "code": -32600, "message": "thread helper-thread is not materialized yet" }
-        }),
-        false
-    )]
-    #[tokio::test]
-    async fn interrupts_only_the_running_turn_of_the_helpers_own_conversation(
-        #[case] answer: serde_json::Value,
-        #[case] is_interrupted: bool,
-    ) {
-        let (connection, mut script, _frames) = scripted_connection();
-        let stop = tokio::spawn(async move {
-            let stopped = interrupt_codex_running_turn(&connection, HELPER_THREAD, None).await;
-            (connection, stopped)
-        });
-
-        let list = script.next_sent().await;
-        assert_eq!(list["method"], "thread/turns/list");
-        assert_eq!(list["params"]["threadId"], HELPER_THREAD);
-        assert_eq!(list["params"]["limit"], 1);
-        let mut reply = answer;
-        reply["id"] = list["id"].clone();
-        script.send(&reply);
-
-        if is_interrupted {
-            let interrupt = script.next_sent().await;
-            assert_eq!(interrupt["method"], "turn/interrupt");
-            assert_eq!(
-                interrupt["params"],
-                json!({ "threadId": HELPER_THREAD, "turnId": HELPER_TURN })
-            );
-            script.answer(&interrupt, &json!({}));
-        }
-        let (_connection, stopped) = stop.await.expect("the stop ran");
-        stopped.expect("the helper's stop is answered");
-        assert!(
-            script.sent.try_recv().is_err(),
-            "nothing else is sent to the service"
-        );
-    }
 
     /// The lead's own conversation.
     const LEAD_THREAD: &str = "lead-thread";

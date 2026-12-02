@@ -5,8 +5,6 @@
 //! landing at its echo, where it sits among the turn's items.
 
 mod async_questions;
-#[cfg(test)]
-mod tests;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

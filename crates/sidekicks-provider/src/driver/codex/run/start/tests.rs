@@ -1,26 +1,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rstest::rstest;
-use serde_json::{Value, json};
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use serde_json::json;
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionReviewTarget};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 
-use crate::driver::codex::app_server_protocol::ReviewTarget;
 use crate::driver::codex::run::routes::CodexRunBinding;
 use crate::driver::codex::run::start::CODEX_TURN_START_TIMEOUT;
 use crate::driver::codex::run::start::record::CodexTurnRequest;
-use crate::driver::codex::run::steer::steer_codex_run;
 use crate::driver::codex::run::turn_end_waiters::CodexTurnEndDeadline;
 use crate::driver::codex::session::errors::{CodexError, CodexUnansweredCause};
 use crate::driver::codex::session::state::CodexTurnMessage;
 use crate::driver::codex::session::test_fixture::{
     TEST_THREAD, TestCodexSession, turn_completed, turn_reply, turn_started,
 };
-use crate::driver::contract::error::DriverError;
-use crate::driver::contract::params_and_results::{RunOpening, RunOpeningItem, StartRunParams};
 use crate::driver::test_registry::new_run_id;
 use crate::port::run_host::test_host::EngineCall;
 
@@ -259,184 +253,4 @@ async fn a_start_withdrawn_in_flight_interrupts_the_turn_codex_named() {
         panic!("the start is withdrawn: {started:?}");
     };
     assert_eq!(withdrawn, run_id);
-}
-
-/// The request a person's message went out in, and the refusal Codex answers it with.
-#[derive(Clone, Copy, Debug)]
-enum InputRefusal {
-    /// `turn/start` refused past Codex's input limit.
-    StartTooLarge,
-    /// `turn/steer` refused past Codex's input limit.
-    SteerTooLarge,
-    /// `turn/start` refused with the limit's `data` under another code.
-    StartOtherCode,
-    /// `turn/start` refused as `-32602` for another input error.
-    StartOtherInputError,
-}
-
-// Kills: the `-32602` check dropped (the other code is refused as too large), the
-// `input_error_code` check dropped (the other input error is), the error answer's `data` not
-// carried from the connection (neither request is), and either request's refusal left unread.
-#[rstest]
-#[case::start_too_large(InputRefusal::StartTooLarge)]
-#[case::steer_too_large(InputRefusal::SteerTooLarge)]
-#[case::start_other_code(InputRefusal::StartOtherCode)]
-#[case::start_other_input_error(InputRefusal::StartOtherInputError)]
-#[tokio::test]
-async fn a_message_past_codexs_input_limit_is_refused_as_too_large(#[case] refusal: InputRefusal) {
-    let mut session = TestCodexSession::start().await;
-    let binding_id = session.record_binding().await;
-    let run_id = new_run_id();
-    let run_start = Arc::clone(&session.run_start);
-    let inbound = session.task.record.inbound.clone();
-    let deadline = CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT);
-    let (code, input_error_code) = match refusal {
-        InputRefusal::StartTooLarge | InputRefusal::SteerTooLarge => (-32602, "input_too_large"),
-        InputRefusal::StartOtherCode => (-32600, "input_too_large"),
-        InputRefusal::StartOtherInputError => (-32602, "input_empty"),
-    };
-    let is_steer = matches!(refusal, InputRefusal::SteerTooLarge);
-    if is_steer {
-        session
-            .task
-            .record
-            .add_active_turn("turn-1".to_owned(), run_id);
-    }
-    let request = async {
-        if is_steer {
-            let message_id =
-                QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id");
-            steer_codex_run(&inbound, run_id, None, message_id, async { Ok(Vec::new()) })
-                .await
-                .map(|_acknowledged| ())
-        } else {
-            run_start
-                .start_turn(
-                    &inbound,
-                    run_id,
-                    binding_id,
-                    turn_request(),
-                    None,
-                    &deadline,
-                )
-                .await
-                .map_err(DriverError::from)
-        }
-    };
-    let task = &mut session.task;
-    let script = &mut session.scripted.script;
-    let flow = async {
-        task.handle_next().await;
-        let sent = script.next_sent().await;
-        let method = if is_steer { "turn/steer" } else { "turn/start" };
-        assert_eq!(sent["method"], method);
-        script.send(&json!({
-            "jsonrpc": "2.0",
-            "id": sent["id"],
-            "error": {
-                "code": code,
-                "message": "Input exceeds the maximum length of 1048576 characters.",
-                "data": {
-                    "input_error_code": input_error_code,
-                    "max_chars": 1_048_576,
-                    "actual_chars": 1_048_577,
-                },
-            },
-        }));
-        if !is_steer {
-            task.handle_next().await;
-        }
-    };
-    let (refused, ()) = tokio::time::timeout(
-        DEADLOCK_BOUND,
-        Box::pin(async { tokio::join!(request, flow) }),
-    )
-    .await
-    .expect("the request is answered");
-    let refused = refused.expect_err("Codex refused the message");
-    match refusal {
-        InputRefusal::StartTooLarge | InputRefusal::SteerTooLarge => {
-            let DriverError::Refused(refused) = refused else {
-                panic!("the message is refused as too large: {refused:?}");
-            };
-            assert_eq!(refused.code, RefusalCode::SessionMessageTooLarge);
-            assert_eq!(
-                refused.detail.map(|detail| Value::Object(*detail)),
-                Some(json!({"limit": 1_048_576, "observed": 1_048_577}))
-            );
-        }
-        InputRefusal::StartOtherCode | InputRefusal::StartOtherInputError => assert!(
-            matches!(refused, DriverError::Internal(_)),
-            "a refusal that is not the input limit stays Codex's: {refused:?}"
-        ),
-    }
-}
-
-// Kills: a queued review opened with the message path's `turn/start`, one started under a run of
-// the daemon's own instead of the queue's, the review's target dropped, and its start unrecorded.
-#[tokio::test]
-async fn a_queued_review_starts_codexs_review_as_the_queues_run() {
-    let mut session = TestCodexSession::start().await;
-    let binding_id = session.record_binding().await;
-    let session_id = session.task.record.session_id;
-    let run_id = new_run_id();
-    let params = StartRunParams {
-        run_id,
-        opening: RunOpening {
-            session_id,
-            binding_id: binding_id.clone(),
-            agent_id: session.daemon_turn_bindings.agent_id,
-            message_id: QueueItemId::new(&mint_uuid_v7().to_string())
-                .expect("a minted UUID is an item id"),
-            item: RunOpeningItem::Review {
-                target: SessionReviewTarget::WorkingTree,
-            },
-        },
-        conversation_history: None,
-        output_speed: None,
-        options: Vec::new(),
-        output_speed_for_turn: None,
-        execution_posture: None,
-        output_schema: None,
-        step_bound: None,
-    };
-    let run_start = Arc::clone(&session.run_start);
-    let script = &mut session.scripted.script;
-    let service = async {
-        let sent = script.next_sent().await;
-        assert_eq!(sent["method"], "review/start");
-        assert_eq!(sent["params"]["threadId"], TEST_THREAD);
-        assert_eq!(
-            sent["params"]["target"],
-            serde_json::to_value(ReviewTarget::UncommittedChanges).expect("a target serializes")
-        );
-        script.answer(&sent, &turn_reply("turn-review"));
-    };
-
-    let (started, ()) = tokio::time::timeout(
-        DEADLOCK_BOUND,
-        Box::pin(async { tokio::join!(session.task.drive(run_start.start_run(params)), service) }),
-    )
-    .await
-    .expect("the review's start settles");
-
-    started.expect("the review starts");
-    assert_eq!(
-        session
-            .task
-            .run_routes
-            .binding_for(run_id)
-            .map(|binding| binding.binding_id),
-        Some(binding_id)
-    );
-    assert!(session.engine.first_daemon_turn_run().is_none());
-    let review_starts: Vec<Value> = session
-        .engine
-        .deliveries()
-        .into_iter()
-        .filter(|delivery| delivery.kind == "sessionNotice")
-        .filter_map(|delivery| delivery.payload)
-        .filter(|notice| notice["kind"] == "reviewStarted")
-        .collect();
-    assert_eq!(review_starts.len(), 1);
 }

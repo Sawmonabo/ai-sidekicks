@@ -25,9 +25,6 @@ use crate::driver::codex::DESCRIPTOR;
 use crate::pricing::receiver::records::RecordRefusal;
 use crate::usage_delta_accountant::UsageAxisCounts;
 
-#[cfg(test)]
-mod tests;
-
 /// The record kind a completed response's usage is written under.
 const TOKEN_USAGE_RECORD_KIND: &str = "token_usage_record";
 

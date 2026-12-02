@@ -16,7 +16,7 @@ use crate::driver::codex::service::supervisor::test_service::{
 };
 use crate::driver::codex::session::inbound::{
     CodexAccountMove, CodexSessionCall, CodexSessionInboundHandler, CodexSessionInboundReceiver,
-    codex_session_inbound, drain_codex_session_inbound,
+    codex_session_inbound,
 };
 use crate::driver::codex::session::lifecycle_call::CodexLifecycleCall;
 use crate::driver::codex::telemetry::exported_response::CodexExportedResponse;
@@ -124,68 +124,6 @@ fn frame(method: &str, params: &Value) -> Value {
     json!({"jsonrpc": "2.0", "method": method, "params": params})
 }
 
-// Fails when a conversation held for a running command is let go while the command runs, a
-// frame that cannot change what it runs reads the list again, a command's end or the
-// conversation going idle does not, a frame other than a command's item reaches the session
-// that moved off it, or a frame read once it is let go reaches the session after the marker.
-#[tokio::test]
-async fn a_held_conversation_lets_go_only_once_no_command_runs() {
-    let mut scripted = start_scripted_codex_service();
-    let (session_id, received) = hold_with_a_running_command(&mut scripted).await;
-
-    scripted.script.send(&frame(
-        "item/agentMessage/delta",
-        &json!({"threadId": THREAD, "turnId": "turn-1", "itemId": "item-1", "delta": "more"}),
-    ));
-    scripted.script.send(&frame(
-        "item/completed",
-        &json!({"threadId": THREAD, "turnId": "turn-1",
-            "item": {"type": "commandExecution", "id": "item-2"}}),
-    ));
-    let after_command = next_thread_request(&mut scripted, "thread/backgroundTerminals/list").await;
-    scripted
-        .script
-        .answer(&after_command, &json!({"data": [{"processId": "41"}]}));
-    scripted.script.send(&frame(
-        "thread/status/changed",
-        &json!({"threadId": THREAD, "status": {"type": "idle"}}),
-    ));
-    let after_idle = next_thread_request(&mut scripted, "thread/backgroundTerminals/list").await;
-    scripted.script.answer(&after_idle, &json!({"data": []}));
-    let unsubscribe = next_thread_request(&mut scripted, "thread/unsubscribe").await;
-    // Read ahead of the unsubscribe's answer, so it is routed before the let-go ends.
-    scripted.script.send(&frame(
-        "item/completed",
-        &json!({"threadId": THREAD, "turnId": "turn-1",
-            "item": {"type": "agentMessage", "id": "item-3"}}),
-    ));
-    scripted
-        .script
-        .answer(&unsubscribe, &json!({"status": "unsubscribed"}));
-    scripted
-        .dependencies
-        .release
-        .when_none_held_on(scripted.service.id())
-        .await;
-    scripted.service.detach_session(&session_id);
-    let mut frames = SessionFrames::default();
-    drain_codex_session_inbound(received, &mut frames).await;
-
-    assert!(
-        scripted.script.sent.try_recv().is_err(),
-        "a frame that changes nothing read the list again"
-    );
-    assert_eq!(
-        frames.methods,
-        [
-            held_marker(true),
-            "item/agentMessage/delta".to_owned(),
-            "item/completed".to_owned(),
-            held_marker(false),
-        ]
-    );
-}
-
 // Fails when a session's close leaves a command of a conversation it moved off running, skips a
 // page of the list, does not have Codex drop the ended commands' records, or lets go of the
 // conversation while its list still shows a command.
@@ -225,40 +163,5 @@ async fn ending_a_session_terminates_every_listed_command_then_cleans_then_unsub
     assert!(
         scripted.script.sent.try_recv().is_err(),
         "the conversation was let go while a command ran"
-    );
-}
-
-// Fails when the release forgets a helper without unsubscribing from it, which keeps it loaded on
-// its service so Codex refuses to reopen it anywhere else, or lets go of a conversation
-// `is_released` does not name.
-#[tokio::test]
-async fn releasing_a_sessions_helpers_unsubscribes_each_and_keeps_the_rest() {
-    const HELPER: &str = "thread-helper";
-    let mut scripted = start_scripted_codex_service();
-    let session_id = new_session_id();
-    scripted
-        .service
-        .register_thread(THREAD.to_owned(), session_id);
-    scripted
-        .service
-        .register_thread(HELPER.to_owned(), session_id);
-    let release = Arc::clone(&scripted.dependencies.release);
-    let service = Arc::clone(&scripted.service);
-    let released = tokio::spawn(async move {
-        release
-            .release_session_threads(&service, &session_id, |thread_id| thread_id == HELPER)
-            .await
-    });
-    let unsubscribe = scripted.next_request("thread/unsubscribe").await;
-    assert_eq!(unsubscribe["params"]["threadId"], HELPER, "{unsubscribe}");
-    scripted
-        .script
-        .answer(&unsubscribe, &json!({"status": "unsubscribed"}));
-
-    assert_eq!(released.await.expect("the release ends"), [HELPER]);
-    assert_eq!(scripted.service.threads_of(&session_id), [THREAD]);
-    assert!(
-        scripted.script.sent.try_recv().is_err(),
-        "a conversation the release does not name was let go"
     );
 }

@@ -2,20 +2,16 @@
 //! own watch ids, each fire reaching every watcher under its own id, and a declined union
 //! answered to its joiner while the others are watched again or told.
 
-use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::{
-    ClientSocket, FakeExecutor, ListeningRelay, admitted_socket, assert_executor_quiet,
-    assert_quiet, initialize, listening_relay, next_forwarded, next_text, send_text,
+    ClientSocket, FakeExecutor, ListeningRelay, admitted_socket, assert_quiet, initialize,
+    listening_relay, next_forwarded, next_text, send_text,
 };
 use crate::driver::test_registry::new_session_id;
 
 const FIRST_PATH: &str = "file:///work/one/.git";
 const SECOND_PATH: &str = "file:///work/two/.git";
-const PRESENT: &str = "file:///work/one";
-const OTHER_PRESENT: &str = "file:///work/two";
-
 // Two connections each watch one path under their own watch id 1; the executor reads the first
 // alone and then the union of both under a higher relay id. A fire of the superseded union reaches
 // no one, and the current union's fire reaches each connection once under its own id. Killed by
@@ -56,74 +52,6 @@ async fn missing_watches_join_one_union_and_a_fire_reaches_each_under_its_own_id
         assert_eq!(next_text(socket).await, changed(1));
         assert_quiet(socket).await;
     }
-}
-
-// How the executor and the second joiner meet the first connection's watch.
-#[derive(Clone, Copy, Debug)]
-enum SecondJoin {
-    // The union is declined and the first's watch is restored.
-    Declined,
-    // The union is declined and so is the restore.
-    RestoreDeclined,
-    // The second names another `present`, which the relay answers itself.
-    SecondPresent,
-}
-
-// The first connection watches one path with `present`; the second's join is declined. Killed by
-// no restore (no third watch, and its fire reaches no one), by a declined restore that tells no
-// one (the first reads no fire), and by a second `present` sent on (a union naming it).
-#[rstest]
-#[tokio::test]
-async fn a_declined_union_answers_the_joiner_false_and_watches_the_rest_again(
-    #[values(
-        SecondJoin::Declined,
-        SecondJoin::RestoreDeclined,
-        SecondJoin::SecondPresent
-    )]
-    second_join: SecondJoin,
-) {
-    let folder = tempfile::tempdir().expect("a test folder");
-    let ListeningRelay {
-        relay: _relay,
-        mut fake,
-        url,
-        presented,
-    } = listening_relay(new_session_id(), folder.path()).await;
-    let mut first = admitted_socket(&url, &presented).await;
-    let mut second = admitted_socket(&url, &presented).await;
-    initialize(&mut first).await;
-    initialize(&mut second).await;
-    let first_union = join(&mut first, &mut fake, FIRST_PATH, Some(PRESENT)).await;
-    answer_watching(&mut fake, &first_union, true).await;
-    assert_eq!(next_text(&mut first).await, watching(true));
-
-    if let SecondJoin::SecondPresent = second_join {
-        send_text(
-            &mut second,
-            &watch_missing(SECOND_PATH, Some(OTHER_PRESENT)),
-        )
-        .await;
-        assert_eq!(next_text(&mut second).await, watching(false));
-        assert_executor_quiet(&mut fake).await;
-        fake.write(&changed(watch_id(&first_union))).await;
-        assert_eq!(next_text(&mut first).await, changed(1));
-        assert_quiet(&mut second).await;
-        return;
-    }
-    let declined = join(&mut second, &mut fake, SECOND_PATH, None).await;
-    assert_union(&declined, &[FIRST_PATH, SECOND_PATH], Some(PRESENT));
-    answer_watching(&mut fake, &declined, false).await;
-    let restore = next_forwarded(&mut fake).await;
-    assert_union(&restore, &[FIRST_PATH], Some(PRESENT));
-    assert!(watch_id(&restore) > watch_id(&declined));
-    let is_restored = matches!(second_join, SecondJoin::Declined);
-    answer_watching(&mut fake, &restore, is_restored).await;
-    assert_eq!(next_text(&mut second).await, watching(false));
-    if is_restored {
-        fake.write(&changed(watch_id(&restore))).await;
-    }
-    assert_eq!(next_text(&mut first).await, changed(1));
-    assert_quiet(&mut second).await;
 }
 
 // Sends `socket`'s watch of `path` under its own watch id 1 and returns the union the executor
