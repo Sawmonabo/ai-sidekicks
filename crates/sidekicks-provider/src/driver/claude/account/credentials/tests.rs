@@ -140,7 +140,7 @@ async fn the_keychain_item_is_read_through_the_keychain_tool() {
             account.as_str(),
             "-s",
             service.as_str(),
-            "-w"
+            "-g"
         ]]
     );
     let logged = lines.text();
