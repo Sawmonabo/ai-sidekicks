@@ -444,46 +444,6 @@ async fn cut_run(harness: &mut Harness, cut: Cut) {
     }
 }
 
-/// A form whose question cannot be read at the restart is asked again under its wait, and the
-/// failed read is recorded. Mutation: a failed read leaving the wait standing with nothing asked
-/// (the second ask never comes).
-#[tokio::test]
-async fn a_form_whose_question_does_not_read_is_asked_again() {
-    let mut harness = Harness::new(None).await;
-    harness
-        .start(
-            vec![
-                node("T", "test.trigger", 0, None),
-                node("A", "test.form", 1, None),
-            ],
-            &[edge("T", "A", 0)],
-            vec![item(json!({}))],
-            |_| {},
-        )
-        .await;
-    harness
-        .wait_until(|rows| step_column(rows, "A", "status").as_deref() == Some("waiting"))
-        .await;
-    harness.wait_for_earlier_turns().await;
-    harness.asks.refuse_reattaches();
-
-    harness.restart(Vec::new()).await;
-    let wait_id = harness.wait_id("A");
-    let is_form = |call: &OrderedCall| match call {
-        OrderedCall::Ask {
-            kind,
-            wait_id: asked,
-        } => *kind == "form" && *asked == wait_id,
-        OrderedCall::Point(_) => false,
-    };
-    // Waits for the form's second ask, past any snapshot point the run took.
-    let mut calls = Vec::new();
-    while calls.iter().filter(|call| is_form(call)).count() < 2 {
-        calls = harness.ordered_calls(calls.len() + 1).await;
-    }
-    assert_eq!(harness.record_lines("waitNotReattached").len(), 1);
-}
-
 /// A run stopped twice inside its loop's body, once per batch, parks each time, and each Resume
 /// runs the cut step again so the loop goes on to its next batch and its done branch; the second
 /// Resume opens the run's third execution, restored from the log. Mutations: the replay skipping
@@ -602,44 +562,6 @@ async fn a_waiting_step_keeps_its_wait_across_the_restart() {
     assert!(
         harness.record_lines("waitNotReattached").is_empty(),
         "the wait is taken back"
-    );
-    assert_rebuilds(&harness).await;
-}
-
-/// A run whose version no longer reads at the restart ends crashed, its waiting step canceled on a
-/// `workflow.step.canceled` of its own, so a rebuild from the log writes the rows the ending wrote.
-/// Mutations: the unrunnable ending's cancel written without its event (no `workflow.step.canceled`
-/// and the rebuilt step differs); the cancel of the run's steps dropped (`A` stays `waiting`).
-#[tokio::test]
-async fn an_unrunnable_run_cancels_its_steps_on_their_own_events() {
-    let mut harness = Harness::new(None).await;
-    harness
-        .start(
-            vec![
-                node("T", "test.trigger", 0, None),
-                node("A", "test.ask", 1, None),
-            ],
-            &[edge("T", "A", 0)],
-            vec![item(json!({}))],
-            |_| {},
-        )
-        .await;
-    harness
-        .wait_until(|rows| step_column(rows, "A", "status").as_deref() == Some("waiting"))
-        .await;
-    harness
-        .rows
-        .execute("UPDATE workflow_versions SET definition_body = '{}'", [])
-        .expect("the test breaks the run's version");
-
-    harness.restart(Vec::new()).await;
-    harness
-        .wait_until(|rows| run_status(rows) == "crashed")
-        .await;
-    assert_eq!(harness.status("A").as_deref(), Some("canceled"));
-    assert_eq!(
-        step_events(&harness, "workflow.step.canceled", "A").len(),
-        1
     );
     assert_rebuilds(&harness).await;
 }

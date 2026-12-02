@@ -525,33 +525,6 @@ pub(crate) fn execution_context_released_at(
         .expect("the test reads the run's execution context")
 }
 
-/// Every row of the runs and steps tables and every stored event, each column as SQLite holds it,
-/// so a refusal is seen to leave them byte-identical.
-#[cfg(test)]
-pub(crate) fn stored_rows(rows: &Connection) -> Vec<Vec<rusqlite::types::Value>> {
-    [
-        "SELECT * FROM workflow_runs ORDER BY id",
-        "SELECT * FROM workflow_steps ORDER BY workflow_run_id, execution_index",
-        "SELECT * FROM session_events ORDER BY session_id, sequence",
-    ]
-    .into_iter()
-    .flat_map(|sql| table_rows(rows, sql, ()))
-    .collect()
-}
-
-/// Run `run_id`'s row and its step rows in execution order, each column as SQLite holds it, so a
-/// rebuild is seen to write them byte-identical.
-#[cfg(test)]
-pub(crate) fn run_rows(rows: &Connection, run_id: &str) -> Vec<Vec<rusqlite::types::Value>> {
-    [
-        "SELECT * FROM workflow_runs WHERE id = ?1",
-        "SELECT * FROM workflow_steps WHERE workflow_run_id = ?1 ORDER BY execution_index",
-    ]
-    .into_iter()
-    .flat_map(|sql| table_rows(rows, sql, [run_id]))
-    .collect()
-}
-
 // The rows `sql` reads with `params`, each column as SQLite holds it.
 #[cfg(test)]
 fn table_rows(

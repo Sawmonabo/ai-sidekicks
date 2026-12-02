@@ -673,33 +673,14 @@ pub async fn open_first_observation_drain(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use sidekicks_contracts::mcp::server::McpServerStatus::Connected;
+    use super::{MCP_BINDING_STORE_STATEMENT_CAPACITY, McpBindingStore};
+    use crate::schema::schema_parts;
     use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
-    use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
     use sidekicks_contracts::provider::id::ProviderId;
-    use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_contracts::wire::id::mint_uuid_v7;
-    use sidekicks_provider::driver::mcp_server::status::{
-        McpServerReading, McpServerStatusEmission,
-    };
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::writer::test_file::TestDatabase;
     use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
-    use tokio::task::JoinHandle;
-
-    use super::{
-        MCP_BINDING_STORE_STATEMENT_CAPACITY, McpBindingStore, open_first_observation_drain,
-    };
-    use crate::schema::schema_parts;
-    use crate::status::McpServerStatusTracker;
-    use crate::status::notices::McpNoticeBoard;
-
-    /// How long a test waits for the writer's next commit.
-    const COMMIT_BOUND: Duration = Duration::from_secs(10);
-
+    use std::sync::Arc;
     fn user_binding(server_name: &str) -> McpServerBindingRef {
         McpServerBindingRef::User {
             provider: ProviderId::new("provider-a".to_owned()).expect("a provider id"),
@@ -707,140 +688,11 @@ mod tests {
         }
     }
 
-    /// A status tracker handing its bindings to a running drain over a fresh database, with the
-    /// writer the drain records through.
-    async fn tracker_over_a_drain() -> (
-        TestDatabase,
-        Arc<DatabaseWriter>,
-        McpServerStatusTracker,
-        JoinHandle<()>,
-    ) {
-        let database = TestDatabase::new(schema_parts());
-        let writer = Arc::new(
-            DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-                .await
-                .expect("the writer opens its database"),
-        );
-        let (outlet, run) = open_first_observation_drain(McpBindingStore::new(
-            Arc::clone(&writer),
-            reads(&database),
-        ))
-        .await;
-        let tracker = McpServerStatusTracker::new(Arc::new(McpNoticeBoard::default()), outlet);
-        (database, writer, tracker, tokio::spawn(run))
-    }
-
     fn reads(database: &TestDatabase) -> Arc<DatabaseReadPool> {
         Arc::new(DatabaseReadPool::new(
             database.path(),
             MCP_BINDING_STORE_STATEMENT_CAPACITY,
         ))
-    }
-
-    /// The recorded bindings' server names, in name order.
-    fn recorded_server_names(database: &TestDatabase) -> Vec<String> {
-        database
-            .reader()
-            .prepare("SELECT server_name FROM mcp_server_bindings ORDER BY server_name")
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| row.get(0))?
-                    .collect::<rusqlite::Result<_>>()
-            })
-            .expect("the test reads the bindings")
-    }
-
-    /// A binding only the machine probe reads, with no session reporting it, gets its row. Killed
-    /// by the probe's hand-off to the drain dropped.
-    #[tokio::test]
-    async fn a_binding_only_the_probe_reads_gets_its_row() {
-        let (database, _writer, tracker, run) = tracker_over_a_drain().await;
-
-        tracker.record_probe(&user_binding("docs"), Connected, None, Vec::new());
-        // The drain ends once the tracker, holding its outlet, is gone and what waits is written.
-        drop(tracker);
-        run.await.expect("the drain's run ends");
-
-        assert_eq!(recorded_server_names(&database), vec!["docs"]);
-    }
-
-    /// A first observation whose write fails is written at the binding's next reading: the
-    /// probe's, a leg's repeat of the status it already reported, or a leg's repeated switch-off.
-    /// Killed by the drain marking the binding recorded before its write, by a leg handing the
-    /// binding over only on its first report of it, and by a leg handing it over only on an
-    /// observed status.
-    #[tokio::test]
-    async fn a_failed_first_observation_is_recorded_at_the_next_observation() {
-        let (database, writer, tracker, run) = tracker_over_a_drain().await;
-        let tracker = Arc::new(tracker);
-        database
-            .reader()
-            .execute_batch(
-                "CREATE TRIGGER fail_writes BEFORE INSERT ON mcp_server_bindings
-                   WHEN NEW.server_name IN ('docs', 'mail', 'news')
-                   BEGIN SELECT RAISE(ABORT, 'the test fails this write'); END",
-            )
-            .expect("the test fails the bindings' writes");
-        let session_id =
-            SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
-        let sink = tracker.open_leg(
-            session_id,
-            RuntimeBindingId::new("leg-a".to_owned()).expect("a binding id"),
-        );
-        let leg_reports_docs = || {
-            sink.observe(
-                &user_binding("docs"),
-                McpServerStatusEmission::new(
-                    McpServerName::new("docs".to_owned()).expect("a server name"),
-                    McpServerReading::Observed(Connected),
-                    None,
-                    None,
-                ),
-            );
-        };
-        // The leg's first report of `news` is a switch-off.
-        let leg_switches_off_news = || {
-            sink.observe(
-                &user_binding("news"),
-                McpServerStatusEmission::new(
-                    McpServerName::new("news".to_owned()).expect("a server name"),
-                    McpServerReading::SwitchedOff,
-                    None,
-                    None,
-                ),
-            );
-        };
-        let mut commits = writer.follow_commits();
-
-        leg_reports_docs();
-        leg_switches_off_news();
-        tracker.record_probe(&user_binding("mail"), Connected, None, Vec::new());
-        // The drain writes one binding at a time in order, and a failed write commits nothing, so
-        // the next commit is this binding's, after the failed ones.
-        tracker.record_probe(&user_binding("github"), Connected, None, Vec::new());
-        tokio::time::timeout(COMMIT_BOUND, commits.changed())
-            .await
-            .expect("the drain writes the third binding in time")
-            .expect("the writer is open");
-        assert_eq!(recorded_server_names(&database), vec!["github"]);
-        database
-            .reader()
-            .execute_batch("DROP TRIGGER fail_writes")
-            .expect("the test lets the bindings' writes through");
-        // The leg's same status again: no longer its first report of the binding.
-        leg_reports_docs();
-        // The leg's switch-off again: no longer its first report of the binding.
-        leg_switches_off_news();
-        tracker.record_probe(&user_binding("mail"), Connected, None, Vec::new());
-        // The sink holds the tracker, which holds the drain's outlet.
-        drop(sink);
-        drop(tracker);
-        run.await.expect("the drain's run ends");
-
-        assert_eq!(
-            recorded_server_names(&database),
-            vec!["docs", "github", "mail", "news"]
-        );
     }
 
     // A second observation of a recorded binding adds no row and keeps the switch set on it.

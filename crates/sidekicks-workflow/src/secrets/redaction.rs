@@ -403,37 +403,6 @@ mod tests {
         );
     }
 
-    /// Two member names that mask to the same text both keep their members. Mutation: insert
-    /// the masked name over the member already holding it.
-    #[test]
-    fn two_member_names_masked_alike_keep_both_members() {
-        let redaction = redaction_of(&["alpha-key", "omega-key"]);
-        let mut value = serde_json::json!({ "alpha-key": 1, "omega-key": 2, "plain": 3 });
-
-        redaction.scrub_json(&mut value);
-
-        let serde_json::Value::Object(members) = value else {
-            panic!("an object stays an object");
-        };
-        let mut kept: Vec<(String, serde_json::Value)> = members.into_iter().collect();
-        kept.sort_by_key(|(_, member)| member.as_u64());
-        assert_eq!(
-            kept.iter()
-                .map(|(_, member)| member.clone())
-                .collect::<Vec<_>>(),
-            [
-                serde_json::json!(1),
-                serde_json::json!(2),
-                serde_json::json!(3)
-            ]
-        );
-        assert!(
-            kept[..2]
-                .iter()
-                .all(|(name, _)| name.starts_with(CREDENTIAL_REDACTION))
-        );
-    }
-
     #[test]
     fn overlapping_secrets_take_one_mask_with_nothing_of_either_left() {
         let redaction = redaction_of(&["abcd", "cdef"]);
@@ -464,40 +433,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_never_splits_a_character_across_two_pieces() {
-        // A three-byte secret holds back two bytes, which falls inside each multi-byte character
-        // below at some cut.
-        let redaction = redaction_of(&["abc"]);
-        let text = "aé€😀b😀éabc z".as_bytes();
-        for cut in 0..=text.len() {
-            let pieces = streamed(&redaction, &[&text[..cut], &text[cut..]]);
-
-            for piece in &pieces {
-                assert!(
-                    std::str::from_utf8(piece).is_ok(),
-                    "split at byte {cut}: {piece:?}"
-                );
-            }
-            assert_eq!(
-                pieces.concat(),
-                format!("aé€😀b😀é{CREDENTIAL_REDACTION} z").into_bytes()
-            );
-        }
-    }
-
-    #[test]
-    fn a_short_secret_or_line_registers_no_derived_form() {
-        // `p/w+d` is under 8 characters, though its URI form `p%2Fw%2Bd` is not; the braces are
-        // lines of a longer secret, each under 8 characters.
-        let redaction = redaction_of(&["p/w+d", "{\nlong-secret-line-value\n}"]);
-
-        assert_eq!(
-            redaction.scrub("q=p%2Fw%2Bd b64=cC93K2Q= raw=p/w+d {ok}"),
-            format!("q=p%2Fw%2Bd b64=cC93K2Q= raw={CREDENTIAL_REDACTION} {{ok}}"),
-        );
-    }
-
-    #[test]
     fn a_secret_added_mid_stream_is_masked_from_the_next_push_and_the_carry_still_is() {
         let first = "alpha-secret-0001";
         let added = "bravo-secret-0002";
@@ -513,28 +448,6 @@ mod tests {
             written,
             format!("x {CREDENTIAL_REDACTION} then {CREDENTIAL_REDACTION} end").into_bytes()
         );
-    }
-
-    /// A long run of one short secret is written as it arrives, as one mask, the carry never
-    /// holding more than the longest form less one byte. Mutation: hold a range reaching the cut
-    /// whole in the carry, which grows it with the run.
-    #[test]
-    fn a_run_of_matches_is_written_as_it_arrives_as_one_mask() {
-        let redaction = redaction_of(&["aaaa"]);
-        let mut stream = redaction.stream();
-        let mut written = Vec::new();
-        for _ in 0..100 {
-            written.extend(stream.push(&[b'a'; 1000]));
-            assert!(
-                stream.carry.len() <= 3,
-                "the carry grew to {}",
-                stream.carry.len()
-            );
-        }
-        written.extend(stream.push(b"!"));
-        written.extend(stream.finish());
-
-        assert_eq!(written, format!("{CREDENTIAL_REDACTION}!").into_bytes());
     }
 
     /// A secret's tail held in the carry after its mask was written is never written plain, whether

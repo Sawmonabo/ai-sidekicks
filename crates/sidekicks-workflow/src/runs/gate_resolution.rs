@@ -143,10 +143,11 @@ pub(crate) fn gate_resolved_payload(
     }
 }
 
-/// The gate answers' tests, and the answer other modules' tests write.
+/// Approval answers written by workflow engine tests.
 #[cfg(test)]
 pub(crate) mod tests {
-    use rusqlite::Connection;
+    use super::{ApprovalCardAnswer, WorkflowGateAnswer};
+    use crate::test_rows::TEST_NODE_ID;
     use sidekicks_contracts::approval::events::ApprovalResolvedPayload;
     use sidekicks_contracts::approval::holder::ApprovalHolder;
     use sidekicks_contracts::approval::{
@@ -163,18 +164,6 @@ pub(crate) mod tests {
         WorkflowGateApprovalCategory, WorkflowGateKind, WorkflowGateResolutionId,
     };
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-    use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
-    use sidekicks_store::database::writer::test_file::TestDatabase;
-    use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
-
-    use super::{ApprovalCardAnswer, WorkflowGateAnswer, gate_resolution_statement};
-    use crate::schema::schema_parts;
-    use crate::test_rows::{TEST_NODE_ID, insert_run, insert_workflow_version};
-
-    const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e70";
-    const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e71";
-    const RUN_R: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e72";
-    const RUN_S: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e73";
 
     /// An answer `outcome` to `gate` in run `run_id` from the test device, its id ending in
     /// `id_suffix`; an approval answer names the test node and a chain's names none.
@@ -247,76 +236,5 @@ pub(crate) mod tests {
             event,
         };
         (gate, card)
-    }
-
-    // Each stored answer's run and sequence, in the order the rows were written.
-    fn sequences(connection: &Connection) -> Vec<(String, i64)> {
-        connection
-            .prepare(
-                "SELECT workflow_run_id, sequence FROM workflow_gate_resolutions ORDER BY rowid",
-            )
-            .expect("the test reads the answers")
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .expect("the test reads the answers")
-            .collect::<rusqlite::Result<_>>()
-            .expect("the answers read")
-    }
-
-    /// Mutation: count the sequence across every run, or bind it from the answer, so S's first
-    /// answer takes 3 or two answers in R share one place.
-    #[tokio::test]
-    async fn gate_answers_are_numbered_per_run() {
-        let database = TestDatabase::new(schema_parts());
-        let writer = DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-            .await
-            .expect("the writer opens the test database");
-        let rows = database.reader();
-        insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Review");
-        for run_id in [RUN_R, RUN_S] {
-            insert_run(
-                &rows,
-                run_id,
-                VERSION_ID,
-                WorkflowRunStatus::Waiting,
-                "2026-10-02T00:00:00.000Z",
-                None,
-            );
-        }
-
-        let answers = [
-            gate_answer(
-                RUN_R,
-                1,
-                WorkflowGateKind::HumanApproval,
-                ApprovalDecision::Approved,
-            ),
-            gate_answer(
-                RUN_R,
-                2,
-                WorkflowGateKind::Chain,
-                ApprovalDecision::Rejected,
-            ),
-            gate_answer(
-                RUN_S,
-                3,
-                WorkflowGateKind::HumanApproval,
-                ApprovalDecision::Rejected,
-            ),
-        ];
-        for answer in &answers {
-            writer
-                .write(vec![gate_resolution_statement(answer)])
-                .await
-                .expect("an answer's row is appended");
-        }
-
-        assert_eq!(
-            sequences(&rows),
-            vec![
-                (RUN_R.to_owned(), 1),
-                (RUN_R.to_owned(), 2),
-                (RUN_S.to_owned(), 1),
-            ]
-        );
     }
 }

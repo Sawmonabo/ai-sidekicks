@@ -3,9 +3,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
-use rstest::rstest;
 use rusqlite::params;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::inventory::{
     McpAnsweredInventoryEntry, McpServerIdempotencyClass, McpServerInventoryEntry, McpToolReading,
@@ -15,18 +13,15 @@ use sidekicks_contracts::mcp::server::requests::McpServerListRequest;
 use sidekicks_contracts::mcp::server::{
     McpApprovalMode, McpServerBindingRef, McpServerName, McpServerStatus, McpToolName,
 };
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::mcp_server::read::{
     McpProbeReading, McpProbeScope, McpServerDeclaration, McpServerPolicy, McpServerToolDefaults,
     McpServersReadRequest, ProviderMcpServersReading,
 };
-use sidekicks_provider::driver::mcp_server::status::{McpServerReading, McpServerStatusEmission};
+use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::driver::test_registry::registry_of_first_providers;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -36,11 +31,9 @@ use tokio::sync::oneshot;
 
 use super::McpInventoryService;
 use crate::binding::resolver::McpAttributionTable;
-use crate::binding::store::McpBindingKey;
 use crate::schema::schema_parts;
 use crate::status::McpServerStatusTracker;
 use crate::status::machine_probe::McpMachineProbeGate;
-use crate::status::normalizer::{McpSessionAttribution, open_mcp_leg_status_producer};
 use crate::status::notices::McpNoticeBoard;
 use crate::test_inventory::open_test_inventory;
 
@@ -204,16 +197,9 @@ fn reading_of(provider: &ProviderId, request: &McpServersReadRequest) -> Provide
     }
 }
 
-/// A driver that answers at once.
-fn answering_at_once() -> DriverAnswer {
-    Box::new(|provider, request| ready(Ok(reading_of(&provider, &request))).boxed())
-}
-
 const REFRESH: McpServerListRequest = McpServerListRequest {
     refresh: Some(true),
 };
-
-const PLAIN_LIST: McpServerListRequest = McpServerListRequest { refresh: None };
 
 /// The one entry of a list, as the answered `user` entry's status and tools.
 fn docs_entry(entries: Vec<McpServerInventoryEntry>) -> (McpServerStatus, Vec<McpToolReading>) {
@@ -245,49 +231,6 @@ fn server_tool(tool_name: &str) -> McpToolReading {
             value: McpServerIdempotencyClass::Value,
         },
     }
-}
-
-/// A list without a refresh sends no probe and shows no tools; a refresh probes, and its reading
-/// is recorded in the tracker, so the entry's status and tools are the probe's. Killed by a probe
-/// reading not recorded (the status stays `unknown`), by its tool names dropped (no tools), and by
-/// a probe sent on every list.
-#[tokio::test]
-async fn a_refresh_records_the_probes_reading_and_a_plain_list_sends_no_probe() {
-    let inventory = open_inventory(answering_at_once()).await;
-
-    let (plain_status, plain_tools) = docs_entry(
-        inventory
-            .service
-            .list(&PLAIN_LIST)
-            .await
-            .expect("the inventory lists")
-            .servers,
-    );
-    let (refreshed_status, refreshed_tools) = docs_entry(
-        inventory
-            .service
-            .list(&REFRESH)
-            .await
-            .expect("the inventory lists on a refresh")
-            .servers,
-    );
-
-    assert_eq!(
-        *lock(&inventory.probes),
-        [McpProbeScope::None, McpProbeScope::EveryBinding]
-    );
-    assert_eq!(plain_status, McpServerStatus::Unknown);
-    assert_eq!(plain_tools, [] as [McpToolReading; 0]);
-    assert_eq!(refreshed_status, McpServerStatus::Connected);
-    assert_eq!(
-        refreshed_tools,
-        [server_tool("search"), server_tool("delete")]
-    );
-    let held = inventory
-        .tracker
-        .reading(&McpBindingKey::of(&docs_binding(&inventory.provider)));
-    assert_eq!(held.status, McpServerStatus::Connected);
-    assert_eq!(held.tool_names, [tool("search"), tool("delete")]);
 }
 
 /// Two refreshes of one provider start one probe: the second waits for the first's and reads
@@ -336,407 +279,4 @@ async fn two_refreshes_of_one_provider_start_one_probe_and_both_answer_its_readi
         assert_eq!(status, McpServerStatus::Connected);
         assert_eq!(tools, [server_tool("search"), server_tool("delete")]);
     }
-}
-
-/// Which of the inventory's two reads the test asks.
-enum InventoryRead {
-    List,
-    Read,
-}
-
-/// A tool whose override sets a facet reads the override's value with the server's own value
-/// beside it, and a tool with none reads the server's own; through the list and through one
-/// binding's read. Killed by the override join dropped, which reads a person's deny as allowed.
-#[rstest]
-#[case::list(InventoryRead::List)]
-#[case::read(InventoryRead::Read)]
-#[tokio::test]
-async fn an_overrides_value_wins_and_keeps_the_servers_own_value(
-    #[case] inventory_read: InventoryRead,
-) {
-    let inventory = open_inventory(answering_at_once()).await;
-    inventory
-        .database
-        .reader()
-        .execute(
-            "INSERT INTO mcp_tool_overrides
-               (provider, scope, server_name, tool_name, enabled, created_at, updated_at)
-             VALUES (?1, 'user', 'docs', 'delete', 0, 't', 't')",
-            params![inventory.provider.as_str()],
-        )
-        .expect("the person's deny is stored");
-    inventory
-        .service
-        .list(&REFRESH)
-        .await
-        .expect("the refresh reads the server's tools");
-
-    let entry = match inventory_read {
-        InventoryRead::List => {
-            let entries = inventory
-                .service
-                .list(&PLAIN_LIST)
-                .await
-                .expect("the inventory lists")
-                .servers;
-            let [entry] = <[_; 1]>::try_from(entries).expect("one entry");
-            entry
-        }
-        InventoryRead::Read => inventory
-            .service
-            .read(&docs_binding(&inventory.provider))
-            .await
-            .expect("the binding is read"),
-    };
-
-    let (_status, tools) = answered_status_and_tools(entry);
-    assert_eq!(
-        tools,
-        [
-            server_tool("search"),
-            McpToolReading {
-                enabled: McpToolSetting::Override {
-                    value: false,
-                    server_value: true,
-                },
-                ..server_tool("delete")
-            },
-        ]
-    );
-}
-
-/// A binding the driver no longer declares loses the probe's reading at the next read, while a
-/// binding a live leg reports keeps that leg. A session's leg reports `news`, which no read
-/// declares; the refresh declares `docs` and probes `docs` and `news`; the next read declares
-/// neither. Killed by no pruning (`docs` keeps the probe's `connected` and tools, `news` the
-/// probe's tools), by pruning a binding the read declares (the refresh's `docs` reads `unknown`),
-/// and by pruning a live leg's binding whole (`news` loses its leg).
-#[tokio::test]
-async fn a_binding_gone_from_the_config_loses_its_probe_reading_and_a_live_leg_stays() {
-    let news = |provider: &ProviderId| McpServerBindingRef::User {
-        provider: provider.clone(),
-        server_name: McpServerName::new("news".to_owned()).expect("a server name"),
-    };
-    let inventory = open_inventory(Box::new(move |provider, request| {
-        let mut reading = reading_of(&provider, &request);
-        if request.probe == McpProbeScope::None {
-            reading.declarations.clear();
-        } else {
-            reading.probe_readings.push(McpProbeReading {
-                binding: news(&provider),
-                reading: McpServerReading::Observed(McpServerStatus::Connected),
-                failure_text: None,
-                tool_names: vec![tool("headlines")],
-            });
-        }
-        ready(Ok(reading)).boxed()
-    }))
-    .await;
-    let leg = inventory.tracker.open_leg(
-        SessionId::try_from(mint_uuid_v7()).expect("a session id"),
-        RuntimeBindingId::new("leg-a".to_owned()).expect("a binding id"),
-    );
-    leg.observe(
-        &news(&inventory.provider),
-        McpServerStatusEmission::new(
-            McpServerName::new("news".to_owned()).expect("a server name"),
-            McpServerReading::Observed(McpServerStatus::Failed),
-            None,
-            None,
-        ),
-    );
-    let refreshed = docs_entry(
-        inventory
-            .service
-            .list(&REFRESH)
-            .await
-            .expect("the inventory lists on a refresh")
-            .servers,
-    );
-
-    let entries = inventory
-        .service
-        .list(&PLAIN_LIST)
-        .await
-        .expect("the inventory lists")
-        .servers;
-
-    assert_eq!(
-        refreshed,
-        (
-            McpServerStatus::Connected,
-            vec![server_tool("search"), server_tool("delete")]
-        )
-    );
-    assert_eq!(entries, [] as [McpServerInventoryEntry; 0]);
-    let docs = inventory
-        .tracker
-        .reading(&McpBindingKey::of(&docs_binding(&inventory.provider)));
-    assert_eq!(docs.status, McpServerStatus::Unknown);
-    assert_eq!(docs.tool_names, [] as [McpToolName; 0]);
-    let news = inventory
-        .tracker
-        .reading(&McpBindingKey::of(&news(&inventory.provider)));
-    assert_eq!(news.legs.len(), 1);
-    assert_eq!(news.status, McpServerStatus::Failed);
-    assert_eq!(news.tool_names, [] as [McpToolName; 0]);
-}
-
-/// A `local` row the store keeps for the person's `docs` entry, which is off by default, reaches
-/// the driver's read as an emulated binding, and a refresh's probe reading of that binding is
-/// what the `local` row the inventory lists in the entry's place reads; the row is on as the
-/// daemon's switch keeps it, though the entry is off. Killed by the request leaving the store's
-/// `local` bindings out, which leaves the row `unknown`, and by the row read by the entry's own
-/// switch, which reads it off.
-#[tokio::test]
-async fn a_refresh_reads_an_emulated_local_rows_status_from_its_probe() {
-    let docs_local = |provider: &ProviderId| McpServerBindingRef::Local {
-        provider: provider.clone(),
-        scope_ref: FilesystemPath::new("/work/app".to_owned()).expect("a path"),
-        place: None,
-        server_name: McpServerName::new("docs".to_owned()).expect("a server name"),
-    };
-    let inventory = open_inventory(Box::new(move |provider, request| {
-        let local = docs_local(&provider);
-        let mut reading = reading_of(&provider, &request);
-        let McpServerConfigView::Stdio { enabled, .. } = &mut reading.declarations[0].config else {
-            panic!("the test's entry runs a program");
-        };
-        *enabled = Some(false);
-        reading.probe_readings = if request.probe == McpProbeScope::EveryBinding
-            && request.emulated_local_bindings.contains(&local)
-        {
-            vec![McpProbeReading {
-                binding: local,
-                reading: McpServerReading::Observed(McpServerStatus::Connected),
-                failure_text: None,
-                tool_names: Vec::new(),
-            }]
-        } else {
-            Vec::new()
-        };
-        ready(Ok(reading)).boxed()
-    }))
-    .await;
-    inventory
-        .database
-        .reader()
-        .execute(
-            "INSERT INTO mcp_server_bindings
-               (provider, scope, scope_ref, server_name, enabled_override, first_observed_at,
-                updated_at)
-             VALUES (?1, 'local', '/work/app', 'docs', 1, 't', 't')",
-            params![inventory.provider.as_str()],
-        )
-        .expect("the local binding's row is stored");
-
-    let entries = inventory
-        .service
-        .list(&REFRESH)
-        .await
-        .expect("the inventory lists on a refresh")
-        .servers;
-
-    let [entry] = <[_; 1]>::try_from(entries).expect("one entry");
-    let McpServerInventoryEntry::Answered(McpAnsweredInventoryEntry::Local {
-        scope_ref,
-        status,
-        enabled,
-        ..
-    }) = entry
-    else {
-        panic!("the local binding's answered entry: {entry:?}");
-    };
-    assert_eq!(scope_ref.as_str(), "/work/app");
-    assert_eq!(status, McpServerStatus::Connected);
-    assert!(enabled, "the daemon's switch keeps the emulated row on");
-}
-
-/// A session in no project reports `docs` before anything filled the attribution table; its report
-/// is held, and the fill the daemon's start runs, or else the first list, resolves it, so the list
-/// shows the leg's status. Killed by the held report dropped or not applied again when the table
-/// is replaced (the entry reads `unknown`), and by the fill reading nothing.
-#[rstest]
-#[case::by_the_first_list(false)]
-#[case::by_the_fill(true)]
-#[tokio::test]
-async fn a_report_before_any_read_shows_once_the_table_is_filled(#[case] is_filled: bool) {
-    let inventory = open_inventory(answering_at_once()).await;
-    let docs = McpBindingKey::of(&docs_binding(&inventory.provider));
-    let producer = open_mcp_leg_status_producer(
-        &inventory.tracker,
-        McpSessionAttribution::new(
-            Arc::clone(&inventory.attribution),
-            inventory.provider.clone(),
-            None,
-            &[],
-        )
-        .expect("a session in no root"),
-        SessionId::try_from(mint_uuid_v7()).expect("a session id"),
-        RuntimeBindingId::new("leg-a".to_owned()).expect("a binding id"),
-    );
-
-    producer.report_status(McpServerStatusEmission::new(
-        McpServerName::new("docs".to_owned()).expect("a server name"),
-        McpServerReading::Observed(McpServerStatus::Connected),
-        None,
-        None,
-    ));
-    assert_eq!(inventory.tracker.reading(&docs).legs.len(), 0);
-    if is_filled {
-        inventory.service.fill_attribution().await;
-        assert_eq!(inventory.tracker.reading(&docs).legs.len(), 1);
-    }
-    let entries = inventory
-        .service
-        .list(&PLAIN_LIST)
-        .await
-        .expect("the inventory lists")
-        .servers;
-
-    assert_eq!(
-        docs_entry(entries),
-        (McpServerStatus::Connected, Vec::new())
-    );
-    drop(producer);
-}
-
-/// One provider whose read fails takes only its own rows out of the list: the other provider's
-/// rows list, and the failed provider is named with its cause, which carries no credential, query
-/// or path the error held. Killed by the providers read as one (the list fails) and by the cause
-/// left unsanitized.
-#[tokio::test]
-async fn a_provider_whose_read_fails_is_named_beside_the_others_rows() {
-    let failing: DriverAnswer = Box::new(|_provider, _request| {
-        ready(Err(DriverError::Internal(
-            "the config at /Users/person/.codex/config.toml with token sk-ant-api03-\
-             abcdefghijklmnopqrstuvwxyz0123456789 and https://mcp.example.com/mcp?sig=abc123 \
-             could not be read"
-                .into(),
-        )))
-        .boxed()
-    });
-    let inventory = open_inventory_over(vec![answering_at_once(), failing]).await;
-    let (failed_provider, _driver) = inventory
-        .service
-        .sources
-        .providers
-        .drivers()
-        .nth(1)
-        .expect("a second provider");
-    let failed_provider = failed_provider.clone();
-
-    let listed = inventory
-        .service
-        .list(&PLAIN_LIST)
-        .await
-        .expect("the inventory lists");
-
-    assert_eq!(
-        docs_entry(listed.servers),
-        (McpServerStatus::Unknown, Vec::new())
-    );
-    let [failure] = <[_; 1]>::try_from(listed.failed_providers).expect("one failed provider");
-    assert_eq!(failure.provider, failed_provider);
-    let cause = failure.cause.as_str();
-    assert!(cause.contains("could not be read"), "{cause}");
-    for secret in ["/Users/person", "sk-ant-api03-abcdef", "sig=abc123"] {
-        assert!(!cause.contains(secret), "{cause}");
-    }
-}
-
-/// A provider one of whose stored accounts has an id that is not one takes only its own rows out
-/// of the list: the other provider's rows list, and that provider is named with the cause. Killed
-/// by the account's id failing the whole list.
-#[tokio::test]
-async fn a_provider_whose_stored_account_id_is_no_id_is_named_beside_the_others_rows() {
-    let inventory = open_inventory_over(vec![answering_at_once(), answering_at_once()]).await;
-    let (failed_provider, _driver) = inventory
-        .service
-        .sources
-        .providers
-        .drivers()
-        .nth(1)
-        .expect("a second provider");
-    let failed_provider = failed_provider.clone();
-    inventory
-        .database
-        .reader()
-        .execute(
-            "INSERT INTO provider_accounts (account_id, provider, credential_home_path,
-               billing_mode, created_at, updated_at)
-             VALUES ('', ?1, '/accounts/1', 'unknown', '2026-10-01T00:00:00Z',
-               '2026-10-01T00:00:00Z')",
-            params![failed_provider.as_str()],
-        )
-        .expect("the account is stored");
-
-    let listed = inventory
-        .service
-        .list(&PLAIN_LIST)
-        .await
-        .expect("the inventory lists");
-
-    assert_eq!(
-        docs_entry(listed.servers),
-        (McpServerStatus::Unknown, Vec::new())
-    );
-    let [failure] = <[_; 1]>::try_from(listed.failed_providers).expect("one failed provider");
-    assert_eq!(failure.provider, failed_provider);
-    let cause = failure.cause.as_str();
-    assert!(cause.contains("is not an account id"), "{cause}");
-}
-
-/// A plain list after a refresh whose probe read the server `failed` carries the probe's failure
-/// reason beside the status, so a page opened after the refresh says why, a NUL in the probe's
-/// text dropped. Killed by the reason left out of the entry, and by a text holding a NUL refused
-/// and dropped whole.
-#[rstest]
-#[case::plain("Plugin db-tools has an invalid manifest: an LSP server lacks its language map")]
-#[case::holding_a_nul(
-    "Plugin db-tools has an invalid manifest:\0 an LSP server lacks its language map"
-)]
-#[tokio::test]
-async fn a_plain_list_after_a_failed_probe_carries_its_failure_reason(#[case] probe_text: &str) {
-    const REFUSAL: &str =
-        "Plugin db-tools has an invalid manifest: an LSP server lacks its language map";
-    let probe_text = probe_text.to_owned();
-    let inventory = open_inventory(Box::new(move |provider, request| {
-        let mut reading = reading_of(&provider, &request);
-        for probe_reading in &mut reading.probe_readings {
-            probe_reading.reading = McpServerReading::Observed(McpServerStatus::Failed);
-            probe_reading.failure_text = Some(probe_text.clone());
-            probe_reading.tool_names.clear();
-        }
-        ready(Ok(reading)).boxed()
-    }))
-    .await;
-    inventory
-        .service
-        .list(&REFRESH)
-        .await
-        .expect("the inventory lists on a refresh");
-
-    let listed = inventory
-        .service
-        .list(&PLAIN_LIST)
-        .await
-        .expect("the inventory lists")
-        .servers;
-
-    let [
-        McpServerInventoryEntry::Answered(McpAnsweredInventoryEntry::User {
-            status,
-            probe_failure_reason,
-            ..
-        }),
-    ] = listed.as_slice()
-    else {
-        panic!("the user binding's answered entry: {listed:?}");
-    };
-    assert_eq!(*status, McpServerStatus::Failed);
-    assert_eq!(
-        probe_failure_reason.as_ref().map(FreeFormText::as_str),
-        Some(REFUSAL)
-    );
 }

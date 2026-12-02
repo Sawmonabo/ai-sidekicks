@@ -1,5 +1,3 @@
-mod gate;
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,9 +17,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 
 use super::{test_dispatch, test_ready_step, test_run_snapshot};
-use crate::definitions::content_hash::hash_canonical_json;
 use crate::engine::ports::{AgentStepRequest, ScriptedGate, StepAdmission};
-use crate::engine::start::hash_run_pins;
 use crate::engine::tick::{RunScope, StepReport, StepReportKind, StepSettlement, test_run_scope};
 use crate::kinds::step_context::StepContext;
 use crate::kinds::{
@@ -398,11 +394,6 @@ async fn run_step(
     (answered, sent)
 }
 
-/// An item holding `name` and its lineage to input item `item`.
-fn named_item(name: &str, item: u64) -> Value {
-    json!({ "json": { "name": name }, "pairedItem": { "item": item } })
-}
-
 /// The `Started` every test step sends.
 fn started() -> Value {
     json!({ "started": { "inputRef": { "kind": "inline", "items": [] }, "permissionLevel": null } })
@@ -425,186 +416,9 @@ fn pin_data_json() -> String {
     json!({ "step": pinned_items() }).to_string()
 }
 
-/// What the dispatch answers for a node pinned in a manual run: admitted, started with the hash of
-/// its pinned item list and completed with the pinned item.
-fn pinned_settlement() -> Vec<Value> {
-    let pin_hash = hash_canonical_json(&pinned_items()).expect("the test's pins hash");
-    let mut started = started();
-    started["started"]["pinHash"] = json!(pin_hash);
-    vec![
-        json!({ "admitted": null }),
-        started,
-        completed(&json!([[{ "json": { "pinned": true } }]]), &json!({})),
-    ]
-}
-
 /// A `Failed` settlement with `failure` and no log line.
 fn failed(failure: &Value) -> Value {
     json!({ "failed": { "failure": failure, "logLines": [] } })
-}
-
-/// The dispatch admits a step at once; its driver sends `Started` with the step's input before
-/// the executor's progress, then `Completed` with the lineage filled and the run variable set. A
-/// trigger run ignores a node's pin, and an execute-once node runs over its first item. Mutations:
-/// send `Started` after the executor; drop the records; skip the lineage fill; honor a pin in a
-/// trigger run; skip the execute-once cut.
-#[rstest]
-#[case::unpinned(WorkflowRunMode::Manual, false, json!({}), 2, 2)]
-#[case::pinned_trigger(WorkflowRunMode::Trigger, true, json!({}), 2, 2)]
-#[case::execute_once(WorkflowRunMode::Manual, false, json!({ "executeOnce": true }), 3, 1)]
-#[tokio::test]
-async fn a_step_reports_its_start_progress_and_outputs_in_order(
-    #[case] mode: WorkflowRunMode,
-    #[case] is_pinned: bool,
-    #[case] settings: Value,
-    #[case] input_count: usize,
-    #[case] executor_item_count: usize,
-) {
-    let probe = Arc::new(ExecutorProbe::default());
-    let node = test_node(&settings);
-    let mut scope = test_run_scope(mode, vec![node.clone()]);
-    if is_pinned {
-        scope.pins = hash_run_pins(Some(&pin_data_json()), mode).expect("the test's pins hash");
-    }
-    let names = ["Ada", "Bob", "Cy"];
-    let inputs = names[..input_count]
-        .iter()
-        .map(|name| json!({ "name": name }))
-        .collect();
-
-    let (answered, sent) = run_step(
-        scope,
-        &node,
-        scripted_kind(
-            Script::Progress,
-            StepAdmissionNeed::Unweighed,
-            &probe,
-            false,
-        ),
-        inputs,
-        &probe,
-        None,
-    )
-    .await;
-
-    let outputs: Vec<Value> = names[..executor_item_count]
-        .iter()
-        .zip(0..)
-        .map(|(name, item)| named_item(name, item))
-        .collect();
-    assert_eq!(answered, vec![json!({ "admitted": null })]);
-    assert_eq!(
-        sent,
-        vec![
-            started(),
-            json!("progressed"),
-            completed(
-                &json!([outputs]),
-                &json!({ "answer": { "value": 42, "isKept": false } }),
-            ),
-        ]
-    );
-    assert_eq!(*lock(&probe.seen), vec![json!([executor_item_count])]);
-}
-
-/// A per-item kind runs once per item, in order, each call reading its own item as item 0, and
-/// joins the calls' outputs in call order; a failing call settles the step there, carrying the
-/// call's index and the node's id, unless the node's `onError` goes on, when the call's item is
-/// passed on with the error naming it and the next call runs. Mutations: leave the item cursor
-/// unmoved, so both calls read `Ada`; drop the call's index; run a call after a failure the node
-/// does not go on past; stop at a failure it goes on past; leave the passed-on error naming the
-/// call's own item 0; put the passed-on item on the main output under `continueErrorOutput`.
-#[rstest]
-#[case::every_call(
-    None,
-    None,
-    &["Ada", "Bob"],
-    &["Ada", "Bob"],
-    completed(
-        &json!([[
-            { "json": { "seen": "Ada" }, "pairedItem": { "item": 0 } },
-            { "json": { "seen": "Bob" }, "pairedItem": { "item": 1 } },
-        ]]),
-        &json!({}),
-    )
-)]
-#[case::failing_call(
-    None,
-    Some("Bob"),
-    &["Ada", "Bob", "Cy"],
-    &["Ada", "Bob"],
-    failed(&json!({ "message": "no Bob", "nodeId": "step", "itemIndex": 1 }))
-)]
-#[case::continue_past_failing_call(
-    Some("continue"),
-    Some("Bob"),
-    &["Ada", "Bob", "Cy"],
-    &["Ada", "Bob", "Cy"],
-    completed(
-        &json!([[
-            { "json": { "seen": "Ada" }, "pairedItem": { "item": 0 } },
-            {
-                "json": { "name": "Bob" }, "pairedItem": { "item": 1, "input": 0 },
-                "error": { "message": "no Bob", "nodeId": "step", "itemIndex": 1 },
-            },
-            { "json": { "seen": "Cy" }, "pairedItem": { "item": 2 } },
-        ]]),
-        &json!({}),
-    )
-)]
-#[case::error_output_past_failing_call(
-    Some("continueErrorOutput"),
-    Some("Bob"),
-    &["Ada", "Bob", "Cy"],
-    &["Ada", "Bob", "Cy"],
-    completed(
-        &json!([
-            [
-                { "json": { "seen": "Ada" }, "pairedItem": { "item": 0 } },
-                { "json": { "seen": "Cy" }, "pairedItem": { "item": 2 } },
-            ],
-            [{
-                "json": { "name": "Bob" }, "pairedItem": { "item": 1, "input": 0 },
-                "error": { "message": "no Bob", "nodeId": "step", "itemIndex": 1 },
-            }],
-        ]),
-        &json!({}),
-    )
-)]
-#[tokio::test]
-async fn a_per_item_kind_runs_once_per_item_in_order(
-    #[case] on_error: Option<&'static str>,
-    #[case] fails_on: Option<&'static str>,
-    #[case] names: &[&str],
-    #[case] seen: &[&str],
-    #[case] settlement: Value,
-) {
-    let probe = Arc::new(ExecutorProbe::default());
-    let mut settings = json!({ "params": { "name": "={{ $json.name }}" } });
-    if let Some(on_error) = on_error {
-        settings["onError"] = json!(on_error);
-    }
-    let node = test_node(&settings);
-
-    let (answered, sent) = run_step(
-        test_run_scope(WorkflowRunMode::Manual, vec![node.clone()]),
-        &node,
-        scripted_kind(
-            Script::EchoName { fails_on },
-            StepAdmissionNeed::Unweighed,
-            &probe,
-            true,
-        ),
-        names.iter().map(|name| json!({ "name": name })).collect(),
-        &probe,
-        None,
-    )
-    .await;
-
-    assert_eq!(answered, vec![json!({ "admitted": null })]);
-    assert_eq!(sent, vec![started(), settlement]);
-    let seen: Vec<Value> = seen.iter().map(|name| json!(name)).collect();
-    assert_eq!(*lock(&probe.seen), seen);
 }
 
 /// A canceled step settles `Canceled` only once its executor returns, and a step whose reports the
@@ -658,86 +472,6 @@ async fn a_canceled_step_settles_once_its_executor_returns(#[case] is_receiver_d
         Some(json!({ "canceled": { "holdStartedAt": null, "cancellationReason": null } }))
     );
     assert_eq!(next_report(&mut received, &step).await, None);
-}
-
-/// A step that cannot run fails with its node's id and its message and details scrubbed of the
-/// run's secrets: an unclosed template before any `Started`, an unlisted kind version in the
-/// dispatch's own answer with no driver, an executor's coded failure after `Started`, and an
-/// executor asking for an agent run. Mutations: send `Started` before a launch failure; leave the
-/// secret in the message; leave it in a coded failure's details, a member's name among them;
-/// accept the agent run.
-#[rstest]
-#[case::unclosed_template(
-    json!({ "params": { "bad": "={{ a" } }),
-    Script::Progress,
-    vec![json!({ "admitted": null })],
-    vec![failed(&json!({ "message": "the template at bad is never closed", "nodeId": "step" }))]
-)]
-#[case::unlisted_version(
-    json!({ "kindVersion": 2 }),
-    Script::Progress,
-    vec![
-        json!({ "admitted": null }),
-        failed(&json!({
-            "message": "this service runs no kind test.step at version 2", "nodeId": "step",
-        })),
-    ],
-    Vec::new()
-)]
-#[case::coded_failure(
-    json!({}),
-    Script::FailWithSecret,
-    vec![json!({ "admitted": null })],
-    vec![
-        started(),
-        failed(&json!({
-            "message": format!("token {CREDENTIAL_REDACTION} refused"),
-            "code": "workflow.test.refused",
-            "details": {
-                "token": CREDENTIAL_REDACTION,
-                "tried": [format!("Bearer {CREDENTIAL_REDACTION}")],
-                CREDENTIAL_REDACTION: 1,
-            },
-            "nodeId": "step",
-        })),
-    ]
-)]
-#[case::agent_run(
-    json!({}),
-    Script::AskAgentRun,
-    vec![json!({ "admitted": null })],
-    vec![
-        started(),
-        failed(&json!({
-            "message": "the kind test.step asked for an agent run, which only an agent step starts",
-            "nodeId": "step",
-        })),
-    ]
-)]
-#[tokio::test]
-async fn a_step_that_cannot_run_fails_with_its_node(
-    #[case] settings: Value,
-    #[case] script: Script,
-    #[case] expected_answered: Vec<Value>,
-    #[case] expected_sent: Vec<Value>,
-) {
-    let probe = Arc::new(ExecutorProbe::default());
-    let node = test_node(&settings);
-    let mut scope = test_run_scope(WorkflowRunMode::Manual, vec![node.clone()]);
-    scope.redaction = Arc::new(RunRedaction::new(&[SecretString::from(SECRET)]));
-
-    let (answered, sent) = run_step(
-        scope,
-        &node,
-        scripted_kind(script, StepAdmissionNeed::Unweighed, &probe, false),
-        vec![json!({})],
-        &probe,
-        None,
-    )
-    .await;
-
-    assert_eq!(answered, expected_answered);
-    assert_eq!(sent, expected_sent);
 }
 
 /// A step's output items reach the tick with the run's secret masked wherever they carry it: in

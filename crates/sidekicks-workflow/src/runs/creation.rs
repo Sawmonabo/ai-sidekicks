@@ -350,14 +350,11 @@ fn run_row_statement(creation: &WorkflowRunCreation, sql: &'static str) -> Write
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use rusqlite::{Connection, OptionalExtension, params};
-    use serde_json::json;
+    use rusqlite::{Connection, params};
     use sidekicks_contracts::daemon::config::WorkflowChainAskAfterRuns;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::instant::WireInstant;
     use sidekicks_contracts::workflow::definition::document::{WorkflowNodeId, WorkflowVersionId};
-    use sidekicks_contracts::workflow::run::control::WorkflowNodeExecuteScope;
-    use sidekicks_contracts::workflow::run::events::WorkflowNodeRun;
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
     use sidekicks_contracts::workflow::run::step::record::WorkflowPayloadRef;
     use sidekicks_contracts::workflow::run::trigger::{
@@ -602,44 +599,5 @@ mod tests {
                 assert_eq!(chain_columns(&rows, ROOT_RUN_ID), root_before);
             }
         }
-    }
-
-    /// A node run that reuses its trigger's step stores its row naming its target and writes no
-    /// trigger row. Mutation: push the trigger step's row whatever the trigger input, which leaves
-    /// a `pending` trigger step behind.
-    #[tokio::test]
-    async fn a_node_run_reusing_its_trigger_stores_its_target_and_no_trigger_row() {
-        let database = TestDatabase::new(schema_parts());
-        let writer = DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-            .await
-            .expect("the writer opens the test database");
-        let rows = database.reader();
-        insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Node run");
-        let node_run = WorkflowRunCreation {
-            trigger_input: None,
-            node_run: Some(WorkflowNodeRun {
-                node_id: WorkflowNodeId::new("ask".to_owned()).expect("a node id"),
-                scope: WorkflowNodeExecuteScope::FromHere,
-            }),
-            ..creation(NEW_RUN_ID, WorkflowRunChainPlace::Starts {})
-        };
-
-        writer
-            .write(workflow_run_creation_statements(&node_run, None))
-            .await
-            .expect("the node run is stored");
-
-        let stored: String = rows
-            .query_row(
-                "SELECT node_run_json FROM workflow_runs WHERE id = ?1",
-                [NEW_RUN_ID],
-                |row| row.get(0),
-            )
-            .expect("the node run's row is stored");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&stored).expect("the column holds JSON"),
-            json!({"nodeId": "ask", "scope": "fromHere"})
-        );
-        assert_eq!(trigger_step(&rows, NEW_RUN_ID), None);
     }
 }

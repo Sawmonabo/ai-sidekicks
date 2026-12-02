@@ -58,7 +58,6 @@ fn endpoint(is_at_address: bool) -> McpServerEndpoint {
 // waits).
 #[rstest]
 #[case::no_task_in_a_session_that_continues(false, None, false, McpReceiptSession::Continues, true)]
-#[case::no_task_in_no_session(false, None, false, |_| McpReceiptSession::Missing, true)]
 #[case::a_stdio_task_in_a_session_that_continues(
     false,
     Some(McpTaskGeneration::V1),

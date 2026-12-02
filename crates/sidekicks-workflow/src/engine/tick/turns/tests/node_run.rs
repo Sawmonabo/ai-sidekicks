@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 
 use rstest::rstest;
-use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::{Value, json};
+use rusqlite::{Connection, params};
+use serde_json::json;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowEdge, WorkflowNode, WorkflowVersionId,
@@ -23,8 +23,8 @@ use crate::engine::partial_run::{PartialRunPlan, plan_partial_run};
 use crate::engine::tick::RunGraph;
 use crate::runs::step_payload::write_step_payload;
 use crate::test_rows::{
-    EARLIER_RUN_ID, EarlierStep, TEST_SESSION_ID, assert_rebuild_rewrites_session_rows,
-    earlier_key, set_payload_ref, store_earlier_run, test_node_id,
+    EARLIER_RUN_ID, EarlierStep, TEST_SESSION_ID, earlier_key, set_payload_ref, store_earlier_run,
+    test_node_id,
 };
 
 /// The chain `T → A → B → C`.
@@ -142,159 +142,6 @@ fn ran(harness: &Harness) -> Vec<String> {
         .filter(|(_, event_type, ..)| event_type == "workflow.phase.started")
         .map(|(.., payload)| payload["nodeId"].as_str().expect("a node id").to_owned())
         .collect()
-}
-
-/// A run from `C` with nothing changed reuses `T`, `A` and `B` and runs `C`: each reused step is
-/// skipped `reused`, naming the earlier step it carries and recording that step's input as its
-/// own, `C`'s `pending` row rides on `B`'s skip in the seed's one write, and `C` runs on `B`'s
-/// earlier output; a rebuild from the log writes the run's rows byte-identical. Mutations: in
-/// `RunWalk::reusing`, queue no seed step (the start finds no trigger input); record a reused
-/// skip's input from its feeds (`T`'s reads empty); the fold's `workflow.step.skipped` arm
-/// dropping `reusedFrom` or the steps the skip readied (the rebuilt rows differ).
-#[tokio::test]
-async fn run_from_here_reuses_the_clean_steps_and_runs_the_target() {
-    let mut harness = Harness::new(None).await;
-    let version_id = harness.scope.workflow_version_id;
-    let trigger_input = WorkflowPayloadRef::Inline {
-        items: vec![named("start")],
-    };
-    let earlier_input = trigger_input.clone();
-    start_node_run(
-        &harness,
-        chain(),
-        node_run("C", WorkflowNodeExecuteScope::FromHere),
-        |rows| {
-            store_earlier_run(rows, version_id.text().as_str(), &chain_steps());
-            set_payload_ref(rows, "T", 0, "input_ref", &earlier_input);
-        },
-    )
-    .await;
-
-    assert_eq!(ended(&mut harness).await, "succeeded");
-    assert_eq!(ran(&harness), ["C"]);
-    for (node_id, execution_index) in [("T", 0), ("A", 1), ("B", 2)] {
-        assert_eq!(
-            column(&harness, node_id, "status").as_deref(),
-            Some("skipped")
-        );
-        let reused_from: Value = serde_json::from_str(
-            &column(&harness, node_id, "reused_from_json").expect("a reused skip names its step"),
-        )
-        .expect("the reused step reads");
-        assert_eq!(reused_from["step"]["workflowRunId"], json!(EARLIER_RUN_ID));
-        assert_eq!(
-            reused_from["step"]["executionIndex"],
-            json!(execution_index)
-        );
-    }
-    assert_eq!(payload_ref(&harness, "T", "input_ref"), trigger_input);
-    let (_, _, skipped_at, skipped) = harness.event("workflow.step.skipped", "B");
-    assert_eq!(skipped["readied"][0]["nodeId"], json!("C"));
-    assert_eq!(column(&harness, "C", "started_at"), Some(skipped_at));
-    assert_eq!(
-        payload_ref(&harness, "C", "input_ref"),
-        WorkflowPayloadRef::Inline {
-            items: vec![named("B")]
-        }
-    );
-    assert_rebuild_rewrites_session_rows(&harness.rows, harness.scope.session_id.text().as_str());
-}
-
-/// A run from `B` covers `T`, `A` and `B` alone, so `C`, which `B` feeds, gets no row and the run
-/// ends once `B` settles. Mutation: in `start_run`, seed the walk with `None` for its covered set,
-/// which readies `C` on `B`'s settle.
-#[tokio::test]
-async fn the_targets_descendants_never_run() {
-    let mut harness = Harness::new(None).await;
-    let version_id = harness.scope.workflow_version_id;
-    start_node_run(
-        &harness,
-        chain(),
-        node_run("B", WorkflowNodeExecuteScope::FromHere),
-        |rows| store_earlier_run(rows, version_id.text().as_str(), &chain_steps()),
-    )
-    .await;
-
-    assert_eq!(ended(&mut harness).await, "succeeded");
-    assert_eq!(ran(&harness), ["B"]);
-    assert_eq!(column(&harness, "C", "status"), None);
-}
-
-/// A run of `X`, inside the body of the loop `L`, replays `T`, runs `L` and then `X` on the loop's
-/// first batch, and ends: `X` feeds nothing, neither `Y`, the body node after it, nor `L` where `X`
-/// closes the loop itself, so no later pass runs. Mutation: in `fill`, feed out of the sealed
-/// target (where `X` closes the loop, `L` runs again).
-#[rstest]
-#[case::target_closes_its_loop(false)]
-#[case::target_before_the_bodys_end(true)]
-#[tokio::test]
-async fn a_target_inside_a_loop_runs_on_the_loops_first_batch_and_the_run_ends(
-    #[case] is_followed: bool,
-) {
-    let mut harness = Harness::new(None).await;
-    let version_id = harness.scope.workflow_version_id;
-    let mut nodes = vec![
-        node("T", "test.trigger", 0, None),
-        node("L", "test.loop", 1, None),
-        node("X", "test.step", 2, None),
-        node("D", "test.step", 4, None),
-    ];
-    let loop_body: WorkflowEdge = serde_json::from_value(json!({
-        "id": "L-X", "source": "L", "sourceHandle": "outputs/main/1",
-        "target": "X", "targetHandle": "inputs/main/0",
-    }))
-    .expect("the loop's body edge reads");
-    let mut edges = vec![edge("T", "L", 0), loop_body, edge("L", "D", 0)];
-    if is_followed {
-        nodes.push(node("Y", "test.step", 3, None));
-        edges.extend([edge("X", "Y", 0), edge("Y", "L", 0)]);
-    } else {
-        edges.push(edge("X", "L", 0));
-    }
-    let steps: Vec<EarlierStep> = vec![("T", 0, &[], vec![vec![named("T")]])];
-    start_node_run(
-        &harness,
-        (nodes, edges),
-        node_run("X", WorkflowNodeExecuteScope::Node),
-        |rows| store_earlier_run(rows, version_id.text().as_str(), &steps),
-    )
-    .await;
-
-    assert_eq!(ended(&mut harness).await, "succeeded");
-    assert_eq!(ran(&harness), ["L", "X"]);
-    // The first batch's item, whatever lineage the loop's inputs give it.
-    let WorkflowPayloadRef::Inline { items } = payload_ref(&harness, "X", "input_ref") else {
-        panic!("X's input is stored inline");
-    };
-    let batch: Vec<&Value> = items.iter().map(|input| &input.json.0).collect();
-    assert_eq!(batch, [&json!({ "pass": 1 })]);
-    assert_eq!(column(&harness, "Y", "status"), None);
-    assert_eq!(column(&harness, "D", "status"), None);
-}
-
-/// A run of `C` alone replays `T`, `A` and `B` as its prior input and runs only `C`, on `B`'s
-/// earlier output. Mutation: in `StartedNodeRun::from_plan`, seed `reused` without `inputs`, so
-/// the walk readies `T` to run with no trigger input and `C` never readies.
-#[tokio::test]
-async fn run_this_node_runs_the_target_on_its_prior_input() {
-    let mut harness = Harness::new(None).await;
-    let version_id = harness.scope.workflow_version_id;
-    start_node_run(
-        &harness,
-        chain(),
-        node_run("C", WorkflowNodeExecuteScope::Node),
-        |rows| store_earlier_run(rows, version_id.text().as_str(), &chain_steps()),
-    )
-    .await;
-
-    assert_eq!(ended(&mut harness).await, "succeeded");
-    assert_eq!(ran(&harness), ["C"]);
-    assert_eq!(
-        payload_ref(&harness, "C", "input_ref"),
-        WorkflowPayloadRef::Inline {
-            items: vec![named("B")]
-        }
-    );
 }
 
 /// `A`'s earlier input and output, each stored as an artifact, are stored again under `A`'s

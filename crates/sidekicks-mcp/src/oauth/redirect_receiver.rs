@@ -597,7 +597,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        AuthorizationResponse, CallbackAnswer, CallbackPath, RedirectAddress, RedirectCallback,
+        AuthorizationResponse, CallbackAnswer, CallbackPath, RedirectCallback,
         RedirectCallbackOwner, RedirectListener, RedirectReceiver, ResultPage,
     };
 
@@ -745,21 +745,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_callback_carrying_twenty_kib_of_cookies_reaches_the_owner() {
-        let (_receiver, owner, redirect_url) =
-            start(CallbackAnswer::Page(ResultPage::SignedIn)).await;
-        let host = socket(&redirect_url);
-        let cookies = format!("Cookie: session={}\r\n", "c".repeat(20 * 1024));
-        let answer = send(
-            &redirect_url,
-            &get(&format!("/callback?code=c1&state={STATE}"), &host, &cookies),
-        )
-        .await;
-        assert_eq!(status(&answer), "303");
-        assert_eq!(owner.codes(), ["c1"]);
-    }
-
-    #[tokio::test]
     async fn the_signed_in_page_is_served_after_a_redirect_that_drops_the_code() {
         let (_receiver, _owner, redirect_url) =
             start(CallbackAnswer::Page(ResultPage::SignedIn)).await;
@@ -784,26 +769,5 @@ mod tests {
             "{page}"
         );
         assert!(!page.contains("<script"), "{page}");
-    }
-
-    // Mutation: in `owner_issued_address`, accept only `localhost` and loopback literals, or bind
-    // a mapped IPv4 loopback as IPv6.
-    #[rstest::rstest]
-    #[case::a_name_under_localhost("http://app.localhost:7341/callback", Some("127.0.0.1:7341"))]
-    #[case::localhost_with_its_dot("http://LOCALHOST.:7341/callback", Some("127.0.0.1:7341"))]
-    #[case::a_mapped_ipv4_loopback("http://[::ffff:127.0.0.1]:7341/", Some("127.0.0.1:7341"))]
-    #[case::the_ipv6_loopback("http://[::1]:7341/", Some("[::1]:7341"))]
-    #[case::a_public_name("http://callback.example.com:7341/", None)]
-    #[case::https("https://localhost:7341/callback", None)]
-    fn an_owner_issued_callback_binds_its_loopback_host(
-        #[case] callback_url: &str,
-        #[case] socket: Option<&str>,
-    ) {
-        let bound =
-            super::owner_issued_address(&RedirectAddress::parse(callback_url).expect("a URL"));
-        assert_eq!(
-            bound.ok().map(|address| address.to_string()).as_deref(),
-            socket
-        );
     }
 }

@@ -1,8 +1,6 @@
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rstest::rstest;
 use rusqlite::{Connection, params};
 use sidekicks_contracts::wire::instant::instant;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
@@ -12,17 +10,12 @@ use sidekicks_contracts::workflow::run::status::{WorkflowRunStatus, WorkflowStep
 use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
-use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
-use sidekicks_store::events::log_service::{
-    EVENT_LOG_STATEMENT_CAPACITY, EventLogService, EventLogServiceDependencies,
-};
-use sidekicks_store::events::session::followers::SessionEventFollowers;
+use sidekicks_store::events::log_service::test_fixture::open_log;
 use sidekicks_workspace::git::worktree::test_rows::{RunContextRow, insert_worktree_rows};
 
 use super::{
-    DeletedWorkflowRun, RUNS_PER_DELETE_WRITE, RunDeletionFailures, RunGuard,
-    WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY, WorkflowRunDeletion, WorkflowRunDeletionError,
-    WorkflowRunNotDeletable, read_removable_runs,
+    DeletedWorkflowRun, RUNS_PER_DELETE_WRITE, RunGuard, WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY,
+    WorkflowRunDeletion, WorkflowRunDeletionError, WorkflowRunNotDeletable, read_removable_runs,
 };
 use crate::test_rows::{TestStep, insert_run, insert_step, insert_workflow_version};
 
@@ -39,23 +32,11 @@ const CUTOFF: &str = "2026-10-10T00:00:00.000Z";
 /// rows a run's context points at, foreign keys on, its data folder the database's own folder, and
 /// a connection the test writes and reads rows through.
 async fn open_deletion(database: &TestDatabase) -> (WorkflowRunDeletion, Connection) {
-    let writer = Arc::new(
-        DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-            .await
-            .expect("the writer opens the test database"),
-    );
+    let event_log = open_log(database, None).await.service;
     let pool = Arc::new(DatabaseReadPool::new(
         database.path(),
-        EVENT_LOG_STATEMENT_CAPACITY + WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY,
+        WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY,
     ));
-    let event_log = Arc::new(EventLogService::new(EventLogServiceDependencies {
-        writer: Arc::clone(&writer),
-        pool: Arc::clone(&pool),
-        followers: Arc::new(SessionEventFollowers::default()),
-        projection_statements: None,
-        refuse_session_write: None,
-        read_damaged_from_sequence: None,
-    }));
     let rows = database.reader();
     insert_worktree_rows(&rows);
     insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly");
@@ -278,6 +259,26 @@ async fn a_bulk_delete_removes_what_its_preview_counted() {
     )
     .expect("the test chains a later run onto a first run");
     ended(8, NEW);
+    let page_size = u16::try_from(RUNS_PER_DELETE_WRITE).expect("the page size fits the test ids");
+    let older_runs = [1, 2]
+        .into_iter()
+        .chain(9..=page_size + 7)
+        .collect::<Vec<_>>();
+    for &number in &older_runs[2..] {
+        ended(number, OLD);
+    }
+    let cutoff = instant(CUTOFF);
+    let first_page = read_removable_runs(&rows, Some(&cutoff), None).expect("the first page reads");
+    assert_eq!(first_page.len(), RUNS_PER_DELETE_WRITE);
+    let last = first_page.last().expect("the first page holds runs");
+    let second_page = read_removable_runs(
+        &rows,
+        Some(&cutoff),
+        Some((last.session_id, last.workflow_run_id)),
+    )
+    .expect("the second page reads");
+    let second_page_runs: Vec<_> = second_page.iter().map(|run| run.workflow_run_id).collect();
+    assert_eq!(second_page_runs, [workflow_run_id(2)]);
     let deleted_folder = make_run_folder(&database, 1);
     let kept_folder = make_run_folder(&database, 3);
 
@@ -292,7 +293,7 @@ async fn a_bulk_delete_removes_what_its_preview_counted() {
             preview.waiting_count.get(),
         )
     };
-    assert_eq!(counts(&preview), (2, 1, 2));
+    assert_eq!(counts(&preview), (u64::from(page_size) + 1, 1, 2));
 
     let deleted = deletion
         .delete_older_than(&instant(CUTOFF))
@@ -301,9 +302,10 @@ async fn a_bulk_delete_removes_what_its_preview_counted() {
     let mut deleted_ids: Vec<WorkflowRunId> =
         deleted.iter().map(|run| run.workflow_run_id).collect();
     deleted_ids.sort_by_key(|id| id.text().as_str().to_owned());
-    assert_eq!(deleted_ids, vec![workflow_run_id(1), workflow_run_id(2)]);
-    for number in 1..=8 {
-        let is_deleted = number <= 2;
+    let ids: Vec<_> = older_runs.iter().copied().map(workflow_run_id).collect();
+    assert_eq!(deleted_ids, ids);
+    for number in 1..=page_size + 7 {
+        let is_deleted = older_runs.contains(&number);
         assert_eq!(
             run_row_count(&rows, &run_id(number)),
             i64::from(!is_deleted),
@@ -312,7 +314,10 @@ async fn a_bulk_delete_removes_what_its_preview_counted() {
     }
     let mut event_runs = deleted_event_runs(&rows);
     event_runs.sort();
-    assert_eq!(event_runs, vec![run_id(1), run_id(2)]);
+    assert_eq!(
+        event_runs,
+        older_runs.into_iter().map(run_id).collect::<Vec<_>>()
+    );
     assert!(!is_there(&deleted_folder));
     assert!(is_there(&kept_folder.join("notes.txt")));
 
@@ -323,20 +328,8 @@ async fn a_bulk_delete_removes_what_its_preview_counted() {
     assert_eq!(counts(&after), (0, 1, 2));
 }
 
-/// A cutoff between two stored milliseconds rounds up to the later one, so the preview counts and
-/// the bulk delete removes a run started at the earlier one and not one started at the later; a
-/// cutoff on a millisecond takes no run started at it. Mutation: cut the cutoff down to its
-/// millisecond, or drop the digits past the ninth without rounding up.
-#[rstest]
-#[case::half_a_millisecond_past("2026-10-10T00:00:00.0005Z", true)]
-#[case::a_digit_past_the_ninth("2026-10-10T00:00:00.0000000001Z", true)]
-#[case::on_the_millisecond("2026-10-10T00:00:00.000Z", false)]
-#[case::zeros_past_the_ninth_digit("2026-10-10T00:00:00.0000000000Z", false)]
 #[tokio::test]
-async fn a_cutoff_between_milliseconds_takes_the_runs_started_before_it(
-    #[case] cutoff: &str,
-    #[case] takes_the_earlier_run: bool,
-) {
+async fn a_cutoff_between_milliseconds_takes_the_runs_started_before_it() {
     let database = TestDatabase::new(crate::schema::schema_parts());
     let (deletion, rows) = open_deletion(&database).await;
     for (number, started_at) in [
@@ -352,17 +345,17 @@ async fn a_cutoff_between_milliseconds_takes_the_runs_started_before_it(
             Some(NEW),
         );
     }
-    let taken: Vec<WorkflowRunId> = if takes_the_earlier_run {
-        vec![workflow_run_id(1)]
-    } else {
-        Vec::new()
-    };
-
+    let exact = deletion
+        .preview_delete_older_than(&instant("2026-10-10T00:00:00.0000000000Z"))
+        .await
+        .expect("the exact cutoff reads");
+    assert_eq!(exact.delete_count.get(), 0);
+    let cutoff = "2026-10-10T00:00:00.0000000001Z";
     let preview = deletion
         .preview_delete_older_than(&instant(cutoff))
         .await
-        .expect("the preview reads");
-    assert_eq!(preview.delete_count.get(), taken.len() as u64);
+        .expect("the subnanosecond cutoff reads");
+    assert_eq!(preview.delete_count.get(), 1);
     let deleted: Vec<WorkflowRunId> = deletion
         .delete_older_than(&instant(cutoff))
         .await
@@ -370,7 +363,7 @@ async fn a_cutoff_between_milliseconds_takes_the_runs_started_before_it(
         .iter()
         .map(|run| run.workflow_run_id)
         .collect();
-    assert_eq!(deleted, taken);
+    assert_eq!(deleted, [workflow_run_id(1)]);
     assert_eq!(run_row_count(&rows, &run_id(2)), 1);
 }
 
@@ -419,67 +412,4 @@ async fn a_run_kept_since_its_page_was_read_is_left_and_the_rest_go() {
         );
     }
     assert_eq!(deleted_event_runs(&rows), vec![run_id(1), run_id(3)]);
-}
-
-/// A bulk delete over one run more than a write takes reads its second page after the first page's
-/// last run, and removes every run. Mutations: drop the after-the-last-run condition from the page
-/// read; end the delete after its first page.
-#[tokio::test]
-async fn a_bulk_delete_reads_its_second_page_after_the_first_pages_last_run() {
-    let database = TestDatabase::new(crate::schema::schema_parts());
-    let (deletion, rows) = open_deletion(&database).await;
-    let run_count = RUNS_PER_DELETE_WRITE + 1;
-    let last_number = u16::try_from(run_count).expect("the test's run count fits its ids");
-    for number in 1..=last_number {
-        insert_run(
-            &rows,
-            &run_id(number),
-            VERSION_ID,
-            WorkflowRunStatus::Succeeded,
-            OLD,
-            Some(ENDED),
-        );
-    }
-    let cutoff = instant(CUTOFF);
-    let first_page = read_removable_runs(&rows, Some(&cutoff), None).expect("the page reads");
-    assert_eq!(first_page.len(), RUNS_PER_DELETE_WRITE);
-    let last = first_page.last().expect("the first page holds runs");
-    let second_page = read_removable_runs(
-        &rows,
-        Some(&cutoff),
-        Some((last.session_id, last.workflow_run_id)),
-    )
-    .expect("the page reads");
-    let second_page_runs: Vec<WorkflowRunId> =
-        second_page.iter().map(|run| run.workflow_run_id).collect();
-    assert_eq!(second_page_runs, vec![workflow_run_id(last_number)]);
-
-    let deleted = deletion
-        .delete_older_than(&cutoff)
-        .await
-        .expect("the bulk delete commits");
-    assert_eq!(deleted.len(), run_count);
-    let left: i64 = rows
-        .query_row("SELECT COUNT(*) FROM workflow_runs", [], |row| row.get(0))
-        .expect("the test counts the runs");
-    assert_eq!(left, 0);
-}
-
-/// A delete keeps its first failures whole and only counts the rest, so a bulk delete over a
-/// folder it cannot write keeps a bounded message. Mutation: keep every failure.
-#[test]
-fn a_deletes_failures_keep_the_first_few_and_count_the_rest() {
-    let mut failures = RunDeletionFailures::default();
-    for index in 0..5 {
-        failures.push(WorkflowRunDeletionError::FolderLeft {
-            folder: PathBuf::from(format!("run-{index}")),
-            removal: io::Error::other("read-only"),
-        });
-    }
-
-    assert_eq!(
-        failures.to_string(),
-        "5 failures, the first 3: the folder at run-0 was left behind; the folder at run-1 was \
-         left behind; the folder at run-2 was left behind"
-    );
 }

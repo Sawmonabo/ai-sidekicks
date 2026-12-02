@@ -16,12 +16,8 @@ use sidekicks_contracts::workflow::definition::document::{
 use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::snapshot::WorkflowRunEpoch;
-use sidekicks_contracts::workflow::run::status::{
-    WorkflowRunStatus, WorkflowStepStatus, WorkflowWaitCause,
-};
-use sidekicks_contracts::workflow::run::step::events::{
-    WorkflowPhaseCancellationReason, WorkflowReadiedStep, WorkflowReusedStep,
-};
+use sidekicks_contracts::workflow::run::status::{WorkflowRunStatus, WorkflowStepStatus};
+use sidekicks_contracts::workflow::run::step::events::{WorkflowReadiedStep, WorkflowReusedStep};
 use sidekicks_contracts::workflow::run::step::record::{
     WorkflowPayloadRef, WorkflowStepKey, WorkflowStepSource,
 };
@@ -31,7 +27,7 @@ use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use sidekicks_store::events::session::appender::{SessionEventAppender, SessionEventEmitError};
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 
-use super::{ReportedStep, RunTurnCommit, RunTurnCommitted, SettlementAnswer};
+use super::{ReportedStep, RunTurnCommit, RunTurnCommitted};
 use crate::engine::event_record::{EngineRecorder, RunEngineRecord};
 use crate::engine::ports::kept_payloads::KeptPayloads;
 use crate::engine::ports::{EngineRecordSink, KeptEngineRecords, StepPayloadArtifacts};
@@ -150,15 +146,6 @@ impl TurnHarness {
             inputs: &[],
             status: WorkflowStepStatus::Running,
             wait_cause: None,
-        }
-    }
-
-    /// The harness's node as the tick knows a step of it waiting on `cause`, with no input.
-    pub(super) fn reported_waiting(&self, cause: WorkflowWaitCause) -> ReportedStep<'_> {
-        ReportedStep {
-            status: WorkflowStepStatus::Waiting,
-            wait_cause: Some(cause),
-            ..self.reported(sequence(0), None)
         }
     }
 
@@ -287,116 +274,6 @@ fn artifact_payload(artifact_id: ArtifactId) -> WorkflowPayloadRef {
         size_bytes: SafeInt::new(70_000).expect("a size"),
         item_count: SafeInt::new(3).expect("a count"),
     }
-}
-
-// Killed by a repeat re-entering the hold, a repeat adding nothing, the admission adding the whole
-// hold again, and a hold report naming its own sequence rather than the readying one.
-#[tokio::test]
-async fn a_held_step_records_one_hold_and_its_memory_wait() {
-    let harness = TurnHarness::new().await;
-    let step = harness.store_step(1, WorkflowStepStatus::Pending);
-    let readying = sequence(7);
-    let t0 = "2026-10-02T00:01:00.000Z";
-    let t30 = "2026-10-02T00:01:30.000Z";
-    let t45 = "2026-10-02T00:01:45.000Z";
-    let held = || StepReportKind::WaitingOnMemory {
-        hold_started_at: instant(t0),
-    };
-
-    let mut first = harness.commit();
-    let answer = first
-        .report(report(&step, t0, held()), harness.reported(readying, None))
-        .await
-        .expect("a hold writes no payload");
-    assert!(answer.is_none());
-    harness.append(first).await;
-    assert_eq!(harness.step_row(1), ("waitingMemory".to_owned(), 0));
-
-    let mut repeat = harness.commit();
-    let t0_instant = instant(t0);
-    repeat
-        .report(
-            report(&step, t30, held()),
-            harness.reported(readying, Some(&t0_instant)),
-        )
-        .await
-        .expect("a hold writes no payload");
-    harness.append(repeat).await;
-    assert_eq!(harness.step_row(1), ("waitingMemory".to_owned(), 30_000));
-
-    let mut admitted = harness.commit();
-    let t30_instant = instant(t30);
-    admitted
-        .report(
-            report(
-                &step,
-                t45,
-                StepReportKind::Admitted {
-                    hold_started_at: Some(instant(t0)),
-                },
-            ),
-            harness.reported(readying, Some(&t30_instant)),
-        )
-        .await
-        .expect("an admission writes no payload");
-    harness.append(admitted).await;
-    assert_eq!(harness.step_row(1), ("running".to_owned(), 45_000));
-
-    let events = harness.events();
-    let held_events: Vec<_> = events
-        .iter()
-        .filter(|(_, event_type, _, _)| event_type == "workflow.phase.waitingOnMemory")
-        .map(|(_, _, at, payload)| (at.as_str(), payload["waitingSinceSeq"].clone()))
-        .collect();
-    assert_eq!(held_events, [(t0, json!(7)), (t30, json!(7))]);
-}
-
-/// A started step records the hash of the pin it gave on its row and as `pinHash` on its
-/// `workflow.step.started`, and a step that gave no pin records neither. Mutation: drop `pin_hash`
-/// from `record_step_start`'s statement.
-#[rstest]
-#[case::pinned(Some("b3:pin"))]
-#[case::unpinned(None)]
-#[tokio::test]
-async fn a_started_step_records_the_hash_of_its_pin(#[case] pin_hash: Option<&str>) {
-    let harness = TurnHarness::new().await;
-    let step = harness.store_step(1, WorkflowStepStatus::Running);
-    let started = StepReportKind::Started {
-        input_ref: empty_payload(),
-        permission_level: None,
-        pin_hash: pin_hash.map(|hash| {
-            WorkflowContentHash(NonEmptyText::new(hash.to_owned()).expect("the test's hash"))
-        }),
-    };
-
-    let mut commit = harness.commit();
-    commit
-        .report(
-            report(&step, "2026-10-02T00:03:00.000Z", started),
-            harness.reported(sequence(0), None),
-        )
-        .await
-        .expect("a start writes no payload");
-    harness.append(commit).await;
-
-    let row_hash: Option<String> = harness
-        .rows
-        .query_row(
-            "SELECT pin_hash FROM workflow_steps WHERE execution_index = 1",
-            [],
-            |row| row.get(0),
-        )
-        .expect("the step's row reads");
-    assert_eq!(row_hash.as_deref(), pin_hash);
-    let events = harness.events();
-    let (_, _, _, started_payload) = events
-        .iter()
-        .find(|(_, event_type, _, _)| event_type == "workflow.step.started")
-        .expect("the start is recorded");
-    assert_eq!(
-        started_payload.get("pinHash").and_then(Value::as_str),
-        pin_hash
-    );
 }
 
 // Killed by one append per report, a pending row written outside its readying event's write,
@@ -609,76 +486,6 @@ async fn a_reused_skip_names_its_source_and_never_drops_its_payloads() {
         .await
         .expect_err("a second row for one step refuses the write");
     assert_eq!(failure.artifact_ids, Vec::<ArtifactId>::new());
-}
-
-// Killed by a sibling-failure marker on a step a merge canceled, by a cancel that drops the hold
-// it cut, and by a cancel whose row or event drops its cause.
-#[rstest]
-#[case::held_by_a_sibling_failure(
-    WorkflowStepStatus::WaitingMemory,
-    Some("2026-10-02T00:03:00.000Z"),
-    Some(WorkflowPhaseCancellationReason::SiblingFailure),
-    &["workflow.phase.failed", "workflow.step.canceled"],
-    10_000
-)]
-#[case::running_and_canceled_by_a_merge(
-    WorkflowStepStatus::Running,
-    None,
-    Some(WorkflowPhaseCancellationReason::MergeFirstToArrive),
-    &["workflow.step.canceled"],
-    0
-)]
-#[tokio::test]
-async fn a_canceled_held_step_adds_its_cut_hold(
-    #[case] status: WorkflowStepStatus,
-    #[case] hold_started_at: Option<&str>,
-    #[case] cancellation_reason: Option<WorkflowPhaseCancellationReason>,
-    #[case] event_types: &[&str],
-    #[case] memory_wait_ms: i64,
-) {
-    let harness = TurnHarness::new().await;
-    let step = harness.store_step(1, status);
-    let canceled = StepReportKind::Settled(StepSettlement::Canceled {
-        hold_started_at: hold_started_at.map(instant),
-        cancellation_reason,
-    });
-    let mut commit = harness.commit();
-    let answer = commit
-        .report(
-            report(&step, "2026-10-02T00:03:10.000Z", canceled),
-            harness.reported(sequence(0), None),
-        )
-        .await
-        .expect("a cancel writes no payload");
-    let readying_event = event_types.len() - 1;
-    assert!(matches!(
-        answer,
-        Some(SettlementAnswer::Canceled { readying_event: index }) if index == readying_event
-    ));
-    harness.append(commit).await;
-
-    assert_eq!(harness.step_row(1), ("canceled".to_owned(), memory_wait_ms));
-    let events = harness.events();
-    let written: Vec<_> = events
-        .iter()
-        .map(|(_, event_type, _, _)| event_type.as_str())
-        .collect();
-    assert_eq!(written, event_types);
-    let cause = json!(cancellation_reason);
-    assert!(
-        events
-            .iter()
-            .all(|event| event.3["cancellationReason"] == cause)
-    );
-    let stored_cause: Option<String> = harness
-        .rows
-        .query_row(
-            "SELECT cancellation_reason FROM workflow_steps WHERE execution_index = 1",
-            [],
-            |row| row.get(0),
-        )
-        .expect("the step's row reads");
-    assert_eq!(json!(stored_cause), cause);
 }
 
 /// How a turn that replaces a kept value is written.

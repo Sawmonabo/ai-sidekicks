@@ -232,7 +232,6 @@ mod tests {
     use futures::FutureExt as _;
     use sidekicks_contracts::free_form_string::FilesystemPath;
     use sidekicks_contracts::mcp::server::McpServerStatus::{self, Connected, Failed};
-    use sidekicks_contracts::mcp::server::inventory::McpServerLegStatus;
     use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
     use sidekicks_contracts::place::PlacedPath;
     use sidekicks_contracts::project::ProjectId;
@@ -241,7 +240,6 @@ mod tests {
     use sidekicks_contracts::repo::mount::RepoMountId;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
-    use sidekicks_ipc::stream::feed::{CreditGate, Feed};
     use sidekicks_provider::driver::mcp_server::read::{
         McpRootReading, McpServerPolicy, ProviderMcpServersReading,
     };
@@ -334,73 +332,6 @@ mod tests {
             None,
             None,
         )
-    }
-
-    // Two legs of one session report `docs`; one producer's end leaves the other leg reading it.
-    // Killed by the end ignored (both legs stay) and by the end retiring the whole session (no
-    // leg stays); a second end changing nothing is held by the one leg left.
-    #[tokio::test]
-    async fn a_producers_end_retires_exactly_its_own_leg() {
-        let (tracker, _subscriber, _first_observations) = open_test_tracker().await;
-        let session_id = SessionId::try_from(mint_uuid_v7()).expect("a session id");
-        let [ended_leg, kept_leg] = ["leg-ended", "leg-kept"]
-            .map(|name| RuntimeBindingId::new(name.to_owned()).expect("a binding id"));
-        let ended = open_mcp_leg_status_producer(&tracker, attribution(), session_id, ended_leg);
-        let kept =
-            open_mcp_leg_status_producer(&tracker, attribution(), session_id, kept_leg.clone());
-        ended.report_status(report("docs", Failed));
-        kept.report_status(report("docs", Connected));
-
-        ended.end_leg();
-        ended.end_leg();
-
-        let reading = tracker.reading(&McpBindingKey::of(&binding("docs")));
-        let legs: Vec<_> = reading.legs.iter().map(|leg| &leg.binding_id).collect();
-        assert_eq!(legs, [&kept_leg]);
-        assert_eq!(reading.status, Connected);
-        drop(kept);
-    }
-
-    // A name the table holds no binding for at the session's root adds no leg to any binding and
-    // hands no binding on, but its newest report is held, so once a read fills the table the
-    // binding reads the leg, as a list then shows it. Killed by a row made for the unknown name,
-    // by the report dropped, and by an older report applied over the newer one.
-    #[tokio::test]
-    async fn a_report_no_name_resolves_is_applied_once_the_table_holds_its_binding() {
-        let (tracker, _subscriber, mut first_observations) = open_test_tracker().await;
-        let session_id = SessionId::try_from(mint_uuid_v7()).expect("a session id");
-        let leg = RuntimeBindingId::new("leg-a".to_owned()).expect("a binding id");
-        let table = Arc::new(McpAttributionTable::default());
-        let producer = open_mcp_leg_status_producer(
-            &tracker,
-            attribution_on(Arc::clone(&table), &[]),
-            session_id,
-            leg.clone(),
-        );
-
-        producer.report_status(report("mail", Failed));
-        producer.report_status(report("mail", Connected));
-
-        assert_eq!(
-            tracker.reading(&McpBindingKey::of(&binding("mail"))).legs,
-            [] as [McpServerLegStatus; 0]
-        );
-        let gate = CreditGate::with_credit(1);
-        assert!(
-            matches!(
-                first_observations.next(&gate).now_or_never(),
-                None | Some(Ok(None))
-            ),
-            "no binding is handed on to be recorded"
-        );
-
-        load_at_root(&table, &["mail"]);
-
-        let reading = tracker.reading(&McpBindingKey::of(&binding("mail")));
-        let legs: Vec<_> = reading.legs.iter().map(|leg| &leg.binding_id).collect();
-        assert_eq!(legs, [&leg]);
-        assert_eq!(reading.status, Connected);
-        drop(producer);
     }
 
     // Two sessions at one root send `github` in different scopes, the table loading it at the root

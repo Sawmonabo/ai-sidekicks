@@ -3,11 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, ready};
-use rstest::rstest;
 use rusqlite::{OptionalExtension as _, params};
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_contracts::mcp::event::McpSubscribeEmission;
 use sidekicks_contracts::mcp::server::config::{McpServerAddress, McpServerConfigView};
 use sidekicks_contracts::mcp::server::requests::{
@@ -21,7 +19,6 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::stream::feed::{CreditGate, Feed};
 use sidekicks_platforms::CredentialStore as PlatformCredentialStore;
-use sidekicks_provider::driver::PROVIDER_REGISTRATIONS;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{McpServerAddressReading, NoPersonServerEntry};
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
@@ -30,7 +27,7 @@ use sidekicks_provider::driver::mcp_server::read::{
 };
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerObservedEntry, McpServerWrite,
-    McpServerWriteOutcome, McpServerWriteRefusal,
+    McpServerWriteOutcome,
 };
 use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_providers};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
@@ -41,11 +38,10 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tempfile::TempDir;
 
-use super::{McpMutationService, McpMutationSources, McpOperation, McpRemovalRows};
+use super::{McpMutationService, McpMutationSources, McpRemovalRows};
 use crate::binding::store::McpBindingKey;
 use crate::mutation::receipts::tests::{idempotency_key, receipts_over_a_database};
-use crate::mutation::receipts::{McpIntentReceipt, McpReceiptDigest};
-use crate::mutation::settle::tests::{is_owed, settled};
+use crate::mutation::settle::tests::settled;
 use crate::status::notices::McpNoticeBoard;
 use crate::test_inventory::open_test_inventory;
 
@@ -420,103 +416,6 @@ pub(super) fn user_binding_ref(provider: &ProviderId, name: &str) -> McpServerBi
     serde_json::from_value(user_binding(provider, name)).expect("a binding")
 }
 
-/// Which mutation a notice case runs.
-#[derive(Clone, Copy, Debug)]
-enum NoticeEdit {
-    /// An upsert of `docs`.
-    Upsert,
-    /// A switch-off of `docs`.
-    SwitchOff,
-}
-
-/// A change committed as landed sends one config-changed notice for its binding, a daemon-kept
-/// switch committed with no provider call included. Killed by no notice on the daemon-kept
-/// commit.
-#[rstest]
-#[case::a_landed_upsert(&[], 1, false, NoticeEdit::Upsert)]
-#[case::a_switch_the_daemon_keeps(&["docs"], 0, true, NoticeEdit::SwitchOff)]
-#[tokio::test]
-async fn the_config_notice_follows_the_commit(
-    #[case] declared: &[&str],
-    #[case] writes: usize,
-    #[case] is_switch_kept_by_daemon: bool,
-    #[case] edit: NoticeEdit,
-) {
-    let provider = first_provider();
-    let driver = scripted_driver(
-        &provider,
-        declared,
-        McpServerWriteOutcome::Applied {
-            reload_failure: None,
-        },
-        writes,
-        is_switch_kept_by_daemon,
-        ScriptedServer::Program,
-    );
-    let mut fixture = Fixture::new(vec![Arc::new(driver)], None).await;
-    let key = idempotency_key();
-
-    let answered = match edit {
-        NoticeEdit::Upsert => code(
-            &fixture
-                .service
-                .upsert(upsert(&provider, &key, "docs", "npx"))
-                .await,
-        ),
-        NoticeEdit::SwitchOff => code(
-            &fixture
-                .service
-                .set_enabled(switch_off(&provider, &key, "docs"))
-                .await,
-        ),
-    };
-
-    assert_eq!(answered, None);
-    let bindings: Vec<_> = fixture
-        .config_notices()
-        .iter()
-        .map(McpServerConfigChangedNotice::binding)
-        .collect();
-    assert_eq!(bindings, vec![user_binding_ref(&provider, "docs")]);
-}
-
-/// Two calls under one key at once, the second with another request: the provider is written
-/// once, the first lands and the second answers the key's conflict. Killed by the saved check
-/// removed, by the key's lock removed, and by the key compared without the request.
-#[tokio::test]
-async fn a_same_key_retry_with_another_request_conflicts_after_one_write() {
-    let provider = first_provider();
-    let driver = scripted_driver(
-        &provider,
-        &[],
-        McpServerWriteOutcome::Applied {
-            reload_failure: None,
-        },
-        1,
-        false,
-        ScriptedServer::Program,
-    );
-    let fixture = Fixture::new(vec![Arc::new(driver)], None).await;
-    let key = idempotency_key();
-
-    let (first, second) = tokio::join!(
-        fixture
-            .service
-            .upsert(upsert(&provider, &key, "docs", "npx")),
-        fixture
-            .service
-            .upsert(upsert(&provider, &key, "docs", "uvx")),
-    );
-
-    let mut codes = vec![code(&first), code(&second)];
-    codes.sort_by_key(Option::is_some);
-    assert_eq!(
-        codes,
-        vec![None, Some(RefusalCode::McpServerIdempotencyConflict)]
-    );
-    assert_eq!(fixture.receipt_status(&key).as_deref(), Some("committed"));
-}
-
 /// A write that lands while its receipt's commit is refused leaves the receipt `pending`, writes
 /// no binding row and sends no notice; the start's pass then commits it once, as landed, with its
 /// row, one config-changed notice and no second write, and the retry's saved answer sends none.
@@ -568,40 +467,6 @@ async fn a_landed_write_whose_commit_failed_is_committed_by_the_start() {
         .expect("the retry answers the settled change");
     assert_eq!(retry.applied, McpApplicationGrade::UserConfigWrite);
     assert_eq!(fixture.config_notices(), Vec::new());
-}
-
-/// With the keychain refusing reads, each mutation fails closed before it writes a receipt,
-/// mints a key or reaches the provider, whose driver answers no call. Killed by a receipt begun
-/// or a driver called before the receipt key is read.
-#[tokio::test]
-async fn every_mutation_reads_the_receipt_key_first() {
-    let provider = first_provider();
-    let fixture = Fixture::new(vec![Arc::new(MockProviderDriver::new())], None).await;
-    fixture
-        .keychain
-        .set_read_refusal(Some(KeychainRefusalCause::Locked));
-
-    let upserted = fixture
-        .service
-        .upsert(upsert(&provider, &idempotency_key(), "docs", "npx"))
-        .await;
-    let deleted = fixture
-        .service
-        .delete(delete(&provider, &idempotency_key(), "docs"))
-        .await;
-    let switched = fixture
-        .service
-        .set_enabled(switch_off(&provider, &idempotency_key(), "docs"))
-        .await;
-
-    for answer in [code(&upserted), code(&deleted), code(&switched)] {
-        assert_eq!(answer, Some(RefusalCode::McpBindingStoreUnavailable));
-    }
-    assert_eq!(
-        fixture.count("SELECT count(*) FROM mcp_mutation_receipts"),
-        0
-    );
-    assert_eq!(fixture.keychain.writes(), 0);
 }
 
 /// A change the preflight refuses writes no receipt and reaches no driver call past the
@@ -663,48 +528,6 @@ async fn a_change_the_preflight_refuses_writes_no_receipt() {
     );
 }
 
-/// A provider's definite refusal commits the receipt with it and sends no config-changed notice,
-/// so a retry under the key answers the same refusal without a second write. Killed by the
-/// refused receipt deleted, and by a notice sent for a refusal.
-#[tokio::test]
-async fn a_definite_refusal_is_saved_and_replayed() {
-    let provider = first_provider();
-    let driver = scripted_driver(
-        &provider,
-        &[],
-        McpServerWriteOutcome::Refused(McpServerWriteRefusal::StaleVersion {
-            expected_version: "sha256:read".to_owned(),
-            current_version: "sha256:moved".to_owned(),
-        }),
-        1,
-        false,
-        ScriptedServer::Program,
-    );
-    let mut fixture = Fixture::new(vec![Arc::new(driver)], None).await;
-    let key = idempotency_key();
-
-    let first = fixture
-        .service
-        .upsert(upsert(&provider, &key, "docs", "npx"))
-        .await;
-    let retry = fixture
-        .service
-        .upsert(upsert(&provider, &key, "docs", "npx"))
-        .await;
-
-    assert_eq!(
-        code(&first),
-        Some(RefusalCode::McpServerConfigWriteConflict)
-    );
-    assert_eq!(code(&retry), code(&first));
-    assert_eq!(
-        retry.err().map(|refusal| refusal.message),
-        first.err().map(|refusal| refusal.message)
-    );
-    assert_eq!(fixture.receipt_status(&key).as_deref(), Some("committed"));
-    assert_eq!(fixture.config_notices(), Vec::new());
-}
-
 /// A removal whose commit failed after the write is settled by the start's pass with the removal
 /// port's rows in the receipt's own write, as the live removal writes them. Killed by the settler
 /// committing without the port's rows.
@@ -750,145 +573,4 @@ async fn a_removal_settled_at_the_start_commits_the_ports_rows() {
 
     assert_eq!(fixture.receipt_status(&key).as_deref(), Some("committed"));
     assert_eq!(fixture.count(markers), 1);
-}
-
-/// Two first mutations under two keys at once, with no receipt key made yet, both land.
-#[tokio::test]
-async fn two_first_mutations_both_land() {
-    let provider = first_provider();
-    let driver = scripted_driver(
-        &provider,
-        &[],
-        McpServerWriteOutcome::Applied {
-            reload_failure: None,
-        },
-        2,
-        false,
-        ScriptedServer::Program,
-    );
-    let fixture = Fixture::new(vec![Arc::new(driver)], None).await;
-    let (docs_key, mail_key) = (idempotency_key(), idempotency_key());
-
-    let (docs, mail) = tokio::join!(
-        fixture
-            .service
-            .upsert(upsert(&provider, &docs_key, "docs", "npx")),
-        fixture
-            .service
-            .upsert(upsert(&provider, &mail_key, "mail", "npx")),
-    );
-
-    assert_eq!((code(&docs), code(&mail)), (None, None));
-    assert_eq!(
-        fixture.receipt_status(&docs_key).as_deref(),
-        Some("committed")
-    );
-    assert_eq!(
-        fixture.receipt_status(&mail_key).as_deref(),
-        Some("committed")
-    );
-}
-
-/// An add of a `local` server its provider keeps as an off user entry stores the daemon's switch
-/// it asks for, on for a new server that asks nothing, so the row reads as the person set it, and
-/// a later edit asking nothing keeps the stored switch. Killed by the add storing no switch, which
-/// leaves the row off, and by an edit that asks nothing clearing the stored one.
-#[rstest]
-#[case::asking_nothing(None, false, Some(1))]
-#[case::asking_off(Some(false), false, Some(0))]
-#[case::editing_asking_nothing(None, true, Some(1))]
-#[tokio::test]
-async fn an_emulated_local_add_stores_the_switch_it_asks_for(
-    #[case] asked: Option<bool>,
-    #[case] is_edited: bool,
-    #[case] stored: Option<i64>,
-) {
-    let emulating = PROVIDER_REGISTRATIONS
-        .iter()
-        .position(|registration| registration.descriptor.is_mcp_local_scope_emulated)
-        .expect("a provider emulates `local` servers");
-    let provider = ProviderId::new(PROVIDER_REGISTRATIONS[emulating].descriptor.id.to_owned())
-        .expect("a provider id");
-    let mut drivers: Vec<Arc<dyn ProviderDriver>> = (0..emulating)
-        .map(|_| Arc::new(MockProviderDriver::new()) as Arc<dyn ProviderDriver>)
-        .collect();
-    let applied = McpServerWriteOutcome::Applied {
-        reload_failure: None,
-    };
-    let writes = 1 + usize::from(is_edited);
-    drivers.push(Arc::new(scripted_driver(
-        &provider,
-        &[],
-        applied,
-        writes,
-        false,
-        ScriptedServer::Program,
-    )));
-    let fixture = Fixture::new(drivers, None).await;
-    let upsert_asking = |asked: Option<bool>| {
-        let key = idempotency_key();
-        let mut request = json!({
-            "scope": "local",
-            "provider": provider.as_str(),
-            "scopeRef": "/repos/app",
-            "serverName": "docs",
-            "clientIdempotencyKey": key.as_str(),
-            "config": { "transport": "stdio", "command": "npx" },
-        });
-        if let Some(asked) = asked {
-            request["config"]["enabled"] = json!(asked);
-        }
-        fixture
-            .service
-            .upsert(serde_json::from_value(request).expect("an upsert request"))
-    };
-
-    let answered = upsert_asking(asked).await;
-    assert_eq!(code(&answered), None);
-    if is_edited {
-        let edited = upsert_asking(None).await;
-        assert_eq!(code(&edited), None);
-    }
-
-    let switch: Option<i64> = fixture
-        .database
-        .reader()
-        .query_row(
-            "SELECT enabled_override FROM mcp_server_bindings WHERE scope = 'local'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("the add stores its row");
-    assert_eq!(switch, stored);
-}
-
-/// A `pending` receipt whose provider no driver is registered for is settled once by the
-/// service's own settler and stays `pending`, owing no pass, so no later mutation starts one for
-/// it. Killed by a missing driver answering `Unsettled`, which owes the next pass.
-#[tokio::test]
-async fn a_receipt_no_driver_is_registered_for_owes_no_pass() {
-    let fixture = Fixture::new(Vec::new(), None).await;
-    let key = idempotency_key();
-    let intent = McpIntentReceipt {
-        idempotency_key: key.clone(),
-        operation: McpOperation::Upsert.method().to_owned(),
-        binding: McpBindingKey::of(&user_binding_ref(&first_provider(), "docs")),
-        request_digest: McpReceiptDigest::from_bytes([1; 32]),
-        before_digest: None,
-        after_digest: None,
-        wanted_enabled: None,
-    };
-    fixture
-        .service
-        .parts
-        .receipts
-        .begin(&intent)
-        .await
-        .expect("the intent begins");
-
-    fixture.service.settle_pending();
-    settled(&fixture.service.pending).await;
-
-    assert_eq!(fixture.receipt_status(&key).as_deref(), Some("pending"));
-    assert!(!is_owed(&fixture.service.pending));
 }

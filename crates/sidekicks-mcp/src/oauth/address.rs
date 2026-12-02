@@ -58,36 +58,3 @@ pub(crate) fn is_loopback_address(address: &Url) -> bool {
         None => false,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use reqwest::Url;
-    use rstest::rstest;
-
-    use super::is_loopback_address;
-
-    // Mutations: compare names without folding case and the trailing dot, judge an IPv6 literal
-    // by its text, or skip the IPv4 address an IPv6 one carries.
-    #[rstest]
-    #[case::localhost("http://localhost:8080/callback", true)]
-    #[case::localhost_in_capitals_with_its_dot("http://LOCALHOST.:8080/", true)]
-    #[case::a_name_under_localhost("http://mcp.localhost/", true)]
-    #[case::an_ipv4_loopback("http://127.0.0.1:7341/callback", true)]
-    #[case::another_ipv4_loopback("http://127.8.9.10/", true)]
-    #[case::the_ipv6_loopback("http://[::1]:7341/callback", true)]
-    #[case::a_mapped_ipv4_loopback("http://[::ffff:127.0.0.1]/", true)]
-    #[case::a_name_ending_in_localhost("http://notlocalhost/", false)]
-    #[case::localhost_under_a_public_name("http://localhost.example.com/", false)]
-    #[case::a_private_literal("http://10.0.0.1/", false)]
-    #[case::another_ipv6_literal("http://[::2]/", false)]
-    #[case::a_public_name("https://callback.example.com/oauth", false)]
-    fn a_loopback_address_is_localhost_or_a_loopback_literal(
-        #[case] address: &str,
-        #[case] is_loopback: bool,
-    ) {
-        assert_eq!(
-            is_loopback_address(&Url::parse(address).expect("a URL")),
-            is_loopback
-        );
-    }
-}

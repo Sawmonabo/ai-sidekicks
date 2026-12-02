@@ -626,11 +626,6 @@ impl ScriptedGate {
             .send_replace(Some(StepAdmissionOutcome::Admitted));
     }
 
-    /// Returns once a work is enqueued, at once when one was enqueued since the last return.
-    pub(crate) async fn wait_for_entry(&self) {
-        self.entered.notified().await;
-    }
-
     /// The work enqueued so far, in order.
     pub(crate) fn enqueued(&self) -> Vec<StepAdmissionWork> {
         sidekicks_std::mutex_lock::lock(&self.enqueued).clone()

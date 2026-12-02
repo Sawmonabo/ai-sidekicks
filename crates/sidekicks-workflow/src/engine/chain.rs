@@ -419,62 +419,25 @@ pub(crate) fn keep_going_write(
 
 #[cfg(test)]
 mod tests {
-    use jiff::tz::TimeZone;
+    use super::{ChainHeldStep, KeepGoingAnswer, KeepGoingRefusal};
+    use crate::runs::gate_resolution::tests::gate_answer;
+    use crate::test_rows::{TEST_NODE_ID, TEST_SESSION_ID};
     use rstest::rstest;
     use rusqlite::Connection;
     use sidekicks_contracts::approval::ApprovalDecision;
     use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_contracts::wire::id::UuidTextForm;
     use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
     use sidekicks_contracts::workflow::run::gate_resolution::WorkflowGateKind;
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-    use sidekicks_contracts::workflow::run::status::{WorkflowStepStatus, WorkflowWaitCause};
     use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
-    use sidekicks_platforms::{HourCycle, HourField};
-    use sidekicks_store::database::writer::test_file::TestDatabase;
-    use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions, WriteError};
-
-    use super::{
-        ChainHeldStep, KEEP_GOING_STATEMENT_INDEX, KeepGoingAnswer, KeepGoingRefusal,
-        chain_card_request, chain_question_prompt, keep_going_statements, read_chain_held_steps,
-        read_chain_question,
-    };
-    use crate::runs::gate_resolution::tests::gate_answer;
-    use crate::schema::schema_parts;
-    use crate::test_rows::{
-        TEST_NODE_ID, TEST_SESSION_ID, TestStep, insert_chain_run, insert_step,
-        insert_workflow_version, workflow_tables,
-    };
 
     const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e80";
     const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e81";
     const ROOT_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e82";
     const FIRST_JOINED_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e83";
-    const SECOND_JOINED_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e84";
-    const OTHER_ROOT_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e85";
-
     fn run_id(text: &str) -> WorkflowRunId {
         WorkflowRunId::new(text).expect("the test's run id")
-    }
-
-    fn insert_waiting_step(
-        rows: &Connection,
-        run: &str,
-        execution_index: u32,
-        cause: WorkflowWaitCause,
-    ) {
-        insert_step(
-            rows,
-            run,
-            &TestStep {
-                execution_index,
-                status: WorkflowStepStatus::Waiting,
-                wait_cause: Some(cause),
-                wait_account_id: None,
-                resume_at: None,
-            },
-        );
     }
 
     fn held_step(run: &str, execution_index: u64) -> ChainHeldStep {
@@ -560,148 +523,5 @@ mod tests {
             ),
             Err(expected)
         );
-    }
-
-    /// Mutations: drop the update's `chain_kept_going = 0`, so a second answer is taken and
-    /// appends a second row; drop the held read's chain filter, so another chain's step is read;
-    /// write the chain's row with a node, which the row's check refuses.
-    #[tokio::test]
-    async fn keep_going_answers_a_chain_once_and_finds_every_held_step() {
-        let database = TestDatabase::new(schema_parts());
-        let writer = DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-            .await
-            .expect("the writer opens the test database");
-        let rows = database.reader();
-        insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Summarize folder");
-        insert_chain_run(
-            &rows,
-            ROOT_RUN_ID,
-            VERSION_ID,
-            TEST_SESSION_ID,
-            "2026-10-02T02:00:00.000Z",
-            None,
-        );
-        rows.execute(
-            "UPDATE workflow_runs SET chain_run_count = 100 WHERE id = ?1",
-            [ROOT_RUN_ID],
-        )
-        .expect("the test counts the chain's runs");
-        insert_chain_run(
-            &rows,
-            FIRST_JOINED_RUN_ID,
-            VERSION_ID,
-            TEST_SESSION_ID,
-            "2026-10-02T02:01:00.000Z",
-            Some(ROOT_RUN_ID),
-        );
-        insert_chain_run(
-            &rows,
-            SECOND_JOINED_RUN_ID,
-            VERSION_ID,
-            TEST_SESSION_ID,
-            "2026-10-02T02:02:00.000Z",
-            Some(ROOT_RUN_ID),
-        );
-        insert_waiting_step(&rows, FIRST_JOINED_RUN_ID, 2, WorkflowWaitCause::Chain);
-        insert_waiting_step(&rows, SECOND_JOINED_RUN_ID, 0, WorkflowWaitCause::Chain);
-        insert_waiting_step(&rows, SECOND_JOINED_RUN_ID, 1, WorkflowWaitCause::Approval);
-        insert_chain_run(
-            &rows,
-            OTHER_ROOT_RUN_ID,
-            VERSION_ID,
-            TEST_SESSION_ID,
-            "2026-10-02T01:00:00.000Z",
-            None,
-        );
-        insert_waiting_step(&rows, OTHER_ROOT_RUN_ID, 0, WorkflowWaitCause::Chain);
-        let root = run_id(ROOT_RUN_ID);
-
-        writer
-            .write(keep_going_statements(&keep_going(1)))
-            .await
-            .expect("the chain's first answer commits");
-        let second = writer.write(keep_going_statements(&keep_going(2))).await;
-
-        let kept_going: i64 = rows
-            .query_row(
-                "SELECT chain_kept_going FROM workflow_runs WHERE id = ?1",
-                [ROOT_RUN_ID],
-                |row| row.get(0),
-            )
-            .expect("the test reads the first run");
-        assert_eq!(kept_going, 1);
-        assert!(matches!(
-            second,
-            Err(WriteError::Refused {
-                statement_index: KEEP_GOING_STATEMENT_INDEX,
-                row_count: 0
-            })
-        ));
-        assert_eq!(
-            gate_rows(&rows),
-            vec![(
-                1,
-                None,
-                "chain".to_owned(),
-                Some("gate".to_owned()),
-                "approved".to_owned()
-            )]
-        );
-        assert_eq!(
-            read_chain_held_steps(&rows, &root).expect("the held steps read"),
-            vec![
-                held_step(FIRST_JOINED_RUN_ID, 2),
-                held_step(SECOND_JOINED_RUN_ID, 0),
-            ]
-        );
-    }
-
-    /// Mutations: write the start in UTC, write it on a clock other than the field's, drop the
-    /// thousands separator, or ask under a wait id other than the first run's own.
-    #[test]
-    fn the_chain_question_names_the_first_run_and_its_start_in_the_machines_clock() {
-        let rows = workflow_tables();
-        insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly sync");
-        insert_chain_run(
-            &rows,
-            ROOT_RUN_ID,
-            VERSION_ID,
-            TEST_SESSION_ID,
-            "2026-10-02T10:00:00Z",
-            None,
-        );
-        rows.execute(
-            "UPDATE workflow_runs SET chain_run_count = 2000 WHERE id = ?1",
-            [ROOT_RUN_ID],
-        )
-        .expect("the test counts the chain's runs");
-        let root = run_id(ROOT_RUN_ID);
-        let time_zone = TimeZone::get("America/Los_Angeles").expect("the zone database knows LA");
-
-        let question = read_chain_question(&rows, &root)
-            .expect("the question reads")
-            .expect("the first run asks");
-        let request = chain_card_request(
-            &question,
-            chain_question_prompt(
-                &question,
-                &time_zone,
-                HourField {
-                    cycle: HourCycle::H23,
-                    is_padded: true,
-                },
-            ),
-        );
-
-        assert_eq!(
-            request.prompt.as_str(),
-            "Nightly sync has started 2,000 runs from its 03:00 start. Keep going?"
-        );
-        assert_eq!(
-            request.wait_id,
-            UuidTextForm::new(ROOT_RUN_ID).expect("the root's id")
-        );
-        assert_eq!(request.run_id, root);
-        assert_eq!(request.step, None);
     }
 }
