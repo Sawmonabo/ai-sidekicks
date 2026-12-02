@@ -114,7 +114,10 @@ workflow_run_event! {
             "required": ["retriedWorkflowRunId"]
         },
         "else" = { "not": { "required": ["retriedWorkflowRunId"] } },
-        "not" = { "required": ["pinData", "pinDataRef"] },
+        "not" = {
+            "properties": { "pinData": true, "pinDataRef": true },
+            "required": ["pinData", "pinDataRef"]
+        },
     ))]
     pub struct WorkflowRunStartedPayload {
         /// How it was started.

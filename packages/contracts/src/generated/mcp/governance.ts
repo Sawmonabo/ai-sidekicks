@@ -233,10 +233,18 @@ export type McpServerConfigWriteConflictReason =
  */
 export type McpReceiptKeyCause = "receiptKeyLost";
 /**
- * The `mcp.bindingStoreUnavailable` refusal's `data.fields.cause`: the receipt key's cause, or
- * the keychain's when it could not be read.
+ * Why the key a signed-in server's address digest is taken under could not be used: one
+ * `mcp.bindingStoreUnavailable` cause.
  */
-export type McpBindingStoreUnavailableCause = McpReceiptKeyCause | KeychainRefusalCause;
+export type McpAddressKeyCause = "addressKeyDamaged";
+/**
+ * The `mcp.bindingStoreUnavailable` refusal's `data.fields.cause`: the receipt key's cause, the
+ * address key's, or the keychain's when it could not be read.
+ */
+export type McpBindingStoreUnavailableCause =
+  | McpReceiptKeyCause
+  | McpAddressKeyCause
+  | KeychainRefusalCause;
 
 /**
  * The payload of `mcp.server.signIn.completed`: how a sign-in ended. A sign-in that fails after

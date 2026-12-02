@@ -15,9 +15,10 @@ import type {
 
 import type { ProviderAccountReadout } from "./account-readout.js";
 import { MILLISECONDS_PER_DAY, parseInstant } from "#renderer/lib/instant.js";
+import { compareWindowLengths } from "#renderer/store/provider-accounts/fold.js";
 
 /**
- * The current reading for one `(accountId, limitId, windowMins)` key, plus whether it is behind.
+ * The current reading for one `(accountId, limitId, window)` key, plus whether it is behind.
  *
  * `behindAccountGeneration` is carried because a percentage cannot say it: a credential-home
  * rebuild does not clear stored readings, so a figure from an older generation is true about
@@ -111,5 +112,5 @@ function compareQuotaRows(
   right: ProviderAccountUsageWindow,
 ): number {
   const byName = (left.label ?? left.limitId).localeCompare(right.label ?? right.limitId);
-  return byName === 0 ? left.windowMins - right.windowMins : byName;
+  return byName === 0 ? compareWindowLengths(left.windowMins, right.windowMins) : byName;
 }

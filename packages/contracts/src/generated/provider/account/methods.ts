@@ -253,7 +253,7 @@ export interface ProviderAccountCurrentUpdateRequest {
   accountId: ProviderAccountId;
 }
 /**
- * One running session the switch is moving, in place, at its next provider request.
+ * One running session the switch is moving between its turns.
  */
 export interface ProviderAccountMovingSession {
   /**

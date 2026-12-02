@@ -184,7 +184,8 @@ export interface ResolvedAgent {
 }
 /**
  * A provider's own helper as the run it starts names it: the handle the daemon minted for it, the
- * ids its provider gave it and its parent, and the model and effort the start names.
+ * ids its provider gave it and its parent, the ask it was started with, and the model and effort
+ * the start names.
  */
 export interface ProviderChildStart {
   /**
@@ -219,6 +220,10 @@ export interface ProviderChildStart {
    * Its path in its provider's tree, where the provider keeps one.
    */
   providerPath?: string;
+  /**
+   * The ask its provider started it with, whole, where the start names one.
+   */
+  ask?: string;
   /**
    * The model its provider started it on, where the start names one.
    */

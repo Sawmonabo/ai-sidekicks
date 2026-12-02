@@ -6,6 +6,8 @@
 import type { AgentDefinitionId, AgentId } from "./agent/definition.js";
 import type { AgentTreeMember, ChildHandle } from "./agent/tree.js";
 import type { WireInstant } from "./internal/wire-scalars.js";
+import type { ToolCallAction } from "./provider/tool-call.js";
+import type { RunFailureCause } from "./run/failure-cause.js";
 import type { RunId } from "./run/id.js";
 import type { RunState } from "./run/state.js";
 import type {
@@ -127,6 +129,12 @@ export type ChildRunLink =
        */
       state: RunState;
       /**
+       * Whether its provider moved its newest own run, still live, to the background, where it
+       * runs on past the answer to the call that started it; `false` wherever the provider has
+       * no such move.
+       */
+      isInBackground: boolean;
+      /**
        * Its head.
        */
       head: ChildRunHead;
@@ -196,11 +204,37 @@ export interface AgentChildRunLinkListRequest {
   sessionId: SessionId;
 }
 /**
- * What a child's head reads after its name: the model, the effort as one word, the agent that
- * was asked where the child was a peer call, its tokens and spend, when it started, and its
- * ancestry from the lead down to its parent.
+ * Why a child failed, as its `agent.run.failed` recorded it: the typed cause a reader words, and
+ * the provider's own words, each where the failure carried one.
+ */
+export interface ChildRunFailureReason {
+  /**
+   * The typed cause.
+   */
+  failureCause?: RunFailureCause;
+  /**
+   * The provider's own words, shown whole and never parsed.
+   */
+  providerFailureDetail?: string;
+}
+/**
+ * What a child's row and head read: its name and the ask it was dispatched with, then the model,
+ * the effort as one word, the agent that was asked where the child was a peer call, its tool
+ * calls, tokens and spend, when it started and ended, what it is doing, its result and why it
+ * failed, and its ancestry from the lead down to its parent. Whether it waits on an approval is
+ * its link's state.
  */
 export interface ChildRunHead {
+  /**
+   * The name the row draws: a run's agent's, a provider helper's own name, else the role its
+   * provider started it in; `null` where nothing names it.
+   */
+  agentName: string | null;
+  /**
+   * The ask it was dispatched with, whole, or for a helper whose provider's start carries no
+   * ask, the task name it was spawned under, in words; `null` where its start recorded none.
+   */
+  ask: string | null;
   /**
    * The model.
    */
@@ -214,6 +248,10 @@ export interface ChildRunHead {
    */
   viaAgentName?: string;
   /**
+   * The tool calls it made.
+   */
+  toolCount: number;
+  /**
    * Its tokens.
    */
   tokens: number;
@@ -225,6 +263,25 @@ export interface ChildRunHead {
    * When it started.
    */
   startedAt: WireInstant;
+  /**
+   * When it ended, `null` while it is live; its duration runs from `startedAt` to here.
+   */
+  endedAt: WireInstant | null;
+  /**
+   * What it is doing: the action of its newest call that recorded one, as that call's start
+   * recorded it, or as its end named it where the start named no subject; kept once it ends,
+   * `null` before its first.
+   */
+  activity: ToolCallAction | null;
+  /**
+   * Its final message once it ended, cut to [`CHILD_RUN_RESULT_MAX_LEN`] code points; `null`
+   * while it is live or where it sent none.
+   */
+  result: string | null;
+  /**
+   * Why it failed, `null` unless it failed.
+   */
+  failureReason: ChildRunFailureReason | null;
   /**
    * Its ancestry, from the lead down to its parent.
    *

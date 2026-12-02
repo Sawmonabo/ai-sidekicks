@@ -77,12 +77,22 @@ export const WORKFLOW_RUN_NOT_CANCELABLE_CODE = "workflow.run.notCancelable" as 
 /** A resume on a run that is not waiting: there is no wait to lift. */
 export const WORKFLOW_RUN_RESUME_NOT_PARKED_CODE = "workflow.run.resumeNotParked" as const;
 
-/** A version re-pin on a run that is not waiting; a going run is never re-pinned. */
-export const WORKFLOW_RUN_REPAIR_NOT_PARKED_CODE = "workflow.run.repairNotParked" as const;
+/**
+ * A resume on a run whose only waits are on a person's answer or its chain's question: the
+ * answer lifts them, a resume does not. Nothing changes.
+ */
+export const WORKFLOW_RUN_RESUME_AWAITS_ANSWER_CODE = "workflow.run.resumeAwaitsAnswer" as const;
 
 /** A version re-pin while one of the run's steps is still in flight. */
 export const WORKFLOW_RUN_REPAIR_ATTEMPT_IN_FLIGHT_CODE =
   "workflow.run.repairAttemptInFlight" as const;
+
+/**
+ * A version re-pin whose target lacks the node of a failed step the resume would run again;
+ * the refusal names the nodes.
+ */
+export const WORKFLOW_RUN_REPAIR_FAILED_NODE_MISSING_CODE =
+  "workflow.run.repairFailedNodeMissing" as const;
 
 /** A version re-pin whose target cannot account for the steps the run already finished. */
 export const WORKFLOW_RUN_REPAIR_VERSION_UNACCOUNTABLE_CODE =
@@ -499,7 +509,10 @@ export interface WorkflowRunIdempotencyConflictDetails {
   workflowRunId: WorkflowRunId;
 }
 
-export { validateWorkflowCancelReason } from "../../checks/workflow/run/control.js";
+export {
+  validateWorkflowCancelReason,
+  validateWorkflowNodeExecuteScope,
+} from "../../checks/workflow/run/control.js";
 
 /** The methods of {@link WORKFLOW_RUN_CONTROL_METHOD_DESCRIPTORS}, each with its kind. */
 export interface WorkflowRunControlMethodDescriptors {

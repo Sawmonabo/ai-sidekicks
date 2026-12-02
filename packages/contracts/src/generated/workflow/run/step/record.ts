@@ -105,7 +105,7 @@ export type WorkflowStepProcessExit =
        */
       silentSeconds?: never;
       /**
-       * The last lines it printed.
+       * The last lines it printed, as a terminal shows them.
        */
       outputTail: string;
     }
@@ -123,7 +123,7 @@ export type WorkflowStepProcessExit =
        */
       silentSeconds?: never;
       /**
-       * The last lines it printed.
+       * The last lines it printed, as a terminal shows them.
        */
       outputTail: string;
     };
@@ -207,7 +207,7 @@ export type WorkflowStep =
        * The milliseconds the memory gate held the step before it started, summed over
        * every hold; `0` where it was never held.
        */
-      totalPoolWaitMs: number;
+      totalMemoryWaitMs: number;
       /**
        * Never present: only a waiting step names a cause.
        */
@@ -309,7 +309,7 @@ export type WorkflowStep =
        * The milliseconds the memory gate held the step before it started, summed over
        * every hold; `0` where it was never held.
        */
-      totalPoolWaitMs: number;
+      totalMemoryWaitMs: number;
       /**
        * Never present: only a waiting step names a cause.
        */
@@ -412,7 +412,7 @@ export type WorkflowStep =
            * The milliseconds the memory gate held the step before it started, summed over
            * every hold; `0` where it was never held.
            */
-          totalPoolWaitMs: number;
+          totalMemoryWaitMs: number;
           /**
            * The spent account.
            */
@@ -511,7 +511,7 @@ export type WorkflowStep =
            * The milliseconds the memory gate held the step before it started, summed over
            * every hold; `0` where it was never held.
            */
-          totalPoolWaitMs: number;
+          totalMemoryWaitMs: number;
           /**
            * Never present: only an account wait names an account.
            */
@@ -609,7 +609,7 @@ export type WorkflowStep =
            * The milliseconds the memory gate held the step before it started, summed over
            * every hold; `0` where it was never held.
            */
-          totalPoolWaitMs: number;
+          totalMemoryWaitMs: number;
           /**
            * Never present: only an account wait names an account.
            */
@@ -707,7 +707,7 @@ export type WorkflowStep =
            * The milliseconds the memory gate held the step before it started, summed over
            * every hold; `0` where it was never held.
            */
-          totalPoolWaitMs: number;
+          totalMemoryWaitMs: number;
           /**
            * Never present: only an account wait names an account.
            */
@@ -805,7 +805,7 @@ export type WorkflowStep =
            * The milliseconds the memory gate held the step before it started, summed over
            * every hold; `0` where it was never held.
            */
-          totalPoolWaitMs: number;
+          totalMemoryWaitMs: number;
           /**
            * Never present: only an account wait names an account.
            */
@@ -906,7 +906,7 @@ export type WorkflowStep =
        * The milliseconds the memory gate held the step before it started, summed over
        * every hold; `0` where it was never held.
        */
-      totalPoolWaitMs: number;
+      totalMemoryWaitMs: number;
       /**
        * Never present: only a waiting step names a cause.
        */
@@ -1008,7 +1008,7 @@ export type WorkflowStep =
        * The milliseconds the memory gate held the step before it started, summed over
        * every hold; `0` where it was never held.
        */
-      totalPoolWaitMs: number;
+      totalMemoryWaitMs: number;
       /**
        * Never present: only a waiting step names a cause.
        */
@@ -1110,7 +1110,7 @@ export type WorkflowStep =
        * The milliseconds the memory gate held the step before it started, summed over
        * every hold; `0` where it was never held.
        */
-      totalPoolWaitMs: number;
+      totalMemoryWaitMs: number;
       /**
        * Never present: only a waiting step names a cause.
        */
@@ -1212,7 +1212,7 @@ export type WorkflowStep =
        * The milliseconds the memory gate held the step before it started, summed over
        * every hold; `0` where it was never held.
        */
-      totalPoolWaitMs: number;
+      totalMemoryWaitMs: number;
       /**
        * Never present: only a waiting step names a cause.
        */
@@ -1314,7 +1314,7 @@ export type WorkflowStep =
        * The milliseconds the memory gate held the step before it started, summed over
        * every hold; `0` where it was never held.
        */
-      totalPoolWaitMs: number;
+      totalMemoryWaitMs: number;
       /**
        * Never present: only a waiting step names a cause.
        */

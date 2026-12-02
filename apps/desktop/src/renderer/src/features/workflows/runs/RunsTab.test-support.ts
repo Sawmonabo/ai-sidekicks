@@ -110,6 +110,6 @@ export function mintedRunId(index: number): WorkflowRunId {
 }
 
 /** The cursor of the page that starts after `workflowRunId`, in this daemon's own format. */
-function cursorAfter(workflowRunId: WorkflowRunId): WorkflowRunListCursor {
+export function cursorAfter(workflowRunId: WorkflowRunId): WorkflowRunListCursor {
   return `after:${workflowRunId}` as WorkflowRunListCursor;
 }

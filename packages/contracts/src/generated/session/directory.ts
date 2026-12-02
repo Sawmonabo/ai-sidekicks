@@ -462,6 +462,26 @@ export interface SessionWorkingFolderUpdateResponse {
   path: string;
 }
 /**
+ * The `session.pendingWorkingFolder.changed` payload: the move that waits for the session's run
+ * to end, as `session.read`'s `pendingWorkingFolder` reads it after the change, so every window
+ * of the session follows one value.
+ */
+export interface SessionPendingWorkingFolderChangedPayload {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The move that waits now, or `null` when none does.
+   */
+  pendingWorkingFolder: {
+    /**
+     * The folder it moves to.
+     */
+    path: string;
+  } | null;
+}
+/**
  * The terminal pane's held read. The daemon answers once its sessions list or any session's agent
  * list moves past `afterRevision`, or after 10 s with nothing changed.
  */
@@ -537,6 +557,8 @@ export interface SessionOverviewReadResponse {
     state: RemoteControlState;
   };
 }
+
+export { validateSessionPendingWorkingFolderChangedPayload } from "../checks/session/directory.js";
 
 /** The methods of {@link SESSION_DIRECTORY_METHOD_DESCRIPTORS}, each with its kind. */
 export interface SessionDirectoryMethodDescriptors {

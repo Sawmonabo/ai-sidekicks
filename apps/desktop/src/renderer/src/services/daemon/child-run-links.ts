@@ -69,14 +69,15 @@ export function createChildRunLinks(
 
 /**
  * The kinds that move the session's child links: every run state change (a child queued, started,
- * waiting, finished), a provider's helper starting or ending, and `agent.run.rejected`, the only
- * record of a refused create (no link row is left).
+ * waiting, finished), a provider's helper starting, ending or moving to the background, and
+ * `agent.run.rejected`, the only record of a refused create (no link row is left).
  */
 const CHILD_RUN_LINK_EVENT_KINDS: readonly SessionEventType[] = [
   ...RUN_STATE_EVENT_TYPES,
   "agent.subagent.started",
   "agent.subagent.completed",
   "agent.subagent.stopped",
+  "agent.subagent.backgrounded",
   "agent.run.rejected",
 ];
 

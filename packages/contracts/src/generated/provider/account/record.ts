@@ -674,6 +674,7 @@ export interface ProviderLookAgainRemedy {
 /**
  * One quota reading for one window of one limit of one account, keyed by all three: a provider
  * can publish several limits that share a window length, and one limit with two windows at once.
+ * A window is named by its length, or by its label where the provider sent no length.
  */
 export interface ProviderAccountUsageWindow {
   /**
@@ -686,11 +687,12 @@ export interface ProviderAccountUsageWindow {
    */
   limitId: string;
   /**
-   * The window's length in minutes.
+   * The window's length in minutes; absent where the provider sent none.
    */
-  windowMins: number;
+  windowMins?: number;
   /**
-   * The provider's own label for the window, never parsed.
+   * The window's label, never parsed: the provider's own, or on a window the provider sent with
+   * no length, the name its own app draws it by.
    */
   label?: string;
   /**

@@ -333,9 +333,10 @@ export interface ProviderBuiltInTool {
 }
 /**
  * One provider's section as `provider.list` reads it, one per registered driver: the fixed facts
- * its driver declares, the rows every provider offers, and the rows and session options its driver
- * declares with their live values. `helpersAtOnce` is `null` for no limit and `0` for none; the
- * compaction bound is `null` until the provider has been read.
+ * its driver declares, the moves to the background it can make, the rows every provider offers,
+ * and the rows and session options its driver declares with their live values. `helpersAtOnce` is
+ * `null` for no limit and `0` for none; the compaction bound is `null` until the provider has
+ * been read.
  */
 export interface ProviderSection {
   /**
@@ -346,6 +347,10 @@ export interface ProviderSection {
    * The provider's name as a person reads it.
    */
   name: string;
+  /**
+   * The word a person types to run the provider, such as `codex`.
+   */
+  commandWord: string;
   /**
    * The words its plan ids read as, unique by plan id; may be empty.
    */
@@ -392,6 +397,16 @@ export interface ProviderSection {
    * How many helpers run at once: `null` for no limit, `0` for none.
    */
   helpersAtOnce: number | null;
+  /**
+   * Whether it can move a running command the agent waits on to the background, as its
+   * recorded capabilities declare; `false` until the provider has been read.
+   */
+  canMoveCommandToBackground: boolean;
+  /**
+   * Whether it can move a helper of its own that a thread waits on to the background, as its
+   * recorded capabilities declare; `false` until the provider has been read.
+   */
+  canMoveHelperToBackground: boolean;
   /**
    * The compaction threshold, `null` until the provider has been read.
    */

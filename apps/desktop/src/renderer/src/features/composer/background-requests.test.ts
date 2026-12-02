@@ -93,7 +93,10 @@ describe("Ctrl+B — move to background", () => {
 
     expect(press.defaultPrevented).toBe(true);
     expect(send).toHaveBeenCalledTimes(1);
-    expect(send).toHaveBeenCalledWith({ sessionId: SESSION_ID, commandId: "cmd-tests" });
+    expect(send).toHaveBeenCalledWith({
+      sessionId: SESSION_ID,
+      target: { kind: "command", commandId: "cmd-tests" },
+    });
   });
 
   it("leaves Ctrl+B to the line while no running command can move", () => {

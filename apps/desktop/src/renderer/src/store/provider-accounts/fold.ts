@@ -1,9 +1,10 @@
-// The account quota fold: which reading is current for each `(accountId, limitId, windowMins)`,
-// and how it is read out. It is pure and opens no wire, so tests drive it without a bridge.
+// The account quota fold: which reading is current for each `(accountId, limitId, window)`, and
+// how it is read out. It is pure and opens no wire, so tests drive it without a bridge.
 //
-// The key holds all three because neither the limit id nor the length alone tells windows apart:
+// The key holds all three because neither the limit id nor the window alone tells windows apart:
 // one provider publishes several limits of one length, and another files two windows of
-// different lengths under one limit id.
+// different lengths under one limit id. A window is named by its length, or by its label where
+// the provider sent no length.
 //
 // Supersession is two rules in one order. A same-window reading never moves backward, and that
 // guard runs first: consumption inside one window rises monotonically, so a lower
@@ -33,8 +34,11 @@ import {
 export interface ProviderQuotaReading {
   readonly accountId: string;
   readonly limitId: string;
-  /** The window's length in minutes, which tells apart two windows of one limit. */
-  readonly windowMins: number;
+  /**
+   * The window's length in minutes, which tells apart two windows of one limit; `undefined`
+   * where the provider sent none and the window's label names it.
+   */
+  readonly windowMins: number | undefined;
   /** What the account is named by. */
   readonly accountLabel: string;
   /**
@@ -98,6 +102,14 @@ export function decideUsageWindowMerge(
 }
 
 /**
+ * Two windows of one limit in length order, a window the provider sent with no length first, so a
+ * list of them keeps its places from render to render.
+ */
+export function compareWindowLengths(left: number | undefined, right: number | undefined): number {
+  return (left ?? 0) - (right ?? 0);
+}
+
+/**
  * Whether two readings describe the same limit window.
  *
  * Only readings under one key are compared, so the account and the length already match. An
@@ -156,7 +168,7 @@ export class ProviderAccountFold {
     }
   }
 
-  /** Merge one reading under its `(accountId, limitId, windowMins)` key, and say what that did. */
+  /** Merge one reading under its `(accountId, limitId, window)` key, and say what that did. */
   public mergeUsageWindow(usageWindow: ProviderAccountUsageWindow): UsageWindowMergeDisposition {
     const key = quotaKey(usageWindow);
     const held = this.#windowsByKey.get(key);
@@ -205,7 +217,7 @@ export class ProviderAccountFold {
   }
 
   /**
-   * Every quota reading currently held, one per `(accountId, limitId, windowMins)`: the
+   * Every quota reading currently held, one per `(accountId, limitId, window)`: the
    * superseded set, not everything ever seen. A view that renders a window's own members reads
    * the wire row rather than a projection of it.
    */
@@ -249,15 +261,17 @@ function readingFor(
 }
 
 /**
- * The `(accountId, limitId, windowMins)` key, spelled once through the console's tuple encoder.
- * `limitId` is free-form on the wire, so a plain separator join could fold two limits of one
- * account onto one reading.
+ * The `(accountId, limitId, window)` key, spelled once through the console's tuple encoder, the
+ * window by its length or, with none, by its label. `limitId` is free-form on the wire, so a
+ * plain separator join could fold two limits of one account onto one reading.
  */
 function quotaKey(usageWindow: ProviderAccountUsageWindow): string {
+  const { windowMins } = usageWindow;
   return structuralKey([
     usageWindow.accountId,
     usageWindow.limitId,
-    String(usageWindow.windowMins),
+    windowMins === undefined ? "label" : "length",
+    windowMins === undefined ? (usageWindow.label ?? "") : String(windowMins),
   ]);
 }
 
@@ -271,5 +285,5 @@ function compareByLabels(left: ProviderQuotaReading, right: ProviderQuotaReading
     return byAccount;
   }
   const byLimit = left.limitLabel.localeCompare(right.limitLabel);
-  return byLimit === 0 ? left.windowMins - right.windowMins : byLimit;
+  return byLimit === 0 ? compareWindowLengths(left.windowMins, right.windowMins) : byLimit;
 }

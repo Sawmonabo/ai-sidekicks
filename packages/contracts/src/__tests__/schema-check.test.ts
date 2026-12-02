@@ -10,6 +10,7 @@ import { validateArtifactReadRequest } from "../generated/artifacts/operations.j
 import { validateHostingAddress } from "../generated/git/shared.js";
 import { validateMcpServerReadResponse } from "../generated/mcp/server.js";
 import { validatePreviewPortTicketIssueResponse } from "../generated/preview/port.js";
+import { validateQueueItemSummary } from "../generated/run/queue.js";
 import {
   PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN,
   validateProviderAccountSignInResponse,
@@ -20,6 +21,7 @@ import { validateTranscriptBodyReadResponse } from "../generated/transcript/oper
 import { validateTranscriptRowContent } from "../generated/transcript/row.js";
 import { WEB_ADDRESS_FAULTS } from "../generated/web-address.js";
 import { validateWorkflowRunReadResponse } from "../generated/workflow/run/records.js";
+import { validateWorkflowStep } from "../generated/workflow/run/step/record.js";
 import { jsonUtf8ByteLength } from "../jsonrpc/byte-length.js";
 import { SCHEMA_FORMATS, wireByteLength, type SchemaCheck } from "../schema-check.js";
 import { webAddressFault } from "../web-address/rule.js";
@@ -149,5 +151,94 @@ describe("the generated checks of tagged unions", () => {
   it.each(taggedUnionCases.cases)("take $name, which the Rust type takes", ({ type, value }) => {
     const check = TAGGED_UNION_CHECKS[type]!;
     expect(check(value), JSON.stringify(check.errors)).toBe(true);
+  });
+});
+
+// A union whose arms share a tag and differ by another, each arm closed: the check reads every
+// arm's own tag before the closed object refuses a member, so a valid arm past the first is taken
+// and a member no arm declares is still refused.
+const WAITING_STEP = {
+  status: "waiting",
+  workflowRunId: "9b2f1c3e-4d5a-4b6c-8d7e-0f1a2b3c4d5e",
+  nodeId: "review",
+  attempt: 1,
+  executionIndex: 0,
+  source: [],
+  startedAt: "2026-11-09T06:00:00.000Z",
+  inputRef: { kind: "inline", items: [] },
+  outputRef: { kind: "inline", items: [] },
+  logRef: { kind: "inline", items: [] },
+  totalMemoryWaitMs: 0,
+};
+
+const WAITING_STEPS: readonly (readonly [string, Readonly<Record<string, unknown>>])[] = [
+  [
+    "account",
+    {
+      waitCause: "account",
+      waitAccount: {
+        providerAccountId: "019b7a40-0280-75e5-8510-ada11a5a7201",
+        provider: "claude",
+        label: "Work",
+      },
+    },
+  ],
+  [
+    "reply",
+    {
+      waitCause: "reply",
+      question: {
+        questionId: "019b7a40-0280-75e5-8510-ada11a5a7001",
+        waitId: "019b7a40-0280-75e5-8510-ada11a5a7101",
+        prompt: "Which label should these issues get?",
+      },
+    },
+  ],
+  ["approval", { waitCause: "approval" }],
+  ["form", { waitCause: "form" }],
+  ["chain", { waitCause: "chain" }],
+];
+
+const QUEUED_MESSAGE = {
+  kind: "message",
+  id: "019b7a40-0280-75e5-8510-ada11a5a7301",
+  position: 0,
+  content: "Rename the config loader",
+  isSentNow: false,
+  createdAt: "2026-11-09T06:00:00.000Z",
+  updatedAt: "2026-11-09T06:01:00.000Z",
+};
+
+const QUEUE_ITEM_STATES: readonly (readonly [string, Readonly<Record<string, unknown>>])[] = [
+  ["admitted", { state: "admitted" }],
+  ["superseded", { state: "superseded" }],
+  ["canceled", { state: "canceled" }],
+  ["notDelivered", { state: "notDelivered", notDeliveredReason: { kind: "timedOut" } }],
+];
+
+const interrupt = taggedUnionCases.cases.find(
+  (taggedCase) => taggedCase.type === "AgentRunInterveneRequest",
+)?.value;
+
+describe("the generated checks of a union whose arms share a tag", () => {
+  it.each(WAITING_STEPS)("take a step waiting on its %s", (_cause, arm) => {
+    const step = { ...WAITING_STEP, ...arm };
+    expect(validateWorkflowStep(step), JSON.stringify(validateWorkflowStep.errors)).toBe(true);
+    expect(validateWorkflowStep({ ...step, undeclared: true })).toBe(false);
+  });
+
+  it.each(QUEUE_ITEM_STATES)("take a queued message once it is %s", (_state, arm) => {
+    const item = { ...QUEUED_MESSAGE, ...arm };
+    expect(validateQueueItemSummary(item), JSON.stringify(validateQueueItemSummary.errors)).toBe(
+      true,
+    );
+    expect(validateQueueItemSummary({ ...item, undeclared: true })).toBe(false);
+  });
+
+  it("refuses an interrupt carrying a member no arm declares", () => {
+    expect(validateAgentRunInterveneRequest(interrupt)).toBe(true);
+    expect(validateAgentRunInterveneRequest({ ...(interrupt as object), undeclared: true })).toBe(
+      false,
+    );
   });
 });

@@ -3,9 +3,12 @@
 
 // Undo: the dry run, the undo itself with edit and resend, the event every undo settles with, and the list of a session's snapshots.
 
+import type { AgentTreeMember } from "../agent/tree.js";
 import type { AttachmentReferenceList } from "../artifacts/attachment-reference.js";
+import type { CommandId } from "../command.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
-import type { QueuedSkillPick } from "../run/queue.js";
+import type { RunId } from "../run/id.js";
+import type { QueueItemId, QueuedSkillPick } from "../run/queue.js";
 import type { EventCursor, SessionId } from "./id.js";
 
 /**
@@ -55,8 +58,9 @@ export type SessionRestoreSkipReason =
   | "branchMovedByCommand";
 /**
  * What an undo, or an edit and resend, reports, split on `outcome`: a finished undo with what
- * was asked, what went back and the daemon's reason for every asked-for part that did not, or an
- * edit and resend whose undo applied and whose send failed.
+ * was asked, what went back and the daemon's reason for every asked-for part that did not, an
+ * edit and resend whose undo applied and whose send failed, or an undo that moved nothing because
+ * more runs after its point than the person agreed to stop.
  */
 export type SessionRestoreOutcome =
   | {
@@ -84,6 +88,13 @@ export type SessionRestoreOutcome =
        * The send's reason.
        */
       reason: string;
+    }
+  | {
+      outcome: "stopsChanged";
+      /**
+       * What the undo would stop now.
+       */
+      stops: SessionRestoreStops;
     };
 
 /**
@@ -148,6 +159,30 @@ export interface SessionRestoreAlsoChanged {
   paths: string[];
 }
 /**
+ * What an undo stops, each started after its point and still running, with the lead's own live
+ * turn where a restore of the files alone ends it: the dry run names them, and the undo is sent
+ * back the ones the person agreed to stop.
+ */
+export interface SessionRestoreStops {
+  /**
+   * The running commands.
+   */
+  commandIds: CommandId[];
+  /**
+   * The commands whose wrapper started after the point and whose command the provider has not
+   * named yet, each by its wrapper's process id.
+   */
+  unnamedCommandWrappers: number[];
+  /**
+   * The running agents.
+   */
+  agents: AgentTreeMember[];
+  /**
+   * The lead run whose live turn a restore of the files alone ends, counted with the agents.
+   */
+  leadRunId?: RunId;
+}
+/**
  * Asks what an undo would do, and changes nothing.
  */
 export interface SessionRestorePreviewRequest {
@@ -166,10 +201,10 @@ export interface SessionRestorePreviewRequest {
 }
 /**
  * What an undo would do. `fileCount` and `lineCount` are the files it would put back and the
- * lines across them; `affectedChildCount` and `runningCommands` count the agents and commands
- * started after the point that are still running, which the undo stops first. `ignoredFolders`
- * and `commandsRanAfterPoint` feed the notice shown whenever a command ran after the point;
- * `alsoChangedBy` names the paths another session changed since the point.
+ * lines across them; `stops` names the agents and commands started after the point that are still
+ * running, which the undo stops first. `ignoredFolders` and `commandsRanAfterPoint` feed the
+ * notice shown whenever a command ran after the point; `alsoChangedBy` names the paths another
+ * session changed since the point.
  */
 export interface SessionRestorePreviewResponse {
   /**
@@ -185,13 +220,10 @@ export interface SessionRestorePreviewResponse {
    */
   skipped: SessionRestoreSkippedFile[];
   /**
-   * The agents started after the point that are still running.
+   * The agents and commands started after the point that are still running, and the lead's
+   * live turn where a restore of the files alone ends it.
    */
-  affectedChildCount: number;
-  /**
-   * The commands started after the point that are still running.
-   */
-  runningCommands: number;
+  stops: SessionRestoreStops;
   /**
    * The folders the project ignores, never put back.
    */
@@ -204,14 +236,21 @@ export interface SessionRestorePreviewResponse {
    * The paths other sessions changed since the point.
    */
   alsoChangedBy: SessionRestoreAlsoChanged[];
+  /**
+   * The person's messages that undo together with the target because they reached the
+   * provider together, from the group's first, in send order, which the ask counts; empty
+   * where the undo goes back to the target alone.
+   */
+  undoneTogether: QueueItemId[];
 }
 /**
  * The edited message an edit and resend sends once the undo has applied, with its files, the
- * skills picked for it and the output-speed level its turn alone runs at, as a send carries them.
+ * skills picked for it and the output-speed level its turn alone runs at, as a send carries them;
+ * like a send, it holds words or at least one file.
  */
 export interface SessionRestoreResend {
   /**
-   * The edited message.
+   * The edited message's words; blank only where `attachments` holds a file.
    */
   content: string;
   /**
@@ -232,6 +271,8 @@ export interface SessionRestoreResend {
  * `clientIdempotencyKey` is unique within the session, so a retried undo never cuts twice.
  * `includeAlsoChanged` puts back the paths another session also changed since the point.
  * `resend` goes only with the conversation and the files together; a narrower scope is refused.
+ * `stops` names what the person agreed the undo stops; when more runs now, nothing moves and the
+ * undo answers what it would stop.
  */
 export interface SessionRestoreRequest {
   /**
@@ -254,6 +295,10 @@ export interface SessionRestoreRequest {
    * Whether to put back the paths another session also changed.
    */
   includeAlsoChanged: boolean;
+  /**
+   * The commands and agents the person agreed the undo stops, as the dry run named them.
+   */
+  stops: SessionRestoreStops;
   /**
    * The edited message to send once the undo has applied.
    */
@@ -328,6 +373,7 @@ export {
   validateSessionRestoreScope,
   validateSessionRestoreSkipReason,
   validateSessionRestoreSkippedFile,
+  validateSessionRestoreStops,
   validateSessionRestoreTarget,
   validateSessionRestoredScope,
   validateSnapshotId,

@@ -40,6 +40,13 @@ export const MCP_APPROVAL_MODES = ["auto", "prompt", "writes", "approve"] as con
  */
 export const MCP_REQUEST_TEXT_MAX_LEN = 8192 as const;
 
+/**
+ * The fewest code points, after trimming the whitespace JavaScript's `trim()` takes, a
+ * registry search query holds for the daemon to send it; a shorter one answers no servers, so
+ * a client searches only from this length.
+ */
+export const MCP_REGISTRY_MIN_QUERY_LENGTH = 3 as const;
+
 /** Every tool override facet, in declaration order. */
 export const MCP_TOOL_OVERRIDE_FACETS = ["enabled", "approvalMode", "idempotencyClass"] as const;
 
@@ -2791,8 +2798,9 @@ export type McpServerReconnectRequest =
 
 /**
  * What a provider's driver declares about the servers it takes: the transports it reaches them
- * over and the members it reads beyond the ones every provider reads. The desktop's form offers
- * only these, and the daemon refuses any other.
+ * over, the members it reads beyond the ones every provider reads, and whether its `local` scope
+ * is the daemon's emulation. The desktop's form offers only these, and the daemon refuses any
+ * other.
  */
 export interface ProviderMcpDeclaration {
   /**
@@ -2805,6 +2813,12 @@ export interface ProviderMcpDeclaration {
    * The members it reads beyond the shared ones; may be empty.
    */
   configMembers: McpDeclaredConfigMember[];
+  /**
+   * Whether a `local` server is an entry in the provider's user file kept switched off and
+   * switched on by the daemon in that project's sessions, so the provider's own command shows
+   * it as switched off in every folder.
+   */
+  isLocalScopeEmulated: boolean;
 }
 /**
  * One live session's observation of one binding, kept per session because two sessions'
@@ -2942,8 +2956,23 @@ export interface McpProviderReadFailure {
   cause: string;
 }
 /**
- * What `mcp.server.list` answers with: the bindings of every provider whose read answered, and
- * each provider whose read failed.
+ * A project root part of whose MCP config a provider's read could not read. It carries no
+ * system error text; the daemon's log keeps that.
+ */
+export interface McpRootReadFailure {
+  /**
+   * The provider.
+   */
+  provider: ProviderId;
+  /**
+   * The root, with the distribution it is in.
+   */
+  root: PlacedPath;
+}
+/**
+ * What `mcp.server.list` answers with: the bindings of every provider whose read answered, each
+ * provider whose read failed, and each project root part of whose config a provider could not
+ * read.
  */
 export interface McpServerListResponse {
   /**
@@ -2955,6 +2984,12 @@ export interface McpServerListResponse {
    * every provider answered.
    */
   failedProviders: McpProviderReadFailure[];
+  /**
+   * One entry per project root and provider where part of the provider's config for that root
+   * could not be read; the root's other bindings are still in `servers`. Empty when every root
+   * was read whole.
+   */
+  failedRoots: McpRootReadFailure[];
 }
 /**
  * What `mcp.server.read` answers with.
@@ -2967,7 +3002,8 @@ export interface McpServerReadResponse {
 }
 /**
  * Searches the public MCP Registry for servers to add. The daemon makes the call, only when the
- * person types, and keeps nothing past the page it answers.
+ * person types, and keeps nothing past the page it answers; a query under
+ * [`MCP_REGISTRY_MIN_QUERY_LENGTH`] code points, trimmed, answers no servers.
  */
 export interface McpRegistrySearchRequest {
   /**

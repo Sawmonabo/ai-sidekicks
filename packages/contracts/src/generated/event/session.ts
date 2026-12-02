@@ -44,6 +44,7 @@ import type {
   QuestionAskedPayload,
   QuestionCanceledPayload,
   QuestionOpenedPayload,
+  QuestionWaitSettledPayload,
 } from "../question.js";
 import type { RelayPinRefusedPayload } from "../relay.js";
 import type { RepoMountHealthChangedPayload, WorkspaceLifecyclePayload } from "../repo/mount.js";
@@ -105,6 +106,7 @@ import type {
   SessionSpendLimitReachedPayload,
 } from "../session/controls/events.js";
 import type { SessionConvertedPayload } from "../session/convert.js";
+import type { SessionPendingWorkingFolderChangedPayload } from "../session/directory.js";
 import type {
   SessionAdvisorChangedPayload,
   SessionCreatedPayload,
@@ -125,12 +127,17 @@ import type {
   WorkflowVersionCreatedPayload,
 } from "../workflow/definition/events.js";
 import type {
+  WorkflowChainRunJoinedPayload,
   WorkflowGateReachedPayload,
   WorkflowResultsPostedPayload,
   WorkflowRunCanceledPayload,
+  WorkflowRunCancelingPayload,
   WorkflowRunCompletedPayload,
+  WorkflowRunCrashedPayload,
   WorkflowRunDeletedPayload,
   WorkflowRunFailedPayload,
+  WorkflowRunFailingPayload,
+  WorkflowRunKeepChangedPayload,
   WorkflowRunResumedPayload,
   WorkflowRunStartedPayload,
   WorkflowRunWaitingPayload,
@@ -147,7 +154,7 @@ import type {
   WorkflowPhaseRetriedPayload,
   WorkflowPhaseStartedPayload,
   WorkflowPhaseSuspendedPayload,
-  WorkflowPhaseWaitingOnPoolPayload,
+  WorkflowPhaseWaitingOnMemoryPayload,
   WorkflowStepCanceledPayload,
   WorkflowStepCompletedPayload,
   WorkflowStepFailedPayload,
@@ -202,6 +209,7 @@ export const SESSION_EVENT_TYPES = [
   "agent.subagent.started",
   "agent.subagent.completed",
   "agent.subagent.stopped",
+  "agent.subagent.backgrounded",
   "agent.run.providerInitialized",
   "agent.turn.started",
   "agent.turn.steered",
@@ -225,6 +233,7 @@ export const SESSION_EVENT_TYPES = [
   "question.asked",
   "question.opened",
   "question.canceled",
+  "question.wait.settled",
   "user.message.sent",
   "agent.queueItem.created",
   "agent.queueItem.admitted",
@@ -259,6 +268,7 @@ export const SESSION_EVENT_TYPES = [
   "session.converted",
   "session.branch.changed",
   "session.sweptToCheckout",
+  "session.pendingWorkingFolder.changed",
   "agent.providerBinding.changed",
   "agent.providerBinding.changeFailed",
   "approval.requested",
@@ -285,12 +295,17 @@ export const SESSION_EVENT_TYPES = [
   "terminal.control.changed",
   "workflow.run.started",
   "workflow.run.resumed",
+  "workflow.run.canceling",
+  "workflow.run.failing",
   "workflow.run.canceled",
+  "workflow.run.crashed",
   "workflow.run.deleted",
+  "workflow.run.keepChanged",
+  "workflow.chain.runJoined",
   "workflow.results.posted",
   "workflow.phase.suspended",
   "workflow.phase.failed",
-  "workflow.phase.waitingOnPool",
+  "workflow.phase.waitingOnMemory",
   "workflow.step.started",
   "workflow.step.completed",
   "workflow.step.failed",
@@ -436,6 +451,10 @@ export type SessionEvent =
       payload: SubagentLifecyclePayload;
     }
   | {
+      type: "agent.subagent.backgrounded";
+      payload: SubagentLifecyclePayload;
+    }
+  | {
       type: "agent.run.providerInitialized";
       payload: AgentRunProviderInitializedPayload;
     }
@@ -526,6 +545,10 @@ export type SessionEvent =
   | {
       type: "question.canceled";
       payload: QuestionCanceledPayload;
+    }
+  | {
+      type: "question.wait.settled";
+      payload: QuestionWaitSettledPayload;
     }
   | {
       type: "user.message.sent";
@@ -664,6 +687,10 @@ export type SessionEvent =
       payload: SessionSweptToCheckoutPayload;
     }
   | {
+      type: "session.pendingWorkingFolder.changed";
+      payload: SessionPendingWorkingFolderChangedPayload;
+    }
+  | {
       type: "agent.providerBinding.changed";
       payload: AgentProviderBindingChangedPayload;
     }
@@ -768,12 +795,32 @@ export type SessionEvent =
       payload: WorkflowRunResumedPayload;
     }
   | {
+      type: "workflow.run.canceling";
+      payload: WorkflowRunCancelingPayload;
+    }
+  | {
+      type: "workflow.run.failing";
+      payload: WorkflowRunFailingPayload;
+    }
+  | {
       type: "workflow.run.canceled";
       payload: WorkflowRunCanceledPayload;
     }
   | {
+      type: "workflow.run.crashed";
+      payload: WorkflowRunCrashedPayload;
+    }
+  | {
       type: "workflow.run.deleted";
       payload: WorkflowRunDeletedPayload;
+    }
+  | {
+      type: "workflow.run.keepChanged";
+      payload: WorkflowRunKeepChangedPayload;
+    }
+  | {
+      type: "workflow.chain.runJoined";
+      payload: WorkflowChainRunJoinedPayload;
     }
   | {
       type: "workflow.results.posted";
@@ -788,8 +835,8 @@ export type SessionEvent =
       payload: WorkflowPhaseFailedPayload;
     }
   | {
-      type: "workflow.phase.waitingOnPool";
-      payload: WorkflowPhaseWaitingOnPoolPayload;
+      type: "workflow.phase.waitingOnMemory";
+      payload: WorkflowPhaseWaitingOnMemoryPayload;
     }
   | {
       type: "workflow.step.started";

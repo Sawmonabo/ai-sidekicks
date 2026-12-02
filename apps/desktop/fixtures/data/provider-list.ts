@@ -14,8 +14,10 @@ import type { ScenarioReply } from "#renderer/services/daemon/scenario/reply.fix
 
 /** The two providers' sections, Claude Code first, then Codex, each plan word its driver's own. */
 export const PROVIDER_SECTIONS: readonly ProviderSection[] = [
-  providerSection("claude" as ProviderId, "Claude Code", []),
-  providerSection("codex" as ProviderId, "Codex", [{ plan: "team", word: "Business" }]),
+  providerSection("claude" as ProviderId, "Claude Code", "claude", false, []),
+  providerSection("codex" as ProviderId, "Codex", "codex", true, [
+    { plan: "team", word: "Business" },
+  ]),
 ];
 
 /** The `provider.list` reply every scenario answers with. */
@@ -24,24 +26,32 @@ export const PROVIDER_LIST_REPLY: ScenarioReply = {
   result: { providers: [...PROVIDER_SECTIONS] } satisfies ProviderListResponse,
 };
 
-/** One provider's section, named, with its plan words and otherwise empty. */
+/**
+ * One provider's section, named, with its command word, whether its driver emulates a `local`
+ * tool-server scope, and its plan words, and otherwise empty.
+ */
 function providerSection(
   provider: ProviderId,
   name: string,
+  commandWord: string,
+  isLocalScopeEmulated: boolean,
   planWords: readonly ProviderPlanWord[],
 ): ProviderSection {
   return {
     provider,
     name,
+    commandWord,
     planWords: [...planWords],
     builtInTools: [],
     appSetEnvironmentNames: [],
-    mcp: { transports: ["stdio"], configMembers: [] },
+    mcp: { transports: ["stdio"], configMembers: [], isLocalScopeEmulated },
     skillNameMaxLength: null,
     voiceKinds: [],
     places: [{ installation: null, commandPath: null, checkedAt: null }],
     availableForNewSessions: true,
     helpersAtOnce: null,
+    canMoveCommandToBackground: false,
+    canMoveHelperToBackground: false,
     autoCompactPercent: null,
     rows: [],
     sessionOptions: [],

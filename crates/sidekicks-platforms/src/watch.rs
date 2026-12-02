@@ -171,7 +171,8 @@ impl FileAppendWatch {
     /// with the system's error when the file cannot be read or the watch fails, and with
     /// `InvalidData` once the file is shorter than the bytes already handed back, as a truncated
     /// file is; a command that empties and rewrites its own output between two reads loses the
-    /// bytes up to where the last read stopped.
+    /// bytes up to where the last read stopped. Dropping the wait loses no byte: the next call or
+    /// [`Self::drain`] hands back what a read it began took.
     pub async fn next_appended(&mut self) -> io::Result<Vec<u8>> {
         let mut buffer = vec![0_u8; APPEND_READ_LIMIT];
         loop {
@@ -195,7 +196,9 @@ impl FileAppendWatch {
         Ok(buffer)
     }
 
-    // Reads into `buffer` what was appended since the last read, counting it handed back.
+    // Reads into `buffer` what was appended since the last read, counting it handed back. A read
+    // that a dropped `next_appended` began finishes in the next read and answers what the file held
+    // then, so an empty answer while the length measured first is past the offset is read again.
     async fn read_appended(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let length = self.file.metadata().await?.len();
         if length < self.offset {
@@ -207,7 +210,10 @@ impl FileAppendWatch {
                 ),
             ));
         }
-        let count = self.file.read(buffer).await?;
+        let mut count = self.file.read(buffer).await?;
+        if count == 0 && length > self.offset {
+            count = self.file.read(buffer).await?;
+        }
         self.offset += u64::try_from(count).map_err(io::Error::other)?;
         Ok(count)
     }

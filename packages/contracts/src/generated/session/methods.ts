@@ -290,8 +290,9 @@ export interface SessionReadResponse {
    */
   liveRuns: SessionLiveRun[];
   /**
-   * The newest event of each kind a reader keeps a standing fact from, in sequence order, so a
-   * window opened below them still reads those facts.
+   * The events a reader keeps a standing fact from, in sequence order, so a window opened below
+   * them still reads those facts: the newest of each kind and subject, and each notice that
+   * still stands.
    */
   standingEvents: SessionStandingEvent[];
 }

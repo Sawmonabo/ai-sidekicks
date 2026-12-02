@@ -14,8 +14,8 @@ export type RunRefusedOrigin = "provider" | "daemon";
 /**
  * Why a run failed, on `agent.run.failed`, discriminated on `cause`: the refusal, the provider's
  * usage limit, the provider's spent retries, a setup gate's failure, a turn too long for the
- * context window, or no flex capacity for a turn on flex. A reload redraws the run's last row from
- * this cause alone.
+ * context window, no flex capacity for a turn on flex, or a helper's lead's process ending. A
+ * reload redraws the run's last row from this cause alone.
  */
 export type RunFailureCause =
   | {
@@ -99,6 +99,13 @@ export type RunFailureCause =
        * Always `provider`.
        */
       origin: "provider";
+    }
+  | {
+      cause: "leadProcessEnded";
+      /**
+       * Always `daemon`.
+       */
+      origin: "daemon";
     };
 
 export { validateRunFailureCause, validateRunRefusedOrigin } from "../checks/run/failure-cause.js";

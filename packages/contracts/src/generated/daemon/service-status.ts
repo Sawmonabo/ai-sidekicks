@@ -7,8 +7,8 @@ import type { WireInstant } from "../internal/wire-scalars.js";
 import type { ProcessIdentity } from "../process-identity.js";
 
 /**
- * Each stop step's words after `The background service is still`, keyed by the step's wire
- * name.
+ * Each stop step's words, which follow `the background service is still` in the line of a
+ * stop that did not happen, keyed by the step's wire name.
  */
 export const DAEMON_STOP_STEP_PHRASES = {
   gateway: "closing the connection to the app",

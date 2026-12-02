@@ -75,7 +75,7 @@ export type SessionMemoryHomeScope = "account" | "sharedAcrossAccounts";
 /**
  * When an `Auto memory` change takes effect.
  */
-export type SessionAutoMemoryAppliesAt = "now" | "nextStart";
+export type SessionAutoMemoryAppliesAt = "now" | "nextTurn";
 /**
  * One hook the provider loaded for a folder, tagged on what it runs. `event`, `matcher`,
  * `source` and `trustStatus` are the provider's own words, carried as sent.
@@ -552,7 +552,7 @@ export interface SessionMemoryEntry {
   kind: SessionMemoryEntryKind;
 }
 /**
- * The `Auto memory` switch, with the value waiting for the provider's next start where a change
+ * The `Auto memory` switch, with the value it takes from the session's next turn while a change
  * waits for it.
  */
 export interface SessionAutoMemory {
@@ -561,9 +561,9 @@ export interface SessionAutoMemory {
    */
   enabled: boolean;
   /**
-   * The value it takes at the next start, while a change waits for it.
+   * The value it takes from the session's next turn, while a change waits for it.
    */
-  enabledAtNextStart?: boolean;
+  enabledAtNextTurn?: boolean;
 }
 /**
  * The inspector's `Memory` section: the home the session's conversation runs in, whether its
@@ -610,8 +610,8 @@ export interface SessionAutoMemoryUpdateRequest {
   enabled: boolean;
 }
 /**
- * The switch, and when it takes effect: at once, or at the provider's next start where the
- * provider reads it only then.
+ * The switch, and when it takes effect: at once, or from the session's next turn where a running
+ * provider takes it between turns.
  */
 export interface SessionAutoMemoryUpdateResponse {
   /**

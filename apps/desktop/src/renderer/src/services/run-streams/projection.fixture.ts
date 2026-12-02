@@ -71,9 +71,9 @@ type MemberOfAnyArm<Shape> = Shape extends unknown ? keyof Shape : never;
 
 /**
  * The optional `RunStateChangeEvent` members this projection carries through, wire-verbatim, so a
- * scenario's `trigger` or `processExit` is not flattened away. Keyed by the derived member union
- * so a member added to the registered shape fails to compile; the check decides whether a value is
- * accepted.
+ * scenario's `trigger`, `processExit` or `provider` is not flattened away. Keyed by the derived
+ * member union so a member added to the registered shape fails to compile; the check decides
+ * whether a value is accepted.
  */
 const RUN_STATE_CHANGE_CARRIED_OPTIONAL_MEMBERS: Readonly<
   Record<
@@ -89,6 +89,7 @@ const RUN_STATE_CHANGE_CARRIED_OPTIONAL_MEMBERS: Readonly<
   recoveryCondition: true,
   providerFailureDetail: true,
   processExit: true,
+  provider: true,
   intendedClose: true,
   executionPosture: true,
   trigger: true,

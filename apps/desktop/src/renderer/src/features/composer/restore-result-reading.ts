@@ -16,10 +16,17 @@ export type RestoreTarget =
   | { readonly kind: "snapshot"; readonly name: string };
 
 /**
+ * An undo's outcome that the flow reports: a finished undo, or an edit and resend whose send
+ * failed after its undo applied. An undo answered `stopsChanged` moved nothing and draws no row;
+ * its ask is put to the person again with what it would stop now.
+ */
+export type ReportedRestoreOutcome = Exclude<SessionRestoreOutcome, { outcome: "stopsChanged" }>;
+
+/**
  * The flow row for a finished undo, or for an edit and resend whose send failed after its
  * undo applied.
  */
-export function readRestoreResult(result: SessionRestoreOutcome, target: RestoreTarget): string {
+export function readRestoreResult(result: ReportedRestoreOutcome, target: RestoreTarget): string {
   if (result.outcome === "resendUnapplied") {
     return (
       `Resend failed · ${result.reason} ` +

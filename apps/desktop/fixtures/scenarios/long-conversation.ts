@@ -92,6 +92,14 @@ const USER_MESSAGES: readonly string[] = [
   "Run the endurance tier on the transcript and summarize what changed since the last pass.",
 ];
 
+/** Each of `USER_MESSAGES`' first words, in its order, as the service reads them off it. */
+const USER_MESSAGE_FIRST_WORDS: readonly string[] = [
+  "Split the session store and keep each",
+  "Read the scroll trace again and tell me",
+  "Draw the window cap as a diagram, then",
+  "Run the endurance tier on the transcript",
+];
+
 const TOOL_NAMES: readonly string[] = ["read_file", "edit_file", "run_command"];
 
 /** One reply's markdown blocks: an optional heading, its prose, then two to five more blocks. */
@@ -163,6 +171,7 @@ export function composeConversationTurn(input: ConversationTurnInput): readonly 
         sessionId,
         actor: USER_YOU,
         message: blockAt(USER_MESSAGES, turnIndex),
+        firstWords: blockAt(USER_MESSAGE_FIRST_WORDS, turnIndex),
       },
     },
   ];

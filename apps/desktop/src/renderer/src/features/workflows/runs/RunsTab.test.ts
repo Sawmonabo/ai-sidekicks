@@ -15,7 +15,12 @@ import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { workflowRunsRoute } from "#renderer/routing/readers.js";
 import { isRunsTableRead, mountWorkflowsScreen, press } from "../WorkflowsScreen.test-support.js";
 import { RUNS_PAGE_SIZE } from "./list-pages.js";
-import { RunListDaemon, mintedRunId, playbackRunRows } from "./RunsTab.test-support.js";
+import {
+  RunListDaemon,
+  cursorAfter,
+  mintedRunId,
+  playbackRunRows,
+} from "./RunsTab.test-support.js";
 
 afterEach(cleanup);
 
@@ -72,7 +77,7 @@ describe("the runs table's pages", () => {
     const pageReads = mounted.calls
       .filter(isRunsTableRead)
       .map((call) => (call.params as { readonly cursor?: string }).cursor);
-    expect(pageReads.at(-1)).toBe(loaded[RUNS_PAGE_SIZE - 1]?.workflowRunId);
+    expect(pageReads.at(-1)).toBe(cursorAfter(loaded[RUNS_PAGE_SIZE - 1]!.workflowRunId));
     expect(screen.queryByRole("button", { name: "Load older runs" })).toBeNull();
 
     // Its notice lands: it stands on top, and every run already loaded stays below it.

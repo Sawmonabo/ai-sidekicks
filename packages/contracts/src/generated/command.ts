@@ -3,6 +3,7 @@
 
 // The shell commands an agent started: one live list, and the acts stop, background, write and end input.
 
+import type { ChildHandle } from "./agent/tree.js";
 import type { ContentEncoding } from "./event/declared-variants.js";
 import type { SourceEpoch, SourcePosition } from "./event/envelope.js";
 import type { WireInstant } from "./internal/wire-scalars.js";
@@ -49,6 +50,29 @@ export type AgentCommandSubscribeFrame =
        * The output as it printed.
        */
       data: string;
+    };
+/**
+ * What `agent.command.background` moves: a running command the agent waits on, or a provider's
+ * own helper the agent waits on, named as the session's agent tree names it.
+ */
+export type AgentCommandBackgroundTarget =
+  | {
+      kind: "command";
+      /**
+       * The command.
+       */
+      commandId: CommandId;
+    }
+  | {
+      kind: "helper";
+      /**
+       * The run it runs in.
+       */
+      runId: RunId;
+      /**
+       * Its handle.
+       */
+      childHandle: ChildHandle;
     };
 /**
  * How a command ended: it finished, it failed or the provider stopped it, or the person stopped
@@ -150,9 +174,9 @@ export interface AgentCommandStopResponse {
   stopped: true;
 }
 /**
- * `agent.command.background`: moves a command the agent is waiting on to the background, so the
- * agent's turn continues and the command's output streams into its row. Sent only for a command
- * whose entry reads `canMoveToBackground`; where no entry does, the control does not exist.
+ * `agent.command.background`: moves a command or a helper the agent is waiting on to the
+ * background, so the agent's turn continues; a command's output then streams into its row.
+ * Where the session's provider moves neither, the control does not exist.
  */
 export interface AgentCommandBackgroundRequest {
   /**
@@ -160,18 +184,18 @@ export interface AgentCommandBackgroundRequest {
    */
   sessionId: SessionId;
   /**
-   * The command.
+   * The command or the helper.
    */
-  commandId: CommandId;
+  target: AgentCommandBackgroundTarget;
 }
 /**
- * The command no longer holds the agent's turn.
+ * The command or the helper no longer holds the agent's turn.
  */
 export interface AgentCommandBackgroundResponse {
   /**
-   * The command.
+   * The command or the helper the request named.
    */
-  commandId: CommandId;
+  target: AgentCommandBackgroundTarget;
   /**
    * Always false.
    */

@@ -254,7 +254,6 @@ export class ComposerStaging {
     }
     this.#heldDraft.setStagedFiles(reply.value.attachments);
     const byId = new Map(items.map((item) => [item.clientStagingId, item.file]));
-    const stagedCount = reply.value.attachments.length;
     this.#publish({
       ...this.#snapshot,
       pending,
@@ -265,7 +264,7 @@ export class ComposerStaging {
           return {
             clientStagingId: refusal.clientStagingId,
             name: refusal.name,
-            cause: causeOf(refusal.cause, file?.sizeBytes ?? 0, stagedCount),
+            cause: causeOf(refusal.cause, file?.sizeBytes ?? 0),
             retry: isCopyFailure(refusal.cause) ? file : undefined,
           };
         }),
@@ -314,15 +313,8 @@ function pickCountOf(attached: number, offered: number): PickCount | undefined {
   return offered > 1 && attached < offered ? { attached, offered } : undefined;
 }
 
-/**
- * The daemon's cause as the line words it. A count refusal leaves the message holding as many
- * files as it takes, so the staged set's size after the add is the limit.
- */
-function causeOf(
-  cause: SessionAttachmentRefusalCause,
-  fileBytes: number,
-  stagedCount: number,
-): StagingRefusalCause {
+/** The daemon's cause as the line words it; a count refusal carries the message's file limit. */
+function causeOf(cause: SessionAttachmentRefusalCause, fileBytes: number): StagingRefusalCause {
   switch (cause.code) {
     case "artifact.tooLarge":
       return { kind: "diskFull", fileBytes, availableBytes: cause.availableBytes };
@@ -331,7 +323,7 @@ function causeOf(
     case "session.attachment.refused":
       switch (cause.reason) {
         case "countLimit":
-          return { kind: "countLimit", limit: stagedCount };
+          return { kind: "countLimit", limit: cause.limit };
         case "folder":
           return { kind: "folder" };
         case "providerTakesNoAttachments":

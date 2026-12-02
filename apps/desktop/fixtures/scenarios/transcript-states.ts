@@ -163,6 +163,7 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
       sessionId: SESSION_ID,
       actor: USER_YOU,
       message: "Split the session store and keep each lane's run moving.",
+      firstWords: "Split the session store and keep each",
     },
   },
 
@@ -447,6 +448,7 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
       questions: [
         {
           text: "Keep the old session store behind a flag while the lanes move over?",
+          kind: "choice",
           options: [{ label: "Keep it" }, { label: "Remove it" }],
           severalAnswers: false,
           secret: false,

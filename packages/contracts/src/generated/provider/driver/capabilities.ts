@@ -106,6 +106,11 @@ export interface ProviderModel {
    */
   largerWindow: boolean;
   /**
+   * Whether the provider's own catalog marks this model as the one a new session starts on, a
+   * mark apart from the window; at most one row of a catalog is marked.
+   */
+  isDefault: boolean;
+  /**
    * The window in tokens as the provider reports it; absent until a reading arrives.
    */
   contextWindow?: number;

@@ -66,6 +66,9 @@ export const LONG_TABLE_HISTORY_END_MS: number = (HISTORY_TURN_COUNT + 1) * TURN
 export const LONG_TABLE_REQUEST =
   "List every lane of the last run, one row each, with its state and timing.";
 
+/** The request's first words, as the service reads them off it. */
+const LONG_TABLE_REQUEST_FIRST_WORDS = "List every lane of the last run, one row";
+
 /** The line the table's reply says first. */
 const TABLE_LEAD_IN = "The lanes as they stood when the run ended, one row each.";
 
@@ -105,7 +108,12 @@ function composeTableTurn(): readonly ScriptEntry[] {
       kind: "user.message.sent",
       // The payload's actor repeats the envelope's.
       actorId: USER_YOU,
-      payload: { sessionId: SESSION_ID, actor: USER_YOU, message: LONG_TABLE_REQUEST },
+      payload: {
+        sessionId: SESSION_ID,
+        actor: USER_YOU,
+        message: LONG_TABLE_REQUEST,
+        firstWords: LONG_TABLE_REQUEST_FIRST_WORDS,
+      },
     },
     lane.transition(TABLE_RUN_ID, {
       atMs: TABLE_AT_MS,

@@ -212,6 +212,21 @@ export type SessionNoticePostedPayload =
            */
           provider: ProviderId;
         }
+      | {
+          kind: "settingsLoaded";
+          /**
+           * The session.
+           */
+          sessionId: SessionId;
+          /**
+           * The provider whose settings were read.
+           */
+          provider: ProviderId;
+          /**
+           * The settings file that now loads cleanly, where the reading is of one file.
+           */
+          file?: string;
+        }
       | ((
           | {
               exitCode: unknown;

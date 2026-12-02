@@ -52,16 +52,27 @@ export type SessionAttachmentItem =
 /**
  * Why the session would not stage a file, by a rule of its own.
  */
-export type SessionAttachmentLimitReason =
-  | "countLimit"
-  | "folder"
-  | "providerTakesNoAttachments"
-  | "cardWaiting";
+export type SessionAttachmentLimitReason = "folder" | "providerTakesNoAttachments" | "cardWaiting";
 /**
- * Why one item was not staged: a session rule, the provider's refusal with its words, a failed
- * copy with the daemon's cause, a disk too full with the room it has, or the ingest being busy.
+ * Why one item was not staged: a message's file count with its limit, another session rule, the
+ * provider's refusal with its words, a failed copy with the daemon's cause, a disk too full with
+ * the room it has, or the ingest being busy.
  */
 export type SessionAttachmentRefusalCause =
+  | {
+      /**
+       * Always `session.attachment.refused`.
+       */
+      code: "session.attachment.refused";
+      /**
+       * Always `countLimit`.
+       */
+      reason: "countLimit";
+      /**
+       * How many files a message takes.
+       */
+      limit: number;
+    }
   | {
       /**
        * Always `session.attachment.refused`.

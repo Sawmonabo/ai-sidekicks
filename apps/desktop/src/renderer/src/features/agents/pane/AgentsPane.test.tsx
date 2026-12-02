@@ -44,11 +44,18 @@ const CALLS: AgentsPaneCalls = { readChildRunLinks };
 /** What the head of every child here reads, but its model and figures. */
 function head(modelId: string, tokens: number, spendUsdMicros: number): ChildRunHead {
   return {
+    agentName: null,
+    ask: null,
     modelId,
     effort: "high",
+    toolCount: 0,
     tokens,
     spendUsdMicros,
     startedAt: "2026-01-01T10:06:00.000Z",
+    endedAt: null,
+    activity: null,
+    result: null,
+    failureReason: null,
     ancestry: [{ kind: "agent", agentId: LEAD_ID }],
   };
 }
@@ -80,6 +87,7 @@ const TREE: AgentChildRunLinkListResponse = {
       runId: REVIEWER_RUN,
       childHandle: "helper-1" as ChildHandle,
       state: "completed",
+      isInBackground: false,
       head: head("sonnet", 500, 0),
     },
   ],

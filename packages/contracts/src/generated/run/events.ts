@@ -38,6 +38,22 @@ export type RunStateChangeState =
   | "stopped"
   | "failed";
 /**
+ * Where a group of the person's messages the provider's conversation cut takes together begins,
+ * tagged on `kind`: at the turn's opening, as a provider whose cut lands only at turns has it, or
+ * at the first message, in send order, of a command the provider made of several.
+ */
+export type CutGroupStart =
+  | {
+      kind: "turnOpening";
+    }
+  | {
+      kind: "message";
+      /**
+       * The queue item of the group's first message.
+       */
+      messageId: QueueItemId;
+    };
+/**
  * Who reported a turn's end, not who cut the turn: the provider, whose own end frame arrived, or
  * the daemon, which wrote the end with no provider frame.
  */
@@ -385,8 +401,8 @@ export interface AgentRunStoppedPayload {
   trigger?: StopTrigger;
 }
 /**
- * The `agent.run.failed` payload, with its typed cause, the provider's own words and its
- * process's own exit.
+ * The `agent.run.failed` payload, with its typed cause, the provider's own words, and its
+ * process's own exit with the provider whose process it was.
  */
 export interface AgentRunFailedPayload {
   /**
@@ -430,9 +446,15 @@ export interface AgentRunFailedPayload {
    */
   providerFailureDetail?: string;
   /**
-   * How the provider process ended under the turn, where it ended on its own.
+   * How the provider process ended under the turn, where it ended on its own and how it
+   * ended was read.
    */
   processExit?: ProcessExit;
+  /**
+   * The provider whose process ended under the turn, on every end of a lead by that end,
+   * with or without `processExit`.
+   */
+  provider?: ProviderId;
 }
 /**
  * The `agent.run.providerInitialized` payload: the provider process reported its start for the
@@ -520,6 +542,12 @@ export interface AgentTurnSteeredPayload {
    * The queue item whose message the turn took.
    */
   messageId: QueueItemId;
+  /**
+   * Where the group of messages the provider's conversation cut takes together with this one
+   * begins, so an undo aimed at any member goes back to before the group's first message;
+   * absent where the cut finds this message alone.
+   */
+  cutGroupStart?: CutGroupStart;
 }
 /**
  * The `agent.turn.completed` payload: the turn ended normally, as the provider reported it.
@@ -892,6 +920,7 @@ export {
   validateAgentTurnInterruptedPayload,
   validateAgentTurnStartedPayload,
   validateAgentTurnSteeredPayload,
+  validateCutGroupStart,
   validateInterventionActor,
   validateTurnEndCause,
   validateTurnEndOrigin,
