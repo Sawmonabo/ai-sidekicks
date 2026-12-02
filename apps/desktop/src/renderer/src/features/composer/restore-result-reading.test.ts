@@ -3,16 +3,19 @@
 // files or message are where they are not.
 
 import { describe, expect, it } from "vitest";
-import type { SessionRestoreOutcome } from "@ai-sidekicks/contracts/session/restore";
 
-import { readRestoreResult, type RestoreTarget } from "./restore-result-reading.js";
+import {
+  readRestoreResult,
+  type ReportedRestoreOutcome,
+  type RestoreTarget,
+} from "./restore-result-reading.js";
 
 const MESSAGE: RestoreTarget = { kind: "message", firstWords: "Rename the config loader" };
 const SNAPSHOT: RestoreTarget = { kind: "snapshot", name: "Before the refactor" };
 
 describe("an undo where part went back", () => {
   it("names the conversation going back and the files not, with the daemon's cause", () => {
-    const result: SessionRestoreOutcome = {
+    const result: ReportedRestoreOutcome = {
       outcome: "restoreFinished",
       requested: "conversationAndFiles",
       restored: "conversation",
@@ -29,7 +32,7 @@ describe("an undo where part went back", () => {
 
 describe("an undo where nothing went back", () => {
   it("says the undo failed, with the daemon's cause", () => {
-    const result: SessionRestoreOutcome = {
+    const result: ReportedRestoreOutcome = {
       outcome: "restoreFinished",
       requested: "files",
       restored: "nothing",
@@ -42,7 +45,10 @@ describe("an undo where nothing went back", () => {
 
 describe("an edit and resend whose send failed after its undo applied", () => {
   it("leads with the failed send and its cause, then says what went back", () => {
-    const result: SessionRestoreOutcome = { outcome: "resendUnapplied", reason: "Connection lost" };
+    const result: ReportedRestoreOutcome = {
+      outcome: "resendUnapplied",
+      reason: "Connection lost",
+    };
     expect(readRestoreResult(result, MESSAGE)).toBe(
       "Resend failed · Connection lost · restored to before Rename the config loader",
     );

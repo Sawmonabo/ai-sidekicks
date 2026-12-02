@@ -20,6 +20,7 @@ function completeSummary(childRunId: string, eventCount: number): ChildRunSummar
     runId: childRunId as RunId,
     parentRunId: "run-parent" as RunId,
     state: "running",
+    failureCause: null,
     eventCount,
     completeness: { state: "complete" },
   };

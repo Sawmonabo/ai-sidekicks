@@ -32,10 +32,11 @@ export const WORKFLOW_STEP_SKIP_REASONS = ["noItems", "disabled", "reused"] as c
  * `workflow.phase.suspended`: a step started waiting: its `waitCause` and, for an
  * `account` wait, the spent account the attention read groups it under and the
  * durable resume instant where the wait armed one; absent, only the person resumes
- * it. A wait on anything else names neither. A wait on a person's approval, form or
- * reply carries the deadline its node's `Timeout` arms, the `waitId` its answer
- * names and the `logRef` the step wrote before it waited; a wait on an account or a
- * chain's question carries none of them.
+ * it, with the log and run variables its step recorded before it waited. A wait on
+ * anything else names neither. A wait on a person's approval, form or reply carries
+ * the deadline its node's `Timeout` arms, the `waitId` its answer names, the `logRef`
+ * the step wrote before it waited and what it asks, a form's fields among it; a wait
+ * on an account carries none of them but the log, and a chain's question none.
  */
 export type WorkflowPhaseSuspendedPayload =
   | {
@@ -77,9 +78,21 @@ export type WorkflowPhaseSuspendedPayload =
        */
       waitId?: never;
       /**
-       * Never present: only a wait on a person writes a log before it waits.
+       * The log its step wrote before it waited; absent where it wrote none.
        */
-      logRef?: never;
+      logRef?: WorkflowPayloadRef;
+      /**
+       * The run variables its step set before it waited, one item each; absent for none.
+       */
+      runVariablesRef?: WorkflowPayloadRef;
+      /**
+       * Never present: only a wait on a person asks.
+       */
+      prompt?: never;
+      /**
+       * Never present: only a form asks for fields.
+       */
+      inputSchema?: never;
     }
   | {
       waitCause: "approval";
@@ -123,6 +136,19 @@ export type WorkflowPhaseSuspendedPayload =
        * The log the step wrote before it waited.
        */
       logRef: WorkflowPayloadRef;
+      /**
+       * Never present: only an account wait keeps the run variables its step set before it
+       * waited.
+       */
+      runVariablesRef?: never;
+      /**
+       * What the wait asks the person, which the restart asks again where its ask is gone.
+       */
+      prompt: string;
+      /**
+       * Never present: only a form asks for fields.
+       */
+      inputSchema?: never;
     }
   | {
       waitCause: "form";
@@ -166,6 +192,21 @@ export type WorkflowPhaseSuspendedPayload =
        * The log the step wrote before it waited.
        */
       logRef: WorkflowPayloadRef;
+      /**
+       * Never present: only an account wait keeps the run variables its step set before it
+       * waited.
+       */
+      runVariablesRef?: never;
+      /**
+       * What the wait asks the person, which the restart asks again where its ask is gone.
+       */
+      prompt: string;
+      /**
+       * The JSON Schema of the answer's fields.
+       */
+      inputSchema: {
+        [k: string]: unknown | undefined;
+      };
     }
   | {
       waitCause: "reply";
@@ -209,6 +250,19 @@ export type WorkflowPhaseSuspendedPayload =
        * The log the step wrote before it waited.
        */
       logRef: WorkflowPayloadRef;
+      /**
+       * Never present: only an account wait keeps the run variables its step set before it
+       * waited.
+       */
+      runVariablesRef?: never;
+      /**
+       * What the wait asks the person, which the restart asks again where its ask is gone.
+       */
+      prompt: string;
+      /**
+       * Never present: only a form asks for fields.
+       */
+      inputSchema?: never;
     }
   | {
       waitCause: "chain";
@@ -252,12 +306,28 @@ export type WorkflowPhaseSuspendedPayload =
        * Never present: only a wait on a person writes a log before it waits.
        */
       logRef?: never;
+      /**
+       * Never present: only an account wait keeps the run variables its step set before it
+       * waited.
+       */
+      runVariablesRef?: never;
+      /**
+       * Never present: only a wait on a person asks.
+       */
+      prompt?: never;
+      /**
+       * Never present: only a form asks for fields.
+       */
+      inputSchema?: never;
     };
 /**
- * Why a phase was canceled rather than failing on its own work: a sibling branch's failure ended
- * the run, or a person canceled the run.
+ * Why a step was canceled rather than failing on its own work: a sibling branch's failure ended
+ * the run, a person canceled the run, or a `firstToArrive` merge took another branch's input.
  */
-export type WorkflowPhaseCancellationReason = "siblingFailure" | "runCanceled";
+export type WorkflowPhaseCancellationReason =
+  | "siblingFailure"
+  | "runCanceled"
+  | "mergeFirstToArrive";
 /**
  * Why a step was skipped: its input carried no items, its node is disabled, or a partial run
  * reused an earlier step's data in its place.
@@ -317,6 +387,11 @@ export interface WorkflowStepCanceledPayload {
    */
   sessionId: SessionId;
   /**
+   * Why it was canceled: `siblingFailure`, `runCanceled` or `mergeFirstToArrive`; `null`
+   * where no cause is recorded, as for a retry's attempt a stopping run never started.
+   */
+  cancellationReason: WorkflowPhaseCancellationReason | null;
+  /**
    * The steps this event's write readied, each with what its `pending` row stores; empty
    * where it readied none.
    */
@@ -364,7 +439,8 @@ export interface WorkflowStepStartedPayload {
   pinHash?: WorkflowContentHash;
 }
 /**
- * `workflow.step.completed`: the output and log the step produced, and its cost if billed.
+ * `workflow.step.completed`: the output, log and run variables the step produced, and its
+ * cost if billed.
  */
 export interface WorkflowStepCompletedPayload {
   /**
@@ -404,6 +480,11 @@ export interface WorkflowStepCompletedPayload {
    * the node has one: the boundaries of the output lists `outputRef` stores joined.
    */
   outputItemCounts: number[];
+  /**
+   * The run variables the step set, one item each, which the run's later steps read;
+   * absent where it set none.
+   */
+  runVariablesRef?: WorkflowPayloadRef;
   /**
    * The steps this event's write readied, each with what its `pending` row stores; empty
    * where it readied none.
@@ -507,15 +588,16 @@ export interface WorkflowPhaseFailedPayload {
   /**
    * `siblingFailure` where a sibling branch's failure canceled the phase, `runCanceled`
    * where a person's cancel of the run did; `null` where the phase failed on its own work.
+   * Never `mergeFirstToArrive`: a merge's cancel fails no phase.
    */
   cancellationReason: WorkflowPhaseCancellationReason | null;
 }
 /**
- * `workflow.phase.waitingOnPool`: the memory gate holds the step before it starts, written
- * on entry to the hold and every 30 seconds while it lasts; memory is the only pool, so the
- * payload names none.
+ * `workflow.phase.waitingOnMemory`: the memory gate holds the step before it starts, written
+ * on entry to the hold and every 30 seconds while it lasts; the gate weighs memory alone, so
+ * the payload names nothing else.
  */
-export interface WorkflowPhaseWaitingOnPoolPayload {
+export interface WorkflowPhaseWaitingOnMemoryPayload {
   /**
    * The run.
    */
@@ -617,7 +699,27 @@ export interface WorkflowPhaseProgressedPayload {
   sessionId: SessionId;
 }
 /**
- * `workflow.phase.canceling`: a phase was asked to stop and is winding down.
+ * The step whose turn decided a wave of canceled branches, by its node, its attempt and which
+ * execution of the node: a merge's first to arrive, the failure that stopped the run, or the
+ * earliest running step a person's cancel stopped; the run is the event's own.
+ */
+export interface WorkflowWaveDecidingStep {
+  /**
+   * The node.
+   */
+  nodeId: WorkflowNodeId;
+  /**
+   * Which attempt at the step, counted from 1: each retry is a new attempt.
+   */
+  attempt: number;
+  /**
+   * Which execution of the node, increasing through the run.
+   */
+  executionIndex: number;
+}
+/**
+ * `workflow.phase.canceling`: a phase was asked to stop and is winding down, as one member of
+ * the wave its deciding step's turn canceled, so a restart settles the wave as it was decided.
  */
 export interface WorkflowPhaseCancelingPayload {
   /**
@@ -640,6 +742,14 @@ export interface WorkflowPhaseCancelingPayload {
    * The session the run lives in.
    */
   sessionId: SessionId;
+  /**
+   * The step whose turn decided the wave, which its `branchesCanceled` names.
+   */
+  decidingStep: WorkflowWaveDecidingStep;
+  /**
+   * Why the wave was canceled, which each member's `workflow.step.canceled` records.
+   */
+  cancellationReason: WorkflowPhaseCancellationReason;
 }
 /**
  * `workflow.phase.retried`: a failed phase was retried; the step named is the new attempt.
@@ -879,7 +989,7 @@ export {
   validateWorkflowPhaseRetriedPayload,
   validateWorkflowPhaseStartedPayload,
   validateWorkflowPhaseSuspendedPayload,
-  validateWorkflowPhaseWaitingOnPoolPayload,
+  validateWorkflowPhaseWaitingOnMemoryPayload,
   validateWorkflowReadiedStep,
   validateWorkflowReusedStep,
   validateWorkflowStepCanceledPayload,
@@ -888,4 +998,5 @@ export {
   validateWorkflowStepSkipReason,
   validateWorkflowStepSkippedPayload,
   validateWorkflowStepStartedPayload,
+  validateWorkflowWaveDecidingStep,
 } from "../../../checks/workflow/run/step/events.js";

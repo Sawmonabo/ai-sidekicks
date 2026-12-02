@@ -76,6 +76,7 @@ describe("the row projection's child-run summaries", () => {
       parentRunId: PARENT_RUN,
       // The newest state the log announced, not the one the creation row carried.
       state: "running",
+      failureCause: null,
       // The birth beat and the two transitions after it.
       eventCount: 3,
       completeness: { state: "complete" },

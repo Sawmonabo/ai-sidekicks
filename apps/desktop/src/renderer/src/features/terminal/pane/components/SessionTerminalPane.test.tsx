@@ -358,6 +358,7 @@ function shellEntry(
     status: { state: "running" },
     holder: null,
     leaseVersion: 0,
+    lastCommandEnd: null,
     ...overrides,
   };
 }

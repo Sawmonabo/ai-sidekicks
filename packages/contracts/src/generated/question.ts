@@ -11,6 +11,13 @@ import type { SessionId } from "./session/id.js";
  */
 export type QuestionId = string & { readonly __brand: "QuestionId" };
 /**
+ * The kind of answer a question takes, as its provider sent it: a pick among its options, typed
+ * text, a number, a whole number or a yes-or-no. Only a tool server's or a workflow form wait's
+ * field is a whole number or a yes-or-no, where its schema types the field so; a workflow reply
+ * wait's page and a path question are text.
+ */
+export type QuestionKind = "choice" | "text" | "number" | "integer" | "flag";
+/**
  * The answer a form field starts from, as the form declared it: the label of the option it
  * preselects (several labels on a field of several picks), or a typed field's value in its own
  * type.
@@ -55,6 +62,10 @@ export type QuestionAskedPayload =
        */
       waitId?: never;
       /**
+       * Only a workflow form wait's question carries its fields' schema.
+       */
+      formSchema?: never;
+      /**
        * False only on a question the agent does not wait for: its run keeps running, no card
        * of its own is raised, and the admission of the queued message naming it as
        * `answersQuestionId` marks it answered.
@@ -90,6 +101,13 @@ export type QuestionAskedPayload =
        */
       state?: never;
       /**
+       * A form wait's fields as a JSON Schema, by which its answers go back keyed by each
+       * field's id; absent on a reply wait.
+       */
+      formSchema?: {
+        [k: string]: unknown | undefined;
+      };
+      /**
        * False only on a question the agent does not wait for: its run keeps running, no card
        * of its own is raised, and the admission of the queued message naming it as
        * `answersQuestionId` marks it answered.
@@ -109,8 +127,13 @@ export type QuestionAskedPayload =
  */
 export type QuestionCanceledReason = "interrupted" | "withdrawn" | "runEnded";
 /**
- * The answer to one question: the picked labels, typed text, a secret, or a skip; each question
- * takes exactly one.
+ * How a workflow wait's question was settled: answered, timed out at its step's own `Timeout`, or
+ * ended unanswered by its run's end or its branch's cancel.
+ */
+export type QuestionWaitOutcome = "answered" | "timedOut" | "ended";
+/**
+ * The answer to one question: the picked labels, typed text, a secret, a picked folder's path, or
+ * a skip; each question takes exactly one.
  */
 export type QuestionAnswer =
   | {
@@ -137,18 +160,33 @@ export type QuestionAnswer =
       value: string;
     }
   | {
+      kind: "path";
+      /**
+       * The folder's path.
+       */
+      path: string;
+    }
+  | {
       kind: "skipped";
     };
 /**
  * Why `question.answerInvalid` refused one answer, carried as its `reason`: a secret for a plain
- * question, a label the question does not offer, several labels for a question that takes one,
- * or typed text for a question that takes only its options.
+ * question, a path for a question that takes none, a label the question does not offer, several
+ * labels for a question that takes one, typed text for a question that takes only its options,
+ * typed text that is not a value of the question's kind (a number, a whole number or a flag), a
+ * skip of a workflow wait's required question, or a value its workflow form field does not take.
  */
 export type QuestionAnswerInvalidReason =
   | "secretOnPlain"
+  | "pathOnPlain"
   | "labelNotOffered"
   | "severalOnSingle"
-  | "textOnChoice";
+  | "textOnChoice"
+  | "notANumber"
+  | "notAWholeNumber"
+  | "notAFlag"
+  | "skipOnRequired"
+  | "fieldValueInvalid";
 /**
  * The state `question.resolve` replies with: the record answered or canceled, or the answer kept
  * for the tool server's next ask.
@@ -174,8 +212,10 @@ export interface QuestionOption {
 }
 /**
  * One question of the record, one page of the card. A secret question takes a masked answer and
- * has no option rows; a numeric field's smallest number is at most its largest; a question with
- * option rows starts from its own options, which the schema states as `defaultAmongOptions`.
+ * has no option rows; a path question takes a folder picked with the platform's chooser, has no
+ * option rows, is not secret and is of the text kind; only a number question carries a range, a
+ * step or a unit, and its smallest number is at most its largest; a question with option rows
+ * starts from its own options, which the schema states as `defaultAmongOptions`.
  */
 export interface QuestionPrompt {
   /**
@@ -186,6 +226,10 @@ export interface QuestionPrompt {
    * The question.
    */
   text: string;
+  /**
+   * The kind of answer the question takes.
+   */
+  kind: QuestionKind;
   /**
    * The summary line, where the agent sent one.
    */
@@ -207,8 +251,15 @@ export interface QuestionPrompt {
    */
   secret: boolean;
   /**
-   * Whether the form must have this field answered. Only a tool server's form field sets it, and
-   * a producer that sets it on an agent's question makes that question refuse typed text.
+   * Whether the answer is a folder picked with the platform's own chooser, never typed: a
+   * workflow form's `path` field sets it, and such a question takes only a path or a skip;
+   * absent reads false.
+   */
+  path?: boolean;
+  /**
+   * Whether the form must have this field answered. A tool server's form field and a workflow
+   * wait's question set it; a producer that sets it on a question with options makes that
+   * question refuse typed text, and a workflow wait's question with it true takes no skip.
    */
   required?: boolean;
   /**
@@ -269,6 +320,24 @@ export interface QuestionCanceledPayload {
   reason: QuestionCanceledReason;
 }
 /**
+ * `question.wait.settled`: the write that ended a workflow form or reply wait settled the
+ * question its wait holds, so its card closes on every open copy and stays closed after a reload.
+ */
+export interface QuestionWaitSettledPayload {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The workflow wait whose question is settled.
+   */
+  waitId: string;
+  /**
+   * How the wait ended.
+   */
+  outcome: QuestionWaitOutcome;
+}
+/**
  * `question.resolve`: every answer at once, one per question in the record's own order. The
  * daemon refuses a list that does not answer every question rather than applying half of it.
  */
@@ -305,9 +374,12 @@ export {
   validateQuestionCanceledReason,
   validateQuestionDefault,
   validateQuestionId,
+  validateQuestionKind,
   validateQuestionOpenedPayload,
   validateQuestionOption,
   validateQuestionPrompt,
+  validateQuestionWaitOutcome,
+  validateQuestionWaitSettledPayload,
 } from "./checks/question.js";
 
 /** The methods of {@link QUESTION_METHOD_DESCRIPTORS}, each with its kind. */

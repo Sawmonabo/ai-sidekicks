@@ -52,7 +52,7 @@ type SharedStepMember =
   | "source"
   | "startedAt"
   | "inputRef"
-  | "totalPoolWaitMs"
+  | "totalMemoryWaitMs"
   | "outputRef"
   | "logRef";
 
@@ -74,7 +74,7 @@ function step(nodeId: string, executionIndex: number, fields: StepFields): Workf
         : [{ nodeId: "watch" as WorkflowNodeId, outputIndex: 0, executionIndex: 0 }],
     startedAt: "2026-01-01T14:00:00.000Z",
     inputRef: { kind: "inline", items: [] },
-    totalPoolWaitMs: 0,
+    totalMemoryWaitMs: 0,
     outputRef: { kind: "inline", items: [] },
     logRef: { kind: "inline", items: [] },
     ...fields,

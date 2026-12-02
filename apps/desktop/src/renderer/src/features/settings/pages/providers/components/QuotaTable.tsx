@@ -31,7 +31,8 @@ const UTILIZATION_BAR_FULL_SCALE = 1;
  * Keyed by limit and window length together: one provider's limits share one 10080-minute window,
  * and another's one limit carries two windows of different lengths. The limit identifier is a
  * wire spelling and is never drawn; a row is named by the provider's label, or by its window
- * length where none was published. The percentage is clamped for display and the wire figure is
+ * length where none was published, and a window the provider sent with no length by its label
+ * alone. The percentage is clamped for display and the wire figure is
  * not, so over-consumption against a soft limit is still reported. A reading taken under an
  * older credential generation says so: a credential-home rebuild does not clear stored readings,
  * so such a row is true about the provider and behind this account.
@@ -64,7 +65,12 @@ export function QuotaTable(props: { readonly rows: readonly AccountQuotaRow[] })
       </thead>
       <tbody>
         {props.rows.map(({ window, behindAccountGeneration }) => (
-          <tr key={structuralKey([window.limitId, String(window.windowMins)])}>
+          <tr
+            key={structuralKey([
+              window.limitId,
+              window.windowMins === undefined ? (window.label ?? "") : String(window.windowMins),
+            ])}
+          >
             <th scope="row">{window.label ?? <WindowLength window={window} />}</th>
             <td>
               <WindowLength window={window} />
@@ -106,10 +112,16 @@ export function QuotaTable(props: { readonly rows: readonly AccountQuotaRow[] })
 
 /**
  * How long a window runs, read as a duration, with the minutes the provider reported in its hover
- * label.
+ * label; nothing for a window the provider sent with no length.
  */
-function WindowLength(props: { readonly window: AccountQuotaRow["window"] }): React.JSX.Element {
+function WindowLength(props: { readonly window: AccountQuotaRow["window"] }): ReactNode {
   const { windowMins } = props.window;
+  return windowMins === undefined ? null : <WindowMinutes windowMins={windowMins} />;
+}
+
+// A window's length in minutes, read as a duration with the minutes in its hover label.
+function WindowMinutes(props: { readonly windowMins: number }): React.JSX.Element {
+  const { windowMins } = props;
   const duration = useMemo(
     () => formatDuration(windowMins * MILLISECONDS_PER_MINUTE),
     [windowMins],

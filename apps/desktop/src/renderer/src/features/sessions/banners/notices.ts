@@ -73,15 +73,15 @@ export interface SettingsFilePlaces {
  * The banners `standingEvents` raise, in the order their events arrived. A crash loop stands until
  * a later `providerRestarted` of its provider; a later crash loop raises its banner again. Each
  * mount's banner stands on that mount's own newest health, since a session can work in several
- * folders. A folder holding another repository that git still answers for is the one a re-attach
- * ends, so a later `healthy` of another mount, the re-attach's new one, takes its banner away.
+ * folders, and goes when a re-attach or a move ends its mount: the new mount's first health names
+ * the one it replaced.
  */
 export function foldSessionNoticeBanners(
   standingEvents: readonly ProjectedSessionEvent[],
 ): readonly SessionNoticeBanner[] {
   const restartedAtByProvider = new Map<string, number>();
   const newestHealthSequenceByMount = new Map<string, number>();
-  const newestHealthySequenceByMount = new Map<string, number>();
+  const replacedAtByMount = new Map<string, number>();
   // Each payload is read once: the first pass keeps what it raised beside the event's place.
   const raised: { readonly banner: SessionNoticeBanner; readonly sequence: number }[] = [];
   for (const event of standingEvents) {
@@ -91,8 +91,8 @@ export function foldSessionNoticeBanners(
     if (changed !== undefined) {
       const { repoMountId } = changed;
       keepNewest(newestHealthSequenceByMount, repoMountId, event.sequence);
-      if (changed.health.status === "healthy") {
-        keepNewest(newestHealthySequenceByMount, repoMountId, event.sequence);
+      if (changed.replacedRepoMountId !== undefined) {
+        keepNewest(replacedAtByMount, changed.replacedRepoMountId, event.sequence);
       }
       banner = folderLostBannerOf(event, changed);
     } else if (notice !== undefined) {
@@ -113,12 +113,8 @@ export function foldSessionNoticeBanners(
       return [banner];
     }
     const isSuperseded = (newestHealthSequenceByMount.get(banner.repoMountId) ?? -1) > sequence;
-    const isReattached =
-      banner.isRepository &&
-      [...newestHealthySequenceByMount].some(
-        ([repoMountId, healthyAt]) => repoMountId !== banner.repoMountId && healthyAt > sequence,
-      );
-    return isSuperseded || isReattached ? [] : [banner];
+    const isReplaced = (replacedAtByMount.get(banner.repoMountId) ?? -1) > sequence;
+    return isSuperseded || isReplaced ? [] : [banner];
   });
 }
 

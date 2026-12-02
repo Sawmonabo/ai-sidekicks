@@ -85,7 +85,7 @@ export type ProcessExit =
        */
       silentSeconds?: never;
       /**
-       * The last lines it printed.
+       * The last lines it printed, as a terminal shows them.
        */
       outputTail: string;
     }
@@ -103,7 +103,7 @@ export type ProcessExit =
        */
       silentSeconds?: never;
       /**
-       * The last lines it printed.
+       * The last lines it printed, as a terminal shows them.
        */
       outputTail: string;
     }
@@ -121,7 +121,7 @@ export type ProcessExit =
        */
       signal?: never;
       /**
-       * The last lines it printed.
+       * The last lines it printed, as a terminal shows them.
        */
       outputTail: string;
     };
@@ -133,9 +133,9 @@ export type ProcessExit =
 export type StopTrigger = "tokenLimit" | "stopAll" | "daemonStop" | "messagesRemoved";
 /**
  * One run state transition as `agent.run.subscribe` delivers it, tagged on its new state, with its
- * new run version; only a transition into `failed` carries a failure cause or a process exit, and
- * only one into `interrupted` or `stopped` carries the daemon's own trigger. `sessionId` is
- * carried by the subscription's scope, not repeated per event.
+ * new run version; only a transition into `failed` carries a failure cause or a process exit with
+ * its provider, and only one into `interrupted` or `stopped` carries the daemon's own trigger.
+ * `sessionId` is carried by the subscription's scope, not repeated per event.
  */
 export type RunStateChangeEvent =
   | {
@@ -182,6 +182,10 @@ export type RunStateChangeEvent =
        * Never present outside `failed`.
        */
       processExit?: never;
+      /**
+       * Never present outside `failed`.
+       */
+      provider?: never;
       /**
        * Never present outside `interrupted` and `stopped`.
        */
@@ -236,6 +240,10 @@ export type RunStateChangeEvent =
        */
       processExit?: never;
       /**
+       * Never present outside `failed`.
+       */
+      provider?: never;
+      /**
        * Never present outside `interrupted` and `stopped`.
        */
       trigger?: never;
@@ -288,6 +296,10 @@ export type RunStateChangeEvent =
        * Never present outside `failed`.
        */
       processExit?: never;
+      /**
+       * Never present outside `failed`.
+       */
+      provider?: never;
       /**
        * Never present outside `interrupted` and `stopped`.
        */
@@ -342,6 +354,10 @@ export type RunStateChangeEvent =
        */
       processExit?: never;
       /**
+       * Never present outside `failed`.
+       */
+      provider?: never;
+      /**
        * Never present outside `interrupted` and `stopped`.
        */
       trigger?: never;
@@ -394,6 +410,10 @@ export type RunStateChangeEvent =
        * Never present outside `failed`.
        */
       processExit?: never;
+      /**
+       * Never present outside `failed`.
+       */
+      provider?: never;
       /**
        * Never present outside `interrupted` and `stopped`.
        */
@@ -448,6 +468,10 @@ export type RunStateChangeEvent =
        */
       processExit?: never;
       /**
+       * Never present outside `failed`.
+       */
+      provider?: never;
+      /**
        * Never present outside `interrupted` and `stopped`.
        */
       trigger?: never;
@@ -500,6 +524,10 @@ export type RunStateChangeEvent =
        * Never present outside `failed`.
        */
       processExit?: never;
+      /**
+       * Never present outside `failed`.
+       */
+      provider?: never;
       /**
        * Never present outside `interrupted` and `stopped`.
        */
@@ -554,6 +582,10 @@ export type RunStateChangeEvent =
        */
       processExit?: never;
       /**
+       * Never present outside `failed`.
+       */
+      provider?: never;
+      /**
        * Why the daemon itself interrupted the run; absent when it did not.
        */
       trigger?: InterruptReason;
@@ -607,6 +639,10 @@ export type RunStateChangeEvent =
        */
       processExit?: never;
       /**
+       * Never present outside `failed`.
+       */
+      provider?: never;
+      /**
        * Why the daemon itself stopped the run; absent when it did not.
        */
       trigger?: StopTrigger;
@@ -656,9 +692,15 @@ export type RunStateChangeEvent =
        */
       failureCause?: RunFailureCause;
       /**
-       * How the provider process ended under the turn, where it ended on its own.
+       * How the provider process ended under the turn, where it ended on its own and how it
+       * ended was read.
        */
       processExit?: ProcessExit;
+      /**
+       * The provider whose process ended under the turn, on every end of a lead by that end,
+       * with or without `processExit`.
+       */
+      provider?: ProviderId;
       /**
        * Never present outside `interrupted` and `stopped`.
        */

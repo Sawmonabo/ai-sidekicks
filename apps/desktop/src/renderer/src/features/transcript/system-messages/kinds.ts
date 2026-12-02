@@ -125,7 +125,7 @@ function failedSwitchLabel(row: ProjectedTranscriptRow, providerNameOf: Provider
 
 // The turn a provider process's end cut, by the run's provider and how the process ended:
 // `Turn ended · Claude Code ended unexpectedly · killed by the system`. The run's provider is the
-// one its start reported; a run whose start the store never read names only the cause.
+// one its start or its failed beat reported; a run that named none names only the cause.
 function turnEndedLabel(
   row: ProjectedTranscriptRow,
   providerNameOf: ProviderNameOf,
@@ -136,7 +136,7 @@ function turnEndedLabel(
     return undefined;
   }
   const end = processEndOf(processExit);
-  // The run's body carries its start's `provider` wire-verbatim, as the service reported it.
+  // The run's body carries its start's or its failed beat's `provider` wire-verbatim.
   const runId = (row.payload as unknown as AgentRunFailedPayload).runId;
   const provider = runs[runId]?.body?.["provider"] as ProviderId | undefined;
   const words =

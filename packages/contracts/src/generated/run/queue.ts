@@ -172,7 +172,7 @@ export type QueueItemSummary =
            */
           position: number;
           /**
-           * The words.
+           * The words; blank on a message of files alone.
            */
           content: string;
           /**
@@ -211,7 +211,7 @@ export type QueueItemSummary =
            */
           position: number;
           /**
-           * The words.
+           * The words; blank on a message of files alone.
            */
           content: string;
           /**
@@ -250,7 +250,7 @@ export type QueueItemSummary =
            */
           position: number;
           /**
-           * The words.
+           * The words; blank on a message of files alone.
            */
           content: string;
           /**
@@ -289,7 +289,7 @@ export type QueueItemSummary =
            */
           position: number;
           /**
-           * The words.
+           * The words; blank on a message of files alone.
            */
           content: string;
           /**
@@ -328,7 +328,7 @@ export type QueueItemSummary =
            */
           position: number;
           /**
-           * The words.
+           * The words; blank on a message of files alone.
            */
           content: string;
           /**
@@ -705,7 +705,8 @@ export interface QueuedSkillPick {
   folderPath: string;
 }
 /**
- * Sends one message to the lead, whether a turn is running or not (`agent.queueItem.create`).
+ * Sends one message to the lead, whether a turn is running or not (`agent.queueItem.create`). A
+ * message holds words or at least one file: its `content` is blank only beside a file.
  */
 export interface AgentQueueItemCreateRequest {
   /**
@@ -726,7 +727,7 @@ export interface AgentQueueItemCreateRequest {
    */
   clientIdempotencyKey: string;
   /**
-   * The words.
+   * The words; blank only where `attachments` holds a file.
    */
   content: string;
   /**
@@ -806,9 +807,14 @@ export interface UserMessageSentPayload {
    */
   deviceId?: DeviceId;
   /**
-   * The words.
+   * The words; blank on a message of files alone.
    */
   message: string;
+  /**
+   * What the message reads as wherever its first words stand: its first words, or for a
+   * message of files alone what it carries and how many, such as `Attached image`.
+   */
+  firstWords: string;
   /**
    * Where the words came from when no one typed them.
    */

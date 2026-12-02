@@ -29,6 +29,7 @@ const OPEN_QUESTION: QuestionReading = {
 const BRANCH_QUESTION: QuestionPrompt = {
   header: "Branch",
   text: "Which branch should this land on?",
+  kind: "choice",
   heading: "Landing the fix",
   options: [{ label: "develop", description: "The integration branch" }, { label: "main" }],
   severalAnswers: false,
@@ -37,6 +38,7 @@ const BRANCH_QUESTION: QuestionPrompt = {
 
 const NOTES_QUESTION: QuestionPrompt = {
   text: "Anything the reviewer should know?",
+  kind: "text",
   options: [],
   severalAnswers: false,
   secret: false,
@@ -46,6 +48,7 @@ const QUESTIONS: QuestionAskedPayload["questions"] = [BRANCH_QUESTION, NOTES_QUE
 
 const SLIDES_QUESTION: QuestionPrompt = {
   text: "How many slides?",
+  kind: "number",
   options: [],
   severalAnswers: false,
   secret: false,
@@ -57,6 +60,7 @@ const SLIDES_QUESTION: QuestionPrompt = {
 const TOKEN_QUESTION: QuestionPrompt = {
   header: "Deploy",
   text: "Paste the deploy token",
+  kind: "text",
   options: [],
   severalAnswers: false,
   secret: true,

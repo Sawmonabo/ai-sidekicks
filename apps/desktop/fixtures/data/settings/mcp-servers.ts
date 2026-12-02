@@ -270,6 +270,7 @@ function answerMcpList(
         .reduce(withToolWriteApplied, switched);
     }),
     failedProviders: [],
+    failedRoots: [],
   };
 }
 

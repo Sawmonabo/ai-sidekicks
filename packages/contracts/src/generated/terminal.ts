@@ -5,6 +5,7 @@
 
 import type { HexColor } from "./color.js";
 import type { CommandId } from "./command.js";
+import type { WireInstant } from "./internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse, SubscriptionId } from "./jsonrpc/streaming.js";
 import type { NullPayload } from "./method-descriptor.js";
 import type { RunId } from "./run/id.js";
@@ -522,9 +523,24 @@ export interface TerminalSubscribeRequest {
   sessionId: SessionId;
 }
 /**
+ * The end of the last command a shell ran, as its own command-end mark reported it, so a screen
+ * can tell one end from the next and mark a tab whose command ended while it was not on screen.
+ */
+export interface TerminalCommandEnd {
+  /**
+   * The exit code the shell reported for the command.
+   */
+  exitCode: number;
+  /**
+   * When the daemon read the mark.
+   */
+  endedAt: WireInstant;
+}
+/**
  * One shell as the tab strip draws it. `title` is the title the shell set for itself, or its
  * program's base name until it sets one. `holder` is `null` while nobody holds the shell, and
- * `leaseVersion` is the lease version that holder was read at.
+ * `leaseVersion` is the lease version that holder was read at. `lastCommandEnd` is `null` until a
+ * command run in the shell, by the person or an agent, ends.
  */
 export interface TerminalListEntry {
   /**
@@ -547,6 +563,10 @@ export interface TerminalListEntry {
    * The lease version the holder was read at.
    */
   leaseVersion: number;
+  /**
+   * Its last command's end, or `null`.
+   */
+  lastCommandEnd: TerminalCommandEnd | null;
 }
 /**
  * The session's whole set of shells, sent on every change, in tab order. The order is the
@@ -832,6 +852,7 @@ export {
   validateTerminalAppearanceReportRequest,
   validateTerminalCellSize,
   validateTerminalColors,
+  validateTerminalCommandEnd,
   validateTerminalControlChangedPayload,
   validateTerminalControlHolder,
   validateTerminalId,

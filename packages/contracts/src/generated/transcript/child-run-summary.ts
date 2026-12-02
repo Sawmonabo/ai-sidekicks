@@ -4,6 +4,7 @@
 // The summarized child-run projection a transcript row carries and `transcript.childRun.expand` expands.
 
 import type { WireInstant } from "../internal/wire-scalars.js";
+import type { RunFailureCause } from "../run/failure-cause.js";
 import type { RunId } from "../run/id.js";
 import type { RunState } from "../run/state.js";
 
@@ -33,8 +34,8 @@ export type ChildRunCompleteness =
     };
 
 /**
- * The summarized child-run projection: its parent, state, event count and completeness. No run
- * is its own parent.
+ * The summarized child-run projection: its parent, state and why it failed, event count and
+ * completeness. No run is its own parent.
  */
 export interface ChildRunSummary {
   /**
@@ -49,6 +50,11 @@ export interface ChildRunSummary {
    * The child's state.
    */
   state: RunState;
+  /**
+   * The typed cause its newest `agent.run.failed` recorded; `null` unless it reads `failed`
+   * with one.
+   */
+  failureCause: RunFailureCause | null;
   /**
    * How many events the daemon holds for it; on the `incomplete` arm a lower bound.
    */

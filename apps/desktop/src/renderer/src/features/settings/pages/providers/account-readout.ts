@@ -51,7 +51,7 @@ export interface ProviderAccountReadout extends WireReadState {
    */
   readonly readiness: readonly ProviderReadiness[];
   /**
-   * The quota rows the fold currently holds, one per `(accountId, limitId, windowMins)`.
+   * The quota rows the fold currently holds, one per `(accountId, limitId, window)`.
    *
    * The wire rows, already superseded: a consumer renders them as they came and folds them
    * no further, because a second supersession rule downstream would drift from the first

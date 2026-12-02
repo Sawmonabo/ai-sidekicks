@@ -144,7 +144,8 @@ export interface SessionAutoCompactUpdateResponse {
   sessionOverride: boolean;
 }
 /**
- * One tool server this session was started with. `enabled` is the session's own switch;
+ * One tool server this session was started with. `enabled` is the session's own switch, off
+ * too where every live leg reporting the server had its provider switch it off;
  * `pendingUntilNextTurn` says a switch flipped mid-turn waits for the next turn. `reason` is
  * the failure or sign-in reason, carried for a server that is not working.
  */
@@ -162,7 +163,8 @@ export interface SessionMcpServer {
    */
   reason?: string;
   /**
-   * The session's own switch.
+   * Whether the server is on: the session's own switch, unless every live leg reporting it
+   * had its provider switch it off.
    */
   enabled: boolean;
   /**
@@ -430,9 +432,14 @@ export interface TerminalProviderSession {
    */
   provider: ProviderId;
   /**
-   * The session's name.
+   * The session's name, else the start of its first message, else its thread id.
    */
   name: string;
+  /**
+   * Whether `name` is the session's own name, which a model may name it by, rather than the
+   * start of its first message or its thread id.
+   */
+  isNamed: boolean;
   /**
    * The provider's thread id.
    */
@@ -441,6 +448,15 @@ export interface TerminalProviderSession {
    * Where it stands.
    */
   state: TerminalProviderSessionState;
+  /**
+   * The folder it runs in; absent where the provider names none, as for a session whose read
+   * failed.
+   */
+  folder?: string;
+  /**
+   * The model it runs on; absent where the provider names none.
+   */
+  model?: string;
 }
 /**
  * The words a person reads for one provider that has sessions typed in a terminal.

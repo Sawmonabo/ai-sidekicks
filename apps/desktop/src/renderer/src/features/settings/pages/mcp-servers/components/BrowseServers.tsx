@@ -1,8 +1,9 @@
 import { useId, useState, type ReactNode } from "react";
 
-import type {
-  McpRegistrySearchResponse,
-  McpRegistryServer,
+import {
+  MCP_REGISTRY_MIN_QUERY_LENGTH,
+  type McpRegistrySearchResponse,
+  type McpRegistryServer,
 } from "@ai-sidekicks/contracts/mcp/server";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
@@ -29,7 +30,8 @@ const REGISTRY_SEARCH_LINE =
 
 /**
  * `Browse servers`: a search over the public MCP Registry, sent through the service only once the
- * person has typed, a newer search replacing the answer an older one would give: `Searching…`
+ * person has typed the shortest query the service takes, a newer search replacing the answer an
+ * older one would give, and a shorter query drawing nothing below the field: `Searching…`
  * while it waits, and `Search failed` with its cause and `Try again` when it failed. Each result
  * reads its title or name, its description, its version and how it runs, and a press on one hands
  * it to `onPick`; `Cancel` hands over to `onCancel`. Only the first page of results is drawn.
@@ -48,7 +50,7 @@ export function BrowseServers(props: {
   const query = useTypingPause(clock, typed.trim(), REGISTRY_SEARCH_PAUSE_MS);
   const { value: search } = useSubjectRead<DaemonReply<McpRegistrySearchResponse>, RegistrySearch>(
     searchRegistry,
-    query === "" ? undefined : query,
+    Array.from(query).length < MCP_REGISTRY_MIN_QUERY_LENGTH ? undefined : query,
     (key, signal) => (key === undefined ? undefined : searchRegistry({ query: key }, signal)),
     {
       unsettled: (key) => (key === undefined ? { kind: "idle" } : { kind: "searching" }),

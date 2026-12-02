@@ -147,7 +147,7 @@ function steps(runId: WorkflowRunId, seeds: readonly StepSeed[]): WorkflowStep[]
       inputRef: inline({ from: previous?.nodeId ?? "trigger" }),
       outputRef: seed.outputRef ?? (finished ? inline({ ok: true, node: seed.nodeId }) : inline()),
       logRef: inline(`started ${seed.nodeId}`, ...(finished ? [`finished ${seed.nodeId}`] : [])),
-      totalPoolWaitMs: 0,
+      totalMemoryWaitMs: 0,
       ...(seed.usdMicros === undefined ? {} : { cost: cost(seed.usdMicros) }),
       ...(seed.error === undefined ? {} : { error: seed.error }),
       ...(seed.reviewPause === undefined ? {} : { reviewPause: seed.reviewPause }),

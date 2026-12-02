@@ -153,6 +153,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "question.answersIncomplete": "invalidArgument",
   "question.notFound": "notFound",
   "question.notWaiting": "failedPrecondition",
+  "question.waitNotHeld": "failedPrecondition",
   "question.waitingForRun": "failedPrecondition",
   "relay.authenticationFailed": "unauthenticated",
   "relay.connectionFailed": "unavailable",
@@ -169,6 +170,8 @@ export const REFUSAL_CODE_CATEGORIES = {
   "repoMount.outsideTrustEnvelope": "invalidArgument",
   "repoMount.reattachConflict": "failedPrecondition",
   "repoMount.reattachRefused": "failedPrecondition",
+  "repoMount.repositoryDiffers": "failedPrecondition",
+  "repoMount.repositoryUnknown": "failedPrecondition",
   "repoMount.rootResolutionFailed": "invalidArgument",
   "request.canceled": "canceled",
   "request.envelopeInvalid": "invalidArgument",
@@ -238,9 +241,10 @@ export const REFUSAL_CODE_CATEGORIES = {
   "workflow.run.projectOnProjectSession": "invalidArgument",
   "workflow.run.providerRequired": "invalidArgument",
   "workflow.run.repairAttemptInFlight": "failedPrecondition",
-  "workflow.run.repairNotParked": "failedPrecondition",
+  "workflow.run.repairFailedNodeMissing": "failedPrecondition",
   "workflow.run.repairVersionUnaccountable": "failedPrecondition",
   "workflow.run.repositoryRequired": "invalidArgument",
+  "workflow.run.resumeAwaitsAnswer": "failedPrecondition",
   "workflow.run.resumeNotParked": "failedPrecondition",
   "workflow.run.startDenied": "permissionDenied",
   "workflow.run.stillRunning": "failedPrecondition",
@@ -249,6 +253,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "workflow.secret.nameTaken": "alreadyExists",
   "workflow.secret.notFound": "notFound",
   "workflow.secret.storeUnavailable": "unavailable",
+  "workflow.step.crashed": "unavailable",
   "workflow.step.notFound": "notFound",
   "workflow.step.notWaiting": "failedPrecondition",
   "workflow.step.shellUnknown": "failedPrecondition",
@@ -423,6 +428,7 @@ export type RefusalCode =
   | "question.notFound"
   | "question.notWaiting"
   | "question.waitingForRun"
+  | "question.waitNotHeld"
   | "relay.authenticationFailed"
   | "relay.connectionFailed"
   | "relay.forwardingObject.moved"
@@ -438,6 +444,8 @@ export type RefusalCode =
   | "repoMount.outsideTrustEnvelope"
   | "repoMount.reattachConflict"
   | "repoMount.reattachRefused"
+  | "repoMount.repositoryDiffers"
+  | "repoMount.repositoryUnknown"
   | "repoMount.rootResolutionFailed"
   | "request.canceled"
   | "request.envelopeInvalid"
@@ -507,9 +515,10 @@ export type RefusalCode =
   | "workflow.run.projectOnProjectSession"
   | "workflow.run.providerRequired"
   | "workflow.run.repairAttemptInFlight"
-  | "workflow.run.repairNotParked"
+  | "workflow.run.repairFailedNodeMissing"
   | "workflow.run.repairVersionUnaccountable"
   | "workflow.run.repositoryRequired"
+  | "workflow.run.resumeAwaitsAnswer"
   | "workflow.run.resumeNotParked"
   | "workflow.run.startDenied"
   | "workflow.run.stillRunning"
@@ -521,6 +530,7 @@ export type RefusalCode =
   | "workflow.step.notFound"
   | "workflow.step.notWaiting"
   | "workflow.step.shellUnknown"
+  | "workflow.step.crashed"
   | "workflow.step.threadFailed"
   | "workflow.step.timedOut"
   | "workflow.step.valueTooLarge"

@@ -48,6 +48,7 @@ import type {
   RepoMountAttachResponse,
   RepoMountDetachResponse,
   RepoMountListResponse,
+  RepoMountMoveRequest,
   RepoMountReadResponse,
   RepoMountReattachResponse,
   RepoMountRequest,
@@ -91,6 +92,11 @@ export interface RepoMethodDescriptors {
   };
   readonly "repoMount.reattach": {
     readonly method: "repoMount.reattach";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
+  readonly "repoMount.move": {
+    readonly method: "repoMount.move";
     readonly procedureType: "mutation";
     readonly mutating: true;
   };
@@ -257,6 +263,10 @@ export interface RepoMethodTypes {
     readonly params: RepoMountRequest;
     readonly result: RepoMountReattachResponse;
   };
+  readonly "repoMount.move": {
+    readonly params: RepoMountMoveRequest;
+    readonly result: RepoMountReattachResponse;
+  };
   readonly "machine.folder.list": {
     readonly params: MachineFolderListRequest;
     readonly result: MachineFolderListResponse;
@@ -399,6 +409,11 @@ export const REPO_METHOD_DESCRIPTORS: RepoMethodDescriptors = /* @__PURE__ */ Ob
   }),
   "repoMount.reattach": /* @__PURE__ */ Object.freeze({
     method: "repoMount.reattach",
+    procedureType: "mutation",
+    mutating: true,
+  }),
+  "repoMount.move": /* @__PURE__ */ Object.freeze({
+    method: "repoMount.move",
     procedureType: "mutation",
     mutating: true,
   }),

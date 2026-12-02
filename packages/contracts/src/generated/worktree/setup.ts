@@ -7,7 +7,7 @@ import type { WorktreeId } from "./lifecycle.js";
 
 /**
  * The longest captured output a setup step carries; the daemon keeps the tail of a longer
- * output, cut to this many code points.
+ * output, cut to this many code points of the text a terminal shows.
  */
 export const WORKTREE_SETUP_OUTPUT_MAX_LEN = 32768 as const;
 
@@ -52,7 +52,7 @@ export interface WorktreeSetupStep {
    */
   error?: string;
   /**
-   * Its captured output.
+   * The tail of its captured output, as a terminal shows it.
    */
   output?: string;
 }

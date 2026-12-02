@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The folders the service can reach and where each came from, browsing the machine's folders, one folder's attach, read, detach and re-attach, and the details of their refusals.
+// The folders the service can reach and where each came from, browsing the machine's folders, one folder's attach, read, detach and re-attach, a lost mount's move to a picked folder, and the details of their refusals.
 
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { MachineId } from "../machine/id.js";
@@ -10,6 +10,7 @@ import type { ProjectId } from "../project.js";
 import type { SessionId } from "../session/id.js";
 import type { RunningHolder, WorktreeId } from "../worktree/lifecycle.js";
 import type {
+  CapturesHeld,
   RepoMountHealth,
   RepoMountId,
   RepoMountState,
@@ -353,6 +354,10 @@ export interface RepoMountReadResponse {
    */
   health: RepoMountHealth;
   /**
+   * Its moved repository's captures, present while they cannot be carried to its new folder.
+   */
+  capturesHeld?: CapturesHeld;
+  /**
    * When it was attached.
    */
   attachedAt: WireInstant;
@@ -436,8 +441,29 @@ export interface RepoMountAlreadyAttachedDetails {
   conflictingProjectId: ProjectId | null;
 }
 /**
- * The `repoMount.reattach` result: the new mount. The old one turns `detached` and the folder is
- * attached fresh under the same project record, keeping its sessions and their workspaces.
+ * `repoMount.move`: a lost mount and the folder picked for it, which takes the mount's place where
+ * it holds the same repository. The path comes as `repoMount.attach` takes it, with its WSL 2
+ * distribution where the path alone does not say which one holds it.
+ */
+export interface RepoMountMoveRequest {
+  /**
+   * The mount whose folder is lost.
+   */
+  repoMountId: RepoMountId;
+  /**
+   * The picked folder's path as entered.
+   */
+  localPath: string;
+  /**
+   * The distribution a Linux path was given in; absent on macOS and Linux and wherever the
+   * path's own form says, Windows itself among them.
+   */
+  place?: WslPlace;
+}
+/**
+ * The `repoMount.reattach` and `repoMount.move` result: the new mount. The old one turns
+ * `detached` and the folder, the same one or the picked one, is attached fresh under the same
+ * project record, keeping its sessions and their workspaces.
  */
 export interface RepoMountReattachResponse {
   /**

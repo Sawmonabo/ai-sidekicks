@@ -59,6 +59,11 @@ const RUN_BODY_MEMBER_READERS = {
   providerFailureDetail: "string",
   /** How a provider process that ended on its own exited, carried whole on a failed run's beat. */
   processExit: "object",
+  /**
+   * The provider the run uses, named by its initialization report and again by a failed run's
+   * beat, so a run whose start the store never read still names it.
+   */
+  provider: "string",
   intendedClose: "boolean",
   /** Stamped on `agent.run.running`, where the resolved root and posture are final. */
   executionPosture: "object",
@@ -99,7 +104,7 @@ type RunKindWithPerTypeMembers = Extract<
  * contract's own payload, so a member it gains or loses fails to compile.
  *
  * Per type rather than merged into the table above: each row has its own payload shape, so a
- * flat table would read `provider` or `position` off any run beat that spelled it. A member
+ * flat table would read `model` or `position` off any run beat that spelled it. A member
  * either `agent.run.subscribe` shape declares belongs in the derived table.
  */
 const PER_TYPE_RUN_BODY_MEMBER_READERS: Readonly<
@@ -113,9 +118,8 @@ const PER_TYPE_RUN_BODY_MEMBER_READERS: Readonly<
     reachedBy: "string",
     effectiveRunConfig: "object",
   } satisfies Record<RunQueuedOwnMemberName, WireMemberReaderName>),
-  // The provider's initialization report, which names the provider and model the run uses.
+  // The provider's initialization report, which names the model the run uses beside its provider.
   "agent.run.providerInitialized": Object.freeze({
-    provider: "string",
     model: "string",
   } satisfies Record<
     RunMarkerOwnMemberName<AgentRunProviderInitializedPayload>,

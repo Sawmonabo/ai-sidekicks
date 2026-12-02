@@ -6,6 +6,7 @@
 import type { AgentId } from "../../agent/definition.js";
 import type { RunId } from "../../run/id.js";
 import type { SessionId } from "../../session/id.js";
+import type { ProviderAccountId } from "../account/record.js";
 import type { ProviderId } from "../id.js";
 import type { ProviderMode, ProviderModel } from "./capabilities.js";
 import type { ProviderCommandListResponse } from "./commands.js";
@@ -34,7 +35,11 @@ export const PROVIDER_TIMEOUT_CODE = "provider.timeout" as const;
 
 /**
  * One installed provider's outcome in the `provider.model.list` reply: its models, or the failure
- * its catalog's read answered, so one provider's outage never hides another's models.
+ * its catalog's read answered, so one provider's outage never hides another's models. With no
+ * session named, the models are every model any of its registered accounts lists, each row once,
+ * the default account's first, at most one row marked and that one the default account's mark;
+ * the listed outcome names each account it could not read, and the failure, carried only when no
+ * account's read listed, is the default account's where it has one.
  */
 export type ProviderModelReport =
   | {
@@ -43,9 +48,17 @@ export type ProviderModelReport =
        */
       providerName: ProviderId;
       /**
-       * Its models.
+       * Its models in the provider's own order, each named by its id and display name; a model
+       * the provider hides is never listed.
        */
       models: ProviderModel[];
+      /**
+       * With no session named, each of the provider's accounts whose models could not be read,
+       * with why; absent where every account was read.
+       *
+       * @minItems 1
+       */
+      unreadAccounts?: [ProviderAccountReadFailure, ...ProviderAccountReadFailure[]];
       /**
        * Only a failed read carries a failure.
        */
@@ -100,13 +113,15 @@ export type ProviderModeReport =
     };
 
 /**
- * The request of `provider.model.list`: the session whose model control reads the catalog.
+ * The request of `provider.model.list`: the session whose model control reads the catalog, or
+ * none for every installed provider's models across its accounts, as a page with no session reads
+ * them.
  */
 export interface ProviderModelListRequest {
   /**
-   * The session.
+   * The session; absent for the list no session asks for.
    */
-  sessionId: SessionId;
+  sessionId?: SessionId;
 }
 /**
  * The request of `provider.mode.list`: the session whose level control reads the report.
@@ -132,6 +147,19 @@ export interface ProviderReadFailure {
   providerFailureDetail?: string;
 }
 /**
+ * One account whose models a read with no session could not read, and why.
+ */
+export interface ProviderAccountReadFailure {
+  /**
+   * The account.
+   */
+  providerAccountId: ProviderAccountId;
+  /**
+   * Why its read failed.
+   */
+  failure: ProviderReadFailure;
+}
+/**
  * A provider whose catalog was read: its models.
  */
 export interface ProviderModelsListed {
@@ -140,9 +168,17 @@ export interface ProviderModelsListed {
    */
   providerName: ProviderId;
   /**
-   * Its models.
+   * Its models in the provider's own order, each named by its id and display name; a model
+   * the provider hides is never listed.
    */
   models: ProviderModel[];
+  /**
+   * With no session named, each of the provider's accounts whose models could not be read,
+   * with why; absent where every account was read.
+   *
+   * @minItems 1
+   */
+  unreadAccounts?: [ProviderAccountReadFailure, ...ProviderAccountReadFailure[]];
   /**
    * Only a failed read carries a failure.
    */
@@ -166,8 +202,8 @@ export interface ProviderModelsFailed {
   models?: never;
 }
 /**
- * The reply of `provider.model.list`: one outcome per installed provider, the session's own
- * provider first, then the provider table's order.
+ * The reply of `provider.model.list`: one outcome per installed provider, in the provider table's
+ * order, with the session's own provider first where a session is named.
  */
 export interface ProviderModelListResponse {
   /**

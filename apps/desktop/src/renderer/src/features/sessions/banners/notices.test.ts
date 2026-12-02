@@ -1,6 +1,6 @@
 // What each standing notice draws under the session header: the crash loop's four forms, the
-// ignored-settings banner's shapes, a lost folder's two, and the restart that takes a crash loop's
-// banner away until the next loop.
+// ignored-settings banner's shapes, a lost folder's two, the restart that takes a crash loop's
+// banner away until the next loop, and the re-attach that ends a lost folder's.
 
 import { describe, expect, it } from "vitest";
 
@@ -13,6 +13,7 @@ import { foldSessionNoticeBanners, sessionNoticeBannerWords } from "./notices.js
 const SESSION_ID = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
 const MOUNT_ID = "019b7b30-0280-7c3d-8110-cca0117a0171";
 const NEW_MOUNT_ID = "019b7b30-0280-7c3d-8110-cca0117a0172";
+const UNRELATED_MOUNT_ID = "019b7b30-0280-7c3d-8110-cca0117a0173";
 const CONFIG_FILE = "/Users/me/.codex/config.toml";
 const CONFIG_FILE_REF = "file-ref-config" as FilePathRef;
 const SESSION_FOLDER = "/Users/me/project";
@@ -140,27 +141,18 @@ describe("the banners a session's standing notices raise", () => {
     expect(drawn([mountHealth(1, { status: "healthy" })])).toStrictEqual([]);
   });
 
-  it("takes the old mount's banner away once a re-attach's new mount reads healthy", () => {
+  it("keeps a mount's banner while another turns healthy, and ends it at its re-attach", () => {
     const mismatched = mountHealth(1, { status: "identityMismatch", isRepository: true });
+    const unrelatedHealthy = mountHealth(2, { status: "healthy" }, UNRELATED_MOUNT_ID);
+    const reattached = eventOfKind(SESSION_ID, "repoMount.health.changed", 3, {
+      repoMountId: NEW_MOUNT_ID,
+      health: { status: "healthy", checkedAt: "2026-01-01T09:00:00Z" },
+      replacedRepoMountId: MOUNT_ID,
+    });
 
-    expect(drawn([mismatched, mountHealth(2, { status: "healthy" }, NEW_MOUNT_ID)])).toStrictEqual(
-      [],
-    );
-    // A mount healthy before the mismatch, or one git no longer answers for, takes nothing away.
-    expect(
-      foldSessionNoticeBanners([
-        mountHealth(1, { status: "healthy" }, NEW_MOUNT_ID),
-        mountHealth(2, { status: "identityMismatch", isRepository: false }),
-      ]),
-    ).toMatchObject([{ kind: "folderLost", repoMountId: MOUNT_ID, isRepository: false }]);
-  });
-
-  it("keeps one mount's lost banner while another mount reads healthy later", () => {
-    expect(
-      drawn([
-        mountHealth(5, { status: "unreachable" }),
-        mountHealth(7, { status: "healthy" }, NEW_MOUNT_ID),
-      ]),
-    ).toStrictEqual(["/work/app can't be reached · new runs wait until it's back"]);
+    expect(drawn([mismatched, unrelatedHealthy])).toStrictEqual([
+      "/work/app is a different repository now · new runs are stopped",
+    ]);
+    expect(drawn([mismatched, unrelatedHealthy, reattached])).toStrictEqual([]);
   });
 });

@@ -178,6 +178,7 @@ describe("fixture bridge — a scenario's shells", () => {
           status: { state: "running" },
           holder: { holderDeviceId: FIXTURE_DEVICE_ID },
           leaseVersion: 7,
+          lastCommandEnd: null,
         },
       ],
     });

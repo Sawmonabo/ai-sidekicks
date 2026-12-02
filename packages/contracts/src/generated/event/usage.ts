@@ -20,6 +20,11 @@ import type { SourceEpoch, SourcePosition } from "./envelope.js";
  */
 export type UsageContainment = "confirmedSubtracted" | "unconfirmedUnsubtracted";
 /**
+ * Where a provider's request was seen: its live stream, its usage export, or a file it wrote;
+ * converts to its wire word.
+ */
+export type UsageSightingSource = "stream" | "export" | "file";
+/**
  * Where a priced request's figure came from; converts to its wire word.
  */
 export type UsageCostSource = "providerReported" | "derivedExact";
@@ -148,6 +153,29 @@ export interface UsageTokenCountRecordedPayload {
    * The run position the row occupies within its epoch; comes with `sourceEpoch`.
    */
   sourcePosition?: SourcePosition;
+  /**
+   * The sighting the row was priced from, where its provider sees one request more than once;
+   * a later sighting of the same request marks this row's record and is passed over.
+   */
+  sighting?: UsageSighting;
+}
+/**
+ * One sighting of a provider's request: the key two sightings of one request share, which
+ * source saw it, and that source's own id of the request where it has one.
+ */
+export interface UsageSighting {
+  /**
+   * The key every sighting of the request carries alike.
+   */
+  matchKey: string;
+  /**
+   * The source that saw the request.
+   */
+  source: UsageSightingSource;
+  /**
+   * The source's own id of the request; absent where the source names none.
+   */
+  sightingKey?: string;
 }
 /**
  * One token event's share of a priced request: the `usage.tokenCount.recorded` event and its
@@ -265,7 +293,8 @@ export interface UsageContextWindowUpdatedPayload {
 }
 /**
  * One window of an account's whole set of quota readings: its limit, absent naming the default
- * limit, and its length in minutes.
+ * limit, and what names the window within it, its length in minutes or, where the provider sent
+ * none, its label.
  */
 export interface UsageRateLimitWindowKey {
   /**
@@ -273,15 +302,20 @@ export interface UsageRateLimitWindowKey {
    */
   limitId?: string;
   /**
-   * The window's length in minutes.
+   * The window's length in minutes; absent where the provider sent none.
    */
-  windowMins: number;
+  windowMins?: number;
+  /**
+   * The window's label, which names a window the provider sent with no length.
+   */
+  label?: string;
 }
 /**
  * The `usage.rateLimit.updated` payload: a snapshot of one of an account's quotas, keyed by the
- * account, `limitId` and `windowMins`. It names no session and no run; the envelope binds it to
- * the machine's sentinel session, and its `occurredAt` is when the quota was read. A display
- * reading only, never an input to a security or admission decision.
+ * account, `limitId` and `windowMins`, or `label` where the provider sent no length. It names no
+ * session and no run; the envelope binds it to the machine's sentinel session, and its
+ * `occurredAt` is when the quota was read. A display reading only, never an input to a security
+ * or admission decision.
  */
 export interface UsageRateLimitUpdatedPayload {
   /**
@@ -302,10 +336,15 @@ export interface UsageRateLimitUpdatedPayload {
    */
   limitId?: string;
   /**
-   * The quota's window in minutes as the provider gave it; a reader drops a window at or below
-   * zero.
+   * The quota's window in minutes as the provider gave it, absent where it gave none; a reader
+   * drops a window at or below zero.
    */
-  windowMins: number;
+  windowMins?: number;
+  /**
+   * The window's label, present on a window the provider sent with no length, which it names;
+   * a reader drops a window with neither.
+   */
+  label?: string;
   /**
    * The share of the window used, in percent as the provider gave it.
    */
@@ -473,5 +512,7 @@ export {
   validateUsagePricedEvent,
   validateUsageRateLimitUpdatedPayload,
   validateUsageRateLimitWindowKey,
+  validateUsageSighting,
+  validateUsageSightingSource,
   validateUsageTokenCountRecordedPayload,
 } from "../checks/event/usage.js";

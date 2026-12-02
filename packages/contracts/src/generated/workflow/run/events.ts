@@ -1,19 +1,21 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The events a workflow run appends about the run as a whole: it started, was gated, waited, failed, completed, was canceled, resumed or deleted, and its results were posted into a session.
+// The events a workflow run appends about the run as a whole: it started, joined a chain, was gated, waited, began winding down on a cancel or a failure, failed, completed, was canceled, resumed, kept or deleted, and its results were posted into a session.
 
 import type { ProviderId } from "../../provider/id.js";
 import type { SessionId } from "../../session/id.js";
 import type {
+  WorkflowContentHash,
   WorkflowDefinitionId,
   WorkflowNodeId,
   WorkflowVersionId,
 } from "../definition/document.js";
-import type { WorkflowStepError } from "../definition/item.js";
-import type { WorkflowCancelReason } from "./control.js";
+import type { WorkflowPinnedItem, WorkflowStepError } from "../definition/item.js";
+import type { WorkflowCancelReason, WorkflowNodeExecuteScope } from "./control.js";
 import type { WorkflowRunId } from "./id.js";
-import type { WorkflowReadiedStep } from "./step/events.js";
+import type { WorkflowRunEpoch } from "./snapshot.js";
+import type { WorkflowReadiedStep, WorkflowReusedStep } from "./step/events.js";
 import type { WorkflowPayloadRef } from "./step/record.js";
 import type {
   WorkflowRunChainPlace,
@@ -28,9 +30,57 @@ import type {
 export type WorkflowRunFailedOutcome = "parked" | "ended";
 
 /**
+ * The node a node run targets and what it covers, as its started event and its row name it.
+ */
+export interface WorkflowNodeRun {
+  /**
+   * The target node.
+   */
+  nodeId: WorkflowNodeId;
+  /**
+   * What the node run covers.
+   */
+  scope: WorkflowNodeExecuteScope;
+}
+/**
+ * One earlier step a node run or a retry replays in place of running its node, as its start
+ * stored it in the run's session: the node, the step whose data it carries, its input and output,
+ * its output's item counts and, where that step recorded one, the hash of its pin.
+ */
+export interface WorkflowStartedReusedStep {
+  /**
+   * The node the step replays.
+   */
+  nodeId: WorkflowNodeId;
+  /**
+   * The earlier step whose data it carries.
+   */
+  reusedFrom: WorkflowReusedStep;
+  /**
+   * The earlier step's input.
+   */
+  inputRef: WorkflowPayloadRef;
+  /**
+   * The earlier step's output.
+   */
+  outputRef: WorkflowPayloadRef;
+  /**
+   * How many items each main output holds, in output order.
+   */
+  outputItemCounts: number[];
+  /**
+   * The hash of the pin the earlier step gave, where it gave one.
+   */
+  pinHash?: WorkflowContentHash;
+}
+/**
  * `workflow.run.started`: how the run was started and by whom, the trigger node that started
- * it, its place in its chain and the input its trigger step starts on, so the run row
- * rebuilds from events.
+ * it, its place in its chain, the node a node run targets, the run a retry retries, the pins
+ * it honors, inline or past the inline cap as a stored payload, the earlier steps it replays
+ * and the input its trigger step starts on, so the run row and its walk rebuild from events.
+ * `inputRef` is absent exactly on a node run or a retry that reuses its trigger's step, which
+ * writes no trigger row, `retriedWorkflowRunId` is present exactly on a retry, and `pinData`
+ * and `pinDataRef` are never both present.
  */
 export interface WorkflowRunStartedPayload {
   /**
@@ -70,9 +120,67 @@ export interface WorkflowRunStartedPayload {
    */
   provider?: ProviderId;
   /**
-   * The input its trigger step starts on.
+   * The node a node run targets; absent on a whole run.
    */
-  inputRef: WorkflowPayloadRef;
+  nodeRun?: WorkflowNodeRun;
+  /**
+   * The run a retry retries; present exactly on a retry.
+   */
+  retriedWorkflowRunId?: WorkflowRunId;
+  /**
+   * The test data pinned onto its nodes by node id as the run started, which it gives in
+   * place of running them for its whole life; absent where it honors no pin.
+   */
+  pinData?: {
+    [k: string]: WorkflowPinnedItem[] | undefined;
+  };
+  /**
+   * The pins `pinData` would hold, stored as one payload where their JSON passes the
+   * inline cap: an artifact holding that record, its item count the nodes it pins; absent
+   * where `pinData` holds them or the run honors no pin.
+   */
+  pinDataRef?: WorkflowPayloadRef;
+  /**
+   * The earlier steps a node run or a retry replays in place of running their nodes, each
+   * node's in its earlier run's execution order; absent on a run that replays none.
+   */
+  reusedSteps?: WorkflowStartedReusedStep[];
+  /**
+   * The input its trigger step starts on; absent on a node run or a retry that reuses its
+   * trigger's step.
+   */
+  inputRef?: WorkflowPayloadRef;
+}
+/**
+ * `workflow.run.canceling`: a person's cancel of the run was taken and its steps wind down,
+ * written in the write that takes it, before any step has settled, so a restart finishes the
+ * cancel; `reason` and `error` are the ones its `workflow.run.canceled` repeats.
+ */
+export interface WorkflowRunCancelingPayload {
+  /**
+   * The session the run lives in.
+   */
+  sessionId: SessionId;
+  /**
+   * The run.
+   */
+  workflowRunId: WorkflowRunId;
+  /**
+   * The definition it came from.
+   */
+  definitionId: WorkflowDefinitionId;
+  /**
+   * The version it pins.
+   */
+  workflowVersionId: WorkflowVersionId;
+  /**
+   * The person's reason.
+   */
+  reason?: WorkflowCancelReason;
+  /**
+   * The run's error, where the cancel stores one.
+   */
+  error?: WorkflowStepError;
 }
 /**
  * `workflow.run.canceled`, written with the status in one step, so rebuilding the run from the
@@ -107,6 +215,35 @@ export interface WorkflowRunCanceledPayload {
   error?: WorkflowStepError;
 }
 /**
+ * `workflow.run.crashed`: the daemon stopped while the run went on, and its next start's sweep
+ * found nothing for it to go on with: a `new` run with no held step, a run whose only
+ * unsettled steps are `pending`, a run whose version holds a kind this daemon lacks, or a
+ * state the restart cannot decide. Written with the status in one step, so a rebuild ends it
+ * too. `error` says why, where the sweep knows.
+ */
+export interface WorkflowRunCrashedPayload {
+  /**
+   * The session the run lives in.
+   */
+  sessionId: SessionId;
+  /**
+   * The run.
+   */
+  workflowRunId: WorkflowRunId;
+  /**
+   * The definition it came from.
+   */
+  definitionId: WorkflowDefinitionId;
+  /**
+   * The version it pins.
+   */
+  workflowVersionId: WorkflowVersionId;
+  /**
+   * Why the sweep ended it, where it knows.
+   */
+  error?: WorkflowStepError;
+}
+/**
  * `workflow.run.deleted`, written with the delete of the run's rows in one step, so rebuilding
  * the runs from the log leaves out a run the person deleted, whose earlier events the log
  * keeps.
@@ -128,6 +265,51 @@ export interface WorkflowRunDeletedPayload {
    * The version it pins.
    */
   workflowVersionId: WorkflowVersionId;
+}
+/**
+ * `workflow.run.keepChanged`, written with the run's Keep mark in one step, so rebuilding the
+ * runs from the log keeps the mark the person left.
+ */
+export interface WorkflowRunKeepChangedPayload {
+  /**
+   * The session the run lives in.
+   */
+  sessionId: SessionId;
+  /**
+   * The run.
+   */
+  workflowRunId: WorkflowRunId;
+  /**
+   * The definition it came from.
+   */
+  definitionId: WorkflowDefinitionId;
+  /**
+   * The version it pins.
+   */
+  workflowVersionId: WorkflowVersionId;
+  /**
+   * Whether the run is kept now.
+   */
+  kept: boolean;
+}
+/**
+ * `workflow.chain.runJoined`: a run joined the chain whose first run is `chainRootRunId` and was
+ * counted on that first run's row. It is appended in the first run's session, in the joining
+ * run's start write, so rebuilding that session's runs counts every run the chain started.
+ */
+export interface WorkflowChainRunJoinedPayload {
+  /**
+   * The session of the chain's first run, whose log keeps the count.
+   */
+  sessionId: SessionId;
+  /**
+   * The chain's first run.
+   */
+  chainRootRunId: WorkflowRunId;
+  /**
+   * The run that joined.
+   */
+  workflowRunId: WorkflowRunId;
 }
 /**
  * `workflow.gate.reached`: the run reached a gate that must be answered before it goes on.
@@ -167,6 +349,37 @@ export interface WorkflowRunEndingStep {
    * Which execution of the node, increasing through the run.
    */
   executionIndex: number;
+}
+/**
+ * `workflow.run.failing`: a failure decided the run's end, a step's failure routed to its end
+ * or the run cap, and its other steps wind down; written in the write that decides it, so a
+ * restart ends the run on the same step and error, which its `workflow.run.failed` repeats.
+ */
+export interface WorkflowRunFailingPayload {
+  /**
+   * The session the run lives in.
+   */
+  sessionId: SessionId;
+  /**
+   * The run.
+   */
+  workflowRunId: WorkflowRunId;
+  /**
+   * The definition it came from.
+   */
+  definitionId: WorkflowDefinitionId;
+  /**
+   * The version it pins.
+   */
+  workflowVersionId: WorkflowVersionId;
+  /**
+   * The step the run's ending sits on.
+   */
+  endingStep: WorkflowRunEndingStep;
+  /**
+   * The run's error.
+   */
+  error: WorkflowStepError;
 }
 /**
  * `workflow.run.failed`: the run failed on a step and either parked or ended. A parked run
@@ -281,7 +494,7 @@ export interface WorkflowResumptionPoint {
 /**
  * `workflow.run.resumed`: a person or an armed schedule resumed a waiting or failed run, with
  * where it picks up and, only on an accepted re-pin, the version it left and the one it
- * joined, both or neither.
+ * joined, both or neither, with the steps the joined version keeps.
  */
 export interface WorkflowRunResumedPayload {
   /**
@@ -301,6 +514,11 @@ export interface WorkflowRunResumedPayload {
    */
   workflowVersionId: WorkflowVersionId;
   /**
+   * The run's execution from this resume on: the next one where the resume runs steps
+   * again, the one under way otherwise.
+   */
+  epoch: WorkflowRunEpoch;
+  /**
    * Where it picks up.
    */
   resumptionPoint: WorkflowResumptionPoint;
@@ -312,6 +530,11 @@ export interface WorkflowRunResumedPayload {
    * The version the run joined, on an accepted re-pin.
    */
   repinnedToWorkflowVersionId?: WorkflowVersionId;
+  /**
+   * On an accepted re-pin, the run's settled steps the joined version keeps, whose outputs
+   * its walk replays, in execution order; absent otherwise.
+   */
+  keptSteps?: WorkflowResumedStep[];
   /**
    * The steps this event's write readied, each with what its `pending` row stores; empty
    * where it readied none.
@@ -338,17 +561,24 @@ export interface WorkflowResultsPostedPayload {
 }
 
 export {
+  validateWorkflowChainRunJoinedPayload,
   validateWorkflowGateReachedPayload,
+  validateWorkflowNodeRun,
   validateWorkflowResultsPostedPayload,
   validateWorkflowResumedStep,
   validateWorkflowResumptionPoint,
   validateWorkflowRunCanceledPayload,
+  validateWorkflowRunCancelingPayload,
   validateWorkflowRunCompletedPayload,
+  validateWorkflowRunCrashedPayload,
   validateWorkflowRunDeletedPayload,
   validateWorkflowRunEndingStep,
   validateWorkflowRunFailedOutcome,
   validateWorkflowRunFailedPayload,
+  validateWorkflowRunFailingPayload,
+  validateWorkflowRunKeepChangedPayload,
   validateWorkflowRunResumedPayload,
   validateWorkflowRunStartedPayload,
   validateWorkflowRunWaitingPayload,
+  validateWorkflowStartedReusedStep,
 } from "../../checks/workflow/run/events.js";

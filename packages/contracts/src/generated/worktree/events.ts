@@ -85,7 +85,8 @@ export interface SessionSweptToCheckoutPayload {
    */
   sessionId: SessionId;
   /**
-   * The mount.
+   * The mount whose root the session now works in: its own workspace's mount, which for a
+   * session of another mount of the repository is not the removed tree's.
    */
   repoMountId: RepoMountId;
   /**

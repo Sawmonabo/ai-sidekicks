@@ -100,18 +100,9 @@ const EMPTY_DRAFT: QuestionDraft = Object.freeze({
   secretValue: "",
 });
 
-/**
- * Whether a question asks for a number: it bounds, steps, units or defaults to one. The wire
- * carries no other mark of a number question.
- */
+/** Whether a question asks for a number, a whole one included, as its answer kind says. */
 export function isNumberQuestion(prompt: QuestionPrompt): boolean {
-  return (
-    prompt.minimum !== undefined ||
-    prompt.maximum !== undefined ||
-    prompt.step !== undefined ||
-    prompt.unit !== undefined ||
-    typeof prompt.default === "number"
-  );
+  return prompt.kind === "number" || prompt.kind === "integer";
 }
 
 /** Whether typed text is refused in place: a number question's words that are not a number. */

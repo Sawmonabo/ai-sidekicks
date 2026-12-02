@@ -4,7 +4,7 @@
 // The payloads of the session events this module declares itself: event compaction and agent and tool activity.
 
 import type { MachineId } from "../machine/id.js";
-import type { ToolCallId } from "../provider/tool-call.js";
+import type { ToolCallAction, ToolCallId } from "../provider/tool-call.js";
 import type { RunId } from "../run/id.js";
 import type { SessionId } from "../session/id.js";
 import type { TranscriptOmittedPatch } from "../transcript/row.js";
@@ -305,6 +305,12 @@ export interface ToolActivityPayload {
    * its body is stored as any other.
    */
   omittedPatches?: TranscriptOmittedPatch[];
+  /**
+   * What the call does and to what, read by its driver from the call's own input; set on
+   * its start, and on its end only where the end names what the start could not, as a
+   * search's query its provider names only when the call ends.
+   */
+  action?: ToolCallAction;
   /**
    * The execution epoch a late row is attributed to; comes with `sourcePosition`.
    */

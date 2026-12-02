@@ -18,6 +18,7 @@ function modelNamed(name: string, fast: boolean): ProviderModel {
     outputSpeedLevels: LEVELS,
     fast,
     largerWindow: false,
+    isDefault: false,
   };
 }
 

@@ -57,7 +57,7 @@ export function moveCommandToBackground(
 ): void {
   const command = commands.findLast(canMoveToBackground);
   if (command !== undefined) {
-    send({ sessionId, commandId: command.commandId });
+    send({ sessionId, target: { kind: "command", commandId: command.commandId } });
   }
 }
 

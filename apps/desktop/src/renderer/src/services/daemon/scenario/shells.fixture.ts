@@ -76,6 +76,7 @@ function checkedShellList(engine: ScenarioEngine, shells: readonly ScenarioShell
         status: { state: "running" },
         holder: lease.holder,
         leaseVersion: lease.leaseVersion,
+        lastCommandEnd: null,
       };
     }),
   };
