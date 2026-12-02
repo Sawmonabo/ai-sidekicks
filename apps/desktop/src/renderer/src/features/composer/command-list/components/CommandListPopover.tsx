@@ -1,12 +1,14 @@
-// The popover listing what the console can do and what the run's provider enumerated, the
-// console's commands first and then the provider's, each provider row carrying its origin mark.
-// Every provider entry is one the provider enumerated for the addressed binding; nothing here
-// composes or completes a provider command. `CommandList.tsx` owns when the line asks for the
-// popover; the popover draws only while a row matches what is typed, because a word no row matches
-// goes to the provider as typed.
+// The popover listing what the console can do, what the run's provider enumerated and the skills
+// that provider runs, in that order, each provider and skill row carrying its origin mark. Every
+// provider entry is one the provider enumerated for the addressed binding. A provider row's word
+// and a skill row are written into the message by the list's owner, and nothing here runs either.
+// `CommandList.tsx` owns when the line asks for the popover; the popover draws only while a row
+// matches what is typed, because a word no row matches goes to the provider as typed.
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import type { SkillListState } from "#renderer/store/skills/list.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import type { CommandOutcome } from "../../types.js";
 import { CommandListRow } from "./CommandListRow.js";
@@ -20,22 +22,19 @@ import {
   selectAddressedBindingGroup,
   type AddressedProviderBinding,
   type CommandListEntry,
+  type ProviderCommandEntry,
+  type SkillCommandEntry,
 } from "../entries.js";
 import { useProviderCommandEnumeration } from "../hooks/useProviderCommandEnumeration.js";
+import type { LineEnterChoice } from "../hooks/useCommandListTrigger.js";
 import { type ProviderCommandReadState } from "../provider/read.js";
 import { EnumerationState } from "./EnumerationState.js";
-import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 
 /**
  * A picked entry carries no typed argument, so an argument-reading command takes its palette
  * act.
  */
 const PICKED_ENTRY_READS_NO_LINE: readonly string[] = [];
-
-/** Why pressing a key on a provider row runs nothing, shown only in answer to the press. */
-const PROVIDER_ENTRY_NOT_RUNNABLE =
-  "Provider commands and skills are listed for reference. This app " +
-  "starts no turn from one, so there is nothing here to run.";
 
 /**
  * The popover, mounted only while the line opens it so the active-entry cursor dies with the list.
@@ -45,15 +44,14 @@ const PROVIDER_ENTRY_NOT_RUNNABLE =
  * own keys work again; the next edit asks afresh.
  */
 export function CommandListPopover(props: CommandListPopoverProps): React.JSX.Element | null {
-  const { prefix, readCommands, enumeration, addressed, stepIntoListToken } = props;
-  const { onDismiss } = props;
+  const { prefix, readCommands, enumeration, skills, addressed, stepIntoListToken } = props;
+  const { onDismiss, onPickProviderCommand, onPickSkill, onReadSkillsAgain, lineEnterChoiceRef } =
+    props;
   const listId = useId();
   const listRef = useRef<HTMLUListElement | null>(null);
   const scrollerScrollbarRef = useDrawOverlayScrollbar<HTMLDivElement>();
   const [activeIndex, setActiveIndex] = useState(0);
   const [actionOutcome, setActionOutcome] = useState<CommandOutcome | undefined>(undefined);
-  // Set by a press that could not be honored; cleared by the next move or act.
-  const [activationNotice, setActivationNotice] = useState<string | undefined>(undefined);
 
   // The addressed run's group, chosen before the catalog is composed; a reading with no group
   // for this run contributes nothing, and the empty state beneath the list says so.
@@ -64,9 +62,12 @@ export function CommandListPopover(props: CommandListPopoverProps): React.JSX.El
   const catalog = composeCommandList({
     runnableCommands: readCommands().runnableCommands,
     providerGroups: addressedGroup === undefined ? [] : [addressedGroup],
+    skills: skills.status === "served" ? skills.skills : [],
+    providerName: addressed.providerName,
   });
   const entries = filterCommandList(catalog, prefix);
-  const hasNoMatchToCome = entries.length === 0 && haveAllSourcesAnswered(enumeration);
+  const hasNoMatchToCome =
+    entries.length === 0 && haveAllSourcesAnswered(enumeration) && skills.status !== "reading";
   useEffect(() => {
     if (hasNoMatchToCome) {
       onDismiss();
@@ -98,29 +99,51 @@ export function CommandListPopover(props: CommandListPopoverProps): React.JSX.El
     }
   }, [stepIntoListToken]);
 
-  // Enter, Space and a press on a row that can act come through here: a console entry runs, a
-  // provider entry is answered with why nothing ran.
+  // Enter, Space and a press on a row that can act come through here: a console entry runs, and a
+  // provider's word or a skill is written into the message.
   const activateEntry = useCallback(
     (entry: CommandListEntry) => {
-      if (entry.source === "console") {
-        setActionOutcome(undefined);
-        setActivationNotice(undefined);
-        void executor({ commandName: entry.commandId, text: `/${entry.commandId}` }).then(
-          setActionOutcome,
-        );
-        return;
+      switch (entry.source) {
+        case "console":
+          setActionOutcome(undefined);
+          void executor({ commandName: entry.commandId, text: `/${entry.commandId}` }).then(
+            setActionOutcome,
+          );
+          return;
+        case "skill":
+          onPickSkill(entry);
+          return;
+        case "provider":
+          onPickProviderCommand(entry);
       }
-      setActivationNotice(PROVIDER_ENTRY_NOT_RUNNABLE);
     },
-    [executor],
+    [executor, onPickProviderCommand, onPickSkill],
   );
+
+  // Enter in the line chooses the active row. A console or provider row already typed whole is
+  // Send's, so on it the line's Enter goes on to Send.
+  const activeEntry = boundedIndex < 0 ? undefined : entries[boundedIndex];
+  useEffect(() => {
+    lineEnterChoiceRef.current = () => {
+      if (
+        activeEntry === undefined ||
+        (activeEntry.source !== "skill" && activeEntry.name === prefix)
+      ) {
+        return false;
+      }
+      activateEntry(activeEntry);
+      return true;
+    };
+    return () => {
+      lineEnterChoiceRef.current = undefined;
+    };
+  }, [lineEnterChoiceRef, activeEntry, activateEntry, prefix]);
 
   const onListKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLUListElement>) => {
       const movedIndex = cursorMove(event.key, actableIndexes, boundedIndex);
       if (movedIndex !== undefined) {
         event.preventDefault();
-        setActivationNotice(undefined);
         setActiveIndex(movedIndex);
         return;
       }
@@ -128,7 +151,6 @@ export function CommandListPopover(props: CommandListPopoverProps): React.JSX.El
       // Space is prevented because a listbox scrolls and Space would move it mid-press.
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        const activeEntry = boundedIndex < 0 ? undefined : entries[boundedIndex];
         if (activeEntry !== undefined) {
           activateEntry(activeEntry);
         }
@@ -139,7 +161,7 @@ export function CommandListPopover(props: CommandListPopoverProps): React.JSX.El
         onDismiss();
       }
     },
-    [activateEntry, actableIndexes, boundedIndex, entries, onDismiss],
+    [activateEntry, activeEntry, actableIndexes, boundedIndex, onDismiss],
   );
 
   if (entries.length === 0) {
@@ -176,18 +198,13 @@ export function CommandListPopover(props: CommandListPopoverProps): React.JSX.El
           ))}
         </ul>
       </div>
-      {activationNotice === undefined ? null : (
-        <AnnouncedLine
-          element="p"
-          className="meridian-command-discovery__notice"
-          words={activationNotice}
-          politeness="polite"
-        />
-      )}
       <EnumerationState enumeration={enumeration} addressedGroup={addressedGroup} />
-      {actionOutcome?.status === "refused" ? (
-        <InlineRefusal code={actionOutcome.refusal.code} detail={actionOutcome.refusal.detail} />
+      {skills.status === "failed" ? (
+        <div className="meridian-command-discovery__state">
+          Couldn't load skills <TryAgainButton onPress={onReadSkillsAgain} />
+        </div>
       ) : null}
+      {actionOutcome?.status === "refused" ? <InlineRefusal {...actionOutcome.refusal} /> : null}
     </div>
   );
 }
@@ -196,8 +213,18 @@ interface CommandListPopoverProps {
   readonly prefix: string;
   readonly readCommands: () => ComposerCommands;
   readonly enumeration: ReturnType<typeof useProviderCommandEnumeration>;
+  /** The service's skills, of which the list offers those the addressed provider runs. */
+  readonly skills: SkillListState;
+  /** Reads the skills again after a failed read. */
+  readonly onReadSkillsAgain: () => void;
+  /** Writes a provider row's word at the head of the message. */
+  readonly onPickProviderCommand: (entry: ProviderCommandEntry) => void;
+  /** Picks a skill row into the message. */
+  readonly onPickSkill: (entry: SkillCommandEntry) => void;
   readonly addressed: AddressedProviderBinding;
   readonly stepIntoListToken: number;
+  /** Where the popover answers Enter pressed in the line. */
+  readonly lineEnterChoiceRef: LineEnterChoice;
   readonly onDismiss: () => void;
 }
 

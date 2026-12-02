@@ -4,55 +4,19 @@
 // `writes.ts` applies the writes the playback has answered over them and `../replies.ts` answers
 // the calls from that state.
 
-import { accountLabel } from "@ai-sidekicks/contracts/provider/account/label";
-import type {
-  ProviderAccount,
-  ProviderAccountId,
-} from "@ai-sidekicks/contracts/provider/account/record";
-import type { DeviceId } from "@ai-sidekicks/contracts/trust-statement";
+import type { WorkflowRunSummary } from "@ai-sidekicks/contracts/workflow/run/list";
 import type { QuestionId } from "@ai-sidekicks/contracts/question";
-import type { ProcessExit } from "@ai-sidekicks/contracts/run/control";
-import { type SessionId } from "@ai-sidekicks/contracts/session/id";
 import { encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
-import type {
-  WorkflowDefinitionId,
-  WorkflowDocument,
-  WorkflowItem,
-  WorkflowNodeId,
-  WorkflowStepError,
-} from "@ai-sidekicks/contracts/workflow/definition/document";
-import {
-  GOING_RUN_STATUSES,
-  type WorkflowRunStatus,
-  type WorkflowStepStatus,
-  type WorkflowWaitCause,
-} from "@ai-sidekicks/contracts/workflow/run/status";
+import { GOING_RUN_STATUSES } from "@ai-sidekicks/contracts/workflow/run/status";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import type {
-  WorkflowCost,
-  WorkflowPayloadRef,
-  WorkflowSpentAccount,
   WorkflowStep,
   WorkflowStepQuestion,
-  WorkflowStepResolution,
-  WorkflowStepReviewPause,
 } from "@ai-sidekicks/contracts/workflow/run/step/record";
-import type {
-  WorkflowRunMode,
-  WorkflowStartedBy,
-  WorkflowTriggerKind,
-} from "@ai-sidekicks/contracts/workflow/run/trigger";
-import type {
-  WorkflowChainQuestion,
-  WorkflowChainRoot,
-  WorkflowEdgeItemCount,
-  WorkflowLiveStep,
-  WorkflowRunReadResponse,
-  WorkflowRunSummary,
-} from "@ai-sidekicks/contracts/workflow/run/records";
+import type { WorkflowStartedBy } from "@ai-sidekicks/contracts/workflow/run/trigger";
+import type { WorkflowChainRoot } from "@ai-sidekicks/contracts/workflow/run/records";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 
-import { WORK_ACCOUNT } from "../../settings-replies.js";
 import { minutesAgo, minutesAhead, WORKFLOW_FIXTURE_NOW_MS } from "../clock.js";
 import {
   DIGEST,
@@ -65,285 +29,12 @@ import {
   type WorkflowDefinitionRecord,
 } from "../definitions.js";
 
-/** The session every unattended run of these workflows lives in. */
-export const WORKFLOW_OWN_SESSION = "019b7a00-0280-75e5-8510-ada11a5a3001" as SessionId;
-
-/** The session a fix opens, as the daemon answers `workflow.fixSessionCreate`. */
-export const WORKFLOW_FIX_SESSION = "019b7a00-0280-75e5-8510-ada11a5a3002" as SessionId;
-
-/** The chat session the triage workflow's runs live in, where its reply question is asked. */
-export const WORKFLOW_CHAT_SESSION = "019b7a00-0280-75e5-8510-ada11a5a3003" as SessionId;
-
-/** The account that pays for the agent steps and is spent in the waiting run. */
-export const WORKFLOW_PAYING_ACCOUNT: ProviderAccountId = WORK_ACCOUNT.accountId;
-
-/** The paying account as a wait on it and the attention line it folds into name it. */
-export const WORKFLOW_SPENT_ACCOUNT: WorkflowSpentAccount = {
-  providerAccountId: WORK_ACCOUNT.accountId,
-  provider: WORK_ACCOUNT.provider,
-  label: labelOf(WORK_ACCOUNT),
-};
-
-/** One run as the fixture daemon holds it: its read and its definition's name. */
-export interface WorkflowRunRecord {
-  readonly read: WorkflowRunReadResponse;
-  readonly definitionName: string;
-  /** When it started, in whole minutes before now, so an act that ends it can time it. */
-  readonly startedMinutesAgo: number;
-  /** How long the run took, for its row; absent while it is going. */
-  readonly durationMs?: number;
-}
-
-const DEVICE = "device-0001" as DeviceId;
-
-function inline(...values: readonly unknown[]): WorkflowPayloadRef {
-  return { kind: "inline", items: values.map((json): WorkflowItem => ({ json })) };
-}
-
-function cost(usdMicros: number): WorkflowCost {
-  return { usdMicros, providerAccountId: WORKFLOW_PAYING_ACCOUNT };
-}
-
-interface StepSeed {
-  readonly nodeId: string;
-  readonly status: WorkflowStepStatus;
-  readonly startedMinutesAgo: number;
-  readonly finishedMinutesAgo?: number;
-  readonly attempt?: number;
-  readonly waitCause?: WorkflowWaitCause;
-  readonly resumeAt?: string;
-  readonly waitDeadlineAt?: string;
-  readonly usdMicros?: number;
-  readonly error?: WorkflowStep["error"];
-  readonly processExit?: ProcessExit;
-  readonly outputRef?: WorkflowPayloadRef;
-  readonly question?: WorkflowStepQuestion;
-  readonly resolution?: WorkflowStepResolution;
-  readonly reviewPause?: WorkflowStepReviewPause;
-  readonly childWorkflowRunId?: string;
-}
-
-function steps(runId: WorkflowRunId, seeds: readonly StepSeed[]): WorkflowStep[] {
-  return seeds.map((seed, index): WorkflowStep => {
-    const previous = seeds[index - 1];
-    const finished = seed.finishedMinutesAgo !== undefined;
-    return {
-      workflowRunId: runId,
-      nodeId: seed.nodeId as WorkflowNodeId,
-      attempt: seed.attempt ?? 1,
-      executionIndex: index,
-      source:
-        previous === undefined
-          ? []
-          : [
-              {
-                nodeId: previous.nodeId as WorkflowNodeId,
-                outputIndex: 0,
-                executionIndex: index - 1,
-              },
-            ],
-      ...statusOfStep(seed),
-      startedAt: minutesAgo(seed.startedMinutesAgo),
-      ...(finished ? { finishedAt: minutesAgo(seed.finishedMinutesAgo ?? 0) } : {}),
-      inputRef: inline({ from: previous?.nodeId ?? "trigger" }),
-      outputRef: seed.outputRef ?? (finished ? inline({ ok: true, node: seed.nodeId }) : inline()),
-      logRef: inline(`started ${seed.nodeId}`, ...(finished ? [`finished ${seed.nodeId}`] : [])),
-      ...(seed.usdMicros === undefined ? {} : { cost: cost(seed.usdMicros) }),
-      ...(seed.error === undefined ? {} : { error: seed.error }),
-      ...(seed.reviewPause === undefined ? {} : { reviewPause: seed.reviewPause }),
-      ...(seed.childWorkflowRunId === undefined
-        ? {}
-        : { childWorkflowRunId: seed.childWorkflowRunId as WorkflowRunId }),
-    };
-  });
-}
-
-// A seeded step's status with what it waits on, or, once it waits no more, how a person answered
-// it.
-function statusOfStep(seed: StepSeed) {
-  const deadline = seed.waitDeadlineAt === undefined ? {} : { waitDeadlineAt: seed.waitDeadlineAt };
-  const answered = seed.resolution === undefined ? {} : { resolution: seed.resolution };
-  // Two returns, so each matches one arm of the step: failed, or another status that does not wait.
-  if (seed.status === "failed") {
-    const exited = seed.processExit === undefined ? {} : { processExit: seed.processExit };
-    return { status: seed.status, ...answered, ...exited };
-  }
-  if (seed.status !== "waiting") return { status: seed.status, ...answered };
-  switch (seed.waitCause) {
-    case "account":
-      return {
-        status: seed.status,
-        waitCause: seed.waitCause,
-        waitAccount: WORKFLOW_SPENT_ACCOUNT,
-        ...(seed.resumeAt === undefined ? {} : { resumeAt: seed.resumeAt }),
-      };
-    case "reply":
-      if (seed.question === undefined) {
-        throw new RangeError(`step ${seed.nodeId} waits for a reply, so it holds its question`);
-      }
-      return {
-        status: seed.status,
-        waitCause: seed.waitCause,
-        question: seed.question,
-        ...deadline,
-      };
-    case "approval":
-    case "form":
-      return { status: seed.status, waitCause: seed.waitCause, ...deadline };
-    case "chain":
-      return { status: seed.status, waitCause: seed.waitCause };
-    default:
-      throw new RangeError(`step ${seed.nodeId} waits, so it names what it waits on`);
-  }
-}
-
-/**
- * How many items went through each edge: a finished step's output, counted at the edges that
- * leave its node, the way the daemon sums every pass.
- */
-function edgeItemCounts(
-  document: WorkflowDocument | undefined,
-  runSteps: readonly WorkflowStep[],
-): WorkflowEdgeItemCount[] {
-  return (document?.edges ?? []).flatMap((edge) => {
-    const step = runSteps.find(
-      (candidate) => candidate.nodeId === edge.source && candidate.finishedAt !== undefined,
-    );
-    if (step === undefined) {
-      return [];
-    }
-    const itemCount =
-      step.outputRef.kind === "inline" ? step.outputRef.items.length : step.outputRef.itemCount;
-    return [{ edgeId: edge.id, itemCount }];
-  });
-}
-
-interface RunSeed {
-  readonly id: string;
-  readonly definitionId: WorkflowDefinitionId;
-  readonly versionNumber: number;
-  readonly status: WorkflowRunStatus;
-  readonly mode: WorkflowRunMode;
-  readonly startedBy: WorkflowStartedBy;
-  readonly startedMinutesAgo: number;
-  readonly finishedMinutesAgo?: number;
-  /** A failed run parked on its failed step, which has not ended: it carries no end. */
-  readonly isParked?: boolean;
-  readonly steps: readonly StepSeed[];
-  readonly liveStep?: WorkflowLiveStep;
-  readonly chainRoot?: WorkflowChainRoot;
-  readonly chainQuestion?: WorkflowChainQuestion;
-  readonly error?: WorkflowStepError;
-  readonly keep?: boolean;
-  readonly sessionId?: SessionId;
-  /** False for a run in a chat session, which records no checkout and so offers no Review. */
-  readonly executionContextCaptured?: boolean;
-}
-
-/** The trigger kind each starter's run records in these fixtures. */
-const TRIGGER_KIND_BY_STARTER: Readonly<Record<WorkflowStartedBy["kind"], WorkflowTriggerKind>> = {
-  user: "trigger.manual",
-  schedule: "trigger.schedule",
-  chat: "trigger.chat",
-  agent: "trigger.manual",
-  webhook: "trigger.webhook",
-  fileEvent: "trigger.file-watch",
-  parentWorkflow: "trigger.sub-workflow",
-};
-
-function record(seed: RunSeed): WorkflowRunRecord {
-  const workflowRunId = seed.id as WorkflowRunId;
-  const definition = SAVED_WORKFLOWS.find(
-    (candidate) => candidate.summary.id === seed.definitionId,
-  );
-  if (definition === undefined) {
-    throw new RangeError(`run ${seed.id} names ${seed.definitionId}, which no saved workflow is`);
-  }
-  const definitionName = definition.summary.name;
-  const workflowVersionId = `${seed.definitionId}-v${String(seed.versionNumber)}`;
-  const document = definition.versions.find(
-    (version) => version.versionId === workflowVersionId,
-  )?.document;
-  if (document === undefined) {
-    throw new RangeError(
-      `run ${seed.id} names ${workflowVersionId}, which ${definitionName} lacks`,
-    );
-  }
-  const runSteps = steps(workflowRunId, seed.steps);
-  const spent = runSteps.reduce((total, step) => total + (step.cost?.usdMicros ?? 0), 0);
-  const isFinished = seed.finishedMinutesAgo !== undefined && seed.isParked !== true;
-  const isCaptured = seed.executionContextCaptured ?? true;
-  return {
-    definitionName,
-    startedMinutesAgo: seed.startedMinutesAgo,
-    ...(seed.finishedMinutesAgo === undefined || !isFinished
-      ? {}
-      : { durationMs: (seed.startedMinutesAgo - seed.finishedMinutesAgo) * 60_000 }),
-    read: {
-      workflowRunId,
-      sessionId: seed.sessionId ?? WORKFLOW_OWN_SESSION,
-      definitionId: seed.definitionId,
-      workflowVersionId,
-      ...endOfRun(seed, isFinished),
-      mode: seed.mode,
-      triggerKind: TRIGGER_KIND_BY_STARTER[seed.startedBy.kind],
-      startedBy: seed.startedBy,
-      chainRoot: seed.chainRoot ?? {
-        runId: workflowRunId,
-        definitionId: seed.definitionId,
-        workflowName: definitionName,
-        startedAt: minutesAgo(seed.startedMinutesAgo),
-        runCount: 1,
-      },
-      executionContextCaptured: isCaptured,
-      keep: seed.keep ?? false,
-      steps: runSteps,
-      startedAt: minutesAgo(seed.startedMinutesAgo),
-      ...(spent === 0 ? {} : { cost: cost(spent) }),
-      ...(seed.liveStep === undefined || isFinished ? {} : { liveStep: seed.liveStep }),
-      edgeItemCounts: edgeItemCounts(document, runSteps),
-      ...(isFinished && isCaptured ? { review: { state: "pinned", epoch: 1 } as const } : {}),
-      ...(seed.chainQuestion === undefined ? {} : { chainQuestion: seed.chainQuestion }),
-    },
-  };
-}
-
-// A run's status with its end and its error: an ended run carries its end, while a going run and a
-// failed run parked on its failed step carry none, and only a failed, canceled or crashed run says
-// why.
-function endOfRun(seed: RunSeed, isFinished: boolean) {
-  const finishedAt =
-    seed.finishedMinutesAgo === undefined || !isFinished
-      ? undefined
-      : minutesAgo(seed.finishedMinutesAgo);
-  const error = seed.error === undefined ? {} : { error: seed.error };
-  switch (seed.status) {
-    case "new":
-    case "running":
-    case "waiting":
-    case "succeeded":
-      if (seed.error !== undefined) {
-        throw new RangeError(`run ${seed.id} did not fail, so it carries no error`);
-      }
-      if (seed.status === "succeeded") {
-        if (finishedAt === undefined) {
-          throw new RangeError(`run ${seed.id} has ended, so it names when`);
-        }
-        return { status: seed.status, finishedAt };
-      }
-      return { status: seed.status };
-    case "failed":
-      return finishedAt === undefined
-        ? { status: seed.status, ...error }
-        : { status: seed.status, finishedAt, ...error };
-    case "canceled":
-    case "crashed":
-      if (finishedAt === undefined) {
-        throw new RangeError(`run ${seed.id} has ended, so it names when`);
-      }
-      return { status: seed.status, finishedAt, ...error };
-  }
-}
+import {
+  buildRunRecord,
+  WORKFLOW_CHAT_SESSION,
+  WORKFLOW_DEVICE,
+  type WorkflowRunRecord,
+} from "./seeds.js";
 
 /** The run ids, by the status each run starts the playback in. */
 export const WORKFLOW_RUN_IDS = {
@@ -413,7 +104,10 @@ const CHAIN_STARTED_MINUTES_AGO = 260;
 
 const SCHEDULE: WorkflowStartedBy = { kind: "schedule" };
 /** How a run the person started records its starter. */
-export const WORKFLOW_STARTED_BY_PERSON: WorkflowStartedBy = { kind: "user", deviceId: DEVICE };
+export const WORKFLOW_STARTED_BY_PERSON: WorkflowStartedBy = {
+  kind: "user",
+  deviceId: WORKFLOW_DEVICE,
+};
 const FILE_EVENT: WorkflowStartedBy = { kind: "fileEvent" };
 const CHAT: WorkflowStartedBy = {
   kind: "chat",
@@ -458,7 +152,7 @@ const DIGEST_HISTORY: readonly WorkflowRunRecord[] = Array.from(
   { length: DIGEST_HISTORY_DAYS },
   (_unused, index) => {
     const startedMinutesAgo = (index + 1) * 24 * 60 + FIXTURE_NOW_MINUTE - DIGEST_FIRES_AT_MINUTE;
-    return record({
+    return buildRunRecord({
       id: `019b7a10-0280-75e5-8510-ada11a5a6${String(index + 1).padStart(3, "0")}`,
       definitionId: DIGEST,
       versionNumber: 2,
@@ -500,7 +194,7 @@ const DIGEST_HISTORY: readonly WorkflowRunRecord[] = Array.from(
 
 /** Every run the playback starts with, before any write is applied. */
 export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.running,
     definitionId: DIGEST,
     versionNumber: 3,
@@ -515,7 +209,7 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       { nodeId: "review", status: "running", startedMinutesAgo: 4, usdMicros: 186_500 },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.waitingApproval,
     definitionId: RELEASE,
     versionNumber: 2,
@@ -544,7 +238,7 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.waitingForm,
     definitionId: RELEASE,
     versionNumber: 1,
@@ -559,7 +253,7 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       { nodeId: "notes", status: "waiting", startedMinutesAgo: 110, waitCause: "form" },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.waitingAccount,
     definitionId: DIGEST,
     versionNumber: 2,
@@ -581,7 +275,7 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.failed,
     definitionId: SUMMARIZE,
     versionNumber: 1,
@@ -605,7 +299,7 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.processExited,
     definitionId: RELEASE,
     versionNumber: 2,
@@ -626,7 +320,7 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.succeeded,
     definitionId: DIGEST,
     versionNumber: 2,
@@ -659,7 +353,7 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.canceled,
     definitionId: RELEASE,
     versionNumber: 1,
@@ -674,7 +368,7 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       { nodeId: "build", status: "canceled", startedMinutesAgo: 600, finishedMinutesAgo: 590 },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.crashed,
     definitionId: SUMMARIZE,
     versionNumber: 1,
@@ -688,7 +382,7 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       { nodeId: "read", status: "canceled", startedMinutesAgo: 740, finishedMinutesAgo: 735 },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.chained,
     definitionId: SUMMARIZE,
     versionNumber: 1,
@@ -704,7 +398,7 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       { nodeId: "summary", status: "skipped", startedMinutesAgo: 719, finishedMinutesAgo: 719 },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.waitingReply,
     definitionId: TRIAGE,
     versionNumber: 1,
@@ -726,7 +420,7 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.chainHeld,
     definitionId: SWEEP,
     versionNumber: 1,
@@ -752,12 +446,12 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.sweptChild,
     definitionId: SWEEP_CHILD,
     versionNumber: 1,
     status: "succeeded",
-    mode: "sub-workflow",
+    mode: "subWorkflow",
     startedBy: {
       kind: "parentWorkflow",
       parentWorkflowRunId: WORKFLOW_RUN_IDS.sweptParent as WorkflowRunId,
@@ -781,7 +475,7 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
       },
     ],
   }),
-  record({
+  buildRunRecord({
     id: WORKFLOW_RUN_IDS.sweptParent,
     definitionId: SWEEP,
     versionNumber: 1,
@@ -823,7 +517,7 @@ export const WORKFLOW_DEFINITION_RECORDS: readonly WorkflowDefinitionRecord[] = 
 
 /** Whether the run is still going, by the contract's set of going statuses. */
 export function isGoing(run: WorkflowRunRecord): boolean {
-  return GOING_RUN_STATUSES.includes(run.read.status);
+  return GOING_RUN_STATUSES.some((going) => going === run.read.status);
 }
 
 /** Whether the run is parked, waiting to be resumed: a waiting run, or a failed run not ended. */
@@ -837,43 +531,69 @@ export function isParked(run: WorkflowRunRecord): boolean {
 /** A run's row in the runs table, derived from its read the way the daemon's projection is. */
 export function summaryOfRun(run: WorkflowRunRecord): WorkflowRunSummary {
   const { read } = run;
-  const isRunGoing = isGoing(run);
   const waitingStep = read.steps.find((step) => step.status === "waiting");
   return {
     workflowRunId: read.workflowRunId,
     sessionId: read.sessionId,
     definitionId: read.definitionId,
     definitionName: run.definitionName,
-    ...statusOfRun(read.status, waitingStep),
+    ...statusOfRun(run, waitingStep),
     mode: read.mode,
     triggerKind: read.triggerKind,
     startedBy: read.startedBy,
     startedAt: read.startedAt,
-    ...(isRunGoing || isParked(run) ? {} : { durationMs: run.durationMs ?? 0 }),
     stepCount: read.steps.filter((step) => step.finishedAt !== undefined).length,
-    ...(isRunGoing && read.liveStep !== undefined ? { liveStep: read.liveStep } : {}),
     ...(read.cost === undefined ? {} : { cost: read.cost }),
     keep: read.keep,
   };
 }
 
-// A waiting row names its step's cause, and only an account wait carries a resume instant onto it.
-function statusOfRun(status: WorkflowRunStatus, waitingStep: WorkflowStep | undefined) {
-  if (status !== "waiting") return { status };
-  if (waitingStep?.waitCause === undefined) {
-    throw new RangeError("a waiting run carries the step that waits");
+/** The members of a run's row that its status decides, one arm per status. */
+type RunRowStatus = WorkflowRunSummary extends infer Row
+  ? Row extends WorkflowRunSummary
+    ? Pick<Row, "status" | "durationMs" | "liveStep" | "waitCause" | "resumeAt">
+    : never
+  : never;
+
+// A going row carries the step it is on and an ended row how long it took; a waiting row names
+// its step's cause, and only an account wait carries a resume instant onto it.
+function statusOfRun(run: WorkflowRunRecord, waitingStep: WorkflowStep | undefined): RunRowStatus {
+  const live = run.read.liveStep === undefined ? {} : { liveStep: run.read.liveStep };
+  const took = isParked(run) ? {} : { durationMs: run.durationMs ?? 0 };
+  switch (run.read.status) {
+    case "new":
+      return { status: "new", ...live };
+    case "running":
+      return { status: "running", ...live };
+    case "waiting":
+      return { status: "waiting", ...waitOfRow(waitingStep), ...live };
+    case "succeeded":
+      return { status: "succeeded", durationMs: run.durationMs ?? 0 };
+    case "failed":
+      return { status: "failed", ...took };
+    case "canceled":
+      return { status: "canceled", durationMs: run.durationMs ?? 0 };
+    case "crashed":
+      return { status: "crashed", durationMs: run.durationMs ?? 0 };
   }
-  if (waitingStep.waitCause !== "account") return { status, waitCause: waitingStep.waitCause };
-  return waitingStep.resumeAt === undefined
-    ? { status, waitCause: waitingStep.waitCause }
-    : { status, waitCause: waitingStep.waitCause, resumeAt: waitingStep.resumeAt };
 }
 
-// The fixture's paying account carries its provider-reported identity, so it always has a label.
-function labelOf(account: ProviderAccount): string {
-  const label = accountLabel(account);
-  if (label === undefined) {
-    throw new Error("a paying account fixture must carry the identity its provider reported");
+// What a waiting row's step waits on, the resume instant only on an account wait.
+function waitOfRow(waitingStep: WorkflowStep | undefined) {
+  switch (waitingStep?.waitCause) {
+    case "approval":
+      return { waitCause: "approval" } as const;
+    case "form":
+      return { waitCause: "form" } as const;
+    case "reply":
+      return { waitCause: "reply" } as const;
+    case "chain":
+      return { waitCause: "chain" } as const;
+    case "account":
+      return waitingStep.resumeAt === undefined
+        ? ({ waitCause: "account" } as const)
+        : ({ waitCause: "account", resumeAt: waitingStep.resumeAt } as const);
+    default:
+      throw new RangeError("a waiting run carries the step that waits");
   }
-  return label;
 }

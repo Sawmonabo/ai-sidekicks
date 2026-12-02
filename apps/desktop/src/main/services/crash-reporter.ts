@@ -10,8 +10,8 @@ import path from "node:path";
 import {
   MACHINE_SETTINGS_DEFAULTS,
   MACHINE_SETTINGS_FILE_PATH_SEGMENTS,
-  parseMachineSettingsFile,
-} from "@ai-sidekicks/contracts/machine-settings";
+} from "@ai-sidekicks/contracts/machine/settings";
+import { parseMachineSettingsFile } from "@ai-sidekicks/contracts/machine/settings/file";
 import type { CrashReporter } from "electron";
 
 import type { MainDiagnosticLog } from "./diagnostic-log.js";
@@ -92,12 +92,13 @@ function readKeepCrashReports(dependencies: CrashReporterDependencies): boolean 
     );
     return MACHINE_SETTINGS_DEFAULTS.keepCrashReports;
   }
-  const parsed = parseMachineSettingsFile(fileJson);
-  if (!parsed.success) {
+  // Read as the service reads it: what the file holds laid over the defaults, then checked whole.
+  const settings = parseMachineSettingsFile(fileJson);
+  if (settings === null) {
     dependencies.reportUnreadableSettings(
       "The machine's settings file does not match its schema, so crash reports are kept.",
     );
     return MACHINE_SETTINGS_DEFAULTS.keepCrashReports;
   }
-  return parsed.data.keepCrashReports;
+  return settings.keepCrashReports;
 }

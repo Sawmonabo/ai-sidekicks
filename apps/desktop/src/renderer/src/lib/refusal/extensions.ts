@@ -28,13 +28,25 @@ export interface WireRetryHint {
 }
 
 /**
- * The remedy a refusal named for one account, as two strings the wire sent: never checked against
- * the remedy vocabulary here. A `services/` reader parses it against the refusing method's own
- * details schema before a view acts on it.
+ * The remedy a refusal named for one account, as two strings the wire sent. A `services/` reader
+ * takes it as the refusing method's own remedy type before a view acts on it.
  */
 export interface WireRefusalRemedy {
   readonly kind: string;
   readonly accountId: string;
+}
+
+/**
+ * Who stands in the way of a refused act, by id alone: the mount that holds a repository and its
+ * project (absent for a chat's own workspace), or the session whose run is live there and that
+ * run's agent or workflow run. A view names them from its own reads.
+ */
+export interface RefusalHolder {
+  readonly repoMountId?: string;
+  readonly projectId?: string;
+  readonly sessionId?: string;
+  readonly agentId?: string;
+  readonly workflowRunId?: string;
 }
 
 /** Every member a producer may carry on a refusal beyond the core three; each is optional. */
@@ -47,9 +59,13 @@ export interface RefusalExtensions {
   readonly cause?: string;
   /**
    * Registered by `wire/rejection.ts`: which of the code's listed reasons applies, such as
-   * `account_unavailable`; a refusal shape reads it as words after the code's.
+   * `accountUnavailable`; a refusal shape reads it as words after the code's.
    */
   readonly reason?: string;
+  /** Registered by `wire/rejection.ts`: who stands in the way, from the ids the refusal named. */
+  readonly holder?: RefusalHolder;
+  /** Registered by `wire/rejection.ts`: the most the refusing side takes, as a count it named. */
+  readonly limit?: number;
 }
 
 /** A refusal plus whatever registered members its producer carried on it. */
@@ -57,17 +73,30 @@ export type ExtendedRefusal = Refusal & RefusalExtensions;
 
 /**
  * The named members a wire envelope's structured part carries (`data.fields` on JSON-RPC,
- * `details` on a flat envelope), as extensions. Only `remedy`, `cause` and `reason` are read;
- * every other member there can be a request value, a path or a token, and is left behind.
+ * `details` on a flat envelope), as extensions. Only `remedy`, `cause`, `reason`, `limit` and the
+ * ids of who stands in the way are read; every other member there can be a request value, a path
+ * or a token, and is left behind.
  */
 export function wireDetailsExtension(source: unknown): RefusalExtensions {
   const remedy = readRemedy(readGuardedProperty(source, "remedy"));
   const cause = readCause(readGuardedProperty(source, "cause"));
   const reason = readListedReason(readGuardedProperty(source, "reason"));
+  const limit = readLimit(readGuardedProperty(source, "limit"));
+  // One read of `runningHolder`, so a getter answering differently cannot mix two runs.
+  const runningHolder = readGuardedProperty(source, "runningHolder");
+  const holder = readHolder({
+    repoMountId: readGuardedProperty(source, "conflictingRepoMountId"),
+    projectId: readGuardedProperty(source, "conflictingProjectId"),
+    sessionId: readGuardedProperty(source, "runningSessionId"),
+    agentId: readGuardedProperty(runningHolder, "agentId"),
+    workflowRunId: readGuardedProperty(runningHolder, "runId"),
+  });
   return {
     ...(remedy === undefined ? {} : { remedy }),
     ...(cause === undefined ? {} : { cause }),
     ...(reason === undefined ? {} : { reason }),
+    ...(holder === undefined ? {} : { holder }),
+    ...(limit === undefined ? {} : { limit }),
   };
 }
 
@@ -120,8 +149,45 @@ function readCause(cause: unknown): string | undefined {
   return typeof cause === "string" ? cause : undefined;
 }
 
-/** A listed reason is one snake_case word list; anything else is not one and is left behind. */
-const LISTED_REASON_SHAPE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
+/** A limit where it is a whole count, or `undefined`. */
+function readLimit(limit: unknown): number | undefined {
+  return typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0 ? limit : undefined;
+}
+
+/** The ids that are non-empty strings, onto a fresh object, or `undefined` when none is. */
+function readHolder(
+  ids: Readonly<Record<keyof RefusalHolder, unknown>>,
+): RefusalHolder | undefined {
+  const { repoMountId, projectId, sessionId, agentId, workflowRunId } = ids;
+  const holder = {
+    ...(isId(repoMountId) ? { repoMountId } : {}),
+    ...(isId(projectId) ? { projectId } : {}),
+    ...(isId(sessionId) ? { sessionId } : {}),
+    ...(isId(agentId) ? { agentId } : {}),
+    ...(isId(workflowRunId) ? { workflowRunId } : {}),
+  };
+  return Object.keys(holder).length === 0 ? undefined : holder;
+}
+
+function isId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+/** A holder a refusal already carries, in this app's own spelling, read guardedly. */
+function carriedHolder(candidate: unknown): RefusalHolder | undefined {
+  // One read of `holder`, so a getter answering differently the second time cannot mix two objects.
+  const carried = readGuardedProperty(candidate, "holder");
+  return readHolder({
+    repoMountId: readGuardedProperty(carried, "repoMountId"),
+    projectId: readGuardedProperty(carried, "projectId"),
+    sessionId: readGuardedProperty(carried, "sessionId"),
+    agentId: readGuardedProperty(carried, "agentId"),
+    workflowRunId: readGuardedProperty(carried, "workflowRunId"),
+  });
+}
+
+/** A listed reason is one lowerCamelCase word, as the wire names it; nothing else is one. */
+const LISTED_REASON_SHAPE = /^[a-z][a-zA-Z0-9]*$/;
 
 /**
  * A reason where it has the listed-reason shape, or `undefined`, so a free-text value such as a
@@ -151,6 +217,8 @@ const REFUSAL_EXTENSION_READERS: {
   remedy: (candidate) => readRemedy(readGuardedProperty(candidate, "remedy")),
   cause: (candidate) => readCause(readGuardedProperty(candidate, "cause")),
   reason: (candidate) => readListedReason(readGuardedProperty(candidate, "reason")),
+  holder: carriedHolder,
+  limit: (candidate) => readLimit(readGuardedProperty(candidate, "limit")),
 };
 
 /**

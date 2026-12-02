@@ -3,12 +3,14 @@ import { useId } from "react";
 import type {
   WorkflowRunAttentionEntry,
   WorkflowRunAttentionListResponse,
-} from "@ai-sidekicks/contracts/workflow/run/records";
+} from "@ai-sidekicks/contracts/workflow/run/attention";
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import type { Clock } from "#renderer/lib/clock.js";
+import { refusalCause } from "#renderer/lib/code-words.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
+import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
@@ -45,13 +47,13 @@ export function RunAttentionSection(props: {
         Waiting on you
       </h2>
       {state.kind === "not-loaded" ? (
-        <LoadingNotice clock={props.clock} placement="block" title="Loading what is waiting…" />
+        <LoadingNotice clock={props.clock} placement="block" title="Loading pending runs…" />
       ) : state.kind === "failed" ? (
         <Nothing
           kind="error"
           placement="block"
-          title="Could not load what is waiting"
-          detail={state.refusal.detail}
+          title="Couldn't load pending runs"
+          detail={refusalCause(state.refusal.code, state.refusal.reason, state.refusal.detail)}
           action={<TryAgainButton onPress={props.readAgain} />}
           attempt={state.refusal}
         />
@@ -84,9 +86,10 @@ function AttentionLine(props: {
   readonly clockLocale: string;
 }): React.JSX.Element {
   const { entry, clockLocale } = props;
+  const providerSections = useProviderSections();
   if (entry.kind === "account") {
     const verb = entry.affectedRunCount === 1 ? "waits" : "wait";
-    const account = spentAccountWords(entry.account);
+    const account = spentAccountWords(entry.account, providerSections);
     // The reset is named only where the daemon armed the instant the runs resume.
     return (
       <span>

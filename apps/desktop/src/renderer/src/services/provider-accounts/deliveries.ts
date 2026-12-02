@@ -5,44 +5,40 @@
 // A frame arriving across the opening read is buffered and released rather than overwritten by the
 // snapshot, and an overflowing hold degrades to a fresh read rather than a drop. A same-window
 // reading below the high-water mark is recorded as a diagnostic, not rendered as a regression.
-// `login_completed` is carried without moving the fold: it reports that a brokered sign-in attempt
+// `signInCompleted` is carried without moving the fold: it reports that a brokered sign-in attempt
 // is over, which the view that started it cannot learn otherwise (a refused cancellation
-// establishes nothing), and the daemon publishes `account_changed` next for the account itself.
+// establishes nothing), and the daemon publishes `accountChanged` next for the account itself.
 // The newest one is held, correlated by the caller on `attemptId`, never taken as an account
-// verdict. Unreadable deliveries are counted in `unreadable-deliveries.ts`; this stream never
-// clears the count, because the registry read answers for an instant the tail has moved past and
-// an unreadable payload is a build-level fact, not a transient one.
+// verdict.
 
 import type {
   ProviderAccountNotification,
   ProviderAccountUsageWindow,
 } from "@ai-sidekicks/contracts/provider/account/record";
-import { ProviderAccountNotificationSchema } from "@ai-sidekicks/contracts/provider/account/record";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+
 import { RealClock } from "#renderer/lib/clock.js";
 import {
   diagnosticStampAt,
   windowDiagnosticCapture,
 } from "#renderer/lib/diagnostic-capture/capture.js";
-import { PROVIDER_QUOTA_DELIVERY_STREAM, PROVIDER_QUOTA_REFUSAL_ORIGIN } from "./refusals.js";
+import { PROVIDER_QUOTA_REFUSAL_ORIGIN } from "./refusals.js";
 import { ProviderAccountNotificationHold } from "#renderer/store/provider-accounts/notification-hold.js";
-import {
-  UnreadableDeliveryCounter,
-  type UnreadableDeliveryReading,
-} from "#renderer/lib/reads/unreadable-deliveries.js";
 import type { ProviderAccountFold } from "#renderer/store/provider-accounts/fold.js";
 
 /**
  * One brokered sign-in the provider reported finished, as the tail carried it. Derived from the
  * registered notification union so its members are the wire's own.
  */
-export type ProviderLoginCompletion = Extract<
+export type ProviderSignInCompletion = Extract<
   ProviderAccountNotification,
-  { kind: "login_completed" }
+  { kind: "signInCompleted" }
 >;
 
 /** What the reading hands over so a frame can reach a view without this module publishing. */
 export interface ProviderAccountDeliverySink {
-  /** Something moved, or a delivery was recorded unreadably. Publish. */
+  /** Something moved. Publish. */
   readonly onChanged: () => void;
   /**
    * The hold overflowed and what it held has been applied live. The reply in flight describes an
@@ -53,27 +49,28 @@ export interface ProviderAccountDeliverySink {
 }
 
 /**
- * One provider-account tail: the frames it carries and the order they reach the fold in. The hold,
- * the unreadable count and the once-only high-water diagnostic move only on a delivery, so a
+ * One provider-account tail: the frames it carries and the order they reach the fold in. The hold
+ * and the once-only high-water diagnostic move only on a delivery, so a
  * reading cannot apply a held frame twice. The fold is a constructor parameter because the reading
- * also loads the registry snapshot into it and draws its accounts and readings from it.
+ * also loads the registry snapshot into it and draws its accounts and readings from it;
+ * `sectionOf` answers an account's provider section, whose name and plan words its label takes.
  */
 export class ProviderAccountDeliveries {
   readonly #fold: ProviderAccountFold;
+  readonly #sectionOf: (provider: ProviderId) => ProviderSection;
   readonly #sink: ProviderAccountDeliverySink;
   readonly #hold = new ProviderAccountNotificationHold();
-  readonly #unreadable = new UnreadableDeliveryCounter(PROVIDER_QUOTA_DELIVERY_STREAM);
   #hasReportedHighWaterDrop = false;
-  #newestLoginCompletion: ProviderLoginCompletion | undefined = undefined;
+  #newestSignInCompletion: ProviderSignInCompletion | undefined = undefined;
 
-  public constructor(fold: ProviderAccountFold, sink: ProviderAccountDeliverySink) {
+  public constructor(
+    fold: ProviderAccountFold,
+    sectionOf: (provider: ProviderId) => ProviderSection,
+    sink: ProviderAccountDeliverySink,
+  ) {
     this.#fold = fold;
+    this.#sectionOf = sectionOf;
     this.#sink = sink;
-  }
-
-  /** What the readout carries about the frames this build could not read. */
-  public get unreadable(): UnreadableDeliveryReading {
-    return this.#unreadable.reading;
   }
 
   /**
@@ -81,8 +78,8 @@ export class ProviderAccountDeliveries {
    * daemon runs one brokered flow at a time and a set would grow for the tail's life with nothing
    * entitled to prune it.
    */
-  public get newestLoginCompletion(): ProviderLoginCompletion | undefined {
-    return this.#newestLoginCompletion;
+  public get newestSignInCompletion(): ProviderSignInCompletion | undefined {
+    return this.#newestSignInCompletion;
   }
 
   /** Begin holding, for a registry read that is about to go out. */
@@ -101,24 +98,15 @@ export class ProviderAccountDeliveries {
   }
 
   /**
-   * Delivers one notification off the tail. A payload the registered union does not admit moves
-   * no account or window but is counted, so the reading does not present a stale snapshot as
-   * current. A readable one either moves the fold now or is held until the opening read lands.
+   * Delivers one notification off the tail: it moves the fold now, or is held until the opening
+   * read lands.
    */
-  public deliver(payload: unknown): void {
-    const parsed = ProviderAccountNotificationSchema.safeParse(payload);
-    if (!parsed.success) {
-      // Every delivery publishes: an unreadable one moves nothing but changes what the chips
-      // mean, and a count that never reached a render could not say so.
-      this.#unreadable.record(parsed.error.issues);
-      this.#sink.onChanged();
-      return;
-    }
+  public deliver(notification: ProviderAccountNotification): void {
     if (this.#hold.isHolding) {
-      this.#holdAcrossSeedRead(parsed.data);
+      this.#holdAcrossSeedRead(notification);
       return;
     }
-    if (this.#applyNotification(parsed.data)) {
+    if (this.#applyNotification(notification)) {
       this.#sink.onChanged();
     }
   }
@@ -163,20 +151,23 @@ export class ProviderAccountDeliveries {
    */
   #applyNotification(notification: ProviderAccountNotification): boolean {
     switch (notification.kind) {
-      case "account_changed":
-        this.#fold.putAccount(notification.account);
+      case "accountChanged":
+        this.#fold.putAccount(notification.account, this.#sectionOf(notification.account.provider));
         return true;
-      case "account_removed":
+      case "accountRemoved":
         this.#fold.forgetAccount(notification.accountId);
         return true;
-      case "usage_window_updated":
+      case "usageWindowUpdated":
         this.mergeUsageWindow(notification.window);
         return true;
-      case "login_completed":
-        // The fold is untouched: a finished login flow is not a reading of the account, and the
-        // daemon publishes `account_changed` next for that. It records that the attempt is over and
+      case "signInCodeRequested":
+        // A code asked of the person is no reading of an account, and the sign-in is not over.
+        return false;
+      case "signInCompleted":
+        // The fold is untouched: a finished sign-in is not a reading of the account, and the
+        // daemon publishes `accountChanged` next for that. It records that the attempt is over and
         // publishes, so a card does not stay up over a flow the service reported finished.
-        this.#newestLoginCompletion = notification;
+        this.#newestSignInCompletion = notification;
         return true;
     }
   }

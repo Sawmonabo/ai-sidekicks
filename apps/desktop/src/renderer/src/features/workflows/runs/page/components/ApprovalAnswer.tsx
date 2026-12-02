@@ -26,7 +26,7 @@ export function ApprovalAnswer(props: {
   const { workflowRunId, nodeId, bridge } = props;
   const answer = useWorkflowCall(
     (decision: ApprovalDecision) =>
-      callDaemon(bridge, "workflow.gateResolve", { workflowRunId, nodeId, decision }),
+      callDaemon(bridge, "workflow.gate.resolve", { workflowRunId, nodeId, decision }),
     (resolved, decision) => {
       props.onAnswered({ kind: decision, at: resolved.decidedAt });
     },
@@ -60,9 +60,7 @@ export function ApprovalAnswer(props: {
       >
         Approve
       </ActionButton>
-      {answer.state.kind === "refused" ? (
-        <InlineRefusal code={answer.state.refusal.code} detail={answer.state.refusal.detail} />
-      ) : null}
+      {answer.state.kind === "refused" ? <InlineRefusal {...answer.state.refusal} /> : null}
     </div>
   );
 }

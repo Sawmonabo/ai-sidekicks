@@ -3,11 +3,14 @@
 // spends `completion` and answers with a settlement rather than a start. Every arm settles and
 // none throws, including a rejecting command handler: the send controller awaits under
 // a `finally` with no `catch`, so an escaping rejection would show no refusal. A command that
-// does not run here settles as `send-as-typed`, so the provider answers the line, not the console.
+// fails is stated on the window's banner, as one run from the palette or a chord is, and the line
+// stays as typed. A command that does not run here settles as `send-as-typed`, so the provider
+// answers the line, not the console.
 
-import { isErrorInstance, lossyStringify, readGuardedProperty } from "#renderer/lib/wire/errors.js";
+import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
+import { stateCommandFailure } from "#renderer/registries/commands/refusal.js";
 import type { CommandExecutor, CommandOutcome, ComposerCommandLine } from "../../types.js";
-import { consoleCommandRefusal, recognizeConsoleCommand } from "./recognizer.js";
+import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./recognizer.js";
 import { type ComposerCommands } from "../registry-view.js";
 import { type ComposerCommandLineHandlers } from "../line-handlers.js";
 
@@ -27,14 +30,16 @@ export function createConsoleCommandExecutor(options: {
 }): CommandExecutor {
   return async (line: ComposerCommandLine): Promise<CommandOutcome> => {
     const commands = options.readCommands();
-    const commandId = line.commandName;
-    if (!recognizeConsoleCommand(commandId, { runnableCommandIds: commands.runnableCommandIds })) {
+    const command = commands.runnableCommands.find(
+      (candidate) => candidate.id === line.commandName,
+    );
+    if (command === undefined) {
       // The registry changed since the router claimed the name or the list was drawn.
       return { status: "send-as-typed" };
     }
-    // Preferred over the argument-free `invoke`, and only after the recognizer claimed the
-    // name: an argument-reading command run through `invoke` would drop the line.
-    const handler = options.readCommandLineHandlers().get(commandId);
+    // Preferred over the argument-free `invoke`, and only after the name was found: an
+    // argument-reading command run through `invoke` would drop the line.
+    const handler = options.readCommandLineHandlers().get(command.id);
     if (handler !== undefined) {
       try {
         // Called inside the boundary so a handler that throws synchronously and one that
@@ -43,22 +48,22 @@ export function createConsoleCommandExecutor(options: {
       } catch (cause) {
         // A handler is reached through an executor that never throws to report a failure, so
         // it settles here as a registered command's own failure would.
-        return commandFailureRefusal(commandId, cause);
+        return commandFailure(command, cause);
       }
     }
-    if (options.lineReadingCommandIds.includes(commandId)) {
+    if (options.lineReadingCommandIds.includes(command.id)) {
       return { status: "not-run" };
     }
-    return await settleInvocation(commands, commandId);
+    return await settleInvocation(commands, command);
   };
 }
 
 /** One invocation, resolved into exactly one settlement. Never throws. */
 async function settleInvocation(
   composerCommands: ComposerCommands,
-  commandId: string,
+  command: CommandDefinition,
 ): Promise<CommandOutcome> {
-  const outcome = composerCommands.invoke(commandId);
+  const outcome = composerCommands.invoke(command.id);
   switch (outcome.status) {
     case "unknown-command":
     case "hidden-in-context":
@@ -69,30 +74,16 @@ async function settleInvocation(
         await outcome.completion;
         return { status: "applied" };
       } catch (cause) {
-        return commandFailureRefusal(commandId, cause);
+        return commandFailure(command, cause);
       }
   }
 }
 
 /**
- * The report a console command's own failure takes from either path into an act, so a failure
- * reads the same under the same code. The command's message is carried, not paraphrased. Not
- * `normalizeWireRejection`: the command ran in this window, so no wire code exists to preserve
- * and a thrown `code` must not widen the closed refusal vocabulary. The message is read
- * guardedly because an `Error` subclass may define an accessor over it, and a throw here
- * would hide the failure being reported.
+ * A console command's own failure from either path into an act, stated on the window's banner;
+ * the line stays as typed and the composer draws nothing beside it.
  */
-function commandFailureRefusal(commandId: string, cause: unknown): CommandOutcome {
-  const thrownMessage = readGuardedProperty(cause, "message");
-  const failureMessage =
-    isErrorInstance(cause) && typeof thrownMessage === "string"
-      ? thrownMessage
-      : lossyStringify(cause);
-  return {
-    status: "refused",
-    refusal: consoleCommandRefusal(
-      "command-failed",
-      `${commandId} did not complete: ${failureMessage}`,
-    ),
-  };
+function commandFailure(command: CommandDefinition, cause: unknown): CommandOutcome {
+  stateCommandFailure(CONSOLE_COMMAND_REFUSAL_ORIGIN, command, cause);
+  return { status: "not-run" };
 }

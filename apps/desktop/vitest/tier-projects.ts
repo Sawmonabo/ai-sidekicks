@@ -49,8 +49,15 @@ const TIERS: readonly TestProjectInlineConfiguration[] = [
       environment: "happy-dom",
       include: ["src/renderer/src/**/*.test.{ts,tsx}", ...RENDERER_TESTS_OUTSIDE_SOURCE],
       // No worker runs under happy-dom, so the app's markdown worker answers in this process, with
-      // the app's compiled parser, set where Sätteri's Node build reads it before anything loads it.
-      setupFiles: ["tests/helpers/markdown-parser-module.ts", "tests/helpers/markdown-worker.ts"],
+      // the app's compiled parser, set where Sätteri's Node build reads it before anything loads it,
+      // and the app's fuzzy matcher and workflow checks are handed the modules the worker would
+      // compile.
+      setupFiles: [
+        "tests/helpers/markdown-parser-module.ts",
+        "tests/helpers/markdown-worker.ts",
+        "tests/helpers/fuzzy-matcher-module.ts",
+        "tests/helpers/workflow-check-module.ts",
+      ],
       // Sätteri's Node build loads the native parser the install adds for this machine unless told
       // otherwise; this makes it load its WebAssembly build, which runs the app's own compiled
       // parser, and throw rather than fall back to the native one.
@@ -106,9 +113,7 @@ const TIERS: readonly TestProjectInlineConfiguration[] = [
   },
   {
     // Tier: bundle. Claims about what a release bundle does not contain, and what the release main
-    // refuses when launched, since both need the release build and no other tier has one. The
-    // bundle's sizes are size-limit's, against `.size-limit.ts`; the test of which files that
-    // config is handed sits here beside its reader, though it plants its own build.
+    // refuses when launched, since both need the release build and no other tier has one.
     //
     // It names renderer constants so a rename breaks it at compile time, and those modules read
     // the renderer's build-time gate, which is `false` here because this process is not a build.

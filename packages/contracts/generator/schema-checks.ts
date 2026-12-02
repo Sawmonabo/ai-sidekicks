@@ -1,52 +1,111 @@
 // Writes a module's checks: Ajv 2020 compiles each checked definition to standalone code at
-// generation time, so the shipped checks hold no `eval` and compile nothing at run time. Ajv's
-// ES-module output still loads its run-time helpers with `require` and leaves its functions
-// untyped; this rewrites both, statement by statement, into TypeScript the package can ship.
-import { Ajv2020, Name, _, type Code, type KeywordCxt, type SchemaObject } from "ajv/dist/2020.js";
+// generation time, so the shipped checks hold no `eval` and compile nothing at run time. Every
+// definition compiles to one function, written once in its owner's checks file and imported
+// wherever another check calls it. Ajv's ES-module output still loads its run-time helpers with
+// `require` and leaves its functions untyped; this rewrites both, statement by statement, into
+// TypeScript the package can ship.
+import {
+  Ajv2020,
+  Name,
+  _,
+  type Code,
+  type Format,
+  type KeywordCxt,
+  type SchemaObject,
+} from "ajv/dist/2020.js";
 import standaloneCode from "ajv/dist/standalone/index.js";
 
 import { MODULE_ID_SCHEME, type ContractModule } from "./emit-folder.ts";
 import type { ModuleImports } from "./module-imports.ts";
 
 /** The hand-written module the generated checks import their type, formats and helpers from. */
-export const SCHEMA_CHECK_MODULE = "schema-check";
+const SCHEMA_CHECK_MODULE = "schema-check";
 
 /** The `schema-check` export a `maxJsonBytes` check calls to measure its value. */
 const WIRE_BYTE_LENGTH = "wireByteLength";
 
+/** The `schema-check` export a `uniqueItemKey` check calls to find a repeated key. */
+const REPEATS_ITEM_KEY = "repeatsItemKey";
+
 /** The `schema-check` values the generated code may name, imported where a check names one. */
-const RUN_TIME_VALUES = ["SCHEMA_FORMATS", WIRE_BYTE_LENGTH] as const;
+const RUN_TIME_VALUES = ["SCHEMA_FORMATS", WIRE_BYTE_LENGTH, REPEATS_ITEM_KEY] as const;
+
+/**
+ * The folder, under the generated one, of every module's checks file. A module's checks sit apart
+ * from its types and constants, so a bundle that reads only a module's constants loads none of
+ * its checks, and one that loads a check on first use carries it in that load alone.
+ */
+export const CHECKS_FOLDER = "checks";
+
+/** The path, under the generated folder, of `modulePath`'s checks file. */
+export function checksModulePath(modulePath: string): string {
+  return `${CHECKS_FOLDER}/${modulePath}`;
+}
 
 /** The generated check's name for definition `name`. */
 export function checkName(name: string): string {
   return `validate${name}`;
 }
 
+/** The key one definition is compiled under: its reference from any module. */
+function definitionKey(modulePath: string, name: string): string {
+  return `${MODULE_ID_SCHEME}${modulePath}#/$defs/${name}`;
+}
+
+/** The definitions of `module`'s schema, by name. */
+function definitionsOf(module: ContractModule): Record<string, SchemaObject> {
+  return (module.schema["$defs"] ?? {}) as Record<string, SchemaObject>;
+}
+
+/** A definition a compiled function checks: its owning module and its name. */
+interface CompiledDefinition {
+  readonly module: string;
+  readonly name: string;
+}
+
 /**
- * Every `format` value the schemas name, with the kind of value it checks, so Ajv's strict mode
- * knows each one at compile time. Throws on a format named for both a number and a string.
+ * A generation run's one compile of every check: the strict Ajv holding each definition as a
+ * schema of its own, so every reference to it, from any module, calls one compiled function.
  */
-function formatKinds(schemas: readonly SchemaObject[]): Map<string, "number" | "string"> {
-  const kinds = new Map<string, "number" | "string">();
+export interface CheckCompiler {
+  readonly ajv: Ajv2020;
+  /** The definition each compiled function checks, by Ajv's name for the function. */
+  readonly definitionOf: ReadonlyMap<string, CompiledDefinition>;
+}
+
+/**
+ * The `schema-check` values a check calls at run time, handed to a compiler whose checks run in
+ * this process instead of being written out: its `format` rules, the byte measure and the keyed
+ * repeat.
+ */
+export interface CheckRunTime {
+  readonly formats: Readonly<Record<string, Format>>;
+  readonly wireByteLength: (
+    value: unknown,
+    attachments: readonly Uint8Array[] | undefined,
+  ) => number;
+  readonly repeatsItemKey: (items: readonly unknown[], member: string) => boolean;
+}
+
+/** A format named for an integer type (`uint32`, `int64`) checks numbers; every other, strings. */
+const NUMBER_FORMAT_NAME = /^u?int[0-9]+$/u;
+
+/** Every `format` value the schemas name, so Ajv's strict mode knows each one at compile time. */
+function formatNames(schemas: readonly SchemaObject[]): Set<string> {
+  const names = new Set<string>();
   const walk = (node: unknown): void => {
     if (Array.isArray(node)) {
       node.forEach(walk);
     } else if (node !== null && typeof node === "object") {
-      const { format, type } = node as { format?: unknown; type?: unknown };
+      const { format } = node as { format?: unknown };
       if (typeof format === "string") {
-        const types: unknown[] = Array.isArray(type) ? type : [type];
-        const isNumber = types.some((name) => name === "integer" || name === "number");
-        const kind = isNumber ? "number" : "string";
-        if ((kinds.get(format) ?? kind) !== kind) {
-          throw new Error(`format ${format} is named for both a number and a string`);
-        }
-        kinds.set(format, kind);
+        names.add(format);
       }
       Object.values(node).forEach(walk);
     }
   };
   schemas.forEach(walk);
-  return kinds;
+  return names;
 }
 
 /**
@@ -86,30 +145,61 @@ function defaultAmongOptionsCode(cxt: KeywordCxt): void {
   cxt.pass(isAmongOptions);
 }
 
-/** A strict Ajv holding every module's schema, so a reference across modules resolves. */
-function createAjv(schemas: readonly SchemaObject[]): Ajv2020 {
+/**
+ * Compiles the checks of a generation run: every definition of `modules` is added as a schema of
+ * its own under its reference, and the definitions `checkedNames` lists for each module are
+ * compiled with every definition they reach. Each reference is a call, never inlined, so a
+ * definition's check is written once. Given `runTime`, the checks call its values, so a check
+ * compiled here also runs here; without it they name the `schema-check` exports the written code
+ * imports, and only that code runs them.
+ */
+export function createCheckCompiler(
+  modules: readonly ContractModule[],
+  checkedNames: (module: ContractModule) => readonly string[],
+  runTime?: CheckRunTime,
+): CheckCompiler {
   // A number format is Ajv's object form, so its check runs on numbers and its code calls
   // `SCHEMA_FORMATS[name].validate`; a string format is a bare function.
-  const formats = Object.fromEntries(
-    [...formatKinds(schemas)].map(([name, kind]) => [
+  const formats: Record<string, Format> = Object.fromEntries(
+    [...formatNames(modules.map((module) => module.schema))].map((name) => [
       name,
-      kind === "number"
+      NUMBER_FORMAT_NAME.test(name)
         ? { type: "number" as const, validate: (): boolean => true }
         : (): boolean => true,
     ]),
   );
+  // The function a keyword's code calls: the run-time value, or the name the written code imports.
+  const runTimeFunction = (
+    cxt: KeywordCxt,
+    name: typeof WIRE_BYTE_LENGTH | typeof REPEATS_ITEM_KEY,
+  ): Code =>
+    runTime === undefined ? new Name(name) : cxt.gen.scopeValue("keyword", { ref: runTime[name] });
   const ajv = new Ajv2020({
     strict: true,
     $data: true,
     // Picks a tagged union's arm by its `discriminator`.
     discriminator: true,
-    allErrors: true,
+    // A check stops at its first fault: every fault would keep a refused value's slow keywords
+    // running, and a reader records only where the value failed.
+    allErrors: false,
     messages: false,
     passContext: true,
-    // Generation only needs each format's name and kind: the code reads `SCHEMA_FORMATS`.
-    formats,
+    // A reference calls its definition's one function instead of copying its check in place.
+    inlineRefs: false,
+    // Generation only needs each format's name and kind, since the written code reads
+    // `SCHEMA_FORMATS`; a check that runs here takes the run time's rules.
+    formats: { ...formats, ...runTime?.formats },
     code: { source: true, esm: true, lines: false, optimize: true, formats: _`SCHEMA_FORMATS` },
   });
+  // Ajv registers `discriminator` after `unevaluatedProperties`, which then compiles before the
+  // chosen arm's members count as evaluated and refuses a tagged union's own tag. Registered
+  // before it, the union's members are evaluated first, as without the discriminator.
+  const discriminator = ajv.getKeyword("discriminator");
+  if (typeof discriminator !== "object") {
+    throw new Error("Ajv has no discriminator keyword to order");
+  }
+  ajv.removeKeyword("discriminator");
+  ajv.addKeyword({ ...discriminator, before: "unevaluatedProperties" });
   ajv.addKeyword({ keyword: "tsType", schemaType: "string" });
   ajv.addKeyword({
     keyword: "minBytes",
@@ -140,8 +230,16 @@ function createAjv(schemas: readonly SchemaObject[]): Ajv2020 {
     schemaType: "number",
     code: (cxt) =>
       cxt.fail(
-        _`${new Name(WIRE_BYTE_LENGTH)}(${cxt.data}, this && this.attachments) > ${cxt.schema}`,
+        _`${runTimeFunction(cxt, WIRE_BYTE_LENGTH)}(${cxt.data}, this && this.attachments) > ${cxt.schema}`,
       ),
+  });
+  // A list whose items may not repeat their value at one member, as the Rust list's key refuses.
+  ajv.addKeyword({
+    keyword: "uniqueItemKey",
+    type: "array",
+    schemaType: "string",
+    code: (cxt) =>
+      cxt.fail(_`${runTimeFunction(cxt, REPEATS_ITEM_KEY)}(${cxt.data}, ${cxt.schema})`),
   });
   ajv.addKeyword({
     keyword: "defaultAmongOptions",
@@ -150,10 +248,29 @@ function createAjv(schemas: readonly SchemaObject[]): Ajv2020 {
     metaSchema: { const: true },
     code: defaultAmongOptionsCode,
   });
-  for (const schema of schemas) {
-    ajv.addSchema(schema);
+  for (const module of modules) {
+    for (const [name, schema] of Object.entries(definitionsOf(module))) {
+      ajv.addSchema(schema, definitionKey(module.path, name));
+    }
   }
-  return ajv;
+  for (const module of modules) {
+    for (const name of checkedNames(module)) {
+      if (ajv.getSchema(definitionKey(module.path, name)) === undefined) {
+        throw new Error(`${module.path}: ${name} did not compile`);
+      }
+    }
+  }
+  const definitionOf = new Map<string, CompiledDefinition>();
+  for (const module of modules) {
+    for (const name of Object.keys(definitionsOf(module))) {
+      const validateName =
+        ajv.schemas[definitionKey(module.path, name)]?.validate?.source?.validateName;
+      if (validateName !== undefined) {
+        definitionOf.set(String(validateName), { module: module.path, name });
+      }
+    }
+  }
+  return { ajv, definitionOf };
 }
 
 /** Splits Ajv's one-line output into its top-level statements. */
@@ -216,53 +333,87 @@ const RUNTIME_HELPERS: Readonly<Record<string, string>> = {
 const AJV_EXPORT = /^export const (\w+) = (validate\d+);$/u;
 const AJV_EVALUATED = /^(validate\d+)\.evaluated = (.*);$/u;
 
+/** How many times each identifier occurs in `code`, a word inside a string included. */
+function identifierCounts(code: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const [word] of code.matchAll(/[A-Za-z_$][\w$]*/gu)) {
+    counts.set(word, (counts.get(word) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/** Each top-level `const` of `statements` that no other statement reads, removed until none is. */
+function withoutUnreadConstants(statements: readonly string[]): string[] {
+  let kept = [...statements];
+  for (;;) {
+    const counts = identifierCounts(kept.join("\n"));
+    const read = kept.filter((statement) => {
+      const constant = /^const ([\w$]+)/u.exec(statement);
+      return constant === null || (counts.get(constant[1]!) ?? 0) > 1;
+    });
+    if (read.length === kept.length) {
+      return kept;
+    }
+    kept = read;
+  }
+}
+
 /**
- * Generates the checks for `module`'s checked definitions, with every module's schema available
- * for references. Adds the imports the code needs to `imports` and returns the module's code.
+ * Generates the checks file of `module`'s definitions that `compiler` compiled, from
+ * {@link createCheckCompiler}: one exported function per definition, named by
+ * {@link checkName}, calling another module's definition through its owner's checks file. Adds
+ * the imports the code needs to `imports`, the checks file's, and returns the code with the names
+ * of the checks it exports.
  */
 export function generateChecks(
   module: ContractModule,
-  checkedNames: readonly string[],
-  allSchemas: readonly SchemaObject[],
+  compiler: CheckCompiler,
   imports: ModuleImports,
-): string {
-  if (checkedNames.length === 0) {
-    return "";
-  }
-  const ajv = createAjv(allSchemas);
-  const exportsByName = Object.fromEntries(
-    checkedNames.map((name) => [
-      checkName(name),
-      `${MODULE_ID_SCHEME}${module.path}#/$defs/${name}`,
-    ]),
+): { readonly code: string; readonly checkNames: readonly string[] } {
+  const compiledNames = Object.keys(definitionsOf(module)).filter(
+    (name) => compiler.ajv.schemas[definitionKey(module.path, name)]?.validate !== undefined,
   );
-  const statements = splitStatements(standaloneCode.default(ajv, exportsByName));
-
-  const typeByFunction = new Map<string, string>();
-  const kept: string[] = [];
-  for (const statement of statements) {
-    const exported = AJV_EXPORT.exec(statement);
-    if (exported !== null) {
-      typeByFunction.set(exported[2]!, exported[1]!.slice("validate".length));
-    } else if (statement !== '"use strict";') {
-      kept.push(statement);
-    }
+  if (compiledNames.length === 0) {
+    return { code: "", checkNames: [] };
   }
+  const definitionOf = (functionName: string): CompiledDefinition => {
+    const definition = compiler.definitionOf.get(functionName);
+    if (definition === undefined) {
+      throw new Error(`${module.path}: Ajv wrote ${functionName}, which checks no one definition`);
+    }
+    return definition;
+  };
+  const exportsByName = Object.fromEntries(
+    compiledNames.map((name) => [checkName(name), definitionKey(module.path, name)]),
+  );
+  const statements = splitStatements(standaloneCode.default(compiler.ajv, exportsByName));
 
-  // A schema object Ajv embeds but no statement reads is dropped.
-  const used = kept.filter((statement) => {
-    const constant = /^const (schema\d+) = /u.exec(statement);
-    return (
-      constant === null ||
-      kept.some(
-        (other) => other !== statement && new RegExp(`\\b${constant[1]!}\\b`, "u").test(other),
-      )
-    );
+  // Another module's function is that module's to write; this one imports it. A function Ajv
+  // writes twice, as it does for a definition that reaches itself, is kept once.
+  const own = [...new Set(statements)].filter((statement) => {
+    if (statement === '"use strict";' || AJV_EXPORT.test(statement)) {
+      return false;
+    }
+    const functionName =
+      AJV_FUNCTION_HEAD.exec(statement)?.[1] ?? AJV_EVALUATED.exec(statement)?.[1];
+    return functionName === undefined || definitionOf(functionName).module === module.path;
   });
 
   // Ajv's code is plain JavaScript: its locals and helpers are typed `any` so it compiles under
-  // the package's strict settings, and each exported check's function answers a type predicate.
-  const rewritten = used.flatMap((statement): string[] => {
+  // the package's strict settings, and each check is a typed constant whose function answers a
+  // type predicate. A constant, not a declaration: a declared function's own properties have no
+  // type an isolated declaration can state.
+  imports.addFromHandWrittenModule(SCHEMA_CHECK_MODULE, "CompiledSchemaCheck", "type");
+  // A check's `evaluated` record is set in its constant, never by a statement of its own: a
+  // bundler keeps every top-level assignment, which would keep every check a page never calls.
+  const evaluatedOf = new Map(
+    own.flatMap((statement) => {
+      const evaluated = AJV_EVALUATED.exec(statement);
+      return evaluated === null ? [] : [[evaluated[1]!, evaluated[2]!] as const];
+    }),
+  );
+  const checkNames: string[] = [];
+  const typed = own.flatMap((statement): string[] => {
     const runtime = AJV_RUNTIME.exec(statement);
     if (runtime !== null) {
       const helper = RUNTIME_HELPERS[runtime[2]!];
@@ -281,49 +432,77 @@ export function generateChecks(
     if (schemaConstant !== null) {
       return [`const ${schemaConstant[1]!}: any = ${statement.slice(schemaConstant[0].length)}`];
     }
-    // A check reads the `props` or `items` of another's `evaluated`, which one object
-    // literal's inferred type may lack.
-    const evaluated = AJV_EVALUATED.exec(statement);
-    if (evaluated !== null) {
-      return [`${evaluated[1]!}.evaluated = ${evaluated[2]!} as any;`];
+    if (AJV_EVALUATED.test(statement)) {
+      return [];
     }
     const head = AJV_FUNCTION_HEAD.exec(statement);
     if (head === null) {
       return [statement];
     }
     const functionName = head[1]!;
-    const checkedType = typeByFunction.get(functionName);
+    const checkedType = definitionOf(functionName).name;
+    imports.addFromModule(module.path, checkedType, "type");
+    checkNames.push(checkName(checkedType));
+    const evaluated = evaluatedOf.get(functionName);
     const typedHead =
-      `function ${functionName}(this: any, data: any, ` +
+      `/** Checks that a value is a {@link ${checkedType}}. */\n` +
+      `export const ${functionName}: CompiledSchemaCheck<${checkedType}> = ` +
+      (evaluated === undefined ? "" : "/* @__PURE__ */ Object.assign(") +
+      `function (this: any, data: any, ` +
       `{instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}: any = {})` +
-      `: ${checkedType === undefined ? "boolean" : `data is ${checkedType}`} {`;
+      `: data is ${checkedType} {`;
+    // A check reads the `props` or `items` of another's `evaluated`, which one object
+    // literal's inferred type may lack.
+    const tail = evaluated === undefined ? "" : `, { evaluated: ${evaluated} as any })`;
     const body = replaceOutsideStrings(statement.slice(head[0].length), (part) =>
       part
         .replace(/\b(let|var|const) (\w+) = /gu, "$1 $2: any = ")
         .replace(/\b(let|var) (\w+);/gu, "$1 $2: any;")
+        // A check another calls has recorded what it evaluated by the time it is read.
+        .replace(/\.evaluated\.(props|items)\b/gu, ".evaluated!.$1")
         // `multipleOf` guards its literal divisor against zero, which TypeScript refuses as a
         // comparison of two constants.
         .replace(/\((\d+(?:\.\d+)?) === 0 \|\| \(/gu, "(($1 as number) === 0 || ("),
     );
-    // Declares `errors` where TypeScript sees a function's own properties, beside `evaluated`.
-    return [typedHead + body, `${functionName}.errors = null;`];
+    return [`${typedHead}${body}${tail};`];
   });
 
+  // Each function takes its definition's check name, here and in every call to it.
+  const named = withoutUnreadConstants(
+    typed.map((statement) =>
+      replaceOutsideStrings(statement, (part) =>
+        part.replace(/\bvalidate\d+\b/gu, (functionName) =>
+          checkName(definitionOf(functionName).name),
+        ),
+      ),
+    ),
+  );
+  const ownerOf = new Map(
+    [...compiler.definitionOf.values()].map((definition) => [
+      checkName(definition.name),
+      definition.module,
+    ]),
+  );
+  for (const word of identifierCounts(named.join("\n")).keys()) {
+    const owner = ownerOf.get(word);
+    if (owner !== undefined && owner !== module.path) {
+      imports.addFromModule(checksModulePath(owner), word, "value");
+    }
+  }
   for (const value of RUN_TIME_VALUES) {
-    if (used.some((statement) => statement.includes(value))) {
+    if (named.some((statement) => statement.includes(value))) {
       imports.addFromHandWrittenModule(SCHEMA_CHECK_MODULE, value, "value");
     }
   }
-  imports.addFromHandWrittenModule(SCHEMA_CHECK_MODULE, "SchemaCheck", "type");
-
-  const checks = [...typeByFunction.entries()]
-    .sort(([, left], [, right]) => (left < right ? -1 : 1))
-    .map(
-      ([functionName, typeName]) =>
-        `/** Checks that a value is a {@link ${typeName}}. */\n` +
-        `export const ${checkName(typeName)}: SchemaCheck<${typeName}> = ${functionName};`,
-    );
-  return [...rewritten.map((statement) => `// prettier-ignore\n${statement}`), ...checks].join(
-    "\n",
-  );
+  // A recursive reference holds its function in a wrapper made at load, so the wrappers come
+  // after every function's constant they name.
+  const isWrapper = (statement: string): boolean => /^const wrapper\d+ = /u.test(statement);
+  const code = [...named.filter((statement) => !isWrapper(statement)), ...named.filter(isWrapper)]
+    .map((statement) =>
+      statement.startsWith("/**")
+        ? statement.replace("*/\n", "*/\n// prettier-ignore\n")
+        : `// prettier-ignore\n${statement}`,
+    )
+    .join("\n");
+  return { code, checkNames: checkNames.sort() };
 }

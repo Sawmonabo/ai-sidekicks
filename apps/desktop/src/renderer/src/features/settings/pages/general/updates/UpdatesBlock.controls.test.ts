@@ -14,6 +14,7 @@ import { liveRegionText } from "#test/helpers/live-region.js";
 import {
   machineSettingsRefusing,
   machineSettingsUnreadable,
+  noHandlerFor,
   preferencesAtDefaults,
   pressControl,
   renderOnMachineSettings,
@@ -48,26 +49,19 @@ describe("the updates block — nothing restarts without a press", () => {
     const labels = [...downloading.querySelectorAll("button")].map(
       (button) => button.textContent ?? "",
     );
-    expect(labels).not.toContain("Restart to apply");
+    expect(labels).not.toContain("Restart to finish");
   });
 
   it("restarts on a press, with no confirmation in between", async () => {
     const requestRestart = vi.fn(() => Promise.resolve());
     const { block: container } = await renderSettled(
-      updaterReporting({ status: "ready" }, { requestRestart }),
+      updaterReporting({ status: "ready", version: "1.4.0" }, { requestRestart }),
     );
     expect(requestRestart).not.toHaveBeenCalled();
-    await pressControl(container, "Restart to apply");
+    await pressControl(container, "Restart to finish");
     expect(requestRestart).toHaveBeenCalledTimes(1);
   });
 });
-
-/** What Electron rejects a call with when main has no handler on its channel. */
-function noHandlerFor(channel: string): Error {
-  return new Error(
-    `Error invoking remote method '${channel}': Error: No handler registered for '${channel}'`,
-  );
-}
 
 describe("the updates block — a call main does not answer is drawn in the block's words", () => {
   it("draws a refused check under the controls, never the message that crossed IPC", async () => {
@@ -75,27 +69,15 @@ describe("the updates block — a call main does not answer is drawn in the bloc
     const { block } = await renderSettled(updaterReporting({ status: "idle" }, { requestCheck }));
     expect(block.querySelector("[data-refusal-code]")).toBeNull();
 
-    await pressControl(block, "Check now");
+    await pressControl(block, "Check for updates");
 
     expect(requestCheck).toHaveBeenCalledTimes(1);
     const refusal = block.querySelector("[data-refusal-code]");
     expect(refusal?.getAttribute("data-refusal-code")).toBe("updater-control-failed");
-    expect(refusal?.textContent).toBe("Could not check for updates.");
+    expect(refusal?.textContent).toBe("Couldn't check for updates");
     expect(block.textContent).not.toContain("update.requestCheck");
     const labels = [...block.querySelectorAll("button")].map((button) => button.textContent);
-    expect(labels).toContain("Check now");
-  });
-
-  it("draws a refused read in place of the state, never the message that crossed IPC", async () => {
-    const { block } = await renderSettled({
-      ...updaterReporting({ status: "idle" }),
-      getState: () => Promise.reject(noHandlerFor("update.getState")),
-    });
-
-    expect(block.querySelector("[data-refusal-code]")?.textContent).toBe(
-      "Could not read the update status.",
-    );
-    expect(block.textContent).not.toContain("update.getState");
+    expect(labels).toContain("Check for updates");
   });
 });
 
@@ -104,12 +86,15 @@ describe("the updates block — the updater's failure is drawn in the block's wo
     const updaterWords = "ENOENT: /private/var/folders/xy/update.zip";
     const diagnostics = await collectSentDiagnostics();
     try {
-      const requestCheck = vi.fn(() => Promise.resolve());
+      const requestDownload = vi.fn(() => Promise.resolve());
       const { block } = await renderSettled(
-        updaterReporting({ status: "error", message: updaterWords }, { requestCheck }),
+        updaterReporting(
+          { status: "error", step: "verify", message: updaterWords },
+          { requestDownload },
+        ),
       );
       expect(block.querySelector(".meridian-refusal__message")?.textContent).toBe(
-        UPDATE_FAILED_DETAIL,
+        UPDATE_FAILED_DETAIL.verify,
       );
       expect(document.body.textContent).not.toContain(updaterWords);
       const logged = (await diagnostics.records()).filter(
@@ -119,7 +104,7 @@ describe("the updates block — the updater's failure is drawn in the block's wo
 
       await pressControl(block, "Try again");
 
-      expect(requestCheck).toHaveBeenCalledTimes(1);
+      expect(requestDownload).toHaveBeenCalledTimes(1);
     } finally {
       diagnostics.stop();
     }
@@ -201,7 +186,7 @@ describe("the updates block — the switch waits for the settings file", () => {
 
     expect(block.querySelector('[role="switch"]')).toBeNull();
     expect(block.querySelector("[data-refusal-code] .meridian-refusal__message")?.textContent).toBe(
-      "The settings could not be read.",
+      "Couldn't load settings",
     );
 
     await pressControl(block, "Try again");
@@ -229,7 +214,7 @@ describe("the updates block — the switch waits for the settings file", () => {
     await pressControl(block, "Try again");
     said.push(liveRegionText(container, "assertive"));
 
-    const failure = "The settings could not be read.";
+    const failure = "Couldn't load settings";
     expect(said).toStrictEqual([failure, "", failure]);
   });
 });

@@ -1,5 +1,6 @@
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { MountCard } from "./MountCard.js";
 import { type OpenDiffSubject } from "./OpenDiffControl.js";
 import { type RepoMountsReading } from "../reading.js";
@@ -52,34 +53,21 @@ function renderMounts(props: MountListProps): React.JSX.Element {
       </>
     );
   }
-  if (reading.status === "reading") {
-    return <Nothing kind="computing" placement="block" title="Reading repo mounts." />;
+  switch (reading.status) {
+    case "not-read":
+    case "reading":
+      return <Nothing kind="computing" placement="block" title="Loading…" />;
+    case "read":
+      // An answered read that found none is `empty`, never `not-checked`.
+      return <Nothing kind="empty" placement="block" title="No repository attached" />;
+    case "failed":
+      return (
+        <Nothing
+          kind="error"
+          placement="block"
+          title="Couldn't load repositories"
+          action={<TryAgainButton onPress={props.onRequestRead} />}
+        />
+      );
   }
-  if (reading.status === "read") {
-    // An answered read that found none is `empty`, never `not-checked`.
-    return (
-      <Nothing
-        kind="empty"
-        placement="block"
-        title="No repository is attached to this session."
-        detail={
-          "Attaching is deliberate — nothing is attached automatically. " +
-          "Once a repository is attached, this section names each mount's " +
-          "resolved root and whether it is still the repository it was " +
-          "attached as."
-        }
-      />
-    );
-  }
-  return (
-    <Nothing
-      kind="not-checked"
-      placement="block"
-      title="Repo mounts have not been read."
-      detail={
-        "This section will name each mount's resolved root and whether " +
-        "it is still the repository it was attached as."
-      }
-    />
-  );
 }

@@ -1,6 +1,6 @@
 // The transcript pane: the address it hands the shared pane chrome, the registered row renderer
 // its rows are drawn with, the `transcript.read` its history is read through and the
-// `transcript.bodyRead` an opened large body is read with. The close control is not defaulted: a
+// `transcript.body.read` an opened large body is read with. The close control is not defaulted: a
 // control nobody can perform is left out, so a close prop is forwarded only where the caller owns
 // the pane.
 
@@ -9,7 +9,9 @@ import { useMemo } from "react";
 import { transcriptBodyReadThroughDaemon } from "#renderer/services/daemon/transcript/body.js";
 import { transcriptPageReadThroughDaemon } from "#renderer/services/daemon/transcript/page.js";
 import { routeSessionId, sessionMessageAnchorCursor } from "#renderer/routing/readers.js";
+import { useMainProcessState } from "#renderer/store/window/hooks/useMainProcessState.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
+import { serviceBootStageOf } from "#renderer/store/window/main-process-state.js";
 import { goneSessionRaiseOfThisMove } from "#renderer/store/window/store.js";
 import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { findTranscriptRowRenderer, type TranscriptRowRenderer } from "./rows/renderer.js";
@@ -30,7 +32,8 @@ export interface TranscriptPaneProps {
 export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
   const { context } = props;
 
-  // Read through the store's selector so the pane follows a navigation to another session.
+  // Read through the store's selector so the pane follows a new address within its session; the
+  // router mounts the screen anew for another session.
   const route = useWindowStore(context.frameStore, (state) => state.route);
   const routeWriteCount = useWindowStore(context.frameStore, (state) => state.routeWriteCount);
   // The feed keeps the line until the next act itself, keyed on the arrival it draws for.
@@ -38,6 +41,11 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
     context.frameStore,
     (state) => goneSessionRaiseOfThisMove(state)?.target,
   );
+  // A waiting message says it is not delivered yet while the service, once reported, does not
+  // answer.
+  const { connection } = useMainProcessState(context.frameStore);
+  const isServiceUnreachable =
+    connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered";
   const { bridge } = context;
   const readTranscriptPage = useMemo(() => transcriptPageReadThroughDaemon(bridge), [bridge]);
   const readTranscriptBody = useMemo(() => transcriptBodyReadThroughDaemon(bridge), [bridge]);
@@ -53,11 +61,13 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
       <TranscriptPaneBody
         rowRenderer={registeredTranscriptRowRenderer()}
         sessionStore={context.sessionStore}
+        frameStore={context.frameStore}
         messageAnchorCursor={sessionMessageAnchorCursor(route)}
         routeWriteCount={routeWriteCount}
         goneSessionTarget={goneSessionTarget}
         readTranscriptPage={readTranscriptPage}
         readTranscriptBody={readTranscriptBody}
+        isServiceUnreachable={isServiceUnreachable}
       />
     </PaneFrame>
   );

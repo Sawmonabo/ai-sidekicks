@@ -6,11 +6,11 @@ import "./RunPage.css";
 
 import { useContext, useLayoutEffect, useRef } from "react";
 
-import type { EventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 import type {
   SessionPointerControl,
   SessionPointerOutcome,
 } from "#renderer/features/workflows/open-session.js";
+import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
@@ -29,6 +29,7 @@ import { StepPanel } from "./step/components/StepPanel.js";
 import { useRunPage } from "./hooks/useRunPage.js";
 import { findDocumentNode } from "./document-node.js";
 import { RunGraph } from "./graph/RunGraph.js";
+import { UnloadedRunGraph } from "./graph/UnloadedRunGraph.js";
 import { GoneSessionStepBackContext } from "../../gone-session-step-back.js";
 import type { PayerReading } from "../cost.js";
 
@@ -77,8 +78,8 @@ export interface RunPageProps {
 }
 
 /**
- * A run's page. While it is being read it reads `Loading this run…`; a read that fails reads
- * `Could not load this run` with `Try again`. Escape closes the step panel first and, with no
+ * A run's page. While it is being read it reads `Loading…`; a read that fails reads
+ * `Couldn't load run` with `Try again`. Escape closes the step panel first and, with no
  * panel open, goes back to the runs list; a press inside a text field is the field's own.
  */
 export function RunPage(props: RunPageProps): React.JSX.Element {
@@ -109,15 +110,14 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
     isPartOfDayShown: false,
   });
   if (runState.kind === "not-loaded") {
-    return <LoadingNotice clock={clock} placement="block" title="Loading this run…" />;
+    return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
   }
   if (runState.kind === "failed") {
     return (
       <Nothing
         kind="error"
         placement="block"
-        title="Could not load this run"
-        detail={runState.refusal.detail}
+        title="Couldn't load run"
         action={<TryAgainButton onPress={page.readRunAgain} />}
         attempt={runState.refusal}
       />
@@ -177,14 +177,11 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
       <div className="meridian-workflow-run__body">
         <div className="meridian-workflow-run__graph">
           {documentRead.kind === "reading" ? (
-            <LoadingNotice clock={clock} placement="block" title="Loading this workflow…" />
+            <UnloadedRunGraph state="loading" />
           ) : documentRead.kind === "failed" ? (
-            <Nothing
-              kind="error"
-              placement="block"
-              title="Could not load this workflow"
-              detail={documentRead.refusal.detail}
-              action={<TryAgainButton onPress={page.document.readAgain} />}
+            <UnloadedRunGraph
+              state="failed"
+              onRetry={page.document.readAgain}
               attempt={documentRead.refusal}
             />
           ) : (

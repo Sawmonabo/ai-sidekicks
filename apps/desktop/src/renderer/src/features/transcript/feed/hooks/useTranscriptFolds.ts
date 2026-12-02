@@ -40,35 +40,44 @@ export interface TranscriptFolds {
     edge: RunWindowEdge,
     measure: RunWindowMeasure,
   ) => void;
+  /**
+   * Move a long run's window onto one of its drawn rows, if it stops short of it, and fold again
+   * either way: asked for a row the fold hides.
+   */
+  readonly openRunStretchAt: (runGroup: RunGroup, rowId: string, measure: RunWindowMeasure) => void;
+  /**
+   * Hold the newest calls again in each long run's window that stops short of its newest call:
+   * asked once the reader pins the follow again.
+   */
+  readonly returnRunWindowsToNewestCalls: () => void;
 }
 
 /**
  * Hold one session's folds and long-run windows. `TranscriptFoldState` owns the folds and
  * `RunCallWindows` the windows; this hook publishes copies of the three fold sets, and a count of
- * the window moves, so a press repaints. Both are held per session, because moving between open
- * sessions re-renders this pane instead of unmounting it, and a fold belongs to its own session's
- * rows.
+ * the window moves, so a press repaints. Both are held per bridge for the feed's mount, which is
+ * one session's: the feed mounts again for another session.
  */
-export function useTranscriptFolds(sessionId: string): TranscriptFolds {
+export function useTranscriptFolds(): TranscriptFolds {
   const bridge = usePlatformBridge();
-  const held = useSubjectScopedState(bridge, sessionId, () => new TranscriptFoldState());
+  const held = useSubjectScopedState(bridge, undefined, () => new TranscriptFoldState());
   const foldedRunGroupKeysState = useSubjectScopedState<ReadonlySet<string>>(
     bridge,
-    sessionId,
+    undefined,
     () => new Set<string>(),
   );
   const foldedCallRowIdsState = useSubjectScopedState<ReadonlySet<string>>(
     bridge,
-    sessionId,
+    undefined,
     () => new Set<string>(),
   );
   const openedOutputRowIdsState = useSubjectScopedState<ReadonlySet<string>>(
     bridge,
-    sessionId,
+    undefined,
     () => new Set<string>(),
   );
-  const runCallWindows = useSubjectScopedState(bridge, sessionId, () => new RunCallWindows()).value;
-  const runWindowMoveCountState = useSubjectScopedState(bridge, sessionId, () => 0);
+  const runCallWindows = useSubjectScopedState(bridge, undefined, () => new RunCallWindows()).value;
+  const runWindowMoveCountState = useSubjectScopedState(bridge, undefined, () => 0);
   const foldState = held.value;
   const publishFoldedRunGroupKeys = foldedRunGroupKeysState.publish;
   const publishFoldedCallRowIds = foldedCallRowIdsState.publish;
@@ -134,6 +143,20 @@ export function useTranscriptFolds(sessionId: string): TranscriptFolds {
     },
     [runCallWindows, publishRunWindowMoveCount],
   );
+  const openRunStretchAt = useCallback(
+    (runGroup: RunGroup, rowId: string, measure: RunWindowMeasure) => {
+      runCallWindows.openStretchAt(runGroup, rowId, measure);
+      // Counted even where the window already held the row: the fold that hid it read the
+      // window as it stood then, and a new count folds again over the window as it stands now.
+      publishRunWindowMoveCount((moveCount) => moveCount + 1);
+    },
+    [runCallWindows, publishRunWindowMoveCount],
+  );
+  const returnRunWindowsToNewestCalls = useCallback(() => {
+    if (runCallWindows.returnToNewestCalls()) {
+      publishRunWindowMoveCount((moveCount) => moveCount + 1);
+    }
+  }, [runCallWindows, publishRunWindowMoveCount]);
 
   const foldedRunGroupKeys = foldedRunGroupKeysState.value;
   const foldedCallRowIds = foldedCallRowIdsState.value;
@@ -152,6 +175,8 @@ export function useTranscriptFolds(sessionId: string): TranscriptFolds {
       runCallWindows,
       runWindowMoveCount,
       openRunStretch,
+      openRunStretchAt,
+      returnRunWindowsToNewestCalls,
     }),
     [
       foldedRunGroupKeys,
@@ -166,6 +191,8 @@ export function useTranscriptFolds(sessionId: string): TranscriptFolds {
       runCallWindows,
       runWindowMoveCount,
       openRunStretch,
+      openRunStretchAt,
+      returnRunWindowsToNewestCalls,
     ],
   );
 }

@@ -11,15 +11,16 @@
 //   - `atMs` is non-decreasing: the engine delivers the contiguous due prefix, so a beat that
 //     goes back in time would be delivered late or never. The builder throws instead.
 //
-// The payload builders carry the registered shapes and nothing else. The run transitions,
-// `assistant.*`, `tool.*` and `subagent.*` have `.strict()` variants in `@ai-sidekicks/contracts`,
-// so an extra member is rejected on the wire.
+// The payload builders carry the registered shapes and nothing else, and each beat kind is one
+// of the event types the contracts generate, so a scenario plays only what the wire sends.
 
-import type { AgentListEntry } from "@ai-sidekicks/contracts/agent/methods";
-import type { RunCompletionKind } from "@ai-sidekicks/contracts/run/control";
+import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
+import type { ResolvedAgent } from "@ai-sidekicks/contracts/run/queued";
+import { RUN_INITIAL_STATE, type RunState } from "@ai-sidekicks/contracts/run/state";
 import { encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 
 import type { ScenarioBeat } from "../scenario.js";
+import { WORK_ACCOUNT } from "./settings/providers.js";
 
 /** One scripted moment, before the builder gives it a position and an instant. */
 export interface ScriptEntry {
@@ -59,20 +60,18 @@ interface RunTransitionInput {
   /** The daemon's progression counter for this run; increments per transition. */
   readonly runVersion: number;
   /** Absent only on the birth transition, which has no prior state. */
-  readonly previousState?: string;
-  readonly newState: string;
-  /** Whether a completed run ended its turn or its whole task. Carried on `run.completed` only. */
-  readonly completionKind?: RunCompletionKind;
+  readonly previousState?: RunState;
+  readonly newState: RunState;
   /** The agent the run belongs to. Carried on the birth transition. */
   readonly agentId?: string;
   readonly actorId?: string;
   /**
-   * The run that created this one. It rides the birth beat (`run.queued`) only; the builder
+   * The run that created this one. It rides the birth beat (`agent.run.queued`) only; the builder
    * throws on any other transition rather than emit a beat the daemon does not send.
    */
   readonly parentRunId?: string;
   /** The agent this run's creation starts from its saved definition, as the agent list names it. */
-  readonly resolvedAgent?: AgentListEntry;
+  readonly resolvedAgent?: ResolvedAgent;
 }
 
 /** The ISO instant `atMs` after the scenario's start. */
@@ -146,16 +145,12 @@ export function newestBeatInstant(beats: readonly ScenarioBeat[]): string {
   return newest.event.occurredAt;
 }
 
-/** The one transition a run's linkage and resolved agent ride. */
-const RUN_BIRTH_STATE = "queued";
-
 /** What one assistant-output beat says. */
 interface AssistantOutputInput {
   readonly atMs: number;
   readonly sessionId: string;
   readonly runId: string;
-  /** `assistant.message` or `assistant.thinking_update`. */
-  readonly kind: string;
+  readonly kind: Extract<SessionEventType, "agent.message.sent" | "agent.thinking.updated">;
   /** The provider's own id of the message this piece belongs to, shared by its other pieces. */
   readonly providerMessageId: string;
   /** Media type of the body, which the producer sets and the codec does not. */
@@ -169,8 +164,10 @@ interface ToolActivityInput {
   readonly atMs: number;
   readonly sessionId: string;
   readonly runId: string;
-  /** `tool.invoked`, `tool.result`, or `tool.error`. */
-  readonly kind: string;
+  readonly kind: Extract<
+    SessionEventType,
+    "agent.toolCall.invoked" | "agent.toolCall.completed" | "agent.toolCall.failed"
+  >;
   /** Required by the registered shape. */
   readonly toolName: string;
   /** Pairs an invocation with its settlement, which is what a tool card renders. */
@@ -185,8 +182,7 @@ interface SubagentActivityInput {
   readonly atMs: number;
   readonly sessionId: string;
   readonly runId: string;
-  /** `subagent.started` or `subagent.completed`. */
-  readonly kind: string;
+  readonly kind: Extract<SessionEventType, "agent.subagent.started" | "agent.subagent.completed">;
   /** The provider that minted the child; with `subagentId` it is the key a completion pairs on. */
   readonly provider: string;
   /** The provider-native child id. Unique only inside that provider's run scope. */
@@ -216,25 +212,25 @@ interface RunEntryBuilders {
 }
 
 /**
- * One run-state transition, as `run.<state>`.
+ * One run-state transition, as `agent.run.<state>`.
  *
  * The kind is composed from `newState` so the two cannot disagree; nothing downstream would
- * catch a `run.paused` beat carrying `newState: "running"`. Throws when the run linkage or
+ * catch an `agent.run.paused` beat carrying `newState: "running"`. Throws when the run linkage or
  * resolved agent is set on any transition but the birth one.
  */
 export function runTransitionEntry(input: RunTransitionInput): ScriptEntry {
   const creation = creationRowMembers(input);
-  if (Object.keys(creation).length > 0 && input.newState !== RUN_BIRTH_STATE) {
+  if (Object.keys(creation).length > 0 && input.newState !== RUN_INITIAL_STATE) {
     throw new RangeError(
       `a run's linkage and resolved agent ride its birth beat, ` +
         `and this entry moves ${input.runId} into "${input.newState}". ` +
-        `They ride \`run.${RUN_BIRTH_STATE}\` alone, ` +
+        `They ride \`agent.run.${RUN_INITIAL_STATE}\` alone, ` +
         "so a second beat carrying them would be a second record of one fact.",
     );
   }
   return {
     atMs: input.atMs,
-    kind: `run.${input.newState}`,
+    kind: `agent.run.${input.newState}`,
     ...(input.actorId === undefined ? {} : { actorId: input.actorId }),
     payload: {
       sessionId: input.sessionId,
@@ -242,9 +238,13 @@ export function runTransitionEntry(input: RunTransitionInput): ScriptEntry {
       runVersion: input.runVersion,
       ...(input.previousState === undefined ? {} : { previousState: input.previousState }),
       newState: input.newState,
-      ...(input.completionKind === undefined ? {} : { completionKind: input.completionKind }),
       ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
       ...creation,
+      ...(input.newState === RUN_INITIAL_STATE
+        ? // Every scripted run is admitted under the signed-in work account; no scenario shows
+          // a choice of account.
+          { admittedProviderAccountId: WORK_ACCOUNT.accountId }
+        : {}),
     },
   };
 }

@@ -2,10 +2,10 @@
 // bundle holds, with its license and notice text as the package ships them, and, for a package that
 // itself carries other projects' compiled code, the notices and license files it ships for them.
 // The workspace's own packages are the app's own code and are left out, unless one carries other
-// projects' compiled code. Each bundle writes its own file under `out/third-party-notices/`, which
-// electron-builder copies beside the app's archive.
+// projects' compiled code into the bundle. Each bundle writes its own file under
+// `out/third-party-notices/`, which electron-builder copies beside the app's archive.
 
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,13 +36,18 @@ interface BundledNoticeSource {
   readonly licensesDirectory: string;
   /** What a carried project's license obliges a binary to say about where its source is, if any. */
   readonly sourceOffer?: (version: string) => string;
+  /**
+   * The one module, by its path in the package, that holds the carried code, when the package's
+   * other modules hold none; a bundle without it carries none of the package's notices.
+   */
+  readonly carrierModule?: string;
 }
 
 /**
  * merman ships its compiled ELK, a translation of Eclipse ELK, under EPL-2.0, which asks a program
- * distributed other than as source to say where the source is. The compression module and the
- * markdown parser's module carry compiled Rust crates, and the parser's also emnapi's compiled
- * Node-API layer, whose licenses ask only that their notices travel with them.
+ * distributed other than as source to say where the source is. The compression module, the workflow
+ * checks' module and the markdown parser's module carry compiled Rust crates, and the parser's also
+ * emnapi's compiled Node-API layer, whose licenses ask only that their notices travel with them.
  */
 const BUNDLED_NOTICE_SOURCES: Readonly<Record<string, BundledNoticeSource>> = {
   "@mermanjs/web-render": {
@@ -56,6 +61,12 @@ const BUNDLED_NOTICE_SOURCES: Readonly<Record<string, BundledNoticeSource>> = {
   "@ai-sidekicks/compression": {
     noticesFile: "dist/THIRD_PARTY_NOTICES.md",
     licensesDirectory: "dist/THIRD_PARTY_LICENSES",
+  },
+  "@ai-sidekicks/contracts": {
+    noticesFile: "dist/THIRD_PARTY_NOTICES.md",
+    licensesDirectory: "dist/THIRD_PARTY_LICENSES",
+    // The workflow checks' glue; main and the preload import the package's types and checks alone.
+    carrierModule: "dist/workflow-check.js",
   },
   "@ai-sidekicks/markdown-parser": {
     noticesFile: "dist/THIRD_PARTY_NOTICES.md",
@@ -73,23 +84,36 @@ type BuildPlugin = ReturnType<typeof license>;
 
 /**
  * The build plugins that write one bundle's notices to `<name>.txt` when the bundle is generated,
- * the name given by `nameBundle` for the bundle's one entry module as the build starts. A worker's
- * plugins are made afresh for each worker, so each worker names and writes its own file. Throws
- * when the bundle has other than one entry, or when `nameBundle` does.
+ * covering every entry the bundle builds (main's bundle builds main and the client helper), the
+ * name given by `nameBundle` for the bundle's entry modules as the build starts. A worker's plugins
+ * are made afresh for each worker, so each worker names and writes its own file. Throws when the
+ * bundle has no entry, or when `nameBundle` does.
  */
 export function thirdPartyNoticesPlugins(
-  nameBundle: (entryModuleId: string) => string,
+  nameBundle: (entryModuleIds: readonly string[]) => string,
 ): BuildPlugin[] {
   let bundleName: string | undefined;
+  /** Every module the bundle's chunks hold, read as the bundle is generated. */
+  const bundledModules = new Set<string>();
   const naming: BuildPlugin = {
     name: "third-party-notices-bundle-name",
     buildStart(options) {
       const entries = Object.values(options.input);
-      const [entry] = entries;
-      if (entry === undefined || entries.length !== 1) {
-        throw new Error(`a bundle's notices need one entry, and it has ${String(entries.length)}`);
+      if (entries.length === 0) {
+        throw new Error("a bundle's notices need an entry, and it has none");
       }
-      bundleName = nameBundle(entry);
+      bundleName = nameBundle(entries);
+      bundledModules.clear();
+    },
+    // Runs before the notices plugin's own, which it is listed ahead of.
+    generateBundle(_options, bundle) {
+      for (const output of Object.values(bundle)) {
+        if (output.type === "chunk") {
+          for (const moduleId of output.moduleIds) {
+            bundledModules.add(moduleId);
+          }
+        }
+      }
     },
   };
   const notices = license({
@@ -104,8 +128,16 @@ export function thirdPartyNoticesPlugins(
         }
         const thirdParty = dependencies.filter((dependency) => {
           const name = dependency.name ?? "";
+          if (!name.startsWith(WORKSPACE_PACKAGE_SCOPE)) {
+            return true;
+          }
+          const bundled = BUNDLED_NOTICE_SOURCES[name];
           return (
-            !name.startsWith(WORKSPACE_PACKAGE_SCOPE) || BUNDLED_NOTICE_SOURCES[name] !== undefined
+            bundled !== undefined &&
+            (bundled.carrierModule === undefined ||
+              bundledModules.has(
+                realpathSync(path.join(PACKAGE_MODULES_DIRECTORY, name, bundled.carrierModule)),
+              ))
           );
         });
         mkdirSync(THIRD_PARTY_NOTICES_DIRECTORY, { recursive: true });

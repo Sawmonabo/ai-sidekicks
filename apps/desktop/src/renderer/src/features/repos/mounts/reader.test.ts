@@ -3,6 +3,7 @@
 // clock.
 
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 
 import { ManualClock } from "#renderer/lib/clock.js";
 import { REFRESH_DEBOUNCE_MS } from "#renderer/lib/reads/refresh/caps.js";
@@ -31,11 +32,11 @@ import {
 afterEach(disposeTrackedReaders);
 
 /**
- * One `workspace.stale` frame, payload-free because the trigger keys on the kind alone; the
+ * One `workspace.rootLost` frame, payload-free because the trigger keys on the kind alone; the
  * envelope comes from the shared session-events helper.
  */
-function staleFrame(sessionId: string, sequence: number): ProjectedSessionEvent {
-  return eventOfKind(sessionId, "workspace.stale", sequence);
+function rootLostFrame(sessionId: string, sequence: number): ProjectedSessionEvent {
+  return eventOfKind(sessionId, "workspace.rootLost", sequence);
 }
 
 describe("RepoMountsReader — the read", () => {
@@ -58,11 +59,11 @@ describe("RepoMountsReader — the read", () => {
     expect(reading.mounts.map((mount) => mount.health.status)).toStrictEqual([
       "healthy",
       "unreachable",
-      "identity_mismatch",
+      "identityMismatch",
     ]);
   });
 
-  it("returns to where it stood when a call is refused, rather than reading forever", async () => {
+  it("settles failed when the first read is refused, rather than reading forever", async () => {
     const clock = new ManualClock();
     const reader = openReader(
       sessionOperations({
@@ -73,7 +74,7 @@ describe("RepoMountsReader — the read", () => {
     reader.start();
     await settle(clock, reader);
 
-    expect(reader.snapshot.status).toBe("not-read");
+    expect(reader.snapshot.status).toBe("failed");
   });
 
   it("reads a mount two workspaces share once, and lists it once", async () => {
@@ -136,8 +137,8 @@ describe("RepoMountsReader — the read", () => {
 });
 
 describe("RepoMountsReader — the reasons it reads again", () => {
-  it("re-reads on a `workspace.stale` frame", async () => {
-    // A path that went stale while the window stayed focused would otherwise leave the mount
+  it("re-reads on a `workspace.rootLost` frame", async () => {
+    // A path that went away while the window stayed focused would otherwise leave the mount
     // health, workspace states, roots and mode controls on the first read.
     const clock = new ManualClock();
     const sessionStore = initializedStore(SESSION_ID);
@@ -146,7 +147,7 @@ describe("RepoMountsReader — the reasons it reads again", () => {
     await settle(clock, reader);
     expect(reader.performCount).toBe(1);
 
-    sessionStore.applyBatch([staleFrame(SESSION_ID, 1)]);
+    sessionStore.applyBatch([rootLostFrame(SESSION_ID, 1)]);
     await settle(clock, reader);
 
     expect(reader.performCount).toBe(2);
@@ -182,8 +183,8 @@ describe("RepoMountsReader — the reasons it reads again", () => {
     sessionStore.applyBatch([
       eventOfKind(SESSION_ID, "workspace.preparing", 1),
       eventOfKind(SESSION_ID, "worktree.created", 2),
-      eventOfKind(SESSION_ID, "worktree.ready", 3),
-      eventOfKind(SESSION_ID, "workspace.ready", 4),
+      eventOfKind(SESSION_ID, "worktree.bound", 3),
+      eventOfKind(SESSION_ID, "workspace.prepared", 4),
     ]);
     await settle(clock, reader);
 
@@ -202,8 +203,8 @@ describe("RepoMountsReader — the reasons it reads again", () => {
       shape: "project",
       cursor: 1,
       entities: [],
-      // A stale frame inside the backfill is history the live read already reflects.
-      transcript: [staleFrame(SESSION_ID, 1)],
+      // A root-lost frame inside the backfill is history the live read already reflects.
+      transcript: [rootLostFrame(SESSION_ID, 1)],
     });
     sessionStore.applyBatch([
       {
@@ -211,7 +212,7 @@ describe("RepoMountsReader — the reasons it reads again", () => {
         sessionId: SESSION_ID,
         sequence: 2,
         cursor: "cursor-at-2",
-        kind: "run.queued",
+        kind: "agent.run.queued" satisfies SessionEventType,
         occurredAt: "2026-01-01T09:05:02.000Z",
       },
     ]);

@@ -1,43 +1,31 @@
-// The Agents pane's binding column: the agent list and one card per agent. It is its own component
-// because its hooks need models, which need a bridge and session store an address may not name.
+// The Agents pane's binding column: one card per agent in the session's agent list, or the one
+// agent the console is about.
 
-import { useCallback, useMemo } from "react";
+import { useMemo } from "react";
 
 import { AgentBindingCard } from "./AgentBindingCard.js";
 import { ToolAllowlistCeiling } from "../tool-allowlist/components/ToolAllowlistCeiling.js";
-import { type AgentsPaneModels } from "../models.js";
-import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
+import { listAgents } from "../../reads.js";
+import type { SessionAgentListState } from "#renderer/store/agents/list.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { RefusalCard } from "#renderer/components/Refusal/RefusalCard.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
 import { dayClockChangesAt } from "#renderer/lib/wire/figures.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 
-/** What the binding column reads from: the session's models and the agent it is about. */
+/** What the binding column reads from: the session's agent list and the agent it is about. */
 export interface AgentBindingColumnProps {
-  readonly models: AgentsPaneModels;
+  readonly agentListState: SessionAgentListState;
+  /** Opens the agent list's stream again after it was lost. */
+  readonly reopenAgentList: () => void;
   /** The agent this console is about. `undefined` shows the whole agent list. */
   readonly agentId: string | undefined;
 }
 
 /** The session's agent list as one card per agent, or the one agent the console is about. */
 export function AgentBindingColumn(props: AgentBindingColumnProps): React.JSX.Element {
-  const { models, agentId } = props;
-  const agentListState = usePushDrivenRead(models.agentList);
-
-  // The agent list's own re-open: a refused subscribe is terminal, so without this the column shows
-  // one line of error for as long as it stays open.
-  const reopenAgentList = useCallback(() => {
-    // One call: `refresh` takes the subscription first where not held, then requests the read.
-    models.agentList.refresh("user-request");
-  }, [models]);
-
-  const agents = agentListState.kind === "loaded" ? agentListState.value.agents : [];
-  const shownAgents = useMemo(
-    () => (agentId === undefined ? agents : agents.filter((row) => row.agentId === agentId)),
-    [agents, agentId],
-  );
+  const { agentListState, agentId } = props;
+  const shownAgents = useMemo(() => listAgents(agentListState, agentId), [agentListState, agentId]);
   // The cards' day words move at local midnight, so the column wakes then, and with no card, never.
   const nowMilliseconds = useDrawnInstant(useClock(), shownAgents, (instant) =>
     shownAgents.length === 0 ? Number.POSITIVE_INFINITY : dayClockChangesAt(instant),
@@ -45,13 +33,14 @@ export function AgentBindingColumn(props: AgentBindingColumnProps): React.JSX.El
 
   return (
     <>
-      {agentListState.kind === "not-loaded" ? (
-        <Nothing kind="not-loaded" title="Reading this session's sidekicks" />
-      ) : null}
-      {agentListState.kind === "failed" ? (
-        <RefusalCard
-          {...agentListState.refusal}
-          action={<TryAgainButton onPress={reopenAgentList} />}
+      {agentListState.status === "reading" ? <Nothing kind="not-loaded" title="Loading…" /> : null}
+      {agentListState.status === "failed" ? (
+        <Nothing
+          kind="error"
+          placement="block"
+          title="Couldn't load sidekicks"
+          action={<TryAgainButton onPress={props.reopenAgentList} />}
+          attempt={agentListState.refusal}
         />
       ) : null}
 

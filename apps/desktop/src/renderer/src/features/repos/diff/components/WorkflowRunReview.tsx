@@ -5,6 +5,7 @@
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { refusalCause } from "#renderer/lib/code-words.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -13,7 +14,7 @@ import type { WorkflowRunDiffRequest } from "../workflow-run-read.js";
 import { DiffChangeSet } from "./DiffChangeSet.js";
 
 /** The loading line of a run's Review, drawn once its read has run past the short delay. */
-export const RUN_DIFF_LOADING_TITLE = "Loading the changes…";
+export const RUN_DIFF_LOADING_TITLE = "Loading…";
 
 /** What the run's Review is drawn from: the daemon and the comparison to read. */
 export interface WorkflowRunReviewProps {
@@ -41,8 +42,8 @@ export function WorkflowRunReview(props: WorkflowRunReviewProps): React.JSX.Elem
         <Nothing
           kind="error"
           placement="block"
-          title="Could not load the changes"
-          detail={state.refusal.detail}
+          title="Couldn't load changes"
+          detail={refusalCause(state.refusal.code, state.refusal.reason, state.refusal.detail)}
           action={<TryAgainButton onPress={readAgain} />}
           attempt={state.refusal}
         />

@@ -151,6 +151,7 @@ pub struct DaemonWslDistribution {
 
 impl ListKey for DaemonWslDistribution {
     type Key = DistroName;
+    const KEY_MEMBER: Option<&'static str> = Some("distro");
 
     fn list_key(&self) -> DistroName {
         self.distro.clone()
@@ -531,12 +532,12 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<DaemonMachineKeyState>(),
         Definition::read::<DaemonMachineKeyCause>(),
         Definition::read::<DaemonMachineKey>(),
-        Definition::read::<DaemonStatusReadResponse>().checked(),
+        Definition::read::<DaemonStatusReadResponse>(),
         Definition::read::<CrashModuleFileName>(),
         Definition::read::<CrashStackFrame>(),
         Definition::read::<CrashPanic>(),
         Definition::read::<CrashReport>(),
-        Definition::read::<DaemonCrashReportListResponse>().checked(),
+        Definition::read::<DaemonCrashReportListResponse>(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[&DAEMON_STATUS_METHOD_DESCRIPTORS],

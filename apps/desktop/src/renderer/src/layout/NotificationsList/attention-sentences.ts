@@ -6,7 +6,6 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import { partialReadNotices } from "#renderer/lib/partial-read.js";
 import {
   answeredReadingStates,
-  ATTENTION_SUBJECT,
   type AnsweredAttentionReading,
 } from "#renderer/store/attention/summary.js";
 
@@ -40,23 +39,22 @@ function uncheckedSessionsSentence(refusedCount: number): string {
  * `partialReadNotices`, each figure kept with its sentence.
  */
 function incompletenessSentences(reading: AnsweredAttentionReading): readonly string[] {
-  const sentences: string[] = [];
-  for (const notice of partialReadNotices(answeredReadingStates(reading), ATTENTION_SUBJECT)) {
-    // The `reading` shape says nothing aloud (`Nothing` speaks its own title); `none` was whole.
-    if (notice.shape === "counted-sentence") {
-      sentences.push(`${notice.figure} ${notice.copy}`);
-    }
-  }
-  return sentences;
+  return partialReadNotices(answeredReadingStates(reading)).map(
+    (notice) => `${notice.figure} ${notice.copy}`,
+  );
 }
 
 /**
- * The first clause: what the read found. Zero is worded from what else the read carried: with full
- * coverage and nothing dropped there is nothing to say, otherwise it speaks only for what it
- * covered.
+ * The first clause: what the read found waiting on the person. Finished, failed, a Notify step's
+ * and a provider build's entries wait on nobody, so they are not counted. Zero is worded from what
+ * else the read carried: with full coverage and nothing dropped there is nothing to say, otherwise
+ * it speaks only for what it covered.
  */
 function needsYouClause(reading: AnsweredAttentionReading): string | undefined {
-  const liveCount = reading.summary.liveItems.length;
+  const liveCount = reading.summary.groups.reduce(
+    (count, group) => count + group.actionable.length,
+    0,
+  );
   if (liveCount === 1) {
     return "One item needs you.";
   }

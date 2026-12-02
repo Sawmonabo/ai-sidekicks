@@ -1,30 +1,31 @@
-// The one place a daemon reply enters the app. Every call goes through `callDaemon`, so a
-// reply is parsed against the shape registered for its method before a view can act on it, and a
-// caller cannot hold an unparsed value. The request is parsed too, before it is sent.
+// The one place a daemon reply enters the app. Every call goes through `callDaemon`, which reads
+// the reply as its method's generated result type: the window's types and the service's are
+// generated from one contract, and the client helper's addon checks each request's params against
+// that contract before it leaves; one it refuses never leaves and rejects as `request-unsendable`.
 //
 // A caller gets a `DaemonReply`, `served` or `refused`, and nothing is thrown on an ordinary path:
-// a rejected call, an unsendable request and an unreadable reply are all a refusal that carries the
-// code verbatim.
+// a rejected call and an unsendable request are a refusal that carries the code verbatim.
 //
-// No refused value reaches a refusal's detail, because a rejected value can be a user's message, a
-// path or a credential. The detail is a plain sentence; the method and the failing member paths go
-// to the window's diagnostic capture, and the validator's message, which quotes received values,
-// goes nowhere.
+// No request value reaches a refusal's detail, because it can be a user's message, a path or a
+// credential. The detail is a plain sentence; the method goes to the window's diagnostic capture.
 //
 // A rejection goes to `normalizeWireRejection` (`lib/wire/rejection.ts`), the app's only
 // reading of a rejected promise. This module supplies the origin and the fallback sentence for a
 // rejection with no machine-readable code; a private copy would misread a JSON-RPC rejection
-// (whose numeric `code` hides the dotted code at `data.type`) and turn `session.not_found` into
+// (whose numeric `code` hides the dotted code at `data.type`) and turn `session.notFound` into
 // `call-rejected`.
 
-import type { DaemonParams, DaemonResult } from "@ai-sidekicks/contracts/daemon/method-map";
-import {
-  DAEMON_METHOD_BINDINGS,
-  type RegisteredDaemonMethod,
+import type { Issue } from "@ai-sidekicks/contracts/jsonrpc/issue";
+
+import type {
+  DaemonParams,
+  DaemonResult,
+  RegisteredDaemonMethod,
 } from "#shared/daemon/method-bindings.js";
-import { REQUEST_UNSENDABLE_CODE, REQUEST_UNSENDABLE_MESSAGE } from "#shared/daemon/forwarding.js";
+import { REQUEST_UNSENDABLE_CODE } from "#shared/daemon/forwarding.js";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
 import { recordRefusedMemberPaths } from "#renderer/lib/diagnostic-capture/refused-member-record.js";
+import { readGuardedProperty } from "#renderer/lib/wire/errors.js";
 import { normalizeWireRejection, type RejectionFallback } from "#renderer/lib/wire/rejection.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
@@ -32,6 +33,7 @@ import { isReadAbandoned, settleUnlessAbandoned } from "#renderer/lib/reads/scop
 import type { FilePathRef, ServedDaemonCall } from "#shared/preload-api.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
+import { withBytesPlaced } from "./wire/attachments.js";
 
 /** The subsystem name every refusal this module raises carries. */
 export const DAEMON_REPLY_REFUSAL_ORIGIN = "daemon-call";
@@ -43,9 +45,11 @@ const DAEMON_REPLY_DIAGNOSTIC_SOURCE = "services/daemon";
  * Why the app refused a call on its own side of the wire. None overlaps a daemon code: a
  * typed wire refusal keeps its own code verbatim.
  *
- *   • `request-unsendable`: the request does not satisfy the registered schema, here or in main;
- *     nothing was sent.
- *   • `reply-unreadable`: the call fulfilled with a value that is not the registered shape.
+ *   • `request-unsendable`: the request breaks its method's contract, which the client helper's
+ *     addon checks before it is sent, or carries a file token main refused to swap for its path;
+ *     nothing was sent. It arrives as its own rejection, never as a reply.
+ *   • `reply-unreadable`: a served reply cannot be read as what it answers, such as a long body's
+ *     parts that do not follow one another.
  *   • `call-rejected`: the call rejected with nothing carrying a machine-readable code.
  *   • `read-abandoned`: the view that asked for this read is gone or a newer read replaced it;
  *     nothing is read from the reply. It is a refusal, not a silent resolution, so the call's
@@ -71,7 +75,7 @@ export const CALL_REJECTED_FALLBACK: RejectionFallback = {
 };
 
 /**
- * A parsed reply, or the refusal standing in its place. Never both, never neither. A served reply
+ * A served reply, or the refusal standing in its place. Never both, never neither. A served reply
  * that offers paths to open carries main's token for each, keyed by the path, so `Open` hands
  * `native.openInEditor` the token and never the path.
  *
@@ -114,15 +118,14 @@ export function abandonedReadRefusal(): Refusal {
 }
 
 /**
- * Call one daemon method and answer with a parsed reply or a refusal; never throws. `method`
- * is a member of the closed call set, and `request` and the served value take their types from
- * the method map. `async` so a synchronous bridge throw becomes a rejection.
+ * Call one daemon method and answer with its reply or a refusal; never throws. `method` is a
+ * member of the closed call set, and `request` and the served value take their types from the
+ * method map. `async` so a synchronous bridge throw becomes a rejection.
  *
- * An abandoned read is checked at four points and parsed at none: before the send, racing the
- * call, after the race and before the parse, and on the rejection arm. That saves the
- * `safeParse` and the caller's projection, the most expensive main-thread work for a large diff.
- * Abandonment cancels the app's interest and not the daemon's work: the wire has no
- * per-request cancellation, so the pending promise is dropped.
+ * Whether the read was abandoned is asked at four points: before the send, racing the call, after
+ * the race, and on the rejection arm. That saves the caller's projection, the most expensive
+ * main-thread work for a large diff. Abandonment cancels the app's interest and not the daemon's
+ * work: the wire has no per-request cancellation, so the pending promise is dropped.
  */
 export async function callDaemon<MethodName extends RegisteredDaemonMethod>(
   bridge: PlatformBridge,
@@ -130,37 +133,15 @@ export async function callDaemon<MethodName extends RegisteredDaemonMethod>(
   request: DaemonParams<MethodName>,
   options: DaemonCallOptions = {},
 ): Promise<DaemonReply<DaemonResult<MethodName>>> {
-  const binding = DAEMON_METHOD_BINDINGS[method];
   const { signal } = options;
 
   if (isReadAbandoned(signal)) {
     return abandonedRead();
   }
 
-  const sendable = binding.requestSchema.safeParse(request);
-  if (!sendable.success) {
-    recordRefusedMemberPaths({
-      source: DAEMON_REPLY_DIAGNOSTIC_SOURCE,
-      kind: "request-unsendable",
-      subject: method,
-      issues: sendable.error.issues,
-    });
-    return {
-      status: "refused",
-      refusal: refuse(
-        DAEMON_REPLY_REFUSAL_ORIGIN,
-        "request-unsendable" satisfies DaemonReplyRefusalCode,
-        REQUEST_UNSENDABLE_MESSAGE,
-      ),
-    };
-  }
-
   let reply: ServedDaemonCall<unknown>;
   try {
-    const settlement = await settleUnlessAbandoned(
-      bridge.daemon.call(method, sendable.data),
-      signal,
-    );
+    const settlement = await settleUnlessAbandoned(bridge.daemon.call(method, request), signal);
     if (settlement.status === "abandoned") {
       return abandonedRead();
     }
@@ -172,50 +153,33 @@ export async function callDaemon<MethodName extends RegisteredDaemonMethod>(
       return abandonedRead();
     }
     // The fallback applies only to a rejection with no code of its own.
-    const refusal = normalizeWireRejection(
+    const normalized = normalizeWireRejection(
       DAEMON_REPLY_REFUSAL_ORIGIN,
       rejection,
       CALL_REJECTED_FALLBACK,
     );
     recordRefusedMemberPaths({
       source: DAEMON_REPLY_DIAGNOSTIC_SOURCE,
-      kind: refusal.code,
+      kind: normalized.code,
       subject: method,
-      issues: [],
+      issues: refusedIssuesOf(rejection),
     });
-    return { status: "refused", refusal };
+    return { status: "refused", refusal: normalized };
   }
 
   if (isReadAbandoned(signal)) {
     // `settleUnlessAbandoned` resolves the instant the reply does and retires its abort
     // listener, so an abort landing before this frame resumes says `settled` while nobody is
-    // waiting. Reading the signal again, next to the parse, makes "an abandoned reply is never
-    // parsed" independent of microtask order.
+    // waiting. Reading the signal again makes "an abandoned reply is never read" independent of
+    // microtask order.
     return abandonedRead();
   }
 
-  const readable = binding.responseSchema.safeParse(reply.value);
-  if (!readable.success) {
-    recordRefusedMemberPaths({
-      source: DAEMON_REPLY_DIAGNOSTIC_SOURCE,
-      kind: "reply-unreadable",
-      subject: method,
-      issues: readable.error.issues,
-    });
-    return {
-      status: "refused",
-      refusal: refuse(
-        DAEMON_REPLY_REFUSAL_ORIGIN,
-        "reply-unreadable" satisfies DaemonReplyRefusalCode,
-        "The background service's reply could not be read.",
-      ),
-    };
-  }
-  // The parsed value, not the raw reply, so a member the contract does not carry cannot reach a
-  // component.
+  // The reply's bytes go where their placeholders stood.
+  const value = withBytesPlaced(reply.value, reply.attachments ?? []) as DaemonResult<MethodName>;
   return reply.fileRefs === undefined
-    ? { status: "served", value: readable.data }
-    : { status: "served", value: readable.data, fileRefs: reply.fileRefs };
+    ? { status: "served", value }
+    : { status: "served", value, fileRefs: reply.fileRefs };
 }
 
 /**
@@ -230,6 +194,16 @@ export function unwrapDaemonReply<TValue>(reply: DaemonReply<TValue>): TValue {
     throw new RefusalError(reply.refusal);
   }
   return reply.value;
+}
+
+/**
+ * The faults a refusal names at their places in the request, as its wire error carries them at
+ * `data.fields.issues`; none for a rejection that names none. Only their paths are recorded.
+ */
+function refusedIssuesOf(rejection: unknown): readonly Issue[] {
+  const fields = readGuardedProperty(readGuardedProperty(rejection, "data"), "fields");
+  const issues = readGuardedProperty(fields, "issues");
+  return Array.isArray(issues) ? (issues as Issue[]) : [];
 }
 
 /** The abandoned-read refusal as `callDaemon`'s own answer. */

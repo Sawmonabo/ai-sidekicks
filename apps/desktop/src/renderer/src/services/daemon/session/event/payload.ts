@@ -1,36 +1,34 @@
-// Decodes one `session.subscribe` frame into app events, each with the run stamp the daemon gave
-// it, the daemon's drop mark and the cursor a re-opened stream resumes after, or refuses it. This
-// is the only place that reads fields off the `unknown` the bridge delivers. The session read's
-// standing events are narrowed into app events by the same projection.
+// Decodes one `session.event.subscribe` frame into app events, each with the run stamp the daemon
+// gave it, whether the daemon marked the stream far behind, and the cursor a re-opened stream
+// resumes after. This is the only place that reads fields off the value the bridge delivers. The
+// session read's standing events are narrowed into app events by the same projection.
 //
-// The frame is parsed once here with the contract's frame builder over the tolerant
-// `EventEnvelope`, so a higher-minor event type still reaches the app. The tolerant layer does
-// not check that an event's category matches its type, and every projector routes on `kind` alone,
-// so `projectSessionEvent` checks the pairing against the contracts census.
+// The envelope keeps an event type as written, so a type newer than this build still reaches the
+// app. The envelope does not tie an event's category to its type, and every projector routes on
+// `kind` alone, so `projectSessionEvent` checks the pairing against the contracts census.
 
-import { EventEnvelopeSchema, type EventEnvelope } from "@ai-sidekicks/contracts/event/envelope";
-import { SESSION_EVENT_CATEGORY_BY_TYPE } from "@ai-sidekicks/contracts/event/session";
-import { SessionStreamFrameSchema } from "@ai-sidekicks/contracts/session/methods";
-import type { EventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
-import {
-  TranscriptRunStampSchema,
-  type TranscriptRunStamp,
-} from "@ai-sidekicks/contracts/transcript/row";
+import type { EventEnvelope } from "@ai-sidekicks/contracts/event/envelope";
+import { SESSION_EVENT_CATEGORY_BY_TYPE } from "@ai-sidekicks/contracts/event/category-by-type";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
+import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
+import type { SessionStreamFrame } from "@ai-sidekicks/contracts/session/methods";
+import type { TranscriptRunStamp } from "@ai-sidekicks/contracts/transcript/row";
 
+import type { FilePathRef } from "#shared/preload-api.js";
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
+import { withBytesPlaced } from "../../wire/attachments.js";
 
-/** What one readable frame tells the app. */
+/** What one frame tells the app. */
 export interface SessionStreamFrameReading {
   /** The frame's events the app can hold, in stream order. */
   readonly events: readonly ProjectedSessionEvent[];
   /** The frame's events whose type the census pairs with another category. */
   readonly unreadableEventCount: number;
   /**
-   * The daemon dropped changes for this connection before this frame, so the
-   * screen is behind and repairs from the daemon's record.
+   * The daemon marked the stream far behind its head and sent no changes, so the screen takes
+   * one read of the daemon's record and carries on from the head cursor.
    */
-  readonly dropped: boolean;
+  readonly isBehind: boolean;
   /**
    * Where this frame leaves the stream: the cursor of its last change, readable or not, or the
    * caught-up frame's newest cursor. A stream opened again after it resumes past this frame.
@@ -39,56 +37,52 @@ export interface SessionStreamFrameReading {
 }
 
 /**
- * The `session.subscribe` frame over the tolerant envelope, so an event type this app does not
- * know yet still parses.
+ * Reads one delivered frame. The delivery's `attachments` take the places of their
+ * `{"$bytes": n}` placeholders. Each change's cursor rides on its event, where a link to a message
+ * finds it, and the store orders events by `sequence`. Each event keeps the tokens main minted for
+ * the paths its payload names.
  */
-const SESSION_STREAM_FRAME_SCHEMA = SessionStreamFrameSchema(
-  EventEnvelopeSchema,
-  TranscriptRunStampSchema,
-);
-
-/**
- * Reads one delivered frame, or returns `undefined` when it is not the registered shape.
- *
- * A frame is refused whole for a forbidden member, an event the envelope rejects, too many
- * changes, or no changes without being the caught-up drop frame. Each change's cursor rides on
- * its event, where a link to a message finds it; a drop is still repaired by re-reading the
- * session, and the store orders events by `sequence`.
- */
-export function readSessionStreamFrame(delivered: unknown): SessionStreamFrameReading | undefined {
-  const parsed = SESSION_STREAM_FRAME_SCHEMA.safeParse(delivered);
-  if (!parsed.success) {
-    return undefined;
+export function readSessionStreamFrame(
+  frame: unknown,
+  attachments: readonly Uint8Array[],
+  fileRefs: Readonly<Record<string, FilePathRef>> | undefined,
+): SessionStreamFrameReading {
+  const delivered = withBytesPlaced(frame, attachments) as SessionStreamFrame;
+  if (delivered.kind === "behind") {
+    return {
+      events: [],
+      unreadableEventCount: 0,
+      isBehind: true,
+      resumeCursor: delivered.headCursor,
+    };
   }
   const events: ProjectedSessionEvent[] = [];
   let unreadableEventCount = 0;
-  for (const change of parsed.data.changes) {
+  // The service sends a changes frame only with at least one change.
+  let resumeCursor = delivered.changes[0].cursor;
+  for (const change of delivered.changes) {
+    resumeCursor = change.cursor;
     const event = projectSessionEvent(change.event, change.cursor, change.runStamp);
     if (event === undefined) {
       unreadableEventCount += 1;
-    } else {
-      events.push(event);
+      continue;
     }
+    const eventFileRefs = fileRefsNamedBy(event.payload, fileRefs);
+    events.push(eventFileRefs === undefined ? event : { ...event, fileRefs: eventFileRefs });
   }
-  // The schema admits a frame only with a change or with the newest cursor.
-  const resumeCursor = parsed.data.changes.at(-1)?.cursor ?? (parsed.data.cursor as EventCursor);
-  return {
-    events,
-    unreadableEventCount,
-    dropped: parsed.data.dropped === true,
-    resumeCursor,
-  };
+  return { events, unreadableEventCount, isBehind: false, resumeCursor };
 }
 
 /**
- * Narrows one parsed envelope, the cursor it was delivered at and the run stamp it came with into
+ * Narrows one envelope, the cursor it was delivered at and the run stamp it came with into
  * the app's event shape, or `undefined` when its category disagrees with the census for its type.
  *
  * `type` becomes `kind` and `actor` becomes `actorId`; a `null` or absent actor is left unset
  * because the wire does not say whether an id is a user or an agent. `category` is checked but not
  * carried, since no reader uses it. A type the census does not know passes unchanged, which keeps
- * higher-minor events readable. The run stamp is carried as the daemon sent it, absent when it
- * sent none.
+ * an event type newer than this build readable. The run stamp is carried as the daemon sent it,
+ * absent when it sent none. The payload is carried as stored: the service checked it when it
+ * stored the event, and a row another build stored under the same type keeps that build's shape.
  */
 export function projectSessionEvent(
   envelope: EventEnvelope,
@@ -112,4 +106,40 @@ export function projectSessionEvent(
     payload: envelope.payload,
     ...(runStamp === undefined ? {} : { runStamp }),
   };
+}
+
+/**
+ * The frame's tokens whose path one of `payload`'s string members spells, or `undefined` for none:
+ * a frame's tokens are keyed by path across its events, and each event keeps only its own.
+ */
+function fileRefsNamedBy(
+  payload: unknown,
+  fileRefs: Readonly<Record<string, FilePathRef>> | undefined,
+): Readonly<Record<string, FilePathRef>> | undefined {
+  if (fileRefs === undefined) {
+    return undefined;
+  }
+  const named: Record<string, FilePathRef> = {};
+  for (const text of stringMembersOf(payload)) {
+    const ref = Object.hasOwn(fileRefs, text) ? fileRefs[text] : undefined;
+    if (ref !== undefined) {
+      named[text] = ref;
+    }
+  }
+  return Object.keys(named).length === 0 ? undefined : named;
+}
+
+/** Every string `value` holds, at any depth. */
+function* stringMembersOf(value: unknown): Generator<string> {
+  if (typeof value === "string") {
+    yield value;
+  } else if (Array.isArray(value)) {
+    for (const element of value) {
+      yield* stringMembersOf(element);
+    }
+  } else if (typeof value === "object" && value !== null) {
+    for (const member of Object.values(value)) {
+      yield* stringMembersOf(member);
+    }
+  }
 }

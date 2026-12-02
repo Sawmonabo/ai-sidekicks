@@ -34,6 +34,7 @@ import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { codeWords } from "#renderer/lib/code-words.js";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
+import { UNREPORTED_DAEMON_NOTICE } from "#renderer/store/window/main-process-state.js";
 import {
   formatExactPercent,
   formatByteQuantity,
@@ -172,7 +173,7 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
         {controlRefusal === undefined ? (
           renderControlSettlement(settlement)
         ) : (
-          <InlineRefusal code={controlRefusal.code} detail={controlRefusal.detail} />
+          <InlineRefusal {...controlRefusal} />
         )}
       </section>
     </>
@@ -194,7 +195,7 @@ function renderStatusRegion(
   switch (reading.phase) {
     case "reading":
       return (
-        <LoadingNotice clock={clock} placement="block" title="Reading the background service…" />
+        <LoadingNotice clock={clock} placement="block" title={UNREPORTED_DAEMON_NOTICE.title} />
       );
     case "read":
       return (

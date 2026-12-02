@@ -65,8 +65,7 @@
       // electron-builder plugin to read that file. knip's plugins already find the rest: the
       // electron-vite plugin reads the three process entries (`src/main/index.ts`,
       // `src/preload/index.ts`, `src/renderer/src/main.tsx`) from `electron.vite.config.ts`, the
-      // tool configs are entries of their own plugins (`.size-limit.ts` of the size-limit one),
-      // and a file named in a `scripts` entry of this package's manifest is an entry, so
+      // tool configs are entries of their own plugins, and a file named in a `scripts` entry of this package's manifest is an entry, so
       // `scripts/test-changed.ts` is a root because the `test:changed` script runs it.
       "entry": ["build/browser-snapshot.ts"],
       //
@@ -151,9 +150,6 @@
         // Scripted diff patches kept as the fixtures' test data, read by no module until Review's
         // diff read of a session's changes lands.
         "fixtures/data/repos-diff-patches.ts",
-        // The anchored popover that registers its airspace over the Preview page, for the worktree
-        // popover and the context ring's compaction popover.
-        "src/renderer/src/components/OverlayPopups/OverlayPopoverPopup.tsx",
         // The provider, model and effort pickers of the agent definition editor and of the
         // workflow node inspector.
         "src/renderer/src/components/AxisField/AxisCombobox.tsx",
@@ -165,14 +161,12 @@
         "src/renderer/src/features/agents/library/body.ts",
         // Opening a child in the Sidekicks pane, which fetches that child's own rows once.
         "src/renderer/src/features/agents/pane/hooks/useChildRunDisclosure.ts",
-        // The composer's attachment strip: one chip per staged file, its size, and the refusal
-        // naming a file and the limit it hit.
-        "src/renderer/src/features/composer/attachments/AttachmentChip.tsx",
-        "src/renderer/src/features/composer/attachments/AttachmentStrip.tsx",
         // The definitions a `/workflow run` name autocompletes over.
         "src/renderer/src/features/composer/command-list/workflow/components/WorkflowStartCandidates.tsx",
         // An agent's question card.
         "src/renderer/src/features/composer/question-card/SessionQuestionCard.tsx",
+        // A child agent's steer box, under the flow of that agent's own view.
+        "src/renderer/src/features/composer/steer/components/SteerBox.tsx",
         // The inspector's Artifacts section and its rows.
         "src/renderer/src/features/inspector/artifacts/components/ArtifactRow.tsx",
         "src/renderer/src/features/inspector/artifacts/components/ArtifactsSection.tsx",
@@ -193,6 +187,8 @@
         "src/renderer/src/features/sessions/components/SessionListNothing.tsx",
         "src/renderer/src/features/sessions/components/SessionRowGroup.tsx",
         "src/renderer/src/features/sessions/rows/list-degradation.ts",
+        // The New session control and its picker, mounted by the sessions list.
+        "src/renderer/src/features/sessions/new-session/components/NewSessionControl.tsx",
         // The session header's title read and its fixture answer.
         "src/renderer/src/features/sessions/header/hooks/useSessionHeaderRead.ts",
         "src/renderer/src/services/daemon/session/identity.fixture.ts",
@@ -200,11 +196,6 @@
         // A saved workflow's row in the Workflows tab's table of definitions.
         "src/renderer/src/features/workflows/definitions/components/DefinitionListItem.tsx",
         "src/renderer/src/features/workflows/definitions/rows.ts",
-        // The run queue's and run state's live feeds (`agent.run.subscribe`, `agent.queueItem.subscribe`),
-        // for the run controls and the queue rows.
-        "src/renderer/src/services/daemon/streams.ts",
-        // Reading what the providers support again once a session's stream is repaired.
-        "src/renderer/src/services/driver-capabilities/hooks/useDriverCapabilityRepairRead.ts",
         // The window's one attention read, for the rail's bell, its Notifications list and the
         // sessions list.
         "src/renderer/src/store/attention/AttentionProvider.tsx",
@@ -227,18 +218,19 @@
     // rest: every package's `vitest.config.ts` test files. Each ignore below names a dependency
     // knip cannot see being used, with the reason.
     "packages/contracts": {
-      // The conditional-type tests beside the contracts; `tsc -p tsconfig.test.json` checks
-      // them, and nothing imports them.
-      "entry": ["src/**/*.test-d.ts"],
-      // Every contracts module is a package entry (`exports` maps `./*` onto `src/`), so without
-      // this an export no other workspace imports would never be reported.
+      // Every contracts module is a package entry (`exports` maps `./*` onto `src/generated/` and
+      // each hand-written module's own key onto its file under `src/`), so without this an export
+      // no other workspace imports would never be reported.
       "includeEntryExports": true,
       // The generator writes every wire type the Rust contracts declare into `src/generated/`,
       // including the ones only the Rust daemon reads, so their unused exports are not reported.
       "ignoreIssues": { "src/generated/**": ["exports", "types"] },
       // A same-file consumer counts as a consumer: a schema, closed set or type that only its own
       // module's exported shapes reference is still part of the contract those shapes describe.
-      "ignoreExportsUsedInFile": true
+      "ignoreExportsUsedInFile": true,
+      // The build links the workflow checks' module with `wasm-bindgen`, which Cargo's binary
+      // installer puts on the path at the release `Cargo.lock` names; no npm package ships it.
+      "ignoreBinaries": ["wasm-bindgen"]
     },
     "packages/search-ranking": {},
     "packages/markdown-parser": {
@@ -246,7 +238,12 @@
       // it comes with the Rust installation, never as a package dependency.
       "ignoreBinaries": ["rustup"]
     },
-    "packages/client-sdk": {},
+    "packages/client-sdk": {
+      // The package's loader is the file its addon build writes, not source: its fallbacks name
+      // the per-platform packages napi-rs publishes for other projects, and this one publishes
+      // none. The negation drops it from the entries `exports` adds.
+      "entry": ["!index.js"]
+    },
     "crates/sidekicks-daemon/js": {
       // Libraries installed ahead of the engine module that imports each, with what will import it.
       "ignoreDependencies": [

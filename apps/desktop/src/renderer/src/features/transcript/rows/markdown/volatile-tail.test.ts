@@ -26,6 +26,10 @@ import {
 import { appTextCompression } from "#renderer/lib/text/compression.js";
 import { giveEverySliceTime } from "#test/helpers/slice-clock.js";
 import { mendVolatileTail, VolatileTailParser, type VolatileTailView } from "./volatile-tail.js";
+import {
+  appFuzzyMatcherLoad,
+  appWorkflowChecks,
+} from "#renderer/components/Markdown/worker/page-module-load.js";
 
 /** A tail parser on its own trees, and the stand-in workers those trees parse with. */
 function tailParser(): {
@@ -44,7 +48,14 @@ function standInTrees(): {
   const workers = new InThreadMarkdownWorkers();
   return {
     trees: new MarkdownTrees(
-      new MarkdownWorkerConnection(workers.start, window, appPageParser, appTextCompression),
+      new MarkdownWorkerConnection(
+        workers.start,
+        window,
+        appPageParser,
+        appTextCompression,
+        appFuzzyMatcherLoad,
+        appWorkflowChecks,
+      ),
     ),
     workers,
   };

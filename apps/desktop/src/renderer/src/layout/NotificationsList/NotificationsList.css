@@ -83,23 +83,26 @@
   color: var(--meridian-text-muted);
 }
 
-/* The dot is sized from the line's own text. */
-.meridian-attention__dot {
+/* A provider's update: its line, then `What's new` at the end of it. */
+.meridian-attention__line {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  min-width: 0;
+}
+
+.meridian-attention__link {
   flex: none;
-  box-sizing: border-box;
-  inline-size: 0.5em;
-  block-size: 0.5em;
-  border-radius: 50%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--meridian-text-muted);
+  font: inherit;
+  font-size: var(--meridian-text-sm);
+  cursor: pointer;
 }
 
-.meridian-attention__dot--waiting {
-  background: var(--meridian-amber-mark);
-}
-
-.meridian-attention__dot--failed {
-  background: var(--meridian-red-mark);
-}
-
-.meridian-attention__dot--done {
-  border: 1px solid var(--meridian-text-faint);
+.meridian-attention__link:hover {
+  color: var(--meridian-text);
 }

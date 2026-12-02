@@ -66,6 +66,7 @@ pub struct SkillProviderAvailability {
 
 impl ListKey for SkillProviderAvailability {
     type Key = ProviderId;
+    const KEY_MEMBER: Option<&'static str> = Some("provider");
 
     fn list_key(&self) -> ProviderId {
         self.provider.clone()
@@ -94,6 +95,7 @@ pub struct SkillProviderCallForm {
 
 impl ListKey for SkillProviderCallForm {
     type Key = ProviderId;
+    const KEY_MEMBER: Option<&'static str> = Some("provider");
 
     fn list_key(&self) -> ProviderId {
         self.provider.clone()
@@ -744,19 +746,19 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     doc: "Skills: every skill folder, file reads and saves, call forms, availability per \
           provider, the scan a widening runs, and their refusals.",
     definitions: &[
-        Definition::read::<SkillId>().checked(),
+        Definition::read::<SkillId>(),
         Definition::read::<SkillProviderAvailability>(),
         Definition::read::<SkillProviderCallForm>(),
         Definition::read::<SkillFile>(),
-        Definition::read::<SkillListEntry>().checked(),
+        Definition::read::<SkillListEntry>(),
         Definition::read::<SkillListResponse>(),
         Definition::read::<SkillEntryResponse>(),
         Definition::read::<SkillFileReadRequest>(),
         Definition::read::<SkillFileReadResponse>(),
-        Definition::read::<SkillFileChange>().checked(),
-        Definition::read::<SkillCreateRequest>().checked(),
-        Definition::read::<SkillUpdateRequest>().checked(),
-        Definition::read::<SkillCallFormReadRequest>().checked(),
+        Definition::read::<SkillFileChange>(),
+        Definition::read::<SkillCreateRequest>(),
+        Definition::read::<SkillUpdateRequest>(),
+        Definition::read::<SkillCallFormReadRequest>(),
         Definition::read::<SkillNameTooLongDetails>(),
         Definition::read::<SkillCallFormCollision>(),
         Definition::read::<SkillCallFormReadResponse>(),
@@ -770,7 +772,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SkillRecordDiscardRequest>(),
         Definition::read::<SkillRecordDiscardResponse>(),
         Definition::read::<SkillPathRefusedReason>(),
-        Definition::read::<SkillPathRefusedDetails>().checked(),
+        Definition::read::<SkillPathRefusedDetails>(),
         Definition::read::<SkillWriteRefusedReason>(),
         Definition::read::<SkillWriteRefusedDetails>(),
         Definition::read::<SkillNameTakenDetails>(),

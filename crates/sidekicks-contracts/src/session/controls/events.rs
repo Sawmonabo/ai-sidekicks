@@ -144,7 +144,8 @@ pub struct SettingsIgnoredAtLineNotice {
 }
 
 /// A provider started without part of its own settings, by a report naming a file and the key with
-/// the bad value, each where known and never a line; quoted from the provider's report.
+/// the bad value, each where known and never a line, or neither, where its own words alone say
+/// what it ignored; quoted from the provider's report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(inline)]
@@ -486,14 +487,14 @@ impl SessionNotice {
 
 /// The `session.notice.posted` payload. Its kinds are a closed set, each drawn as one plain
 /// sentence; `settingsIgnored` takes one shape per kind of report: a file and a line, or a file and
-/// a key.
+/// a key, each where known.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(untagged)]
 #[garde(allow_unvalidated)]
 pub enum SessionNoticePostedPayload {
     /// A provider ignored part of its settings, by a report naming a file and a line.
     SettingsIgnoredAtLine(SettingsIgnoredAtLineNotice),
-    /// A provider ignored part of its settings, by a report naming a file and a key.
+    /// A provider ignored part of its settings, by a report naming a file and a key where known.
     SettingsIgnoredAtKey(SettingsIgnoredAtKeyNotice),
     /// Every other notice.
     Notice(#[garde(dive)] SessionNotice),
@@ -536,15 +537,15 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           provider and about the WSL 2 distribution it runs in, the flag from a provider's own \
           reviewer, and the live frame of a provider's safety hold on a turn.",
     definitions: &[
-        Definition::read::<SessionSideQuestionAnsweredPayload>().checked(),
-        Definition::read::<AgentRunStepLimitReachedPayload>().checked(),
-        Definition::read::<SessionSpendLimitReachedPayload>().checked(),
-        Definition::read::<AgentRunTokenLimitReachedPayload>().checked(),
-        Definition::read::<RunSafetyBufferingUpdatedPayload>().checked(),
+        Definition::read::<SessionSideQuestionAnsweredPayload>(),
+        Definition::read::<AgentRunStepLimitReachedPayload>(),
+        Definition::read::<SessionSpendLimitReachedPayload>(),
+        Definition::read::<AgentRunTokenLimitReachedPayload>(),
+        Definition::read::<RunSafetyBufferingUpdatedPayload>(),
         Definition::read::<ProviderWarningSource>(),
-        Definition::read::<SessionNoticePostedPayload>().checked(),
+        Definition::read::<SessionNoticePostedPayload>(),
         Definition::read::<ModerationReviewSignal>(),
-        Definition::read::<ApprovalReviewerFlaggedPayload>().checked(),
+        Definition::read::<ApprovalReviewerFlaggedPayload>(),
     ],
     constants: &[],
     method_tables: &[],

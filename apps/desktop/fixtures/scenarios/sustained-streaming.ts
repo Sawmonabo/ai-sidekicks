@@ -14,11 +14,13 @@
 import { composeScriptBeats, newestBeatInstant, type ScriptEntry } from "../data/script-entries.js";
 import { defineScenario, type Scenario, type ScenarioBeat } from "../scenario.js";
 import { composeOpeningEntry } from "../data/opening-entries.js";
-import { SESSION_LIST_OPENING_NOTICES, SETTINGS_REPLIES } from "../data/settings-replies.js";
+import { SESSION_LIST_OPENING_NOTICES } from "../data/session-list.js";
+import { SETTINGS_REPLIES } from "../data/settings/replies.js";
 import { WORKFLOW_FIXTURE_NOW_MS } from "../data/workflow/clock.js";
 import { CONCURRENT_STREAMING_LEAD, USER_YOU } from "./concurrent-streaming.js";
 import { composeConversationTurn } from "./long-conversation.js";
 import { sessionReadReply } from "../data/session-record.js";
+import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
 
 // The session and its id stems. Ids are UUID v7 values whose leading bytes are a fixed instant.
 const SESSION_ID = "019b7e90-0280-75e5-8510-ada11a5a33a5";
@@ -101,6 +103,7 @@ export const SUSTAINED_STREAMING_SCENARIO: Scenario = defineScenario(
     return {
       beats,
       replies: [
+        PROVIDER_LIST_REPLY,
         sessionReadReply({
           sessionId: SESSION_ID,
           state: "active",

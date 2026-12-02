@@ -23,6 +23,10 @@ import { publishedTextOf } from "#renderer/lib/text/published.js";
 import type { BlockRecords } from "../block-records.js";
 import type { MarkdownBodyBlocks } from "./reader.js";
 import { bodyBlocksForTest } from "./reader.test-support.js";
+import {
+  appFuzzyMatcherLoad,
+  appWorkflowChecks,
+} from "#renderer/components/Markdown/worker/page-module-load.js";
 
 /** How many blocks the slice a cut lands in records; every slice ends after this many. */
 const slice = vi.hoisted(() => ({ blockCount: Number.POSITIVE_INFINITY }));
@@ -89,7 +93,14 @@ describe("a body whose cut failed", () => {
     const pageParser = new PageParser(loadMarkdownParserCalls);
     pageParser.fail();
     const trees = new MarkdownTrees(
-      new MarkdownWorkerConnection(startWorker, window, pageParser, appTextCompression),
+      new MarkdownWorkerConnection(
+        startWorker,
+        window,
+        pageParser,
+        appTextCompression,
+        appFuzzyMatcherLoad,
+        appWorkflowChecks,
+      ),
     );
     const blocks = bodyBlocksForTest(trees);
     const text = publishedTextOf("first paragraph\n\nsecond paragraph\n");

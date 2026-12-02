@@ -13,7 +13,7 @@
 //   - The other three lanes spin up. From the architect's `running` transition all four stream
 //     thinking, messages and tool calls, interleaved across four run groups.
 //   - An approval lands mid-stream: the request, the implementer entering
-//     `waiting_for_approval` while the others keep talking, the grant, and the return to
+//     `waitingForApproval` while the others keep talking, the grant, and the return to
 //     `running`.
 //   - A lane parks: a provider quota reading lands at 100% with its reset instant and the
 //     scout's run pauses, so the frame carries a countdown beside three streaming lanes.
@@ -23,13 +23,12 @@
 //     never shows: a run that has produced nothing yet.
 //
 // Every beat is a registered event with its registered payload.
-// `tests/helpers/scenario/contract-check/all-axes.ts` holds the beats to the census
-// (`SESSION_EVENT_CATEGORY_BY_TYPE`) and the strict layer (`SessionEventSchema`) in
-// `packages/contracts/src/event/session.ts`, because a fixture that plays a type no daemon
+// `tests/helpers/scenario/contract-check/all-axes.ts` holds each beat to its category and to the
+// generated check of its whole event, because a fixture that plays a type no daemon
 // emits produces passing results about a wire that does not exist.
 //
 // The approval pair and the run-state pair are two records, not one: `approval_flow` records
-// what was asked, by whom and who granted it, and `run_lifecycle` records what the run did
+// what was asked, by whom and who granted it, and `runLifecycle` records what the run did
 // about it. Neither is derivable from the other.
 //
 // Ids are UUIDs, as the strict layer requires. `session.created` carries no title, because
@@ -64,10 +63,13 @@ import {
   findScenarioMember,
 } from "../data/opening-entries.js";
 import { WORKFLOW_RUN_DIFF_REPLIES } from "../data/workflow/run/review-diffs.js";
-import { SESSION_LIST_OPENING_NOTICES, SETTINGS_REPLIES } from "../data/settings-replies.js";
+import { SESSION_LIST_OPENING_NOTICES } from "../data/session-list.js";
+import { SETTINGS_REPLIES } from "../data/settings/replies.js";
+import { PROJECT_LIST_OPENING_NOTICES } from "../data/project-list.js";
 import { WORKFLOW_OPENING_NOTICES, WORKFLOW_REPLIES } from "../data/workflow/replies.js";
 import { WORKFLOW_FIXTURE_NOW_MS } from "../data/workflow/clock.js";
 import { sessionReadReply } from "../data/session-record.js";
+import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
 
 // The cast and its clock: every identifier in one place. Ids are UUID v7 values whose leading
 // bytes are the scenario's start instant.
@@ -104,27 +106,27 @@ export const CONCURRENT_STREAMING_AGENTS: readonly ScenarioAgent[] = [
   {
     agentId: AGENT_ARCHITECT,
     name: "Architect",
-    driverName: "claude",
+    providerName: "claude",
     modelId: "claude-opus-5-5",
   },
   {
     agentId: AGENT_IMPLEMENTER,
     name: "Implementer",
-    driverName: "claude",
+    providerName: "claude",
     modelId: "claude-sonnet-5",
     definitionId: "019b79ee-0280-7de1-8120-d1a4c1150022",
   },
   {
     agentId: AGENT_REVIEWER,
     name: "Reviewer",
-    driverName: "codex",
+    providerName: "codex",
     modelId: "gpt-5.6-sol",
     definitionId: "019b79ee-0280-7de1-8130-d1a4c1150023",
   },
   {
     agentId: AGENT_SCOUT,
     name: "Scout",
-    driverName: "codex",
+    providerName: "codex",
     modelId: "gpt-5.6-luna",
     definitionId: "019b79ee-0280-7de1-8140-d1a4c1150024",
   },
@@ -139,20 +141,25 @@ export const CONCURRENT_STREAMING_LEAD: ScenarioAgent = findScenarioMember(
 // Two entry builders only these lanes need: no other script meters a cost or raises an approval,
 // so they move to `fixtures/data/` on a second use.
 
-// `usage.cost_update` has no strict payload variant in `packages/contracts`, so nothing but
-// this builder checks the row's members.
+// A cost reading prices one token event, the one the lane's request recorded.
 function costUpdateEntry(
   sessionId: string,
   input: { readonly atMs: number; readonly runId: string; readonly costUsdMicros: number },
 ): ScriptEntry {
   return {
     atMs: input.atMs,
-    kind: "usage.cost_update",
+    kind: "usage.cost.updated",
     payload: {
       sessionId,
       runId: input.runId,
       costUsdMicros: input.costUsdMicros,
-      costSource: "provider_reported",
+      costSource: "providerReported",
+      pricedEvents: [
+        {
+          eventId: `token-${input.runId}-${String(input.atMs)}`,
+          costUsdMicros: input.costUsdMicros,
+        },
+      ],
     },
   };
 }
@@ -184,10 +191,10 @@ function approvalEntry(
     ...(input.actorId === undefined ? {} : { actorId: input.actorId }),
     payload: {
       sessionId,
-      runId: RUN_IMPLEMENTER,
+      holder: { kind: "run", runId: RUN_IMPLEMENTER },
       approvalRequestId: APPROVAL_REQUEST_ID,
       // The wire's closed-set category for a write to the working tree.
-      category: "file_write",
+      category: "fileWrite",
       scope: APPROVAL_SCOPE,
       ...input.members,
     },
@@ -315,62 +322,62 @@ export function composeConcurrentStreamingLanes(
     // than grouping by lane, since the overlap is what is measured.
     lane.output(RUN_IMPLEMENTER, {
       atMs: at(1_050),
-      kind: "assistant.thinking_update",
+      kind: "agent.thinking.updated",
       providerMessageId: "msg_implementer_1",
       contentType: "text/plain",
       body: blockAt(PROSE_BLOCKS, 0),
     }),
     lane.output(RUN_REVIEWER, {
       atMs: at(1_100),
-      kind: "assistant.thinking_update",
+      kind: "agent.thinking.updated",
       providerMessageId: "item-reviewer-reasoning-1",
       contentType: "text/plain",
       body: blockAt(PROSE_BLOCKS, 1),
     }),
     lane.output(RUN_SCOUT, {
       atMs: at(1_150),
-      kind: "assistant.thinking_update",
+      kind: "agent.thinking.updated",
       providerMessageId: "item-scout-reasoning-1",
       contentType: "text/plain",
       body: blockAt(PROSE_BLOCKS, 2),
     }),
     lane.output(RUN_ARCHITECT, {
       atMs: at(1_200),
-      kind: "assistant.thinking_update",
+      kind: "agent.thinking.updated",
       providerMessageId: "msg_architect_1",
       contentType: "text/plain",
       body: blockAt(PROSE_BLOCKS, 3),
     }),
     lane.output(RUN_IMPLEMENTER, {
       atMs: at(1_250),
-      kind: "assistant.message",
+      kind: "agent.message.sent",
       providerMessageId: "msg_implementer_1",
       contentType: "text/markdown",
       body: bodyOf([blockAt(PROSE_BLOCKS, 4), blockAt(BODY_BLOCKS, 12)]),
     }),
     lane.tool(RUN_REVIEWER, {
       atMs: at(1_300),
-      kind: "tool.invoked",
+      kind: "agent.toolCall.invoked",
       toolName: "run_tests",
       toolCallId: "call-reviewer-1",
     }),
     lane.output(RUN_SCOUT, {
       atMs: at(1_350),
-      kind: "assistant.message",
+      kind: "agent.message.sent",
       providerMessageId: "item-scout-message-1",
       contentType: "text/markdown",
       body: bodyOf([blockAt(PROSE_BLOCKS, 5), blockAt(BODY_BLOCKS, 15)]),
     }),
     lane.output(RUN_ARCHITECT, {
       atMs: at(1_400),
-      kind: "assistant.message",
+      kind: "agent.message.sent",
       providerMessageId: "msg_architect_1",
       contentType: "text/markdown",
       body: bodyOf([blockAt(PROSE_BLOCKS, 6), blockAt(BODY_BLOCKS, 18)]),
     }),
     lane.tool(RUN_IMPLEMENTER, {
       atMs: at(1_450),
-      kind: "tool.invoked",
+      kind: "agent.toolCall.invoked",
       toolName: "edit_file",
       toolCallId: "call-implementer-1",
     }),
@@ -381,7 +388,7 @@ export function composeConcurrentStreamingLanes(
     }),
     lane.tool(RUN_REVIEWER, {
       atMs: at(1_550),
-      kind: "tool.result",
+      kind: "agent.toolCall.completed",
       toolName: "run_tests",
       toolCallId: "call-reviewer-1",
       durationMs: 180,
@@ -390,7 +397,7 @@ export function composeConcurrentStreamingLanes(
 
     // The approval lands mid-stream: one lane blocks while the other three keep talking. Four
     // beats, not two: the request and grant are `approval_flow` rows, the block and release
-    // are `run_lifecycle` rows, and they are different facts about one moment.
+    // are `runLifecycle` rows, and they are different facts about one moment.
     approvalEntry(input.sessionId, {
       atMs: at(1_590),
       kind: "approval.requested",
@@ -403,25 +410,25 @@ export function composeConcurrentStreamingLanes(
       atMs: at(1_600),
       runVersion: 4,
       previousState: "running",
-      newState: "waiting_for_approval",
+      newState: "waitingForApproval",
     }),
     lane.output(RUN_REVIEWER, {
       atMs: at(1_650),
-      kind: "assistant.message",
+      kind: "agent.message.sent",
       providerMessageId: "item-reviewer-message-1",
       contentType: "text/markdown",
       body: bodyOf([blockAt(PROSE_BLOCKS, 8), blockAt(BODY_BLOCKS, 24)]),
     }),
     lane.output(RUN_SCOUT, {
       atMs: at(1_700),
-      kind: "assistant.thinking_update",
+      kind: "agent.thinking.updated",
       providerMessageId: "item-scout-reasoning-2",
       contentType: "text/plain",
       body: blockAt(PROSE_BLOCKS, 9),
     }),
     lane.output(RUN_ARCHITECT, {
       atMs: at(1_750),
-      kind: "assistant.thinking_update",
+      kind: "agent.thinking.updated",
       providerMessageId: "msg_architect_2",
       contentType: "text/plain",
       body: blockAt(PROSE_BLOCKS, 10),
@@ -444,13 +451,13 @@ export function composeConcurrentStreamingLanes(
     lane.transition(RUN_IMPLEMENTER, {
       atMs: at(1_850),
       runVersion: 5,
-      previousState: "waiting_for_approval",
+      previousState: "waitingForApproval",
       newState: "running",
       actorId: USER_YOU,
     }),
     lane.tool(RUN_IMPLEMENTER, {
       atMs: at(1_900),
-      kind: "tool.result",
+      kind: "agent.toolCall.completed",
       toolName: "edit_file",
       toolCallId: "call-implementer-1",
       durationMs: 140,
@@ -460,7 +467,7 @@ export function composeConcurrentStreamingLanes(
     // All four still going; the meter moves on two more lanes.
     lane.output(RUN_ARCHITECT, {
       atMs: at(1_950),
-      kind: "assistant.message",
+      kind: "agent.message.sent",
       providerMessageId: "msg_architect_2",
       contentType: "text/markdown",
       body: bodyOf([blockAt(PROSE_BLOCKS, 12), blockAt(BODY_BLOCKS, 36)]),
@@ -468,27 +475,27 @@ export function composeConcurrentStreamingLanes(
     costUpdateEntry(input.sessionId, { atMs: at(2_000), runId: RUN_SCOUT, costUsdMicros: 90_000 }),
     lane.output(RUN_REVIEWER, {
       atMs: at(2_050),
-      kind: "assistant.thinking_update",
+      kind: "agent.thinking.updated",
       providerMessageId: "item-reviewer-reasoning-2",
       contentType: "text/plain",
       body: blockAt(PROSE_BLOCKS, 13),
     }),
     lane.tool(RUN_SCOUT, {
       atMs: at(2_100),
-      kind: "tool.invoked",
+      kind: "agent.toolCall.invoked",
       toolName: "read_file",
       toolCallId: "call-scout-1",
     }),
     lane.output(RUN_IMPLEMENTER, {
       atMs: at(2_150),
-      kind: "assistant.message",
+      kind: "agent.message.sent",
       providerMessageId: "msg_implementer_2",
       contentType: "text/markdown",
       body: bodyOf([blockAt(PROSE_BLOCKS, 14), blockAt(BODY_BLOCKS, 42)]),
     }),
     lane.tool(RUN_SCOUT, {
       atMs: at(2_200),
-      kind: "tool.result",
+      kind: "agent.toolCall.completed",
       toolName: "read_file",
       toolCallId: "call-scout-1",
       durationMs: 62,
@@ -499,9 +506,8 @@ export function composeConcurrentStreamingLanes(
     // one run's. The countdown comes from `resetsAt`.
     {
       atMs: at(2_225),
-      kind: "usage.rate_limit_update",
+      kind: "usage.rateLimit.updated",
       payload: {
-        sessionId: input.sessionId,
         provider: "claude",
         providerAccountId: PROVIDER_ACCOUNT_ID,
         credentialGeneration: 1,
@@ -524,21 +530,21 @@ export function composeConcurrentStreamingLanes(
     }),
     lane.output(RUN_REVIEWER, {
       atMs: at(2_300),
-      kind: "assistant.message",
+      kind: "agent.message.sent",
       providerMessageId: "item-reviewer-message-2",
       contentType: "text/markdown",
       body: bodyOf([blockAt(PROSE_BLOCKS, 16), blockAt(BODY_BLOCKS, 48)]),
     }),
     lane.output(RUN_ARCHITECT, {
       atMs: at(2_350),
-      kind: "assistant.thinking_update",
+      kind: "agent.thinking.updated",
       providerMessageId: "msg_architect_3",
       contentType: "text/plain",
       body: blockAt(PROSE_BLOCKS, 17),
     }),
 
-    // The thread between two runs: the child-run link members ride the birth beat (`run.queued`)
-    // only, and the shared builder enforces that.
+    // The thread between two runs: the child-run link members ride the birth beat
+    // (`agent.run.queued`) only, and the shared builder enforces that.
     lane.transition(RUN_ARCHITECT_HELPER, {
       atMs: at(2_400),
       runVersion: 1,
@@ -600,13 +606,18 @@ export const CONCURRENT_STREAMING_SCENARIO: Scenario = defineScenario(
       "meter moving on every lane, and a helper run threaded to the turn that spawned it.",
     sessionId: SESSION_ID,
     startedAtIso: STARTED_AT_ISO,
-    openingNotices: [...WORKFLOW_OPENING_NOTICES, ...SESSION_LIST_OPENING_NOTICES],
+    openingNotices: [
+      ...WORKFLOW_OPENING_NOTICES,
+      ...SESSION_LIST_OPENING_NOTICES,
+      ...PROJECT_LIST_OPENING_NOTICES,
+    ],
   },
   () => {
     const beats = composeConcurrentStreamingBeats();
     return {
       beats,
       replies: [
+        PROVIDER_LIST_REPLY,
         sessionReadReply({
           sessionId: SESSION_ID,
           state: "active",

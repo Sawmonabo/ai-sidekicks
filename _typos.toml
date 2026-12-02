@@ -24,6 +24,14 @@ noe = "noe"
 thr = "thr"
 # bash's `declare` option letters, written as one string.
 adin = "adin"
+# A markdown test's `sec**ond**`, emphasis that starts mid-word.
+ond = "ond"
+# `axe-core`, the accessibility engine the accessibility tier runs.
+axe = "axe"
+# `anser`, the ANSI escape parser the transcript's shell output rows use.
+anser = "anser"
+# OpenType's width axis tag, which a variable font file names its width range by.
+wdth = "wdth"
 
 [files]
 extend-exclude = [

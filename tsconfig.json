@@ -4,7 +4,6 @@
   "references": [
     { "path": "./packages/contracts" },
     { "path": "./packages/search-ranking" },
-    { "path": "./packages/client-sdk" },
     { "path": "./apps/desktop" }
   ]
 }

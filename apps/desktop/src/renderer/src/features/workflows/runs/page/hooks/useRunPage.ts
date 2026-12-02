@@ -2,17 +2,18 @@ import { useCallback, useEffect, useState } from "react";
 
 import type { WorkflowWaitCause } from "@ai-sidekicks/contracts/workflow/run/status";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
-import { WORKFLOW_NOT_FOUND_CODE } from "@ai-sidekicks/contracts/workflow/run/failures";
+import { WORKFLOW_RUN_NOT_FOUND_CODE } from "@ai-sidekicks/contracts/workflow/run/failures";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { useWorkflowCommandTarget } from "#renderer/features/workflows/hooks/useWorkflowCommandTarget.js";
-import { useWorkflowRead } from "#renderer/features/workflows/hooks/useWorkflowRead.js";
+import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { useWorkflowCommandTargets } from "#renderer/features/workflows/hooks/useWorkflowCommandTargets.js";
 import { createRunRead, type WorkflowReadSources } from "#renderer/features/workflows/reading.js";
 import { isPersonWaitCause, latestStepWith } from "../../steps.js";
 import { stepKeyText, type StepAddress } from "../step/address.js";
 import type { HeldStepAnswer } from "../step/held-answer.js";
+import { recordReadFailure } from "../read-failure.js";
 import { useRunDocument, type RunDocumentHold } from "./useRunDocument.js";
 
 /** Everything one run's page draws, and the acts on what it shows. */
@@ -47,8 +48,8 @@ export function useRunPage(options: {
   readonly onAnswered: () => void;
 }): RunPageHold {
   const { sources, workflowRunId, onRunMissing, onAnswered } = options;
-  const { read: runRead, state: runState } = useWorkflowRead(
-    sources.bridge,
+  const { read: runRead, state: runState } = useWindowTriggeredRead(
+    sources.bridge.transportReconnect,
     sources,
     workflowRunId,
     () => createRunRead(sources, workflowRunId as WorkflowRunId),
@@ -67,12 +68,20 @@ export function useRunPage(options: {
   }, [run, opened]);
   const [answers, setAnswers] = useState<ReadonlyMap<string, HeldStepAnswer>>(() => new Map());
 
-  const isMissing = runState.kind === "failed" && runState.refusal.code === WORKFLOW_NOT_FOUND_CODE;
+  const isMissing =
+    runState.kind === "failed" && runState.refusal.code === WORKFLOW_RUN_NOT_FOUND_CODE;
   useEffect(() => {
     if (isMissing) {
       onRunMissing();
     }
   }, [isMissing, onRunMissing]);
+  // The failed line names no cause, so the cause goes to diagnostics, once per refusal.
+  const failedRefusal = runState.kind === "failed" ? runState.refusal : undefined;
+  useEffect(() => {
+    if (failedRefusal !== undefined) {
+      recordReadFailure(failedRefusal);
+    }
+  }, [failedRefusal]);
 
   const selectNode = useCallback((nodeId: string | undefined) => {
     setPicked({ nodeId });
@@ -112,7 +121,7 @@ export function useRunPage(options: {
     runState,
     isRunMissing: isMissing,
     readRunAgain: () => {
-      runRead?.refresh("user-request");
+      runRead.refresh("user-request");
     },
     document,
     selectedNodeId: (picked ?? opened ?? { nodeId: openingNode(run) }).nodeId,

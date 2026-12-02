@@ -4,6 +4,7 @@
 // sessions list. Every row but that act sits in the palette's `Console` group; it sits in
 // `Sessions`, the group the Keyboard page lists it under.
 
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { RAIL_DESTINATIONS, type RailDestination } from "#renderer/routing/readers.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
@@ -34,16 +35,19 @@ export const RAIL_NAVIGATION_DETAILS: Readonly<Record<RailDestination, RailNavig
   sessions: {
     commandId: "frame.goToSessions",
     title: RAIL_ENTRY_TEMPLATES.sessions.label,
+    isTitleVerbPhrase: false,
     keywords: ["home"],
   },
   sidekicks: {
     commandId: "frame.goToSidekicks",
     title: RAIL_ENTRY_TEMPLATES.sidekicks.label,
+    isTitleVerbPhrase: false,
     keywords: ["agents", "definitions", "plugins"],
   },
   skills: {
     commandId: "frame.goToSkills",
     title: RAIL_ENTRY_TEMPLATES.skills.label,
+    isTitleVerbPhrase: false,
     keywords: ["instructions", "folders"],
   },
   workflows: {
@@ -60,11 +64,18 @@ export const RAIL_NAVIGATION_DETAILS: Readonly<Record<RailDestination, RailNavig
   },
 };
 
-/** The Sessions button's act: it shows or hides the sessions list beside the rail. */
-export const SESSIONS_LIST_COMMAND = {
+/**
+ * The Sessions button's act: it shows or hides the sessions list beside the rail. Its chord is
+ * `⌘B` on macOS and Ctrl+Alt+B on Windows and Linux, where Ctrl+B is the background act.
+ */
+export const SESSIONS_LIST_COMMAND: {
+  readonly commandId: "frame.toggleSessionsList";
+  readonly title: "Sessions list";
+  readonly chord: string;
+} = {
   commandId: "frame.toggleSessionsList",
   title: "Sessions list",
-  chord: "$mod+b",
+  chord: HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta" ? "$mod+b" : "$mod+Alt+KeyB",
 } as const;
 
 /**
@@ -106,6 +117,9 @@ export function buildNavigationCommands(
   return RAIL_DESTINATIONS.map((destination) => ({
     id: RAIL_NAVIGATION_DETAILS[destination].commandId,
     title: RAIL_NAVIGATION_DETAILS[destination].title,
+    ...(RAIL_NAVIGATION_DETAILS[destination].isTitleVerbPhrase === false
+      ? { isTitleVerbPhrase: false }
+      : {}),
     group: CONSOLE_COMMAND_GROUP,
     keywords: RAIL_NAVIGATION_DETAILS[destination].keywords,
     run: () => {
@@ -128,6 +142,7 @@ export function buildRailControlCommands(acts: RailControlActs): readonly FrameC
     {
       id: SESSIONS_LIST_COMMAND.commandId,
       title: SESSIONS_LIST_COMMAND.title,
+      isTitleVerbPhrase: false,
       group: SESSIONS_COMMAND_GROUP,
       keywords: ["sidebar", "flyout"],
       run: acts.toggleSessionsList,
@@ -135,6 +150,7 @@ export function buildRailControlCommands(acts: RailControlActs): readonly FrameC
     {
       id: "frame.toggleNotifications",
       title: RAIL_CONTROL_LABELS.notifications,
+      isTitleVerbPhrase: false,
       group: CONSOLE_COMMAND_GROUP,
       keywords: ["attention", "waiting", "bell"],
       run: acts.toggleNotificationsList,
@@ -142,6 +158,7 @@ export function buildRailControlCommands(acts: RailControlActs): readonly FrameC
     {
       id: "frame.cycleColorScheme",
       title: RAIL_CONTROL_LABELS.colorScheme,
+      isTitleVerbPhrase: false,
       group: CONSOLE_COMMAND_GROUP,
       keywords: ["dark", "light", "system"],
       run: acts.chooseNextColorScheme,
@@ -152,6 +169,8 @@ export function buildRailControlCommands(acts: RailControlActs): readonly FrameC
 interface RailNavigationDetail {
   readonly commandId: string;
   readonly title: string;
+  /** `false` for a destination titled with its rail label, which is no verb phrase. */
+  readonly isTitleVerbPhrase?: false;
   /** tinykeys syntax, single press; absent while the destination ships with no chord. */
   readonly chord?: string;
   /** Extra words a person might type for this destination in the palette. */

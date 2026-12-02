@@ -3,7 +3,8 @@
 
 import { describe, expect, it } from "vitest";
 
-import { INTERVENTION_STATES } from "@ai-sidekicks/contracts/run/control";
+import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
+import { INTERVENTION_STATES } from "@ai-sidekicks/contracts/run/intervention";
 
 import { WaitingOnPersonRegister, type WaitingOnPersonRecords } from "./register.js";
 import { eventOfKind } from "#test/helpers/session/events.js";
@@ -15,7 +16,7 @@ const SESSION_ID = "session-waiting-on-person";
 
 function rowOf(
   sequence: number,
-  kind: string,
+  kind: SessionEventType,
   payload?: Readonly<Record<string, unknown>>,
   actorId?: string,
 ): ProjectedSessionEvent {
@@ -43,13 +44,13 @@ describe("WaitingOnPersonRegister — what a base state establishes", () => {
       cursor: 12,
       isWindowHeadUnread: true,
       entities: [
-        { kind: "run", id: "run-a", state: "waiting_for_approval", attributedTo: "agent-scout" },
+        { kind: "run", id: "run-a", state: "waitingForApproval", attributedTo: "agent-scout" },
       ],
     });
 
     expect(register.records.runsByRunId.get("run-a")).toStrictEqual({
       atSequence: 12,
-      state: "waiting_for_approval",
+      state: "waitingForApproval",
     });
   });
 
@@ -67,12 +68,12 @@ describe("WaitingOnPersonRegister — what a base state establishes", () => {
     register.seedFrom({
       cursor: 12,
       isWindowHeadUnread: false,
-      entities: [{ kind: "run", id: "run-a", state: "waiting_for_approval" }],
+      entities: [{ kind: "run", id: "run-a", state: "waitingForApproval" }],
     });
-    register.admit([rowOf(12, "run.running", { runId: "run-a" })]);
-    expect(register.records.runsByRunId.get("run-a")?.state).toBe("waiting_for_approval");
+    register.admit([rowOf(12, "agent.run.running", { runId: "run-a" })]);
+    expect(register.records.runsByRunId.get("run-a")?.state).toBe("waitingForApproval");
 
-    register.admit([rowOf(13, "run.running", { runId: "run-a" })]);
+    register.admit([rowOf(13, "agent.run.running", { runId: "run-a" })]);
     expect(register.records.runsByRunId.get("run-a")?.state).toBe("running");
   });
 });
@@ -90,10 +91,10 @@ describe("WaitingOnPersonRegister — rows in any order", () => {
 
   it("closes an intervention's ask on every outcome the contract registers", () => {
     for (const state of INTERVENTION_STATES.filter((state) => state !== "requested")) {
-      const outcome = `intervention.${state}`;
+      const outcome = `agent.intervention.${state}` as const;
       const register = new WaitingOnPersonRegister();
       register.admit([
-        rowOf(1, "intervention.requested", { interventionId: "int-1" }),
+        rowOf(1, "agent.intervention.requested", { interventionId: "int-1" }),
         rowOf(2, outcome, { interventionId: "int-1" }),
       ]);
       expect(openCountOf(register.records), outcome).toBe(0);
@@ -102,8 +103,8 @@ describe("WaitingOnPersonRegister — rows in any order", () => {
 
   it("keeps the newest run state whichever end of the log it arrived from", () => {
     const register = new WaitingOnPersonRegister();
-    register.admit([rowOf(8, "run.running", { runId: "run-a" })]);
-    register.admit([rowOf(3, "run.waiting_for_approval", { runId: "run-a" })]);
+    register.admit([rowOf(8, "agent.run.running", { runId: "run-a" })]);
+    register.admit([rowOf(3, "agent.run.waitingForApproval", { runId: "run-a" })]);
 
     expect(register.records.runsByRunId.get("run-a")).toStrictEqual({
       atSequence: 8,
@@ -119,8 +120,8 @@ describe("SessionStore — the register outlives the window", () => {
     store.initialize({ shape: "project", cursor: 0, entities: [] });
     const rows = [
       rowOf(1, "approval.requested", { approvalRequestId: "req-1" }, "agent-scout"),
-      rowOf(2, "tool.invoked", { runId: "run-a" }, "agent-scout"),
-      rowOf(3, "tool.result", { runId: "run-a" }, "agent-scout"),
+      rowOf(2, "agent.toolCall.invoked", { runId: "run-a" }, "agent-scout"),
+      rowOf(3, "agent.toolCall.completed", { runId: "run-a" }, "agent-scout"),
     ];
     store.applyBatch(rows);
     store.releaseOutside(heldRowCursor(rows[1]!), heldRowCursor(rows[2]!));

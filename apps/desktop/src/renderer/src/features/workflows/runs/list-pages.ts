@@ -2,9 +2,9 @@
 // has asked for, and the answer a read gives back, which names the ask it answered so the tab can
 // tell rows still being replaced from rows that answer what is asked now.
 
-import type { WorkflowRunListResponse } from "@ai-sidekicks/contracts/workflow/run/records";
+import type { WorkflowRunListResponse } from "@ai-sidekicks/contracts/workflow/run/list";
 
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 
 import type { RunFilters } from "./filters.js";
 
@@ -27,5 +27,5 @@ export interface RunListAnswer {
   readonly ask: RunListAsk;
   readonly response: WorkflowRunListResponse;
   readonly pageCount: number;
-  readonly earlierRefusal?: Refusal;
+  readonly earlierRefusal?: ExtendedRefusal;
 }

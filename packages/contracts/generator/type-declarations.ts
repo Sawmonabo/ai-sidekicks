@@ -1,6 +1,7 @@
 // Writes a module's TypeScript types from its schema with json-schema-to-typescript. A member
-// carrying `tsType` (a brand, `Uint8Array` for bytes, the type of an Ajv `$data` value) becomes
-// that type as written, and a reference into another module becomes an imported type.
+// carrying `tsType` (a brand, `Uint8Array` for bytes) becomes that type as written, a keyword
+// whose value is an Ajv `$data` pointer is left to the check, and a reference names its
+// definition's type: imported from another module, declared once in this one.
 import type { SchemaObject } from "ajv/dist/2020.js";
 import { compile, type JSONSchema } from "json-schema-to-typescript";
 
@@ -8,6 +9,8 @@ import { MODULE_ID_SCHEME } from "./emit-folder.ts";
 import type { ModuleImports } from "./module-imports.ts";
 
 const ROOT_NAME = "GeneratedModuleRoot";
+/** How a schema refers to a definition of its own module. */
+const LOCAL_DEFINITION = "#/$defs/";
 
 /** Whether `schema` is an object that may hold no member at all. */
 function isEmptyClosedObject(schema: Record<string, unknown>): boolean {
@@ -20,7 +23,98 @@ function isEmptyClosedObject(schema: Record<string, unknown>): boolean {
   );
 }
 
-/** A copy of `node` ready for the type generator: titles gone, `tsType` and foreign refs typed. */
+/** Whether `arm` is only an `if`/`then`/`else` rule, which states no shape of its own. */
+function isConditionalRule(arm: unknown): boolean {
+  return (
+    arm !== null &&
+    typeof arm === "object" &&
+    Object.keys(arm).every((key) => key === "if" || key === "then" || key === "else")
+  );
+}
+
+/** Keywords that name an arm's own type, so the arm is a type of the union and not only a rule. */
+const SHAPE_KEYWORDS = ["$ref", "enum", "const", "tsType"] as const;
+
+/**
+ * Whether every arm of `arms` only restricts `schema`'s own shape: it names no member `schema`
+ * lacks and states no shape of its own.
+ */
+function isRuleOnShape(schema: Record<string, unknown>, arms: unknown[]): boolean {
+  const members = new Set(Object.keys((schema["properties"] ?? {}) as object));
+  return (
+    "type" in schema &&
+    arms.every((arm) => {
+      const rule = arm as Record<string, unknown>;
+      return (
+        SHAPE_KEYWORDS.every((keyword) => !(keyword in rule)) &&
+        Object.keys((rule["properties"] ?? {}) as object).every((member) => members.has(member))
+      );
+    })
+  );
+}
+
+/** Whether `value` is an Ajv `$data` pointer, which a check reads from the data at run time. */
+function isDataPointer(value: unknown): boolean {
+  return value !== null && typeof value === "object" && "$data" in value;
+}
+
+/**
+ * `schema` without the arms that only restrict it: an `allOf` of conditional rules and an `anyOf`
+ * over its own shape. The generator would write each as a second, numbered type; the check holds
+ * them, and a type has no way to say them.
+ */
+function withoutRuleArms(schema: Record<string, unknown>): Record<string, unknown> {
+  const { allOf, anyOf, ...rest } = schema;
+  return {
+    ...rest,
+    ...(Array.isArray(allOf) && allOf.every(isConditionalRule) ? {} : { allOf }),
+    ...(Array.isArray(anyOf) && isRuleOnShape(schema, anyOf) ? {} : { anyOf }),
+  };
+}
+
+/** Keywords whose value maps a name the wire chose (a member, a definition) to its schema. */
+const SCHEMA_MAP_KEYWORDS: ReadonlySet<string> = new Set([
+  "$defs",
+  "properties",
+  "patternProperties",
+]);
+/** Keywords whose value lists the arms of a union. */
+const UNION_KEYWORDS: ReadonlySet<string> = new Set(["anyOf", "oneOf"]);
+
+/** Each schema of `map` ready for the type generator, under its name as written. */
+function prepareSchemaMap(map: Record<string, unknown>, imports: ModuleImports): unknown {
+  return Object.fromEntries(
+    Object.entries(map).map(([name, schema]) => [name, prepareForTypes(schema, imports)]),
+  );
+}
+
+/** Whether `arm` is typed `never`, which adds nothing to a union. */
+function isNeverArm(arm: unknown): boolean {
+  return (arm as Record<string, unknown>)["tsType"] === "never";
+}
+
+/**
+ * The arms of a union ready for the type generator, less those typed `never`: written as they
+ * are, `never | null` would read `never` beside a member that is only ever `null`.
+ */
+function prepareUnionArms(arms: unknown[], imports: ModuleImports): unknown[] {
+  const prepared = arms.map((arm) => prepareForTypes(arm, imports));
+  const kept = prepared.filter((arm) => !isNeverArm(arm));
+  return kept.length === 0 ? prepared : kept;
+}
+
+/** A schema keyword's value ready for the type generator. */
+function prepareKeyword(keyword: string, value: unknown, imports: ModuleImports): unknown {
+  if (SCHEMA_MAP_KEYWORDS.has(keyword)) {
+    return prepareSchemaMap(value as Record<string, unknown>, imports);
+  }
+  if (UNION_KEYWORDS.has(keyword) && Array.isArray(value)) {
+    return prepareUnionArms(value, imports);
+  }
+  return prepareForTypes(value, imports);
+}
+
+/** A copy of `node` ready for the type generator: titles gone, `tsType` and references typed. */
 function prepareForTypes(node: unknown, imports: ModuleImports): unknown {
   if (Array.isArray(node)) {
     return node.map((item) => prepareForTypes(item, imports));
@@ -39,6 +133,10 @@ function prepareForTypes(node: unknown, imports: ModuleImports): unknown {
     return { tsType: "Record<string, never>", ...described };
   }
   const reference = schema["$ref"];
+  if (typeof reference === "string" && reference.startsWith(LOCAL_DEFINITION)) {
+    // A described reference would otherwise be written as a second, numbered copy of its type.
+    return { tsType: reference.slice(LOCAL_DEFINITION.length), ...described };
+  }
   if (typeof reference === "string" && reference.startsWith(MODULE_ID_SCHEME)) {
     const match = /^sidekicks-contracts:([^#]+)#\/\$defs\/([A-Za-z0-9]+)$/u.exec(reference);
     if (match === null) {
@@ -48,10 +146,13 @@ function prepareForTypes(node: unknown, imports: ModuleImports): unknown {
     return { tsType: match[2]!, ...described };
   }
   return Object.fromEntries(
-    Object.entries(schema)
+    Object.entries(withoutRuleArms(schema))
+      .filter(([, value]) => value !== undefined)
       // A title would make the generator name the type after it instead of its definition.
       .filter(([key]) => key !== "title")
-      .map(([key, value]) => [key, prepareForTypes(value, imports)]),
+      // A `$data` pointer is a rule on the data, which the type generator would write as a member.
+      .filter(([, value]) => !isDataPointer(value))
+      .map(([key, value]) => [key, prepareKeyword(key, value, imports)]),
   );
 }
 
@@ -60,7 +161,10 @@ function prepareForTypes(node: unknown, imports: ModuleImports): unknown {
  * the generator names one differently, since its check is named from that key.
  */
 export async function generateTypes(schema: SchemaObject, imports: ModuleImports): Promise<string> {
-  const definitions = prepareForTypes(schema["$defs"], imports) as Record<string, JSONSchema>;
+  const definitions = prepareSchemaMap(
+    schema["$defs"] as Record<string, unknown>,
+    imports,
+  ) as Record<string, JSONSchema>;
   const names = Object.keys(definitions);
   if (names.length === 0) {
     return "";
@@ -69,7 +173,9 @@ export async function generateTypes(schema: SchemaObject, imports: ModuleImports
   const root: JSONSchema = {
     type: "object",
     additionalProperties: false,
-    properties: Object.fromEntries(names.map((name) => [name, { $ref: `#/$defs/${name}` }])),
+    properties: Object.fromEntries(
+      names.map((name) => [name, { $ref: `${LOCAL_DEFINITION}${name}` }]),
+    ),
     $defs: definitions,
   };
   const code = await compile(root, ROOT_NAME, {

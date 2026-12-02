@@ -191,7 +191,7 @@ describe("a listed reply whose large body is opened", () => {
       const replyId = transcriptFixtureEventId(LARGE_BODY_INDEX);
       const readBody: TranscriptBodyRead = async () => ({
         status: "served",
-        value: { status: "available", body: largeBody },
+        value: { status: "available", body: largeBody, offset: 0, nextOffset: null },
       });
       const container = await mountFeed(history.read, pictures, readBody);
       await waitFor(() => {
@@ -223,7 +223,7 @@ describe("a listed reply whose large body is opened", () => {
         { timeout: CASE_TIMEOUT_MS / 2 },
       );
       await letFramesPass(2);
-      expect(recorder.rowOf(replyId)?.textContent).toContain("Loading the full output…");
+      expect(recorder.rowOf(replyId)?.textContent).toContain("Loading…");
       decodes.release();
       await waitFor(
         () => {

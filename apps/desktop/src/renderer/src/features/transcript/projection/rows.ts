@@ -6,7 +6,7 @@
 // opaque one, carried not composed: the hydrated-event read keys on {sessionId, eventId} and a row
 // jump finds a row by it, so a `session:sequence` key would resolve for no caller.
 
-import { SESSION_EVENT_CATEGORY_BY_TYPE } from "@ai-sidekicks/contracts/event/session";
+import { SESSION_EVENT_CATEGORY_BY_TYPE } from "@ai-sidekicks/contracts/event/category-by-type";
 import {
   TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE,
   TRANSCRIPT_RUN_LIFECYCLE_CATEGORY,
@@ -14,17 +14,18 @@ import {
   type TranscriptRunStamp,
 } from "@ai-sidekicks/contracts/transcript/row";
 import type { EventCategory } from "@ai-sidekicks/contracts/event/envelope";
+import type { AgentRunRolledBackEvent } from "@ai-sidekicks/contracts/run/control";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
-import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { EventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
+import type { EventCursor, SessionId } from "@ai-sidekicks/contracts/session/id";
 import { transcriptRunIdOf } from "@ai-sidekicks/contracts/transcript/run-attribution";
 
-import { readRollbackBoundaryPayload } from "#renderer/services/daemon/payload/rollback-boundary.js";
 import {
+  payloadOf,
   type ProjectedRowContent,
   type ProjectedSessionEvent,
   type ProjectedTranscriptRow,
 } from "#renderer/store/session/entities/vocabulary.js";
+import { SEND_FAILED_ROW_TYPE } from "../system-messages/kinds.js";
 import { ChildRunSummaries } from "./child-run-summaries.js";
 
 /** What projecting one stretch appended to a log produced. */
@@ -45,12 +46,18 @@ export interface TranscriptRowBatch {
 const CATEGORY_BY_WIRE_TYPE: ReadonlyMap<string, EventCategory> = SESSION_EVENT_CATEGORY_BY_TYPE;
 
 /**
+ * The category a failed send's own row carries: the window's row, which no wire event records,
+ * so no reader filters it as one; the session's own lifecycle is the nearest the set has.
+ */
+const SEND_FAILED_ROW_CATEGORY: EventCategory = "sessionLifecycle";
+
+/**
  * Reads one log as transcript rows, one appended stretch at a time, so a stretch costs its own
  * events and the child runs they name.
  *
  * A fold in log order, so the same log gives the same rows whether it arrives whole or a stretch
  * at a time. An event kind with no registered category is dropped, since a guessed category would
- * mis-filter every view downstream. An event is a run's when the daemon stamped it; its run is the
+ * filter every view downstream wrongly. An event is a run's when the daemon stamped it; its run is the
  * one its payload names.
  */
 export class TranscriptRowProjector {
@@ -140,7 +147,10 @@ export class TranscriptRowProjector {
   }
 
   #projectEvent(event: ProjectedSessionEvent): ProjectedTranscriptRow | undefined {
-    const category = CATEGORY_BY_WIRE_TYPE.get(event.kind);
+    const category =
+      event.kind === SEND_FAILED_ROW_TYPE
+        ? SEND_FAILED_ROW_CATEGORY
+        : CATEGORY_BY_WIRE_TYPE.get(event.kind);
     if (category === undefined) {
       return undefined;
     }
@@ -155,8 +165,9 @@ export class TranscriptRowProjector {
       };
     }
 
-    if (event.kind === TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE) {
-      return projectRollbackBoundary(event, runStamp);
+    const boundary = payloadOf(event, TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE);
+    if (boundary !== undefined) {
+      return projectRollbackBoundary(event, boundary, runStamp);
     }
 
     const childRunSummary = this.#childRunSummaries.summaryOf(event.id);
@@ -177,7 +188,7 @@ export class TranscriptRowProjector {
  * The boundary arm alone, extracted from the contract's union so this file makes no second
  * claim about what a boundary row carries.
  */
-type RollbackBoundaryRow = Extract<ProjectedTranscriptRow, { readonly kind: "rollback_boundary" }>;
+type RollbackBoundaryRow = Extract<ProjectedTranscriptRow, { readonly kind: "rollbackBoundary" }>;
 
 /**
  * The stamp's members as a row carries them, the superseded marker absent rather than
@@ -224,24 +235,15 @@ function commonRowFields(
   };
 }
 
-/**
- * Projects one rollback into the typed boundary arm, or `undefined` if it cannot be.
- *
- * The payload is read at the bridge, not cast, because the arm's schema refines `position`
- * against `payload.targetPosition`. A payload that does not satisfy the contract is dropped,
- * since superseded turns drawn from a bad cutoff hide real rows.
- */
+/** Projects one rollback into the typed boundary arm. */
 function projectRollbackBoundary(
   event: ProjectedSessionEvent,
+  boundary: AgentRunRolledBackEvent,
   runStamp: TranscriptRunStamp,
-): RollbackBoundaryRow | undefined {
-  const boundary = readRollbackBoundaryPayload(event.payload);
-  if (boundary === undefined) {
-    return undefined;
-  }
+): RollbackBoundaryRow {
   return {
     ...commonRowFields(event, TRANSCRIPT_RUN_LIFECYCLE_CATEGORY),
-    kind: "rollback_boundary",
+    kind: "rollbackBoundary",
     category: TRANSCRIPT_RUN_LIFECYCLE_CATEGORY,
     type: TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE,
     runId: boundary.runId as RunId,

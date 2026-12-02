@@ -3,26 +3,15 @@
 // prompt. It sits beside the run fold because it reads wire member names, which the session
 // store's entities do not.
 //
-// Each event is parsed with the strict payload schema of its type; the stream decoder only
-// applies the tolerant envelope. A payload the schema refuses folds nothing, since a half-read
-// ask would draw a card for an action nobody can see. A beat naming another session, and a rule
-// revocation that names no ask, also fold nothing; the transcript still records that they arrived.
+// Each payload is read as its type's contract states it. A beat naming another session, and a rule
+// revocation that names no ask, fold nothing; the transcript still records that they arrived.
 //
 // State is marked, never deleted: a resolution or cancellation sets the entity's state and
 // leaves the row.
 
-import {
-  ApprovalCanceledPayloadSchema,
-  ApprovalRememberedPayloadSchema,
-  ApprovalRequestedPayloadSchema,
-  ApprovalResolvedPayloadSchema,
-  ApprovalRuleRevokedPayloadSchema,
-  type ApprovalRequestId,
-  type ApprovalState,
-} from "@ai-sidekicks/contracts/approval";
+import type { ApprovalRequestId, ApprovalState } from "@ai-sidekicks/contracts/approval";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { ZodType } from "@ai-sidekicks/contracts/jsonrpc/registry";
 
 import { payloadNamesSession } from "#renderer/lib/wire/session-attribution.js";
 import type {
@@ -33,18 +22,13 @@ import type {
 } from "../entities/vocabulary.js";
 
 /**
- * The `approval_flow` events that are not an ask's and carry no `approvalRequestId`. Claiming
+ * The `approval.*` events that are not an ask's and carry no `approvalRequestId`. Claiming
  * one here would take it from the feature that renders it. `Extract`ed from the event-type
  * union, so an upstream rename fails to compile.
  */
 type NonRequestApprovalCategoryKind = Extract<
   SessionEventType,
-  | "moderation.review_flagged"
-  | "plan.proposed"
-  | "plan.accepted"
-  | "plan.handed_off"
-  | "approval.reviewer_denied"
-  | "approval.denial_overridden"
+  "approval.reviewer.flagged" | "approval.reviewer.denied" | "approval.denial.overridden"
 >;
 
 /** The ask's `approval.*` kinds; a new one fails the `satisfies` below until classified. */
@@ -59,34 +43,28 @@ type ApprovalEventPayload = {
   readonly approvalRequestId?: ApprovalRequestId | undefined;
 };
 
-/** How one kind is read: the schema its payload parses with, and the state it announces. */
-interface ApprovalEventReading {
-  readonly schema: ZodType<ApprovalEventPayload>;
-  readonly state: ApprovalState | undefined;
-}
-
 /**
- * Each kind's reading, total over the ask's kinds by `satisfies`.
+ * The state each kind announces, total over the ask's kinds by `satisfies`.
  *
- * `approval.remembered` and `approval.rule_revoked` announce no state: one records the rule a
+ * `approval.rule.remembered` and `approval.rule.revoked` announce no state: one records the rule a
  * resolution minted after approval, the other is about the rule. The upsert then omits `state`
  * entirely, because the store's spread merge would read a present `undefined` as erasing the
  * last transition.
  */
-const APPROVAL_EVENT_READINGS = {
-  "approval.requested": { schema: ApprovalRequestedPayloadSchema, state: "pending" },
-  "approval.approved": { schema: ApprovalResolvedPayloadSchema, state: "approved" },
-  "approval.rejected": { schema: ApprovalResolvedPayloadSchema, state: "rejected" },
-  "approval.canceled": { schema: ApprovalCanceledPayloadSchema, state: "canceled" },
-  "approval.remembered": { schema: ApprovalRememberedPayloadSchema, state: undefined },
-  "approval.rule_revoked": { schema: ApprovalRuleRevokedPayloadSchema, state: undefined },
-} as const satisfies Readonly<Record<ApprovalEventKind, ApprovalEventReading>>;
+const APPROVAL_EVENT_STATES = {
+  "approval.requested": "pending",
+  "approval.approved": "approved",
+  "approval.rejected": "rejected",
+  "approval.canceled": "canceled",
+  "approval.rule.remembered": undefined,
+  "approval.rule.revoked": undefined,
+} as const satisfies Readonly<Record<ApprovalEventKind, ApprovalState | undefined>>;
 
 /** The projector table the composer feature claims its kinds with, one fold per kind. */
 export const APPROVAL_FLOW_PROJECTORS: EntityProjectorTable = Object.fromEntries(
-  Object.entries(APPROVAL_EVENT_READINGS).map(([eventKind, reading]) => [
+  Object.entries(APPROVAL_EVENT_STATES).map(([eventKind, state]) => [
     eventKind,
-    approvalFlowProjector(reading),
+    approvalFlowProjector(state),
   ]),
 );
 
@@ -94,19 +72,19 @@ export const APPROVAL_FLOW_PROJECTORS: EntityProjectorTable = Object.fromEntries
 export const APPROVAL_FLOW_PROJECTOR_OWNER = "composer";
 
 /**
- * Fold one kind's events into the ask each names. The body is the parsed payload minus
- * `sessionId` (the envelope has it) and `approvalRequestId` (the entity's id).
+ * Fold one kind's events into the ask each names. The body is the payload minus `sessionId` (the
+ * envelope has it) and `approvalRequestId` (the entity's id).
  */
-function approvalFlowProjector(reading: ApprovalEventReading): EntityProjector {
+function approvalFlowProjector(state: ApprovalState | undefined): EntityProjector {
   return (event: ProjectedSessionEvent): readonly EntityMutation[] => {
     if (!payloadNamesSession(event.payload, event.sessionId)) {
       return [];
     }
-    const parsed = reading.schema.safeParse(event.payload);
-    if (!parsed.success) {
-      return [];
-    }
-    const { sessionId: _sessionId, approvalRequestId, ...body } = parsed.data;
+    const {
+      sessionId: _sessionId,
+      approvalRequestId,
+      ...body
+    } = event.payload as ApprovalEventPayload;
     if (approvalRequestId === undefined) {
       return [];
     }
@@ -116,7 +94,7 @@ function approvalFlowProjector(reading: ApprovalEventReading): EntityProjector {
         entity: {
           kind: "approval",
           id: approvalRequestId,
-          ...(reading.state === undefined ? {} : { state: reading.state }),
+          ...(state === undefined ? {} : { state }),
           touchedAt: event.occurredAt,
           ...(event.actorId === undefined ? {} : { attributedTo: event.actorId }),
           body,

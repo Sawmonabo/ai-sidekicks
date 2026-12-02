@@ -15,6 +15,7 @@ import { MarkdownWorkerConnection } from "./worker/connection.js";
 import { InThreadMarkdownWorkers } from "./worker/connection.test-support.js";
 import { appTextCompression } from "#renderer/lib/text/compression.js";
 import { giveEverySliceTime } from "#test/helpers/slice-clock.js";
+import { appFuzzyMatcherLoad, appWorkflowChecks } from "./worker/page-module-load.js";
 
 /** Leaves the renderer's caches alone: no case here shows enough pictures to empty them for. */
 const keepUnusedMemory = (): void => undefined;
@@ -150,7 +151,14 @@ describe("a long table offered to a body that draws its rows", () => {
     const workers = new InThreadMarkdownWorkers();
     // Room for about two pieces' trees, so the first pieces are let go as the last land.
     const trees = new MarkdownTrees(
-      new MarkdownWorkerConnection(workers.start, window, appPageParser, appTextCompression),
+      new MarkdownWorkerConnection(
+        workers.start,
+        window,
+        appPageParser,
+        appTextCompression,
+        appFuzzyMatcherLoad,
+        appWorkflowChecks,
+      ),
       1_000_000,
     );
     const rows = Array.from(

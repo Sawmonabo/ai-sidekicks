@@ -13,6 +13,7 @@ import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import type { ScheduledHandle } from "#renderer/lib/clock.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -22,17 +23,19 @@ import {
 } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
 import {
   checkParamAnswers,
+  hasConditionalParam,
   draftParamAnswers,
   seedParamAnswers,
   type ParamAnswers,
   type ParamIssues,
 } from "#renderer/features/workflows/param-form/answers.js";
+import { useWorkflowChecks } from "#renderer/features/workflows/param-form/hooks/useWorkflowChecks.js";
 
 /** Where the step's form read stands. */
 export type StepFormRead =
   | { readonly kind: "reading" }
   | { readonly kind: "read"; readonly form: WorkflowHumanFormReadResponse }
-  | { readonly kind: "failed"; readonly refusal: Refusal };
+  | { readonly kind: "failed"; readonly refusal: ExtendedRefusal };
 
 /** Everything a step's form panel draws, and the acts it takes. */
 export interface StepFormHold {
@@ -62,7 +65,8 @@ export const DRAFT_SAVE_REST_MS = 600;
  * window, and the submit that replaces the form with its receipt. Saves go one at a time, each on
  * the revision the one before it returned; a save still resting when the form goes is sent then;
  * a secret's answer is never saved. A picked folder or file is sent in `paths` at its dotted place,
- * never in `fields`. An answer the form refuses is said in place and sends nothing.
+ * never in `fields`. An answer the form refuses is said in place and sends nothing. A press made
+ * while the workflow checks load is held and sent once they answer, or dropped when they fail.
  */
 export function useStepForm(
   bridge: PlatformBridge,
@@ -78,7 +82,7 @@ export function useStepForm(
     bridge,
     subject,
     async (_subject, signal) => {
-      const reply = await callDaemon(bridge, "workflow.humanFormRead", stepKey, { signal });
+      const reply = await callDaemon(bridge, "workflow.humanForm.read", stepKey, { signal });
       return reply.status === "served"
         ? { kind: "read", form: reply.value }
         : { kind: "failed", refusal: reply.refusal };
@@ -115,7 +119,7 @@ export function useStepForm(
       }
       isSaving.current = true;
       const expectedRevision = draftRevision.current;
-      void callDaemon(bridge, "workflow.humanFormDraftSave", {
+      void callDaemon(bridge, "workflow.humanForm.draft.update", {
         ...stepKey,
         formState: { ...draft },
         ...(expectedRevision === undefined ? {} : { expectedRevision }),
@@ -180,13 +184,16 @@ export function useStepForm(
       readonly fields: Record<string, unknown>;
       readonly paths: WorkflowHumanFormPathAnswer[];
       readonly expectedRevision: number;
-    }) => callDaemon(bridge, "workflow.humanFormSubmit", { ...stepKey, ...request }),
+    }) => callDaemon(bridge, "workflow.humanForm.submit", { ...stepKey, ...request }),
     (submitted) => {
       onAnswered({ kind: "answered", at: submitted.submittedAt });
     },
   );
 
-  const submit = useCallback(() => {
+  // The form asks for the checks wherever a field waits on them; this hook only follows them.
+  const checks = useWorkflowChecks(false);
+  const [isSubmitHeld, setIsSubmitHeld] = useState(false);
+  const sendAnswers = useCallback(() => {
     if (form === undefined) {
       return;
     }
@@ -208,6 +215,27 @@ export function useStepForm(
       expectedRevision: form.formRevision,
     });
   }, [answers, clock, form, submission]);
+  const submit = useCallback(() => {
+    if (form === undefined) {
+      return;
+    }
+    // A field the checks have not read yet cannot be told shown or hidden, so the press waits.
+    if (hasConditionalParam(form.fields) && checks.state !== "ready") {
+      setIsSubmitHeld(true);
+      return;
+    }
+    sendAnswers();
+  }, [checks.state, form, sendAnswers]);
+  // The held press goes once the checks answer; the form's own failure line stands for one dropped.
+  useEffect(() => {
+    if (!isSubmitHeld || (checks.state !== "ready" && checks.state !== "failed")) {
+      return;
+    }
+    setIsSubmitHeld(false);
+    if (checks.state === "ready") {
+      sendAnswers();
+    }
+  }, [checks.state, isSubmitHeld, sendAnswers]);
 
   const readAgain = useCallback(() => {
     setReadRevision((revision) => revision + 1);

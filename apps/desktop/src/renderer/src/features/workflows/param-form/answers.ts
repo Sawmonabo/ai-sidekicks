@@ -2,6 +2,8 @@
 // whether they may be sent. The form keeps what the person typed (a number field holds its
 // text, a JSON field its source), so the check is where text becomes the value that is sent.
 
+import { FILE_PATH_MAX_LEN } from "@ai-sidekicks/contracts/free-form-string";
+import { isWorkflowConditionMet } from "@ai-sidekicks/contracts/workflow/definition/check";
 import type { WorkflowParamSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowHumanFormPathAnswer } from "@ai-sidekicks/contracts/workflow/run/step/methods";
 import { parse as parseWithErrors, type ParseError } from "jsonc-parser";
@@ -50,10 +52,24 @@ export function seedParamAnswers(
   return answers;
 }
 
+/** Whether a field is drawn only as its `showWhen` reads, which the workflow checks decide. */
+export function isParamConditional(field: WorkflowParamSpec): boolean {
+  return field.type !== "collection" && field.showWhen !== undefined;
+}
+
+/** Whether any field, at any depth, is drawn only as its `showWhen` reads. */
+export function hasConditionalParam(fields: readonly WorkflowParamSpec[]): boolean {
+  return fields.some((field) =>
+    field.type === "collection" ? hasConditionalParam(field.fields) : isParamConditional(field),
+  );
+}
+
 /**
- * Whether a field is drawn: always, unless its `showWhen` names siblings, in which case each
- * named sibling's answer, read as it would be sent (a number field's text as its number), must
- * be one of the values listed for it. `siblings` is the field list `field` belongs to.
+ * Whether a field is drawn: always, unless its `showWhen` names siblings, in which case the
+ * contracts' condition check, the one the daemon's save runs, reads each named sibling's answer as
+ * it would be sent (a number field's text as its number), its default where it has none.
+ * `siblings` is the field list `field` belongs to. Throws before the workflow checks' module
+ * arrives.
  */
 export function isParamFieldShown(
   field: WorkflowParamSpec,
@@ -63,12 +79,23 @@ export function isParamFieldShown(
   if (field.type === "collection" || field.showWhen === undefined) {
     return true;
   }
-  return Object.entries(field.showWhen).every(([siblingId, listedValues]) => {
+  const { showWhen } = field;
+  const sentAnswers: Record<string, unknown> = {};
+  for (const siblingId of Object.keys(showWhen)) {
     const sentAnswer = sentValueOf(
       siblings.find((sibling) => sibling.id === siblingId),
       answers[siblingId],
     );
-    return listedValues.some((listedValue) => Object.is(listedValue, sentAnswer));
+    if (sentAnswer !== undefined) {
+      sentAnswers[siblingId] = sentAnswer;
+    }
+  }
+  // Only the siblings the condition names, whose defaults stand in for an answer left out, cross
+  // into the check, so a long form's whole list is not sent once per field.
+  return isWorkflowConditionMet({
+    condition: showWhen,
+    params: sentAnswers,
+    specs: siblings.filter((sibling) => Object.hasOwn(showWhen, sibling.id)),
   });
 }
 
@@ -229,7 +256,8 @@ function checkCollection(
 
 // No sentence echoes the answer, so a secret never reaches an issue.
 function checkLeaf(field: LeafParamSpec, answer: unknown): LeafOutcome {
-  if (isEmptyAnswer(answer)) {
+  const isFilled = field.type === "path" ? isPickedPath(answer) : !isEmptyAnswer(answer);
+  if (!isFilled) {
     return field.required === true
       ? { kind: "refused", issue: "Fill in this field." }
       : { kind: "empty" };
@@ -260,6 +288,15 @@ function sentValueOf(sibling: WorkflowParamSpec | undefined, answer: unknown): u
   }
   const outcome = checkLeaf(sibling, answer);
   return outcome.kind === "answered" ? outcome.value : answer;
+}
+
+// A picked folder's token is sent where the path goes, so it fills the field only when it is a
+// path the wire carries: 1 to `FILE_PATH_MAX_LEN` code points, none of them NUL.
+function isPickedPath(answer: unknown): boolean {
+  const ref = readPickedFolder(answer)?.ref;
+  return (
+    ref !== undefined && ref !== "" && !ref.includes("\0") && [...ref].length <= FILE_PATH_MAX_LEN
+  );
 }
 
 // A checkbox's `false` is an answer, not an empty one.

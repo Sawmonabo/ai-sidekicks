@@ -20,7 +20,7 @@ import {
   type ScenarioSink,
   type ScenarioSubscribeOptions,
 } from "./event/delivery.fixture.js";
-import type { ScenarioReply } from "./scenario/reply.fixture.js";
+import type { ScenarioReplyFor } from "./scenario/reply.fixture.js";
 import type { Scenario } from "#fixtures/scenario.js";
 
 /**
@@ -207,9 +207,14 @@ export class ScenarioEngine {
     return this.#heldReplies.heldCount;
   }
 
-  /** The canned reply for one call, or `undefined` if the scenario scripts none. */
-  public replyFor(call: string): ScenarioReply | undefined {
-    return this.#scenario.replies.find((reply) => reply.call === call);
+  /**
+   * The canned reply for one call, typed as that call's arm where the call is a known method, or
+   * `undefined` if the scenario scripts none.
+   */
+  public replyFor<Call extends string>(call: Call): ScenarioReplyFor<Call> | undefined {
+    return this.#scenario.replies.find(
+      (reply): reply is ScenarioReplyFor<Call> => reply.call === call,
+    );
   }
 
   /**
@@ -221,9 +226,17 @@ export class ScenarioEngine {
    * stays replayable.
    */
   public nextComputedReplyOrdinal(call: string): number {
-    const ordinal = (this.#computedRepliesByCall.get(call) ?? 0) + 1;
+    const ordinal = this.readNextComputedReplyOrdinal(call);
     this.#computedRepliesByCall.set(call, ordinal);
     return ordinal;
+  }
+
+  /**
+   * The ordinal the next computed answer for `call` will take, without taking it: for a stand-in
+   * read that is no call, so the calls after it get the ordinals they would get without it.
+   */
+  public readNextComputedReplyOrdinal(call: string): number {
+    return (this.#computedRepliesByCall.get(call) ?? 0) + 1;
   }
 
   /**

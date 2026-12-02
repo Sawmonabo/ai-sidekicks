@@ -6,13 +6,17 @@
 import {
   MACHINE_SETTINGS_DEFAULTS,
   type MachineSettings,
+  type MachineSettingsChange,
   type MachineSettingsReading,
-} from "@ai-sidekicks/contracts/machine-settings";
+} from "@ai-sidekicks/contracts/machine/settings";
 
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 
-/** One member of the settings file, which is what one write changes. */
-export type MachineSettingsMember = keyof MachineSettings;
+/**
+ * One member a settings write changes. The provider members are written through the provider's
+ * own update, so they are no member here.
+ */
+export type MachineSettingsMember = ChangeMemberOf<MachineSettingsChange>;
 
 /** Everything a settings row needs, rebuilt on transition and held by identity. */
 export interface MachineSettingsSnapshot {
@@ -25,6 +29,9 @@ export interface MachineSettingsSnapshot {
   /** Why the feed could not be opened, until it opens again or delivers. */
   readonly readRefusal: Refusal | undefined;
 }
+
+/** The members of the change arms in `Change`, taken arm by arm. */
+type ChangeMemberOf<Change> = Change extends unknown ? keyof Change : never;
 
 /**
  * What a window reads before its store has been acquired or answered. The binding renders it

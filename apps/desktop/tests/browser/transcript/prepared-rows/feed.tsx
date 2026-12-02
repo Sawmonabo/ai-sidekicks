@@ -17,6 +17,7 @@ import {
 } from "#renderer/components/Markdown/diagram/pictures.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { TranscriptFeed } from "#renderer/features/transcript/feed/components/TranscriptFeed.js";
+import { WindowStore } from "#renderer/store/window/store.js";
 import {
   openPagedSessionStore,
   scriptedTranscriptLog,
@@ -234,7 +235,7 @@ export function heldHistoryRead(
               entries: answer.value.entries.map((row) => {
                 const content = contentById.get(row.id);
                 return content !== undefined && row.kind === "general"
-                  ? { ...row, type: "assistant.message", content }
+                  ? { ...row, type: "agent.message.sent", content }
                   : row;
               }),
             },
@@ -266,6 +267,7 @@ export async function mountFeed(
           <div style={{ display: "grid", height: `${String(FEED_HEIGHT_PX)}px`, width: "800px" }}>
             <TranscriptFeed
               sessionStore={sessionStore}
+              frameStore={new WindowStore()}
               rowRenderer={{
                 render: TaggedTranscriptRow,
                 drawsBody: drawsTranscriptRowBody,

@@ -5,7 +5,7 @@
 // carries `inert` while a modal overlay is up: the dialog traps focus but leaves the rest of the
 // app in the accessibility tree, and the wrapper is `display: contents` so the frame's grid still
 // places the rail, the track and the column. `overlays` stays outside it, so the dialog remains
-// reachable.
+// reachable, and so does the fading note, drawn after the content so it paints over it.
 //
 // This is separate from `AppFrame.tsx` because the announcement hook below must run under the
 // announcer provider that `AppFrame` mounts.
@@ -20,6 +20,7 @@ import type { WindowSize } from "#shared/window/size.js";
 import { WindowFloorBox } from "./WindowFloorBox.js";
 import { useAnimateSessionsTrack } from "./hooks/useAnimateSessionsTrack.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 
 /** What a caller hands the frame chrome. */
 export interface FrameChromeProps {
@@ -35,6 +36,8 @@ export interface FrameChromeProps {
   readonly modalOverlayOpen?: boolean;
   /** One line about the window itself, drawn above the banners. */
   readonly notice?: React.ReactNode;
+  /** The window's one fading note, over the content and under any dialog. */
+  readonly fadingNote?: React.ReactNode;
   /** What the sessions track holds; with nothing, the track is closed and zero wide. */
   readonly sessionsTrack?: React.ReactNode;
   /** The window's smallest size, in CSS px, reported on first layout and on every change. */
@@ -51,6 +54,7 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
     isEnabled: props.route.kind !== "session",
   });
   const sessionsTrack = useAnimateSessionsTrack(props.sessionsTrack);
+  const clock = useClock();
   return (
     <div
       ref={sessionsTrack.frameRef}
@@ -94,13 +98,18 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
           )}
           <main className="meridian-frame__screen" ref={screenScrollbarRef}>
             {/* Keyed by the route so navigating away from a crash clears the boundary's error. */}
-            <ErrorBoundary key={formatRoute(props.route)} regionName={screenNameFor(props.route)}>
+            <ErrorBoundary
+              key={formatRoute(props.route)}
+              regionName={screenNameFor(props.route)}
+              clock={clock}
+            >
               {props.children}
             </ErrorBoundary>
           </main>
         </div>
       </div>
       <WindowFloorBox onWindowFloorChange={props.onWindowFloorChange} />
+      {props.fadingNote}
       {props.overlays}
     </div>
   );

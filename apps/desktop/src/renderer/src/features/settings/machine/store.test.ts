@@ -9,9 +9,10 @@ import {
   type MachineSettings,
   type MachineSettingsChange,
   type MachineSettingsReading,
-} from "@ai-sidekicks/contracts/machine-settings";
+} from "@ai-sidekicks/contracts/machine/settings";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
+import { MACHINE_SETTINGS_STREAM } from "#shared/daemon/streams.js";
 import { collectSentDiagnostics } from "#test/helpers/sent-diagnostics.js";
 import { REOPEN_WAITS_MS } from "#renderer/services/transport/reopen-backoff.js";
 import { TransportReconnectSignal } from "#renderer/services/transport/reconnect.js";
@@ -167,7 +168,7 @@ describe("machine settings — a feed that ends", () => {
 
     // Nothing is drawn for a feed that stopped, so the diagnostics are where each one is seen.
     const feedRecords = (await diagnostics.records())
-      .filter((record) => record.detail.startsWith("daemon.machineSettingsSubscribe:"))
+      .filter((record) => record.detail.startsWith(`${MACHINE_SETTINGS_STREAM}:`))
       .map((record) => record.kind);
     expect(feedRecords).toStrictEqual([
       "subscription-ended",
@@ -200,7 +201,7 @@ describe("machine settings — a write", () => {
     const { store, service } = startedStore();
     service.deliver({
       settings: MACHINE_SETTINGS_DEFAULTS,
-      repair: { repairedAt: "2026-09-30T12:00:00.000Z", cause: "unparseable" },
+      repair: { repairedAt: "2026-09-30T12:00:00.000Z", cause: "unparsable" },
     });
 
     const chosen = store.choose("updatesAutomatic", false);

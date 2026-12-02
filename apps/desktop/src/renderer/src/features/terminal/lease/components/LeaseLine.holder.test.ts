@@ -1,7 +1,8 @@
-// The holder line's words, and where it draws nothing: another device's hold names
-// the device beside `Take the shell`, a running command's names the agent with no take, a free
-// shell draws nothing because the first keystroke takes it, and a holder whose name has not been
-// read draws nothing either, so the line never speaks for a holder it cannot name.
+// The holder line's words, and where it draws nothing: another device's hold names the device
+// beside `Take the terminal`, a free shell draws nothing because the first keystroke takes it,
+// and a device whose name has not been read draws nothing either, so the line never speaks for a
+// holder it cannot name. A running command's hold, named by its run's agent, is
+// `LeaseLine.run.test.tsx`.
 
 import { fireEvent, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
@@ -14,37 +15,20 @@ import {
   leaseState,
   renderLease,
 } from "./LeaseLine.test-support.js";
-import { COMMAND_ID, OTHER_DEVICE_ID, RUN_ID, THIS_DEVICE_ID } from "../state.test-support.js";
+import { OTHER_DEVICE_ID, THIS_DEVICE_ID } from "../state.test-support.js";
 
 const HELD_BY_THE_MAC_MINI = leaseState({
   holder: "held-by-another-device",
   holderDeviceId: OTHER_DEVICE_ID,
 });
 
-const HELD_BY_A_RUN = leaseState({
-  holder: "held-by-run",
-  holderDeviceId: THIS_DEVICE_ID,
-  holderRunId: RUN_ID,
-  holderCommandId: COMMAND_ID,
-});
-
 describe("the holder line", () => {
-  it("names another device's hold beside `Take the shell`", () => {
+  it("names another device's hold beside `Take the terminal`", () => {
     renderLease(HELD_BY_THE_MAC_MINI, "Mac mini");
     expect(screen.getByRole("group", { name: "Terminal lease" }).textContent).toBe(
-      "Mac mini holds the shell.Take the shell",
+      "Mac mini holds the terminal.Take the terminal",
     );
-    expect(screen.getByRole("button", { name: "Take the shell" })).toBeTruthy();
-  });
-
-  it("names the agent whose running command holds it and offers no take, even on its device", () => {
-    // The run's machine is the holding device, and that may be this one; the line still draws
-    // the run's hold rather than nothing.
-    renderLease(HELD_BY_A_RUN, "Codex");
-    expect(screen.getByRole("group", { name: "Terminal lease" }).textContent).toBe(
-      "Codex's running command holds the shell.",
-    );
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.getByRole("button", { name: "Take the terminal" })).toBeTruthy();
   });
 
   it("draws nothing while nobody holds the shell, since the first keystroke takes it", () => {
@@ -55,12 +39,9 @@ describe("the holder line", () => {
     expect(drawnText(container)).toBe("");
   });
 
-  it("draws nothing for a holder whose name has not been read", () => {
-    for (const state of [HELD_BY_THE_MAC_MINI, HELD_BY_A_RUN]) {
-      const { container, unmount } = renderLease(state, undefined);
-      expect(drawnText(container)).toBe("");
-      unmount();
-    }
+  it("draws nothing for a device whose name has not been read", () => {
+    const { container } = renderLease(HELD_BY_THE_MAC_MINI, undefined);
+    expect(drawnText(container)).toBe("");
   });
 
   it("says each change of holder after the pane first drew it, and never the question", () => {
@@ -69,7 +50,7 @@ describe("the holder line", () => {
     // The line the pane opened with stands, a re-read in the same words says nothing, and the
     // confirm's question is the person's own act, read where focus lands.
     view.rerender(leaseLineWithTake(HELD_BY_THE_MAC_MINI, "Mac mini", takes.bridge));
-    fireEvent.click(screen.getByRole("button", { name: "Take the shell" }));
+    fireEvent.click(screen.getByRole("button", { name: "Take the terminal" }));
     expect(view.said.spoken()).toStrictEqual([]);
 
     const heldByTheIpad = leaseState({
@@ -77,7 +58,6 @@ describe("the holder line", () => {
       holderDeviceId: THIRD_DEVICE_ID,
     });
     view.rerender(leaseLineWithTake(heldByTheIpad, "iPad", takes.bridge));
-    view.rerender(leaseLineWithTake(HELD_BY_A_RUN, "Codex", takes.bridge));
     // This device holds it a while, and the iPad takes it back: the line comes back and is said.
     view.rerender(
       leaseLineWithTake(
@@ -88,9 +68,8 @@ describe("the holder line", () => {
     );
     view.rerender(leaseLineWithTake(heldByTheIpad, "iPad", takes.bridge));
     expect(view.said.spokenOn("polite")).toStrictEqual([
-      "iPad holds the shell.",
-      "Codex's running command holds the shell.",
-      "iPad holds the shell.",
+      "iPad holds the terminal.",
+      "iPad holds the terminal.",
     ]);
   });
 });

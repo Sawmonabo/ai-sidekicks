@@ -1,136 +1,86 @@
-// Main's supervisor of the background service: it finds the service where it listens, starts it
-// detached when none answers, handshakes with `daemon.hello`, watches the link, and brings a lost
-// link back with backoff. It never owns the service's life: a quit sends `daemon.flush` alone and
-// closes main's connection, leaving the service, every run and every shell running. Only the
-// person's `Stop` and `Restart` end it: each flushes first, waiting at most as long as a quit
-// does, then asks, and a service still running once its drain bound has passed since the request
-// went out gets SIGTERM and, 2 seconds later, SIGKILL. A service that stops answering, or never
-// answers the request, gets SIGTERM at once, which starts its drain, and SIGKILL only once the
-// drain bound and 2 seconds have passed. Main knows the service's process by the identity the
-// service reports when the link comes up, so a service it found running is ended as one it
-// started. What the supervisor knows is published on main's `DaemonLink`.
+// Main's supervisor of the background service: it connects to the service through the client
+// helper, starts the service detached when none answers, and brings a lost link back with backoff,
+// forking the helper again when it exited. The client owns every wait: the handshake deadline, the
+// retries while a started service binds its socket, the flush bound and the ending's signals. Main
+// decides only when to start and how long to back off. It never owns the service's life: a quit
+// sends `daemon.flush` alone and ends the helper, leaving the service, every run and every shell
+// running. Only the person's `Stop` and `Restart` end it, through the client's one ending, which
+// the helper runs; a service that stopped answering, whose link is down, or that this app started
+// and never answered, is ended by its process identity at once. A service that cannot start over
+// its saved sessions is not started again until the person's `Retry`. What the supervisor knows,
+// the service's status file included, is published on main's `DaemonLink`.
 
-import * as os from "node:os";
-
-import {
-  connectToDaemon,
-  JsonRpcRemoteError,
-  JsonRpcTransportClosedError,
-  JsonRpcTransportUnavailableError,
-  type DaemonConnection as DaemonClientConnection,
-  type DaemonConnectionObserver,
-} from "@ai-sidekicks/client-sdk";
-import {
-  DAEMON_LIFECYCLE_METHOD_DESCRIPTORS,
-  DAEMON_STOP_DRAIN_BOUND_MS,
-  type DaemonLifecycleAccepted,
-} from "@ai-sidekicks/contracts/daemon/lifecycle";
+import type { DaemonEnded, DaemonEndingOutcome } from "@ai-sidekicks/client-sdk";
 import {
   DAEMON_REPAIRING_CODE,
-  DaemonRepairingDetailsSchema,
+  type DaemonRepairingDetails,
   type DaemonRepairProgress,
 } from "@ai-sidekicks/contracts/daemon/recovery";
-import { DAEMON_STATUS_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/daemon/status";
+import type {
+  DaemonCannotStart,
+  ServiceStatusFile,
+} from "@ai-sidekicks/contracts/daemon/service-status";
+import {
+  CONNECTION_UNAVAILABLE_CODE,
+  type JsonRpcError,
+} from "@ai-sidekicks/contracts/jsonrpc/message";
 import {
   CURRENT_PROTOCOL_VERSION,
   NEGOTIATION_REASON_CEILING_EXCEEDED,
   NEGOTIATION_REASON_FLOOR_EXCEEDED,
-  NEGOTIATION_TOKEN_INVALID_CODE,
-  type DaemonHelloAck,
+  type ConnectionInitializeResponse,
 } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
-import {
-  ProcessIdentitySchema,
-  type ProcessIdentity,
-} from "@ai-sidekicks/contracts/process-identity";
-import { z } from "zod";
+import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
 import { SERVICE_START_BACKOFF_MS } from "#shared/daemon/restart-backoff.js";
 import type {
   DaemonConnection,
   MainProcessNegotiation,
   MainProcessState,
+  ServiceCannotStop,
 } from "#shared/daemon/status-topic.js";
 import type { MainDiagnosticLog } from "../diagnostic-log.js";
-import type { MainOperatingSystem } from "../../operating-system/contract.js";
 import { describeFailure } from "#shared/failure-message.js";
+import { signalWords } from "#shared/signal-words.js";
+import {
+  DaemonRefusal,
+  ServiceAskFailed,
+  type ClientHelperConnectOutcome,
+  type ClientHelperListener,
+  type ClientHelperProcess,
+} from "./client/process.js";
+import type { ClientHelperLinkState } from "./client/messages.js";
 import { NOT_CONNECTED_MESSAGE, unlinkedState, type DaemonLink } from "./link/status.js";
-import { LinkLifetime, type LinkEvents, type LinkLossCause } from "./link/lifetime.js";
-import type { ServiceEnding, ServiceExit, ServiceProcess } from "./service/process.js";
-
-/**
- * How long main waits for a started or found service to answer `daemon.hello`, counted from the
- * start, or from the service's latest answer that it is repairing its database file.
- */
-export const SERVICE_HELLO_WAIT_MS = 10_000;
-
-/**
- * How long main waits for the service's flush, at a quit and before a stop or restart, before it
- * goes ahead without the answer: a service that never answers cannot hold the app open or keep
- * the person's `Stop` from ending it.
- */
-export const SERVICE_FLUSH_WAIT_MS = 10_000;
-
-/**
- * The most values one forwarded subscription holds while main hands the previous one to the page.
- * Main forwards each value as it arrives, so the queue holds only what lands during one send.
- */
-const MAIN_SUBSCRIPTION_QUEUE_LIMIT = 256;
+import type { ServiceExit, StartedService } from "./service/start.js";
 
 const LOG_SOURCE = "main/services/daemon";
-
-/** The first pause between connects while a just-started service binds its socket. */
-const SOCKET_WAIT_FIRST_PAUSE_MS = 50;
-
-/** The longest pause between those connects. */
-const SOCKET_WAIT_LONGEST_PAUSE_MS = 1_000;
-
-/**
- * The part of the status read a link needs: the service's process. Read whatever else the reply
- * holds, so a service on a protocol main cannot speak still names its process.
- */
-const LINKED_SERVICE_SCHEMA: z.ZodType<{ processIdentity: ProcessIdentity }> = z.object({
-  processIdentity: ProcessIdentitySchema,
-});
 
 /** What the supervisor reaches the service through, and where it records what went wrong. */
 export interface DaemonSupervisorOptions {
   /** Where the supervisor publishes the service's state and the connected client. */
   readonly link: DaemonLink;
   /**
-   * Opens one connection, handshake included, reporting its frames and close to `observer`; an
-   * abort of `signal` closes its socket and rejects.
+   * The client helper, which holds the one connection to the service and runs the client's
+   * ending and its process identity reads.
    */
-  readonly connect: (
-    observer: DaemonConnectionObserver,
-    signal: AbortSignal,
-  ) => Promise<DaemonClientConnection>;
+  readonly helper: Pick<
+    ClientHelperProcess,
+    | "connect"
+    | "closeLink"
+    | "dispose"
+    | "listen"
+    | "call"
+    | "subscribe"
+    | "facts"
+    | "endDaemon"
+    | "endDaemonProcess"
+    | "readProcessIdentity"
+  >;
   /** Starts the service detached; rejects when it cannot start. */
-  readonly startService: () => Promise<ServiceProcess>;
-  /** The service process with `identity`, for a service main found running rather than started. */
-  readonly attachServiceProcess: (identity: ProcessIdentity) => ServiceProcess;
+  readonly startService: () => Promise<StartedService>;
+  /** The fact the service's status file holds; `undefined` when it wrote none. */
+  readonly readServiceStatus: () => Promise<ServiceStatusFile | undefined>;
   readonly log: Pick<MainDiagnosticLog, "write">;
-}
-
-/**
- * Connect main to this account's service over its socket in the run folder `operatingSystem`
- * resolves at this connect, the handshake presenting the session token read from its file. An
- * abort of `signal` closes the socket and rejects; a system with no run folder rejects.
- */
-export async function connectMainToDaemon(
-  operatingSystem: Pick<MainOperatingSystem, "platform" | "resolveDaemonRunFolder">,
-  observer: DaemonConnectionObserver,
-  signal: AbortSignal,
-): Promise<DaemonClientConnection> {
-  return await connectToDaemon({
-    runFolder: operatingSystem.resolveDaemonRunFolder({
-      platform: operatingSystem.platform,
-      runtimeDirectory: process.env["XDG_RUNTIME_DIR"],
-      homeDirectory: os.homedir(),
-    }),
-    maxQueuedValuesPerSubscription: MAIN_SUBSCRIPTION_QUEUE_LIMIT,
-    observer,
-    signal,
-  });
 }
 
 /** The person's two requests that end the service's work. */
@@ -147,43 +97,44 @@ type SupervisorPhase =
   | "quitting"
   | "disposed";
 
-/** One link that is up: its connection, its watch, and the service process it reaches. */
+/** One link that is up: the service process it reaches, and what its handshake settled. */
 interface CurrentLink {
-  readonly connection: DaemonClientConnection;
-  readonly lifetime: LinkLifetime;
-  /** Absent only for a service on a protocol main cannot speak, which this app did not start. */
-  readonly service: ServiceProcess | undefined;
+  /** Absent only for a service that would not name its process, which this app did not start. */
+  readonly identity: ProcessIdentity | undefined;
 }
 
 /** Main's supervisor of the background service. */
-export class DaemonSupervisor {
+export class DaemonSupervisor implements ClientHelperListener {
   readonly #link: DaemonLink;
-  readonly #connect: DaemonSupervisorOptions["connect"];
-  readonly #startService: () => Promise<ServiceProcess>;
-  readonly #attachServiceProcess: (identity: ProcessIdentity) => ServiceProcess;
+  readonly #helper: DaemonSupervisorOptions["helper"];
+  readonly #options: DaemonSupervisorOptions;
   readonly #log: Pick<MainDiagnosticLog, "write">;
   #phase: SupervisorPhase = "idle";
   #current: CurrentLink | undefined;
-  /** The service this app started, while it has not been seen to exit. */
-  #startedService: ServiceProcess | undefined;
-  /** A service being ended, which the next start waits out so it can take the data folder. */
-  #endingService: ServiceProcess | undefined;
+  /** The service this app started last, while it has not been seen to exit. */
+  #startedService: StartedService | undefined;
+  /** An ending under way; the next start waits it out, so the service can take the data folder. */
+  #ending: Promise<void> | undefined;
   #consecutiveFailedStarts = 0;
   /** Waits taken since the last link, loss or `Retry`; each start after one takes the next. */
   #startWaitsInARow = 0;
   /** Whether a link has been lost since the service last answered, so starts read as a return. */
   #isBringingBack = false;
-  /** Set when the loss being brought back had a cause main does not recognize. */
-  #isLossUnrecognized = false;
   #lastError: string | undefined;
   #isStopRequested = false;
+  /** Why the service cannot start, as its status file or the last connect's failure said. */
+  #cannotStart: MainProcessState["cannotStart"];
+  /** Why the service cannot start, as the last failed connect of a start said. */
+  #connectCannotStart: DaemonCannotStart | undefined;
+  /** Why the person's last `Stop` did not happen. */
+  #cannotStop: ServiceCannotStop | undefined;
   #retryTimer: ReturnType<typeof setTimeout> | undefined;
 
   public constructor(options: DaemonSupervisorOptions) {
+    this.#options = options;
     this.#link = options.link;
-    this.#connect = options.connect;
-    this.#startService = options.startService;
-    this.#attachServiceProcess = options.attachServiceProcess;
+    this.#helper = options.helper;
+    options.helper.listen(this);
     this.#log = options.log;
   }
 
@@ -207,116 +158,115 @@ export class DaemonSupervisor {
     this.#consecutiveFailedStarts = 0;
     this.#startWaitsInARow = 0;
     this.#isStopRequested = false;
+    this.#cannotStop = undefined;
     // A fresh start reads as one, not as the return of a link lost before it.
     this.#isBringingBack = false;
-    this.#isLossUnrecognized = false;
     void this.#attemptStart();
   }
 
   /**
-   * The person's `Stop` or `Restart`: flush, waiting at most {@link SERVICE_FLUSH_WAIT_MS}, then
-   * ask, then end the service if it still runs once its drain bound has passed since the request
-   * went out, whether this app started it or found it running. After a stop the loss that follows
-   * reads as stopped and nothing starts the service again until `requestStart`; after a restart
-   * the loss is brought back once the old service has exited. A refused flush is an answer, as at
-   * a quit. Rejects with the service's refusal of the request, when no link is up, and when the
-   * request goes unanswered, in which case the service is still ended as one that stopped
-   * answering.
+   * The service stopped answering or the link is down: the service is ended as one that stopped
+   * answering, unless an ending is already under way, and main brings it back through its own
+   * start. A link the client is bringing back after its socket dropped is left to the client.
    */
-  public async endService(method: ServiceEndingMethod): Promise<DaemonLifecycleAccepted> {
-    const current = this.#current;
-    if (current === undefined) {
+  public linkStateChanged(state: ClientHelperLinkState): void {
+    if (this.#phase !== "linked" || (state !== "silent" && state !== "down")) {
+      return;
+    }
+    const identity = this.#current?.identity;
+    this.#helper.closeLink();
+    if (identity !== undefined && this.#ending === undefined) {
+      this.#endProcess(identity);
+    }
+    this.#linkLost(`the link reported ${state}`);
+  }
+
+  /** A starting service answered that it is repairing its database file. */
+  public repairing(details: DaemonRepairingDetails): void {
+    if (!this.#isBringingBack && this.#phase === "starting") {
+      this.#reportUnlinked({ kind: "repairing", progress: details.progress });
+    }
+  }
+
+  /** The helper exited: a link it held is lost, and the next start forks it again. */
+  public exited(): void {
+    if (this.#phase === "linked") {
+      this.#linkLost("the client helper exited");
+    }
+  }
+
+  /**
+   * The person's `Stop` or `Restart`, through the client's ending, whether this app started the
+   * service or found it running. After a stop the loss that follows reads as stopped and nothing
+   * starts the service again until `requestStart`; after a restart the loss is brought back once
+   * the old service has ended. A stop that did not happen is put on the link as `cannotStop`, read
+   * from the status file or from the ending's own error. Resolves with the end that took effect;
+   * rejects when no link is up, and with a {@link DaemonRefusal} when the ending failed.
+   */
+  public async endService(method: ServiceEndingMethod): Promise<DaemonEnded> {
+    if (this.#current === undefined) {
       throw new Error(NOT_CONNECTED_MESSAGE);
     }
-    const { client } = current.connection;
-    // Set before anything is sent, so a loss that lands before an answer reads as the stop.
-    this.#isStopRequested = method === "daemon.stop";
+    const isStop = method === "daemon.stop";
+    // Set before anything is sent, so a loss landing before the ending settles reads as the stop.
+    this.#isStopRequested = isStop;
+    this.#cannotStop = undefined;
+    const ending = this.#helper.endDaemon(isStop ? "stop" : "restart");
+    this.#trackEnding(ending.then(() => undefined));
+    let outcome: DaemonEndingOutcome;
     try {
-      const flushOutcome = await settleWithin(flushService(client), SERVICE_FLUSH_WAIT_MS);
-      if (!flushOutcome.isSettled) {
-        this.#log.write({
-          level: "warning",
-          source: LOG_SOURCE,
-          message:
-            `The background service's flush did not answer within ` +
-            `${String(SERVICE_FLUSH_WAIT_MS / 1000)} seconds; ${method} went ahead without it.`,
-        });
-      }
-      const ending = DAEMON_LIFECYCLE_METHOD_DESCRIPTORS[method];
-      // The service's drain runs from this request, so its bound is counted from the send.
-      const askedAt = performance.now();
-      const reply = await settleWithin(
-        client.call(ending.method, {}, ending.requestSchema, ending.responseSchema),
-        DAEMON_STOP_DRAIN_BOUND_MS,
-      ).catch((failure: unknown) => {
-        if (!(failure instanceof JsonRpcRemoteError)) {
-          this.#endServiceProcess(current.service, { cause: "unanswered" });
-        }
-        throw failure;
-      });
-      if (!reply.isSettled) {
-        // It may never have taken the request, so SIGTERM starts its drain afresh.
-        this.#endServiceProcess(current.service, { cause: "unanswered" });
-        throw new Error(
-          `The background service did not answer ${method} within ` +
-            `${String(DAEMON_STOP_DRAIN_BOUND_MS / 1000)} seconds; it is being ended.`,
-        );
-      }
-      this.#endServiceProcess(current.service, { cause: "stopAsked", askedAt });
-      return reply.value;
+      outcome = await ending;
     } catch (failure) {
-      // A refusal leaves the service running and the link up.
-      if (failure instanceof JsonRpcRemoteError) {
+      // The helper answered that no ending ran, so a later loss is not the person's stop. An ending
+      // its exit cut short may have stopped the service, and the loss that follows still reads so.
+      if (failure instanceof ServiceAskFailed) {
         this.#isStopRequested = false;
       }
       throw failure;
     }
+    if (isStop) {
+      await this.#readCannotStop(outcome.error as JsonRpcError | undefined);
+    }
+    if (outcome.end === undefined) {
+      // The ending failed: the service may still run, and its link with it.
+      this.#isStopRequested = false;
+      throw new DaemonRefusal(outcome.error as JsonRpcError);
+    }
+    return outcome.end;
   }
 
   /**
-   * The quit: send `daemon.flush` alone and wait for its answer, and for a service a `Stop` or
-   * `Restart` is still ending to exit, then let the service go as `dispose` does. A refusal is an
-   * answer; with no link up there is nothing to flush. The quit's own wait bounds both. Nothing
-   * starts once the quit begins, so a `Restart` the quit interrupts leaves no new service.
+   * The quit: send `daemon.flush` alone and wait for its answer, and for an ending still under
+   * way, then let the service go as `dispose` does. A refusal is an answer; with no link up there
+   * is nothing to flush. The quit's own wait bounds both. Nothing starts once the quit begins, so
+   * a `Restart` the quit interrupts leaves no new service.
    */
   public async flushAtQuit(): Promise<void> {
     this.#phase = "quitting";
     this.#clearRetry();
-    const client = this.#current?.connection.client;
     try {
-      if (client !== undefined) {
-        await flushService(client);
+      if (this.#current !== undefined) {
+        await flushService(this.#helper);
       }
     } finally {
-      try {
-        // The ending's signals are due while main runs, whatever the flush did; a quit before
-        // them would leave a hung service running.
-        await this.#endingService?.whenExited();
-      } catch (failure) {
-        this.#log.write({
-          level: "error",
-          source: LOG_SOURCE,
-          message: `Waiting for the background service to exit failed: ${describeFailure(failure)}`,
-        });
-      } finally {
-        await this.dispose();
-      }
+      // The ending's signals are due while main runs, whatever the flush did; a quit before them
+      // would leave a hung service running.
+      await this.#ending;
+      await this.dispose();
     }
   }
 
   /**
-   * Let the service go at quit: stop every timer, cancel a pending start and close main's
-   * connection. The service is never signaled, and nothing starts afterward.
+   * Let the service go at quit: stop every timer, cancel a pending start and end the client
+   * helper, which closes main's connection. The service is never signaled, and nothing starts
+   * afterward.
    */
-  public async dispose(): Promise<void> {
+  public dispose(): Promise<void> {
     this.#phase = "disposed";
     this.#clearRetry();
-    const current = this.#current;
     this.#current = undefined;
-    if (current !== undefined) {
-      current.lifetime.end();
-      await current.connection.close();
-    }
+    this.#helper.dispose();
+    return Promise.resolve();
   }
 
   async #attemptStart(): Promise<void> {
@@ -325,352 +275,282 @@ export class DaemonSupervisor {
       this.#reportUnlinked({ kind: "connecting" });
     }
     // A service being ended still holds the data folder, so a new one would refuse to start.
-    const ending = this.#endingService;
-    if (ending !== undefined) {
-      try {
-        await ending.whenExited();
-      } catch (failure) {
-        // The start goes ahead; a service still holding the data folder fails it, as a start.
-        this.#log.write({
-          level: "error",
-          source: LOG_SOURCE,
-          message: `Waiting for the background service to exit failed: ${describeFailure(failure)}`,
-        });
-      }
-      this.#endingService = undefined;
-      if (this.#isLettingGo()) {
-        return;
-      }
+    await this.#ending;
+    if (this.#isLettingGo()) {
+      return;
     }
-    // The watch's close reads the connection once the handshake hands it over.
-    let opened: DaemonClientConnection | undefined;
-    const lifetime = new LinkLifetime(
-      this.#linkEvents(() => opened),
-      () => {
-        void opened?.close();
-      },
-    );
-    let startedByApp: boolean;
+    let initializeResponse: ConnectionInitializeResponse;
     try {
-      opened = await this.#connectWithin(lifetime, false);
-      startedByApp = this.#startedService !== undefined && !this.#startedService.hasExited();
-    } catch (probeFailure) {
-      if (!(probeFailure instanceof JsonRpcTransportUnavailableError)) {
-        this.#startFailed(probeFailure);
-        return;
-      }
-      // A quit that began while the probe ran starts nothing.
-      if (this.#isLettingGo()) {
-        return;
-      }
-      try {
-        opened = await this.#startAndConnect(lifetime);
-        startedByApp = true;
-      } catch (startFailure) {
-        this.#startFailed(startFailure);
-        return;
-      }
+      initializeResponse = await this.#connectOrStart();
+    } catch (failure) {
+      await this.#readCannotStart();
+      this.#startFailed(failure);
+      return;
     }
-    let service: ServiceProcess | undefined;
+    const started = this.#liveStartedService();
+    let identity: ProcessIdentity | undefined;
     try {
-      // Bounded like the handshake: until the read answers, no silence watch runs on the link.
-      const linked = await settleWithin(
-        this.#linkedServiceProcess(opened, startedByApp),
-        SERVICE_HELLO_WAIT_MS,
-      );
+      // The helper reported its bounds before it connected.
+      const { handshakeDeadlineMs } = await this.#helper.facts();
+      // Bounded by the handshake deadline, so a service that answers it and then nothing fails.
+      const linked = await settleWithin(this.#linkedIdentity(started), handshakeDeadlineMs);
       if (!linked.isSettled) {
-        await opened.close();
-        // It answered the handshake and then nothing: one this app started is ended, so the
-        // next start does not meet it on the socket again.
-        if (startedByApp) {
-          this.#endServiceProcess(this.#startedService, { cause: "unanswered" });
-        }
-        this.#startFailed(
-          new Error(
-            `The background service did not answer daemon.status.read within ` +
-              `${String(SERVICE_HELLO_WAIT_MS / 1000)} seconds`,
-          ),
+        throw new Error(
+          `The background service did not answer daemon.status.read within ` +
+            `${String(handshakeDeadlineMs / 1000)} seconds`,
         );
-        return;
       }
-      service = linked.value;
+      identity = linked.value;
     } catch (readFailure) {
-      await opened.close();
+      this.#helper.closeLink();
+      // One this app started is ended, so the next start does not meet it on the socket again.
+      this.#endStartedService();
       this.#startFailed(readFailure);
       return;
     }
     if (this.#isLettingGo()) {
-      await opened.close();
+      this.#helper.closeLink();
       return;
     }
-    this.#current = { connection: opened, lifetime, service };
+    this.#current = { identity };
     this.#phase = "linked";
     this.#consecutiveFailedStarts = 0;
     this.#startWaitsInARow = 0;
     this.#isBringingBack = false;
-    this.#isLossUnrecognized = false;
-    this.#link.attach(
-      opened.client,
-      this.#linkedState(opened.hello, service !== undefined && service === this.#startedService),
-    );
-    lifetime.open();
+    this.#cannotStart = undefined;
+    this.#cannotStop = undefined;
+    const negotiation = negotiationOf(initializeResponse);
+    this.#log.write({
+      level: "notice",
+      source: LOG_SOURCE,
+      message: negotiation.compatible
+        ? "The link to the background service is up."
+        : `The link to the background service is up and serves reads alone: ${String(negotiation.reason)}.`,
+    });
+    this.#link.attach(this.#helper, {
+      ...this.#stateOf(
+        negotiation.compatible ? { kind: "connected" } : { kind: "version_incompatible" },
+      ),
+      negotiation,
+      startedByApp:
+        started !== undefined && identity !== undefined && identity.processId === started.processId,
+    });
   }
 
   /**
-   * The process behind a link that just came up, by the identity the service reports: the one this
-   * app started when the id is its, otherwise the one found running. A service on a protocol main
-   * cannot speak still answers the read; when even its identity cannot be read, the link comes up
-   * and only the service this app started is known.
+   * Connect to a running service, or start one when no socket answers and wait for it. A service
+   * found on its socket that is still writing its token, or is repairing its database file, is
+   * waited for and never started over. Rejects with the connect's refusal, or with how a started
+   * service exited before it answered.
    */
-  async #linkedServiceProcess(
-    opened: DaemonClientConnection,
-    isStartedByApp: boolean,
-  ): Promise<ServiceProcess | undefined> {
-    const started = this.#startedService;
-    const statusRead = DAEMON_STATUS_METHOD_DESCRIPTORS["daemon.status.read"];
-    let identity: ProcessIdentity;
-    try {
-      ({ processIdentity: identity } = await opened.client.call(
-        statusRead.method,
-        {},
-        statusRead.requestSchema,
-        LINKED_SERVICE_SCHEMA,
-      ));
-    } catch (failure) {
-      if (opened.hello.compatible) {
-        throw failure;
-      }
-      this.#log.write({
-        level: "warning",
-        source: LOG_SOURCE,
-        message:
-          "The background service on another protocol did not name its process: " +
-          describeFailure(failure),
-      });
-      return isStartedByApp ? started : undefined;
+  async #connectOrStart(): Promise<ConnectionInitializeResponse> {
+    this.#connectCannotStart = undefined;
+    const probe = await this.#helper.connect(false);
+    if (!("error" in probe)) {
+      return probe.initializeResponse;
     }
-    return started !== undefined && started.processId === identity.processId && !started.hasExited()
-      ? started
-      : this.#attachServiceProcess(identity);
-  }
-
-  /** Start the service, then connect once it has bound its socket, all within the hello wait. */
-  async #startAndConnect(lifetime: LinkLifetime): Promise<DaemonClientConnection> {
+    if (!isNoService(probe.error)) {
+      if (probe.error.data?.type === DAEMON_REPAIRING_CODE && !this.#isBringingBack) {
+        this.#reportUnlinked({ kind: "repairing", progress: this.#repairProgressOf(probe.error) });
+      }
+      return this.#linkedOrThrow(await this.#helper.connect(true));
+    }
+    // A quit that began while the probe ran starts nothing.
+    if (this.#isLettingGo()) {
+      throw new Error("The app is quitting.");
+    }
     if (!this.#isBringingBack) {
       this.#reportUnlinked({ kind: "starting" });
     }
-    this.#startedService = await this.#startService();
-    return this.#connectWithin(lifetime, true);
-  }
-
-  /**
-   * Connect and handshake within the hello wait. A just-started service is tried again, at
-   * growing pauses, while its socket is not bound or its token not yet written; a found one is
-   * tried again only while its token is not written yet, since a socket nothing answers means
-   * there is none to find. A service, started or found, that answers it is repairing its
-   * database file is waited for as long as it keeps answering so: the wait runs again from each
-   * such answer, reported with its count unless a lost link is being brought back, and the gap
-   * while it binds its socket again is waited out as a start's. The wait ends early, with the
-   * exit's reason, when the started service exits. A service this app started that is still
-   * running when the wait runs out is ended as one that never answered, since it would hold the
-   * socket against every later start.
-   */
-  async #connectWithin(
-    lifetime: LinkLifetime,
-    isServiceStarting: boolean,
-  ): Promise<DaemonClientConnection> {
-    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-    let hasTimedOut = false;
-    const deadline = Promise.withResolvers<never>();
-    // Armed once here and again at each answer that the service is repairing.
-    const armDeadline = (): void => {
-      clearTimeout(deadlineTimer);
-      deadlineTimer = setTimeout(() => {
-        hasTimedOut = true;
-        deadline.reject(
-          new Error(
-            `The background service did not answer daemon.hello within ` +
-              `${String(SERVICE_HELLO_WAIT_MS / 1000)} seconds`,
-          ),
-        );
-      }, SERVICE_HELLO_WAIT_MS);
-    };
-    armDeadline();
-    // Whether a missing socket means one still to be bound rather than no service at all.
-    let isSocketExpected = isServiceStarting;
-    const started = isServiceStarting ? this.#startedService : undefined;
-    const exitedFirst = new Promise<never>((_resolve, reject) => {
-      void started?.whenExited().then((exit) => {
-        reject(
-          new Error(
-            `The background service exited before it answered daemon.hello (${describeExit(exit)})`,
-          ),
-        );
-      });
+    const started = await this.#options.startService();
+    this.#startedService = started;
+    const exitedFirst = started.whenExited().then((exit) => {
+      throw new Error(
+        `The background service exited before it answered its connect (${describeExit(exit)})`,
+      );
     });
-    // An exit after the link is up is the link's loss, which its watch reports.
+    // An exit after the link is up is the link's loss, which the helper reports.
     exitedFirst.catch(() => undefined);
-    let connecting: Promise<DaemonClientConnection> | undefined;
-    const handshakeAbort = new AbortController();
-    let isLinked = false;
+    let waited: ClientHelperConnectOutcome;
     try {
-      let pauseMs = SOCKET_WAIT_FIRST_PAUSE_MS;
-      for (;;) {
-        connecting = this.#connect(lifetime, handshakeAbort.signal);
-        try {
-          const opened = await Promise.race([connecting, deadline.promise, exitedFirst]);
-          isLinked = true;
-          return opened;
-        } catch (failure) {
-          // No socket at a found service's place means none is running, so one is started, unless
-          // it answered that it is repairing; a found one still writing its token is waited for.
-          const isNoSocket = failure instanceof JsonRpcTransportUnavailableError;
-          if (isServiceRepairing(failure)) {
-            // Alive and busy for as long as the repair takes: it binds its socket again after.
-            isSocketExpected = true;
-            armDeadline();
-            if (!this.#isBringingBack) {
-              this.#reportUnlinked({
-                kind: "repairing",
-                progress: this.#repairProgressOf(failure),
-              });
-            }
-          } else if (!isServiceNotReadyYet(failure) || (isNoSocket && !isSocketExpected)) {
-            throw failure;
-          }
-        }
-        await Promise.race([pause(pauseMs), deadline.promise, exitedFirst]);
-        pauseMs = Math.min(pauseMs * 2, SOCKET_WAIT_LONGEST_PAUSE_MS);
-      }
+      waited = await Promise.race([this.#helper.connect(true), exitedFirst]);
     } catch (failure) {
-      if (hasTimedOut) {
-        this.#endServiceProcess(this.#startedService, { cause: "unanswered" });
-      }
+      this.#helper.closeLink();
       throw failure;
-    } finally {
-      clearTimeout(deadlineTimer);
-      if (!isLinked) {
-        // A service that took the socket and never answered would keep it open past the wait.
-        handshakeAbort.abort(new Error("The wait for the background service's handshake ended."));
-        // A handshake that answers after the wait ended without it has lost, to the deadline or
-        // to the service's exit: its connection is closed unused. Its failure was the race's.
-        void connecting?.then(
-          (late) => late.close(),
-          () => undefined,
-        );
-      }
     }
+    if ("error" in waited) {
+      // Still running once the client's wait ran out, it would hold the socket against every
+      // later start.
+      this.#endStartedService();
+    }
+    return this.#linkedOrThrow(waited);
   }
 
   /**
-   * The count a repairing answer carries, read from its fields. Fields the app cannot read are
-   * logged, and the repair is reported without a count.
+   * The handshake answer of a connect that linked; rejects with the refusal of one that did not,
+   * keeping why the service cannot start when the failure says.
    */
-  #repairProgressOf(failure: JsonRpcRemoteError): DaemonRepairProgress | undefined {
-    const details = DaemonRepairingDetailsSchema.safeParse(failure.data?.fields ?? {});
-    if (!details.success) {
+  #linkedOrThrow(outcome: ClientHelperConnectOutcome): ConnectionInitializeResponse {
+    if ("error" in outcome) {
+      this.#connectCannotStart = outcome.cannotStart;
+      throw new DaemonRefusal(outcome.error);
+    }
+    return outcome.initializeResponse;
+  }
+
+  /**
+   * The identity of the process behind a link that just came up, as the service reports it. When
+   * the service does not name its process, only the one this app started is known.
+   */
+  async #linkedIdentity(started: StartedService | undefined): Promise<ProcessIdentity | undefined> {
+    try {
+      const { processIdentity } = await this.#helper.call("daemon.status.read", {});
+      return processIdentity;
+    } catch (failure) {
       this.#log.write({
         level: "warning",
         source: LOG_SOURCE,
-        message: `The background service's repair count could not be read: ${details.error.message}`,
+        message: "The background service did not name its process: " + describeFailure(failure),
       });
-      return undefined;
+      return started === undefined
+        ? undefined
+        : await this.#helper.readProcessIdentity(started.processId);
     }
-    return details.data.progress;
   }
 
-  #linkEvents(currentConnection: () => DaemonClientConnection | undefined): LinkEvents {
-    return {
-      connected: () => {
-        this.#log.write({
-          level: "notice",
-          source: LOG_SOURCE,
-          message: "The link to the background service is up.",
-        });
-      },
-      quiet: () => {
-        const client = currentConnection()?.client;
-        if (client !== undefined) {
-          this.#ping(client);
-        }
-      },
-      errored: (message) => {
-        this.#lastError = message;
-        this.#log.write({
-          level: "error",
-          source: LOG_SOURCE,
-          message: `The link to the background service failed: ${message}`,
-        });
-      },
-      lost: (cause) => {
-        this.#linkLost(cause);
-      },
-    };
+  /** The count a repairing answer carries in its fields, as its contract types them. */
+  #repairProgressOf(refusal: JsonRpcError): DaemonRepairProgress | undefined {
+    const fields: unknown = refusal.data?.fields;
+    return (fields as DaemonRepairingDetails | undefined)?.progress;
   }
 
-  #ping(client: DaemonClientConnection["client"]): void {
-    const descriptor = DAEMON_LIFECYCLE_METHOD_DESCRIPTORS["daemon.ping"];
-    client
-      .call(descriptor.method, {}, descriptor.requestSchema, descriptor.responseSchema)
-      .catch((failure: unknown) => {
-        // A refusal is an answer: it arrived as a frame, which is all the ping asks. A closed
-        // transport is the link's loss, which its watch reports.
-        if (
-          failure instanceof JsonRpcRemoteError ||
-          failure instanceof JsonRpcTransportClosedError
-        ) {
-          return;
-        }
-        this.#log.write({
-          level: "error",
-          source: LOG_SOURCE,
-          message: `The ping to the background service failed: ${describeFailure(failure)}`,
-        });
-      });
-  }
-
-  #linkLost(cause: LinkLossCause): void {
-    const lost = this.#current;
+  #linkLost(cause: string): void {
     this.#current = undefined;
+    this.#lastError = cause;
     this.#log.write({
       level: "warning",
       source: LOG_SOURCE,
-      message: `The link to the background service was lost (${cause.kind}).`,
+      message: `The link to the background service was lost: ${cause}.`,
     });
-    if (this.#isLettingGo() || cause.kind === "closedByMain") {
+    if (this.#isLettingGo()) {
       return;
-    }
-    if (cause.kind === "silence") {
-      // A service that stopped answering cannot be asked to stop, so SIGTERM asks it, whether this
-      // app started it or found it, and the next start can take its place. A stop under way
-      // ends it too: its own request may never have been sent.
-      this.#endServiceProcess(lost?.service, { cause: "unanswered" });
     }
     if (this.#isStopRequested) {
       this.#phase = "stopped";
-      this.#link.detach(unlinkedState({ kind: "stopped" }));
+      this.#link.detach(this.#stateOf({ kind: "stopped" }));
       return;
     }
     this.#isBringingBack = true;
-    this.#isLossUnrecognized = cause.kind === "unrecognized";
     this.#consecutiveFailedStarts = 0;
     this.#startWaitsInARow = 0;
-    this.#link.detach(unlinkedState(this.#returningConnection()));
+    this.#link.detach(this.#stateOf(this.#returningConnection()));
     this.#scheduleStart();
   }
 
-  #endServiceProcess(service: ServiceProcess | undefined, ending: ServiceEnding): void {
-    if (service === undefined || service.hasExited()) {
+  /** The service this app started, while it has not been seen to exit. */
+  #liveStartedService(): StartedService | undefined {
+    const started = this.#startedService;
+    return started !== undefined && !started.hasExited() ? started : undefined;
+  }
+
+  /**
+   * End the service this app started, if it still runs, as one that never answered. The ending is
+   * held from now, its identity read included, so the next start waits for both.
+   */
+  #endStartedService(): void {
+    const started = this.#liveStartedService();
+    if (started === undefined) {
       return;
     }
-    this.#endingService = service;
-    service.end(ending).catch((failure: unknown) => {
-      this.#log.write({
-        level: "error",
-        source: LOG_SOURCE,
-        message: `Ending the background service failed: ${describeFailure(failure)}`,
-      });
+    this.#trackEnding(
+      this.#helper.readProcessIdentity(started.processId).then(async (identity) => {
+        if (identity !== undefined) {
+          await this.#endingOf(identity);
+        }
+      }),
+    );
+  }
+
+  /** End the service process `identity` names at once; the next start waits for it. */
+  #endProcess(identity: ProcessIdentity): void {
+    this.#trackEnding(this.#endingOf(identity));
+  }
+
+  /** The helper's ending of the process `identity` names; an ending that failed is logged. */
+  async #endingOf(identity: ProcessIdentity): Promise<void> {
+    const outcome = await this.#helper.endDaemonProcess(identity);
+    if (outcome.error !== undefined) {
+      this.#logEndingFailure((outcome.error as JsonRpcError).message);
+    }
+  }
+
+  /** Hold `ending` until it settles, so the next start and the quit wait for it; logs a failure. */
+  #trackEnding(ending: Promise<void>): void {
+    const tracked = ending.then(
+      () => undefined,
+      (failure: unknown) => {
+        this.#logEndingFailure(failure);
+      },
+    );
+    this.#ending = tracked;
+    void tracked.then(() => {
+      if (this.#ending === tracked) {
+        this.#ending = undefined;
+      }
     });
+  }
+
+  #logEndingFailure(failure: unknown): void {
+    this.#log.write({
+      level: "error",
+      source: LOG_SOURCE,
+      message: `Ending the background service failed: ${typeof failure === "string" ? failure : describeFailure(failure)}`,
+    });
+  }
+
+  /**
+   * After a `Stop`, why it did not happen, put on the link: the status file's `cannotStop`, the
+   * step it says was still running when the ending failed, or the ending's own error.
+   */
+  async #readCannotStop(endingError: JsonRpcError | undefined): Promise<void> {
+    const status = await this.#readStatusFile();
+    if (status !== undefined && "cannotStop" in status) {
+      this.#cannotStop = status.cannotStop;
+    } else if (endingError !== undefined) {
+      this.#cannotStop =
+        status !== undefined && "stopping" in status
+          ? { reason: "stillStopping", step: status.stopping.step }
+          : { reason: "notEnded", error: endingError.message };
+    }
+    if (this.#cannotStop !== undefined) {
+      this.#link.report({ ...this.#link.state, cannotStop: this.#cannotStop });
+    }
+  }
+
+  /**
+   * Why the service cannot start, kept for every state reported: as its status file says, or else
+   * as the start's failed connect said.
+   */
+  async #readCannotStart(): Promise<void> {
+    const status = await this.#readStatusFile();
+    this.#cannotStart =
+      status !== undefined && "cannotStart" in status
+        ? status.cannotStart
+        : this.#connectCannotStart;
+  }
+
+  /** The status file's fact; a file that cannot be read counts as none, and is logged. */
+  async #readStatusFile(): Promise<ServiceStatusFile | undefined> {
+    try {
+      return await this.#options.readServiceStatus();
+    } catch (failure) {
+      this.#log.write({
+        level: "warning",
+        source: LOG_SOURCE,
+        message: `The background service's status file could not be read: ${describeFailure(failure)}`,
+      });
+      return undefined;
+    }
   }
 
   #startFailed(failure: unknown): void {
@@ -684,7 +564,12 @@ export class DaemonSupervisor {
       source: LOG_SOURCE,
       message: `The background service did not start: ${this.#lastError}`,
     });
-    if (this.#consecutiveFailedStarts >= SERVICE_START_BACKOFF_MS.length) {
+    // Saved sessions the service cannot open stay so until the person acts, so it is not started
+    // again until `Retry`.
+    if (
+      this.#consecutiveFailedStarts >= SERVICE_START_BACKOFF_MS.length ||
+      isOverSavedSessions(this.#cannotStart)
+    ) {
       this.#phase = "degraded";
       this.#reportUnlinked({
         kind: "degraded",
@@ -695,6 +580,8 @@ export class DaemonSupervisor {
     }
     if (this.#isBringingBack) {
       this.#reportUnlinked(this.#returningConnection());
+    } else if (this.#cannotStart !== undefined) {
+      this.#reportUnlinked(this.#link.state.connection);
     }
     this.#scheduleStart();
   }
@@ -710,27 +597,26 @@ export class DaemonSupervisor {
     }, waitMs);
   }
 
-  /** How a link being brought back reads: by its attempt, or `unknown` for a cause not known. */
+  /** How a link being brought back reads: by its attempt. */
   #returningConnection(): DaemonConnection {
-    return this.#isLossUnrecognized
-      ? { kind: "unknown", lastError: this.#lastError }
-      : {
-          kind: "transient_disconnect",
-          attempt: this.#consecutiveFailedStarts + 1,
-          attemptLimit: SERVICE_START_BACKOFF_MS.length,
-        };
+    return {
+      kind: "transient_disconnect",
+      attempt: this.#consecutiveFailedStarts + 1,
+      attemptLimit: SERVICE_START_BACKOFF_MS.length,
+    };
   }
 
-  #linkedState(hello: DaemonHelloAck, startedByApp: boolean): MainProcessState {
+  /** The state of `connection` with no service linked, and what the status file said. */
+  #stateOf(connection: DaemonConnection): MainProcessState {
     return {
-      ...unlinkedState(hello.compatible ? { kind: "connected" } : { kind: "version_incompatible" }),
-      negotiation: negotiationOf(hello),
-      startedByApp,
+      ...unlinkedState(connection),
+      cannotStart: this.#cannotStart,
+      cannotStop: this.#cannotStop,
     };
   }
 
   #reportUnlinked(connection: DaemonConnection): void {
-    this.#link.report(unlinkedState(connection));
+    this.#link.report(this.#stateOf(connection));
   }
 
   #clearRetry(): void {
@@ -747,22 +633,31 @@ export class DaemonSupervisor {
   }
 }
 
-/** What the handshake settled, in the topic's terms. */
-function negotiationOf(hello: DaemonHelloAck): MainProcessNegotiation {
+/** What the handshake settled, as the status topic carries it. */
+function negotiationOf(response: ConnectionInitializeResponse): MainProcessNegotiation {
   return {
-    compatible: hello.compatible,
-    deviceId: hello.deviceId,
-    daemonProtocolVersion: hello.protocolVersion,
+    compatible: response.compatible,
+    deviceId: response.deviceId,
+    daemonProtocolVersion: response.protocolVersion,
     appProtocolVersion: CURRENT_PROTOCOL_VERSION,
-    daemonSupportedProtocols: hello.daemonSupportedProtocols ?? [],
-    reason: hello.reason,
+    daemonSupportedProtocols: response.daemonSupportedProtocols ?? [],
+    reason: response.reason,
+    // Too old for the service is the app's update to make; too new is the service's.
     behind:
-      hello.reason === NEGOTIATION_REASON_FLOOR_EXCEEDED
+      response.reason === NEGOTIATION_REASON_FLOOR_EXCEEDED
         ? "app"
-        : hello.reason === NEGOTIATION_REASON_CEILING_EXCEEDED
+        : response.reason === NEGOTIATION_REASON_CEILING_EXCEEDED
           ? "service"
           : undefined,
   };
+}
+
+/** Whether the service cannot start over its saved sessions, which no later start mends. */
+function isOverSavedSessions(cannotStart: DaemonCannotStart | undefined): boolean {
+  return (
+    cannotStart?.reason === "savedSessionsUnrepaired" ||
+    cannotStart?.reason === "savedSessionsFromAnotherVersion"
+  );
 }
 
 /**
@@ -793,42 +688,24 @@ async function settleWithin<T>(
  * Send `daemon.flush` and settle once it is answered; a refusal is an answer. Rejects when the
  * link fails under it.
  */
-async function flushService(client: DaemonClientConnection["client"]): Promise<void> {
-  const flush = DAEMON_LIFECYCLE_METHOD_DESCRIPTORS["daemon.flush"];
+async function flushService(helper: DaemonSupervisorOptions["helper"]): Promise<void> {
   try {
-    await client.call(flush.method, {}, flush.requestSchema, flush.responseSchema);
+    await helper.call("daemon.flush", {});
   } catch (failure) {
-    if (!(failure instanceof JsonRpcRemoteError)) {
+    if (!(failure instanceof DaemonRefusal)) {
       throw failure;
     }
   }
 }
 
-// A just-started service binds its socket, then writes its session token: a connect in between
-// finds no socket, no token file, or the previous start's token.
-function isServiceNotReadyYet(failure: unknown): boolean {
-  return (
-    failure instanceof JsonRpcTransportUnavailableError ||
-    (failure instanceof JsonRpcRemoteError &&
-      failure.data?.type === NEGOTIATION_TOKEN_INVALID_CODE) ||
-    (failure instanceof Error && (failure as NodeJS.ErrnoException).code === "ENOENT")
-  );
-}
-
-// A service repairing its database file answers the hello with this until it is done.
-function isServiceRepairing(failure: unknown): failure is JsonRpcRemoteError {
-  return failure instanceof JsonRpcRemoteError && failure.data?.type === DAEMON_REPAIRING_CODE;
+// No socket answers where the service listens.
+function isNoService(refusal: JsonRpcError): boolean {
+  return refusal.data?.type === CONNECTION_UNAVAILABLE_CODE;
 }
 
 function describeExit(exit: ServiceExit): string {
   if (exit.signal !== null) {
-    return `ended by ${exit.signal}`;
+    return signalWords(exit.signal);
   }
   return exit.code === null ? "how it ended is unknown" : `exit code ${String(exit.code)}`;
-}
-
-function pause(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, milliseconds);
-  });
 }

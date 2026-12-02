@@ -1,34 +1,32 @@
 // Where the update stands, and who decides when it lands.
 //
 // The read-out renders exactly the members of the `UpdateState` union on the preload contract.
-// Nothing downloads or restarts without a press: the download control exists only on the
-// `available` arm and the restart control only on `ready`, the updater's word that the
-// download completed. The console never derives readiness from a percent, and only
-// `downloading` carries one and renders a bar. A control whose call fails draws a fixed sentence
-// for that control under the controls, which stay drawn. Under the read-out sits the switch for
-// the machine setting `updatesAutomatic`, drawn only once the settings file has been read so it
-// never shows a value it does not hold: a refused write leaves the switch where it was and draws
-// the refusal's message, or the screen's fixed sentence for it, in the strip, with `Try again`
-// sending the same change again.
+// Nothing downloads or restarts without a press: the check control exists only before an update
+// is found, the download control only on the `available` arm and the restart control only on
+// `ready`, the updater's word that the download completed; the restart asks nothing, since the
+// service keeps every session, run and shell going through it. The console never derives
+// readiness from a percent, and only `downloading` carries one and renders a bar. A failure the
+// updater reports offers `Try again`, which does the failed step again. A control whose call
+// fails draws a fixed sentence for that control under the controls, which stay drawn. Under the
+// read-out sits the switch for the machine setting `updatesAutomatic`, whose row stands with its
+// label from the first frame and shows the switch only once the settings file has been read; its
+// `Loading…` reads the page's one loading delay.
 
-import { useEffect, useState, type ReactNode } from "react";
-import { MACHINE_SETTINGS_DEFAULTS } from "@ai-sidekicks/contracts/machine-settings";
+import { useState, type ReactNode } from "react";
+import type { UpdateFailedStep } from "#shared/preload-api.js";
 
-import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
-import type { Clock } from "#renderer/lib/clock.js";
-import {
-  diagnosticStampAt,
-  windowDiagnosticCapture,
-} from "#renderer/lib/diagnostic-capture/capture.js";
+import { joinFigureSentence } from "#renderer/lib/figure-sentence.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { MachineSettingSwitchRow } from "#renderer/features/settings/components/MachineSettingSwitchRow.js";
 import type { MachineSettingsBinding } from "#renderer/features/settings/machine/hooks/useMachineSettings.js";
 import type { UpdaterCalls, UpdateReading } from "#renderer/store/update/reading.js";
 import { UPDATER_UNREACHABLE_DETAIL } from "#renderer/store/update/unreachable.js";
-import { UPDATE_STATE_WORDS } from "./state-words.js";
+import { GENERAL_CONTROLS, UPDATES_HEADING } from "../controls.js";
+import { RESTART_TO_FINISH, updateStateLine } from "./state-words.js";
 import { UpdateReadOut } from "./UpdateReadOut.js";
 
 /** The subsystem a refused updater control names as its author. */
@@ -41,6 +39,10 @@ const UPDATER_CONTROL_FAILED = "updater-control-failed";
 export interface UpdatesBlockProps {
   /** The window's one reading of the updater, which the read-out draws. */
   readonly reading: UpdateReading;
+  /** The version this install runs, which the idle line names as the newest seen. */
+  readonly runningVersion: string;
+  /** Reads the updater's state again after a failed read. */
+  readonly onReadAgain: () => void;
   /** The updater's controls the block's presses call. */
   readonly updater: UpdaterCalls;
   /** The machine settings the automatic-check switch reads and writes. */
@@ -48,41 +50,23 @@ export interface UpdatesBlockProps {
     MachineSettingsBinding,
     "snapshot" | "settings" | "isPending" | "refusalFor" | "choose" | "retry" | "readAgain"
   >;
+  /** Whether the page's one loading delay has run out while the settings file is unread. */
+  readonly isPastLoadingDelay: boolean;
 }
 
 /** The updater's state, the controls that ask it to move, and the automatic-check switch. */
 export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
   const { reading, updater, preferences } = props;
   const clock = useClock();
+  const clockLocale = useClockLocale();
   // The state the first read lands on stands; a later change of state is said.
-  useAnnounceWhenChanged(updateSettlementSentence(reading), "polite", { isReadSettlement: true });
+  useAnnounceWhenChanged(
+    updateSettlementSentence(reading, props.runningVersion, clockLocale),
+    "polite",
+    { isReadSettlement: true },
+  );
   const status = reading.kind === "state" ? reading.state.status : undefined;
-  const failureMessage =
-    reading.kind === "state" && reading.state.status === "error"
-      ? reading.state.message
-      : undefined;
-  // The updater's own words are for the log; the screen draws the fixed sentence.
-  useEffect(() => {
-    if (failureMessage === undefined) {
-      return;
-    }
-    windowDiagnosticCapture.record({
-      at: diagnosticStampAt(clock),
-      severity: "error",
-      source: "features/settings",
-      kind: "update-failed",
-      detail: failureMessage,
-    });
-  }, [failureMessage, clock]);
   const [controlRefusal, setControlRefusal] = useState<Refusal | undefined>(undefined);
-  // A read's `Try again` clears the refusal and reopens in one act, so a reopen that throws at once
-  // leaves the same line drawn; the press count says it again. The feed's own reopens after a
-  // wait do not count, so they are not read out one by one.
-  const [readAgainCount, setReadAgainCount] = useState(0);
-  const readAgain = (): void => {
-    setReadAgainCount((count) => count + 1);
-    preferences.readAgain();
-  };
   const press = (request: () => Promise<void>, failedDetail: string): void => {
     setControlRefusal(undefined);
     request().catch(() => {
@@ -92,26 +76,35 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
 
   return (
     <section className="meridian-settings-page__block" aria-label="Application updates">
-      <h3 className="meridian-settings-page__section-head">Updates</h3>
+      <h3 className="meridian-settings-page__section-head">{UPDATES_HEADING}</h3>
 
       <UpdateReadOut
         reading={reading}
+        runningVersion={props.runningVersion}
         clock={clock}
+        onReadAgain={props.onReadAgain}
         onTryAgain={() => {
-          press(() => updater.requestCheck(), UPDATER_UNREACHABLE_DETAIL.check);
+          if (reading.kind === "state" && reading.state.status === "error") {
+            const { request, failedDetail } = stepAgain(updater, reading.state.step);
+            press(request, failedDetail);
+          }
         }}
       />
 
       <div className="meridian-settings-page__actions">
-        <button
-          type="button"
-          className="meridian-settings-page__action meridian-action-button"
-          onClick={() => {
-            press(() => updater.requestCheck(), UPDATER_UNREACHABLE_DETAIL.check);
-          }}
-        >
-          Check now
-        </button>
+        {status === "idle" || status === "checking" ? (
+          <button
+            type="button"
+            className="meridian-settings-page__action meridian-action-button"
+            // A check in flight is not asked for twice.
+            disabled={status === "checking"}
+            onClick={() => {
+              press(() => updater.requestCheck(), UPDATER_UNREACHABLE_DETAIL.check);
+            }}
+          >
+            Check for updates
+          </button>
+        ) : null}
         {status === "available" ? (
           <button
             type="button"
@@ -127,12 +120,11 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
           <button
             type="button"
             className="meridian-settings-page__action meridian-action-button"
-            aria-label="Restart to apply the downloaded update"
             onClick={() => {
               press(() => updater.requestRestart(), UPDATER_UNREACHABLE_DETAIL.restart);
             }}
           >
-            Restart to apply
+            {RESTART_TO_FINISH}
           </button>
         ) : null}
       </div>
@@ -144,71 +136,56 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
         />
       )}
 
-      {renderAutomaticCheck(preferences, clock, { readAgain, readAgainCount })}
+      <MachineSettingSwitchRow
+        preferences={preferences}
+        member="updatesAutomatic"
+        control={GENERAL_CONTROLS.checkForUpdatesAutomatically}
+        isPastLoadingDelay={props.isPastLoadingDelay}
+      />
     </section>
   );
 }
 
-/**
- * The automatic-check switch once the settings file has been read; before that, the reading line
- * after the short delay, or the failed read with `Try again`.
- */
-function renderAutomaticCheck(
-  preferences: UpdatesBlockProps["preferences"],
-  clock: Clock,
-  readAgainPress: { readonly readAgain: () => void; readonly readAgainCount: number },
-): ReactNode {
-  const { reading, readRefusal } = preferences.snapshot;
-  if (reading === undefined) {
-    return readRefusal === undefined ? (
-      <LoadingNotice clock={clock} placement="inline" title="Reading settings…" />
-    ) : (
-      <InlineRefusal
-        code={readRefusal.code}
-        detail="The settings could not be read."
-        onTryAgain={readAgainPress.readAgain}
-        attempt={readAgainPress.readAgainCount}
-      />
-    );
+/** The call that does a failed step again, and the sentence drawn when main does not answer it. */
+function stepAgain(
+  updater: UpdaterCalls,
+  step: UpdateFailedStep,
+): { readonly request: () => Promise<void>; readonly failedDetail: string } {
+  switch (step) {
+    case "check":
+      return {
+        request: () => updater.requestCheck(),
+        failedDetail: UPDATER_UNREACHABLE_DETAIL.check,
+      };
+    case "download":
+    case "verify":
+      return {
+        request: () => updater.requestDownload(),
+        failedDetail: UPDATER_UNREACHABLE_DETAIL.download,
+      };
+    case "restart":
+      return {
+        request: () => updater.requestRestart(),
+        failedDetail: UPDATER_UNREACHABLE_DETAIL.restart,
+      };
   }
-  const preferenceRefusal = preferences.refusalFor("updatesAutomatic");
-  return (
-    <>
-      <PreferenceToggleRow
-        label="Check for updates automatically"
-        checked={preferences.settings.updatesAutomatic}
-        checkedByDefault={MACHINE_SETTINGS_DEFAULTS.updatesAutomatic}
-        isPending={preferences.isPending("updatesAutomatic")}
-        onCheckedChange={(checked) => {
-          preferences.choose("updatesAutomatic", checked);
-        }}
-      />
-      {preferenceRefusal === undefined ? null : (
-        <InlineRefusal
-          code={preferenceRefusal.code}
-          detail={preferenceRefusal.detail}
-          onTryAgain={() => {
-            preferences.retry("updatesAutomatic");
-          }}
-        />
-      )}
-    </>
-  );
 }
 
 /**
- * The one sentence this block announces, the settled state's drawn words, or `undefined` while no
+ * The one sentence this block announces, the settled state's drawn line, or `undefined` while no
  * state has settled; a refused read and the updater's failure are drawn as lines that speak for
- * themselves, so the sentence settles on `null` there. It carries no figure: `downloading`
- * re-settles on every push, and a sentence with the percent would be announced once per
- * percentage point.
+ * themselves, so the sentence settles on `null` there.
  */
-function updateSettlementSentence(reading: UpdateReading): string | null | undefined {
+function updateSettlementSentence(
+  reading: UpdateReading,
+  runningVersion: string,
+  clockLocale: string,
+): string | null | undefined {
   if (reading.kind === "not-read") {
     return undefined;
   }
   if (reading.kind === "failed" || reading.state.status === "error") {
     return null;
   }
-  return UPDATE_STATE_WORDS[reading.state.status];
+  return joinFigureSentence(updateStateLine(reading.state, runningVersion, clockLocale));
 }

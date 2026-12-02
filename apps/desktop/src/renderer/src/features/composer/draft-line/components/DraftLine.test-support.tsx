@@ -1,9 +1,10 @@
-// The message line's shared scaffolding: the line and Send over one draft store and one bridge.
-// The suites mount the same pair because the line renders a draft it does not own and Send
-// sends it; no product host mounts both.
+// The message line's shared scaffolding: the line with Send in it over one draft store and one
+// bridge, serving the session's hand-backs as the composer does, without the rest of the composer,
+// so a suite reads the send path alone.
 
-import { START_OF_LOG_POSITION } from "@ai-sidekicks/contracts/session/event-cursor";
+import { START_OF_LOG_POSITION } from "@ai-sidekicks/contracts/session/id";
 import { act, fireEvent, render, type RenderResult } from "@testing-library/react";
+import { useRef, useState, type ReactNode } from "react";
 import { type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
 import { DEFAULT_ROUTE } from "#renderer/routing/routes.js";
 import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
@@ -15,6 +16,9 @@ import { RUN_LIFECYCLE_PROJECTORS } from "#renderer/store/session/events/run/lif
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { QUEUE_CREATED, SESSION_ID } from "../send/router.test-support.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
+import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
+import { FixtureBridgeProvider } from "#test/helpers/app/frame-fixtures.js";
+import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
 import { DraftLine } from "./DraftLine.js";
 import { inertBridge } from "../../Composer.test-support.js";
 import {
@@ -23,6 +27,9 @@ import {
 } from "#fixtures/data/opening-entries.js";
 import { composeScriptBeats, createRunEntryBuilders } from "#fixtures/data/script-entries.js";
 import { SendButton } from "./SendButton.js";
+import { ComposerHeldDraft } from "../../held-draft/holder.js";
+import { useServeComposerRequests } from "../../hooks/useServeComposerRequests.js";
+import { composerDraftKey } from "../draft-key.js";
 import type { ComposerSendCalls } from "../send/dispatch.js";
 import type { WorkflowStartOperations } from "../../command-list/workflow/start-from-line.js";
 import { fixtureWorkflowStartOperations } from "../../command-list/workflow/start-from-line.test-support.js";
@@ -60,8 +67,7 @@ export function mountDraftLine(options: {
       calls={options.calls}
       workflowStartOperations={options.workflowStartOperations ?? fixtureWorkflowStartOperations()}
     />,
-    // A refused send speaks through the announcer, which throws outside its provider.
-    { wrapper: LiveAnnouncerProvider },
+    { wrapper: SendBarProviders },
   );
   const line = result.container.querySelector("textarea");
   if (!(line instanceof HTMLTextAreaElement)) {
@@ -76,6 +82,19 @@ interface MountedDraftLine {
   readonly line: HTMLTextAreaElement;
   /** The window store the bar escalates into, for a case that reads its banners. */
   readonly frameStore: WindowStore;
+}
+
+/**
+ * What the bar reads from above the composer: the window's clock and the provider list, which a
+ * message refused as too long names, and the announcer a refused act speaks through.
+ */
+function SendBarProviders(props: { readonly children: ReactNode }): React.JSX.Element {
+  const [fixture] = useState(() => createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO }));
+  return (
+    <FixtureBridgeProvider fixture={fixture}>
+      <LiveAnnouncerProvider>{props.children}</LiveAnnouncerProvider>
+    </FixtureBridgeProvider>
+  );
 }
 
 /** The mounted Send, or a throw naming what was missing. */
@@ -93,15 +112,27 @@ function LineAndSend(props: {
   readonly calls: ComposerSendCalls;
   readonly workflowStartOperations: WorkflowStartOperations;
 }): React.JSX.Element {
+  const { draftStore, sessionStore } = props.composerProps;
+  const region = useRef<HTMLElement | null>(null);
+  const [heldDraft] = useState(
+    () => new ComposerHeldDraft({ draftStore, draftKey: composerDraftKey(sessionStore.sessionId) }),
+  );
+  useServeComposerRequests(sessionStore, draftStore, heldDraft, async () => undefined);
   return (
-    <>
-      <DraftLine {...props.composerProps} />
-      <SendButton
+    <section ref={region}>
+      <DraftLine
         {...props.composerProps}
-        calls={props.calls}
-        workflowStartOperations={props.workflowStartOperations}
+        send={
+          <SendButton
+            {...props.composerProps}
+            calls={props.calls}
+            workflowStartOperations={props.workflowStartOperations}
+            heldDraft={heldDraft}
+            region={region}
+          />
+        }
       />
-    </>
+    </section>
   );
 }
 
@@ -109,7 +140,7 @@ function LineAndSend(props: {
 const LEAD: ScenarioAgent = {
   agentId: "4d5e6f70-8192-4a3b-9c4d-5e6f708192a3",
   name: "Ada",
-  driverName: "claude",
+  providerName: "claude",
   modelId: "opus",
 };
 
@@ -134,13 +165,15 @@ const LEAD_SESSION_BEATS = composeScriptBeats({
     {
       atMs: 0,
       kind: "session.created",
-      payload: composeSessionCreatedPayload({
-        sessionId: SESSION_ID,
-        shape: "project",
-        openedBy: "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e8f",
-        lead: LEAD,
-        createdAt: new Date(OPENED_AT_MS).toISOString(),
-      }),
+      payload: {
+        ...composeSessionCreatedPayload({
+          sessionId: SESSION_ID,
+          shape: "project",
+          openedBy: "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e8f",
+          lead: LEAD,
+          createdAt: new Date(OPENED_AT_MS).toISOString(),
+        }),
+      },
     },
     run.transition(LEAD_RUN_ID, {
       atMs: 100,
@@ -165,7 +198,6 @@ const LEAD_SESSION_BEATS = composeScriptBeats({
       runVersion: 4,
       previousState: "running",
       newState: "completed",
-      completionKind: "turn",
     }),
   ],
 }).map((beat) => beat.event as ProjectedSessionEvent);
@@ -187,7 +219,7 @@ export interface LeadDraftLine {
 
 /** An answering arm that queues a message and serves nothing else. */
 export async function answerQueued(call: RecordedDaemonCall): Promise<unknown> {
-  return call.method === "run.queueCreate" ? QUEUE_CREATED : undefined;
+  return call.method === "agent.queueItem.create" ? QUEUE_CREATED : undefined;
 }
 
 /**
@@ -214,7 +246,7 @@ export function mountOverLead(calls: ComposerSendCalls): LeadDraftLine {
       calls={calls}
       workflowStartOperations={fixtureWorkflowStartOperations()}
     />,
-    { wrapper: LiveAnnouncerProvider },
+    { wrapper: SendBarProviders },
   );
   const play = (beats: readonly ProjectedSessionEvent[]): void => {
     act(() => {

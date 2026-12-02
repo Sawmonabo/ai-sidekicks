@@ -1,0 +1,111 @@
+/* The tab strip Preview and the terminal share. No literal color: every value is read from a
+   Meridian property. One row that scrolls rather than wraps, so a second row never pushes what
+   sits under the strip down. */
+
+.meridian-tab-strip {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  border-block-end: 1px solid var(--meridian-edge);
+  overflow-x: auto;
+}
+
+.meridian-tab-strip__list {
+  display: flex;
+  align-items: stretch;
+  gap: var(--meridian-space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.meridian-tab {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+  max-inline-size: 14rem;
+  padding-inline: var(--meridian-space-1);
+  border: 1px solid transparent;
+  border-radius: var(--meridian-radius-sm);
+  background: var(--meridian-surface-sunken);
+}
+
+.meridian-tab--selected {
+  border-color: var(--meridian-edge-strong);
+  background: var(--meridian-surface-raised);
+}
+
+.meridian-tab__face {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+  min-inline-size: 0;
+  padding: var(--meridian-space-1);
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: var(--meridian-text-xs);
+  cursor: pointer;
+}
+
+/* A tab whose subject has ended keeps its place until its own `×` clears it, in quiet ink. */
+.meridian-tab--ended .meridian-tab__face {
+  color: var(--meridian-text-faint);
+}
+
+.meridian-tab__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meridian-tab__close {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--meridian-space-1);
+  border: 0;
+  border-radius: var(--meridian-radius-sm);
+  background: none;
+  color: var(--meridian-text-faint);
+  cursor: pointer;
+}
+
+.meridian-tab__close:hover {
+  color: var(--meridian-text);
+}
+
+/* A tab's menu: the pane's rows and the four move rows on the raised ground, a space step clear
+   of the tab. */
+.meridian-tab-menu {
+  display: flex;
+  flex-direction: column;
+  margin-block: var(--meridian-space-1);
+  padding: var(--meridian-space-1);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-surface-raised);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-tab-menu__row {
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  border-radius: var(--meridian-radius-sm);
+  color: var(--meridian-text);
+  cursor: default;
+}
+
+.meridian-tab-menu__row[data-highlighted] {
+  background: var(--meridian-surface-sunken);
+}
+
+/* A row with nothing to act on. */
+.meridian-tab-menu__row[data-disabled] {
+  color: var(--meridian-text-faint);
+}
+
+.meridian-tab-menu__separator {
+  margin-block: var(--meridian-space-1);
+  border-block-start: 1px solid var(--meridian-edge);
+}

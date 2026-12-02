@@ -380,6 +380,7 @@ type WorkflowHumanFormPathAnswers = UniqueList<WorkflowHumanFormPathAnswer, 0, {
 
 impl ListKey for WorkflowHumanFormPathAnswer {
     type Key = String;
+    const KEY_MEMBER: Option<&'static str> = Some("field");
 
     fn list_key(&self) -> String {
         self.field.as_str().to_owned()
@@ -514,25 +515,25 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<WorkflowStepTab>(),
         Definition::read::<WorkflowStepPayloadKind>(),
         Definition::read::<WorkflowStepReadCursor>(),
-        Definition::read::<WorkflowStepReadRequest>().checked(),
-        Definition::read::<WorkflowStepReadResponse>().checked(),
-        Definition::read::<WorkflowStepTabArtifactCreateRequest>().checked(),
-        Definition::read::<WorkflowStepTabArtifactCreateResponse>().checked(),
-        Definition::read::<WorkflowStepOutputListRequest>().checked(),
+        Definition::read::<WorkflowStepReadRequest>(),
+        Definition::read::<WorkflowStepReadResponse>(),
+        Definition::read::<WorkflowStepTabArtifactCreateRequest>(),
+        Definition::read::<WorkflowStepTabArtifactCreateResponse>(),
+        Definition::read::<WorkflowStepOutputListRequest>(),
         Definition::read::<WorkflowStepOutput>(),
         Definition::read::<WorkflowStepOutputStatus>(),
         Definition::read::<WorkflowStepOutputs>(),
-        Definition::read::<WorkflowStepOutputListResponse>().checked(),
-        Definition::read::<WorkflowGateResolveRequest>().checked(),
-        Definition::read::<WorkflowGateResolveResponse>().checked(),
+        Definition::read::<WorkflowStepOutputListResponse>(),
+        Definition::read::<WorkflowGateResolveRequest>(),
+        Definition::read::<WorkflowGateResolveResponse>(),
         Definition::read::<WorkflowHumanFormDraft>(),
-        Definition::read::<WorkflowHumanFormReadResponse>().checked(),
-        Definition::read::<WorkflowHumanFormDraftUpdateRequest>().checked(),
-        Definition::read::<WorkflowHumanFormDraftUpdateResponse>().checked(),
+        Definition::read::<WorkflowHumanFormReadResponse>(),
+        Definition::read::<WorkflowHumanFormDraftUpdateRequest>(),
+        Definition::read::<WorkflowHumanFormDraftUpdateResponse>(),
         Definition::read::<WorkflowHumanFormPathAnswer>(),
-        Definition::read::<WorkflowHumanFormSubmitRequest>().checked(),
-        Definition::read::<WorkflowHumanFormSubmitResponse>().checked(),
-        Definition::read::<WorkflowFixSessionCreateResponse>().checked(),
+        Definition::read::<WorkflowHumanFormSubmitRequest>(),
+        Definition::read::<WorkflowHumanFormSubmitResponse>(),
+        Definition::read::<WorkflowFixSessionCreateResponse>(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[&WORKFLOW_STEP_METHOD_DESCRIPTORS],

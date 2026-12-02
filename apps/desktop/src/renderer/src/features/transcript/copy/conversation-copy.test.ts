@@ -69,7 +69,10 @@ describe("a copy built a slice at a time", () => {
       rowsReading(
         async (rowId) => {
           reads.push(rowId);
-          return { status: "served", value: { status: "available", body: LARGE_BODY } };
+          return {
+            status: "served",
+            value: { status: "available", body: LARGE_BODY, offset: 0, nextOffset: null },
+          };
         },
         {
           html: async (markdown, pieces) => {
@@ -108,7 +111,7 @@ describe("a copy built a slice at a time", () => {
 
   it("copies nothing when a large body's read is refused", async () => {
     const refusal = {
-      code: "transcript.body_not_found",
+      code: "transcript.row.notFound",
       detail: "No such body.",
       origin: "daemon",
     };
@@ -133,7 +136,10 @@ describe("a copy built a slice at a time", () => {
     const failure = new Error("The markdown worker stopped: out of memory");
     const build = new ConversationCopyBuild(
       rowsReading(
-        async () => ({ status: "served", value: { status: "available", body: LARGE_BODY } }),
+        async () => ({
+          status: "served",
+          value: { status: "available", body: LARGE_BODY, offset: 0, nextOffset: null },
+        }),
         { html: async () => Promise.reject(failure) },
       ),
     );

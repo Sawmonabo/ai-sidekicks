@@ -28,18 +28,18 @@ import {
 import { useImportProgress } from "./useImportProgress.js";
 import type {
   ProviderImportId,
-  ProviderImportProviderRequest,
-  ProviderImportStartResponse,
-  ProviderImportStopRequest,
+  SessionImportRequest,
+  SessionImportStartResponse,
+  SessionImportStopRequest,
 } from "@ai-sidekicks/contracts/provider/import";
-import type { ProviderName } from "@ai-sidekicks/contracts/provider/name";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 
 /** The call that starts one provider's import. */
 export type ProviderImportBeginCall = (
-  request: ProviderImportProviderRequest,
-) => Promise<ProviderImportStartResponse>;
+  request: SessionImportRequest,
+) => Promise<SessionImportStartResponse>;
 
 /** The three calls one provider's import is driven through; held stable by the caller. */
 export interface ProviderImportCalls {
@@ -50,13 +50,13 @@ export interface ProviderImportCalls {
 
 /** Everything a view needs to render one provider's import, and the acts that drive it. */
 export interface ProviderImportModel {
-  readonly provider: ProviderName;
+  readonly provider: ProviderId;
   /** Where the provider's import stream got to, in the service's own words. */
   readonly progress: ImportProgressReading;
   /** The refusal the last start was answered with, or `undefined` where none was. */
-  readonly startRefusal: Refusal | undefined;
+  readonly startRefusal: ExtendedRefusal | undefined;
   /** The refusal the last stop was answered with, or `undefined` where none was. */
-  readonly stopRefusal: Refusal | undefined;
+  readonly stopRefusal: ExtendedRefusal | undefined;
   /** The daemon's import is still being read, so it can be stopped. */
   readonly isReading: boolean;
   /** A start is out, or the daemon's import is still being read. */
@@ -95,7 +95,7 @@ const STOP_FAILED_CODE = "import-stop-failed";
  * conditional.
  */
 export function useProviderImport(
-  provider: ProviderName,
+  provider: ProviderId,
   calls: ProviderImportCalls,
 ): ProviderImportModel {
   // Keyed on the calls and the provider, the whole subject: an act in a mount-lifetime cell
@@ -108,7 +108,7 @@ export function useProviderImport(
   const stopCall = useSubjectScopedState(
     calls,
     provider,
-    () => new ProviderImportCall<ProviderImportStopRequest, void>(calls.stop, STOP_FAILED_CODE),
+    () => new ProviderImportCall<SessionImportStopRequest, void>(calls.stop, STOP_FAILED_CODE),
   ).value;
   const started = useProviderImportCall(startCall);
   const stopped = useProviderImportCall(stopCall);
@@ -146,7 +146,7 @@ export function useProviderImport(
  */
 function isShowingReplayOf(
   progress: ImportProgressReading,
-  started: ProviderImportCallSettlement<ProviderImportStartResponse>,
+  started: ProviderImportCallSettlement<SessionImportStartResponse>,
   runningImportId: ProviderImportId | undefined,
 ): boolean {
   if (
@@ -166,6 +166,6 @@ function isShowingReplayOf(
 
 function refusalOf<TAnswer>(
   settlement: ProviderImportCallSettlement<TAnswer>,
-): Refusal | undefined {
+): ExtendedRefusal | undefined {
   return settlement.status === "refused" ? settlement.refusal : undefined;
 }

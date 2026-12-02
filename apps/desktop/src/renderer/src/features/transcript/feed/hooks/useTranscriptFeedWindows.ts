@@ -1,10 +1,11 @@
 // Every window this feed derives, in the one order they may be derived in: the unfurled
 // projection, the run-group fold, the rows the feed draws anything for, and of those the rows that
-// draw whole, which the viewport holds a window of. The fold publishes the rows it removed, since
-// re-deriving the difference downstream re-walked the projection on every append; nothing counts a
-// row the feed never draws, so that stage publishes its window alone. The one viewport binding,
-// reveal engine and history reader are minted here, since the reader is asked by the viewport and
-// measured in it.
+// draw whole, which the viewport holds a window of. The waiting rows join the unfurled window and
+// the fold's after the log's own rows, so neither the derivation nor the fold reads them. Neither
+// the fold nor the drawn-row stage keeps the rows it takes out, so find, which reads every row the
+// window holds, reads the unfurled window, and its step opens what hides a row. The one viewport
+// binding, reveal engine and history reader are minted here, since the reader is asked by the
+// viewport and measured in it.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -26,10 +27,10 @@ import { useDuplicateRowKeyCapture } from "../../viewport/hooks/useDuplicateRowK
 import { useTranscriptFirstReadSettled } from "../../window/hooks/useTranscriptFirstReadSettled.js";
 import { useTranscriptProjection } from "../../window/hooks/useTranscriptProjection.js";
 import { ChangingRowIndex } from "../../window/changing-rows.js";
+import { WaitingTailJoin } from "../../window/waiting-tail.js";
 import { type RowSourceWindows } from "../../window/row-sources.js";
 import {
   deriveTranscriptWindow,
-  type TranscriptPipelineStage,
   type TranscriptWindowModel,
 } from "../../window/transcript-window.js";
 import {
@@ -53,7 +54,7 @@ import {
   type RowDrawing,
   type RunWindowEstimates,
 } from "../row-height-inputs.js";
-import { RunGroupFold, type RunWindowInputs } from "../run-group-fold.js";
+import { RunGroupFold, runGroupFoldingAway, type RunWindowInputs } from "../run-group-fold.js";
 import {
   runWindowEdgeKeysAmong,
   runWindowEdgesAmong,
@@ -61,6 +62,7 @@ import {
   type RunWindowMeasure,
 } from "../../runs/call-window.js";
 import { type RunGroup } from "../../runs/groups.js";
+import { type PlacedQueue, type WaitingRow } from "../../queue/placement.js";
 import { useFoldedRunGroups } from "./useFoldedRunGroups.js";
 import { useDrawnRows } from "./useDrawnRows.js";
 import { usePreparedRows } from "./usePreparedRows.js";
@@ -88,20 +90,21 @@ export interface TranscriptFeedWindowsInputs {
   readonly drawsBody: TranscriptRowRenderer["drawsBody"];
   /** The registered row renderer's start of what a row's first frame waits on. */
   readonly prepareRow: TranscriptRowRenderer["prepareRow"];
+  /** The session's queue as its reading stands, whose waiting messages are the last rows. */
+  readonly queueItems: PlacedQueue["items"];
+  /** Each item a retry of the queue reading queued, to the item it sent again. */
+  readonly retriedItemFrom: PlacedQueue["retriedItemFrom"];
 }
 
-/**
- * The chain, with every stage's own report beside it. Published as separate members because find
- * classifies an id against every stage to say which one removed a row, while the rows render the
- * folded one.
- */
+/** The chain's windows, unfolded and as the feed draws them, with what the feed does over them. */
 export interface TranscriptFeedWindows {
   readonly firstReadSettled: boolean;
   /** What this session's reader folded, and the acts that fold and open. */
   readonly folds: TranscriptFolds;
-  /** Every member row of every run group, before any fold. */
+  /** Every member row of every run group, before any fold, and the waiting rows after them. */
   readonly unfurledWindow: TranscriptWindowModel;
-  readonly runGroupFold: TranscriptPipelineStage;
+  /** The rows waiting for the agent to take them, by key: the window's last rows. */
+  readonly waitingRowByKey: ReadonlyMap<string, WaitingRow>;
   /**
    * The last model window: folded by run group, its lists holding only rows the feed draws and
    * only once each draws whole.
@@ -132,6 +135,12 @@ export interface TranscriptFeedWindows {
   /** Open the next stretch of a long run beyond `edge`, measured as the fold measures it. */
   readonly openRunStretch: (runGroup: RunGroup, edge: RunWindowEdge) => void;
   /**
+   * Open what hides a row of the unfolded window: its folded run group, and its long run's window
+   * where that stops short of it. Answers whether the row was hidden, so a landing on it waits for
+   * the render that draws it.
+   */
+  readonly unfoldRow: (rowId: string) => boolean;
+  /**
    * The windows over `events`: unfolded, and as the feed would draw them, folded and cut as the
    * reader's runs stand now, without moving them. A copy reads the rows the store let go through
    * them, a run's cut rows from the unfolded one.
@@ -148,8 +157,22 @@ export function useTranscriptFeedWindows(
   const firstReadSettled = useTranscriptFirstReadSettled(inputs.sessionStore);
   // What a person folded is a fact about who is reading, so it is held here and handed to the
   // derivation rather than folded into it.
-  const folds = useTranscriptFolds(inputs.sessionStore.sessionId);
-  const { unfurledWindow, runEntities, derivation } = useTranscriptProjection(inputs.sessionStore);
+  const folds = useTranscriptFolds();
+  const {
+    logWindow,
+    waitingTail,
+    waitingRowByKey,
+    rowKeyByEventId,
+    runEntities,
+    deriveHeldWindow,
+    placeSentMessages,
+    providerNameOf,
+  } = useTranscriptProjection(inputs.sessionStore, inputs.queueItems, inputs.retriedItemFrom);
+  const [waitingTailJoin] = useState(() => new WaitingTailJoin());
+  const unfurledWindow = useMemo(
+    () => waitingTailJoin.join(logWindow, waitingTail),
+    [waitingTailJoin, logWindow, waitingTail],
+  );
   // A long run's window is cut in the viewport's estimates, but the fold runs before the viewport
   // is minted, so they arrive from the layout effect below. Until then every call reads zero
   // high and a window holds one call; the fold cuts it again once they land, which is before any
@@ -182,14 +205,33 @@ export function useTranscriptFeedWindows(
       runWindowMoveCount,
     ],
   );
-  const runGroupFold = useFoldedRunGroups(
-    unfurledWindow,
+  const foldedLogWindow = useFoldedRunGroups(
+    logWindow,
     folds.foldedRunGroupKeys,
     runWindowInputs,
     inputs.sessionStore.sessionId,
   );
+  const foldedWindow = useMemo(
+    () => waitingTailJoin.join(foldedLogWindow, waitingTail),
+    [waitingTailJoin, foldedLogWindow, waitingTail],
+  );
+  // A find's step and a link's landing open what hides their row before they land on it.
+  const foldsOpenRunGroup = folds.openRunGroup;
+  const foldsOpenRunStretchAt = folds.openRunStretchAt;
+  const unfoldRow = useCallback(
+    (rowId: string) => {
+      const runGroup = runGroupFoldingAway(rowId, logWindow, foldedLogWindow);
+      if (runGroup === undefined) {
+        return false;
+      }
+      foldsOpenRunGroup(runGroup.key);
+      foldsOpenRunStretchAt(runGroup, rowId, runWindowInputs.measureOf(logWindow));
+      return true;
+    },
+    [logWindow, foldedLogWindow, foldsOpenRunGroup, foldsOpenRunStretchAt, runWindowInputs],
+  );
   const drawsBody = inputs.drawsBody;
-  const drawnWindow = useDrawnRows(runGroupFold.window, drawsBody, inputs.sessionStore.sessionId);
+  const drawnWindow = useDrawnRows(foldedWindow, drawsBody, inputs.sessionStore.sessionId);
   // Over the unfurled window's system messages, which name the rows a fold hides as well.
   const drawsRow = useCallback(
     (row: ProjectedTranscriptRow) =>
@@ -245,10 +287,11 @@ export function useTranscriptFeedWindows(
     sessionStore: inputs.sessionStore,
     messageAnchorCursor: inputs.messageAnchorCursor,
     history,
+    rowKeyByEventId,
     unfurledWindow,
     transcriptWindow,
     drawsRow,
-    openRunGroup: folds.openRunGroup,
+    unfoldRow,
   });
   // One reader of each for the mount, over the window, folds and reveal engine of the latest
   // render: a new reader would mint a new viewport, and the viewport's pass in this render reads
@@ -272,8 +315,8 @@ export function useTranscriptFeedWindows(
     () => new ChangingRowIndex(),
   ).value;
   const changingRowIds = useMemo(
-    () => changingRowIndex.changingRowIdsOf(unfurledWindow, waitingOnPerson),
-    [changingRowIndex, unfurledWindow, waitingOnPerson],
+    () => changingRowIndex.changingRowIdsOf(logWindow, waitingOnPerson),
+    [changingRowIndex, logWindow, waitingOnPerson],
   );
   // The check is re-made when the reveal's held lanes change, since a new check is what has the
   // viewport ask a cut the last check stopped short again.
@@ -332,6 +375,17 @@ export function useTranscriptFeedWindows(
     ],
   );
   const viewport = useTranscriptViewport(viewportOptions);
+  // The reader pinning the follow again (Jump to latest, arriving at the tail, a send) puts each
+  // long run's window that stops short of its newest calls back on them, so the tail followed is
+  // the run's.
+  // Keyed on the mode, so a step taken while following keeps its window until the next pin.
+  const isFollowing = viewport.snapshot.reading.mode === "following";
+  const returnRunWindowsToNewestCalls = folds.returnRunWindowsToNewestCalls;
+  useLayoutEffect(() => {
+    if (isFollowing) {
+      returnRunWindowsToNewestCalls();
+    }
+  }, [isFollowing, returnRunWindowsToNewestCalls]);
   const readRowWidthPx = viewport.readRowWidthPx;
   // After each render, once the scroll container is attached: a table prepared in this render
   // before the width could be read takes it now, at no cost when none waits.
@@ -352,8 +406,7 @@ export function useTranscriptFeedWindows(
   );
   const stretchMeasure = useStretchMeasure({
     history,
-    derivation,
-    runEntities,
+    deriveHeldWindow,
     viewport,
     drawsBody,
     foldedRunGroupKeys: folds.foldedRunGroupKeys,
@@ -368,9 +421,9 @@ export function useTranscriptFeedWindows(
   const foldsOpenRunStretch = folds.openRunStretch;
   const openHeldRunStretch = useCallback(
     (runGroup: RunGroup, edge: RunWindowEdge) => {
-      foldsOpenRunStretch(runGroup, edge, runWindowInputs.measureOf(unfurledWindow));
+      foldsOpenRunStretch(runGroup, edge, runWindowInputs.measureOf(logWindow));
     },
-    [foldsOpenRunStretch, runWindowInputs, unfurledWindow],
+    [foldsOpenRunStretch, runWindowInputs, logWindow],
   );
   const foldedRunGroupKeys = folds.foldedRunGroupKeys;
   const callWindowOf = useCallback(
@@ -390,19 +443,37 @@ export function useTranscriptFeedWindows(
   });
   const deriveRowSourceWindows = useCallback(
     (events: readonly ProjectedSessionEvent[]): RowSourceWindows => {
-      const derivedWindow = deriveTranscriptWindow(events, runEntities);
+      // The waiting rows follow every event read, as they follow the window's.
+      const derivedWindow = deriveTranscriptWindow(
+        placeSentMessages(events),
+        runEntities,
+        providerNameOf,
+      );
       return {
-        unfurledWindow: derivedWindow,
+        unfurledWindow: waitingTailJoin.join(derivedWindow, waitingTail),
         transcriptWindow: new DrawnRowFilter().filter(
-          new RunGroupFold().fold(derivedWindow, foldedRunGroupKeys, {
-            ...runWindowInputs,
-            windows: runCallWindows.clone(),
-          }).window,
+          waitingTailJoin.join(
+            new RunGroupFold().fold(derivedWindow, foldedRunGroupKeys, {
+              ...runWindowInputs,
+              windows: runCallWindows.clone(),
+            }),
+            waitingTail,
+          ),
           drawsBody,
         ),
       };
     },
-    [foldedRunGroupKeys, runEntities, runWindowInputs, runCallWindows, drawsBody],
+    [
+      waitingTailJoin,
+      waitingTail,
+      foldedRunGroupKeys,
+      placeSentMessages,
+      runEntities,
+      providerNameOf,
+      runWindowInputs,
+      runCallWindows,
+      drawsBody,
+    ],
   );
   useHistoryLookAhead({
     history,
@@ -422,10 +493,10 @@ export function useTranscriptFeedWindows(
       return runCallWindows.resolvedWindowReaching(
         runGroup,
         runWindowEdgesAmong(runGroupKey, edgeKeysInReach.current),
-        runWindowInputs.measureOf(unfurledWindow),
+        runWindowInputs.measureOf(logWindow),
       );
     },
-    [foldedRunGroupKeys, runCallWindows, unfurledWindow, runWindowInputs],
+    [foldedRunGroupKeys, runCallWindows, unfurledWindow, logWindow, runWindowInputs],
   );
   useReleaseOutsideWindow({
     history,
@@ -472,7 +543,7 @@ export function useTranscriptFeedWindows(
     firstReadSettled,
     folds,
     unfurledWindow,
-    runGroupFold,
+    waitingRowByKey,
     transcriptWindow,
     reveal,
     viewport,
@@ -484,6 +555,7 @@ export function useTranscriptFeedWindows(
     history,
     messageReadBack: readBack,
     openRunStretch,
+    unfoldRow,
     deriveRowSourceWindows,
   };
 }

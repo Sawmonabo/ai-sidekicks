@@ -9,14 +9,17 @@
 
 import "./TranscriptFeed.css";
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useLayoutEffect, useMemo, useState } from "react";
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { type MissingTargetLineProps } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useUntilNextAct } from "#renderer/hooks/useUntilNextAct.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { findReadRefusal } from "#renderer/lib/reads/wire-state.js";
 import { RowRevealProvider } from "../../reveal/components/RowRevealProvider.js";
 import { TranscriptViewport } from "../../viewport/components/TranscriptViewport.js";
 import { LoadEarlier } from "../../history/components/LoadEarlier.js";
@@ -36,7 +39,7 @@ import {
 } from "#renderer/store/session/hooks/useSessionInitialized.js";
 import { type ProjectedFullBody } from "#renderer/store/session/entities/vocabulary.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
-import type { GoneSessionRaise } from "#renderer/store/window/store.js";
+import type { GoneSessionRaise, WindowStore } from "#renderer/store/window/store.js";
 import { type TranscriptRowRenderer } from "../../rows/renderer.js";
 import { useTranscriptFeedWindows } from "../hooks/useTranscriptFeedWindows.js";
 import { useTranscriptFindAndJump } from "../hooks/useTranscriptFindAndJump.js";
@@ -54,10 +57,17 @@ import { densityFor } from "../fold-state.js";
 import { rowBesideRunWindowEdge, type RunWindowEdge } from "../../runs/call-window.js";
 import { type RunGroup } from "../../runs/groups.js";
 import { type TranscriptWindowModel } from "../../window/transcript-window.js";
+import { useQueueFeed, useQueueRepairRead } from "../../queue/feed.js";
+import { queueCallsThroughDaemon } from "../../queue/services/daemon-calls.js";
+import { useWaitingRows } from "../../queue/hooks/useWaitingRows.js";
+import { WaitingRowsChannel, WaitingRowsContext } from "../../queue/waiting-rows.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 
 /** What the feed is a log of and the row body it draws each row through. */
 export interface TranscriptFeedProps {
   readonly sessionStore: SessionStore;
+  /** The window's store, whose note names the words of a hook that blocks a retry again. */
+  readonly frameStore: WindowStore;
   /** The registered row renderer. Resolved by the pane, so this file reads no registry. */
   readonly rowRenderer: TranscriptRowRenderer;
   /** Names the feed for a screen reader walking the window. */
@@ -68,7 +78,7 @@ export interface TranscriptFeedProps {
    */
   readonly readTranscriptPage?: TranscriptPageRead | undefined;
   /**
-   * The `transcript.bodyRead` a large body is read in full with when its control is pressed. A
+   * The `transcript.body.read` a large body is read in full with when its control is pressed. A
    * composition with none offers no control and draws a large body as not read.
    */
   readonly readTranscriptBody?: TranscriptBodyRead | undefined;
@@ -85,6 +95,11 @@ export interface TranscriptFeedProps {
   readonly routeWriteCount?: number | undefined;
   /** The line the route's last write raised, moving here off a gone session; `undefined` if not. */
   readonly goneSessionTarget?: GoneSessionRaise["target"] | undefined;
+  /**
+   * Whether the service is out of reach, so each waiting message says it is not delivered yet.
+   * Absent, the composition follows no connection and no waiting row says so.
+   */
+  readonly isServiceUnreachable?: boolean | undefined;
 }
 
 /**
@@ -94,6 +109,11 @@ export interface TranscriptFeedProps {
  */
 export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   const clock = useClock();
+  // The session's queue, whose waiting messages are the transcript's last rows.
+  const bridge = usePlatformBridge();
+  const queueCalls = useMemo(() => queueCallsThroughDaemon(bridge), [bridge]);
+  const queue = useQueueFeed(bridge, props.sessionStore.sessionId, queueCalls);
+  useQueueRepairRead(bridge, props.sessionStore, queueCalls);
   const windows = useTranscriptFeedWindows({
     sessionStore: props.sessionStore,
     clock,
@@ -101,6 +121,8 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     readTranscriptPage: props.readTranscriptPage,
     drawsBody: props.rowRenderer.drawsBody,
     prepareRow: props.rowRenderer.prepareRow,
+    queueItems: queue.items,
+    retriedItemFrom: queue.retriedItemFrom,
   });
   const { folds, transcriptWindow, viewport, history } = windows;
   // The first rows are in the document once the virtualizer holds some, or there are none to hold,
@@ -123,17 +145,16 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   const isWindowDegraded = useSessionDegraded(props.sessionStore);
   const isDependentReadFailed = useDependentReadFailed(props.sessionStore);
   const fullBodyReads = useFullBodyReads(props.sessionStore, props.readTranscriptBody);
-  const jumpToRow = viewport.jumpToRow;
+  // Find counts every row the window holds, and a step opens the fold that hides its match.
   const findAndJump = useTranscriptFindAndJump({
-    foldedAwayRows: windows.runGroupFold.removedRows,
     systemMessageByRowId: windows.unfurledWindow.systemMessageByRowId,
-    drawsBody: props.rowRenderer.drawsBody,
-    rows: transcriptWindow.rows,
+    rows: windows.unfurledWindow.rows,
     areRowsShown: isDrawable,
-    jumpToRow,
+    unfoldRow: windows.unfoldRow,
+    jumpToRow: viewport.jumpToRow,
     focusTranscriptViewport: viewport.focusScrollContainer,
   });
-  const find = findAndJump.find;
+  const { find, onStep } = findAndJump;
 
   // The store's wheel, so one agent wears one color on every row. `assignmentFor` never
   // allocates: an actor the wheel never admitted, the person or a device among them, gets
@@ -240,7 +261,13 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     unfoldEveryRunGroup(runGroupKeys);
   }, [runGroupByHeaderKey, foldedRunGroupKeys, holdRowNearestMiddle, unfoldEveryRunGroup]);
   useTranscriptStructureActs(
-    { find, jumpToRow, jumpToTail: viewport.jumpToTail, foldEveryRun, unfoldEveryRun },
+    {
+      openFind: find.open,
+      stepFind: onStep,
+      jumpToTail: viewport.jumpToTail,
+      foldEveryRun,
+      unfoldEveryRun,
+    },
     runGroupByHeaderKey.size > 0,
   );
   const clockLocale = useClockLocale();
@@ -306,6 +333,27 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     history: copyHistory,
   });
 
+  const hasActiveTurn = transcriptWindow.liveRunIds.size > 0;
+  const waitingRows = useWaitingRows({
+    sessionStore: props.sessionStore,
+    frameStore: props.frameStore,
+    queue,
+    waitingRowByKey: windows.waitingRowByKey,
+    hasActiveTurn,
+    isServiceUnreachable: props.isServiceUnreachable ?? false,
+    clock,
+  });
+  // Adopted as the feed renders, so a row this render draws reads it, and said once it commits, so
+  // a row that did not render for it reads it too.
+  const [waitingRowsChannel] = useState(() => new WaitingRowsChannel());
+  waitingRowsChannel.adopt(waitingRows);
+  useLayoutEffect(() => {
+    waitingRowsChannel.publish();
+  }, [waitingRowsChannel, waitingRows]);
+  // A refused read of the queue says so where its rows would stand; the cause went to the
+  // diagnostic capture, and the line names none.
+  const queueReadRefusal = findReadRefusal(queue);
+
   // `Load earlier` comes from `history/`, over the daemon's verdict about the log before the head.
   return (
     <div className="meridian-transcript-feed">
@@ -319,22 +367,35 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
               <ListedBodiesContext value={windows.offListTables}>
                 <PreparedBodiesContext value={windows.preparedBodies}>
                   <DrawnWindowSourcesContext value={windows.drawnWindowSources}>
-                    <TranscriptViewport
-                      binding={viewport}
-                      renderRow={renderRow}
-                      feedLabel={props.feedLabel}
-                      firstReadSettled={windows.firstReadSettled}
-                      isShown={isDrawable}
-                      hasActiveTurn={transcriptWindow.liveRunIds.size > 0}
-                      earlierHistoryControl={
-                        history === undefined ? undefined : <LoadEarlier history={history} />
-                      }
-                      missingTarget={missingTargetOf(
-                        isGoneSessionStanding ? props.goneSessionTarget : undefined,
-                        isMessageNotFoundStanding,
-                        arrivalKey,
-                      )}
-                    />
+                    <WaitingRowsContext value={waitingRowsChannel}>
+                      <TranscriptViewport
+                        binding={viewport}
+                        renderRow={renderRow}
+                        feedLabel={props.feedLabel}
+                        firstReadSettled={windows.firstReadSettled}
+                        isShown={isDrawable}
+                        hasActiveTurn={hasActiveTurn}
+                        earlierHistoryControl={
+                          history === undefined ? undefined : <LoadEarlier history={history} />
+                        }
+                        tailLine={
+                          queueReadRefusal === undefined ? undefined : (
+                            <Nothing
+                              kind="error"
+                              placement="block"
+                              title="Couldn't load queue"
+                              attempt={queueReadRefusal}
+                              action={<TryAgainButton onPress={queue.readAgain} />}
+                            />
+                          )
+                        }
+                        missingTarget={missingTargetOf(
+                          isGoneSessionStanding ? props.goneSessionTarget : undefined,
+                          isMessageNotFoundStanding,
+                          arrivalKey,
+                        )}
+                      />
+                    </WaitingRowsContext>
                   </DrawnWindowSourcesContext>
                 </PreparedBodiesContext>
               </ListedBodiesContext>

@@ -4,7 +4,7 @@
 
 import "./ArtifactPayloadSection.css";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import type { ArtifactPayloadReading } from "#renderer/store/artifact-payload.js";
 
@@ -31,24 +31,13 @@ export function ArtifactPayloadSection({
 function renderPayloadArm(payload: ArtifactPayloadReading): React.JSX.Element {
   switch (payload.status) {
     case "fetching":
-      return <Nothing kind="not-loaded" placement="inline" title="Fetching this payload" />;
+      return <Nothing kind="not-loaded" placement="inline" title="Loading…" />;
     case "opaque":
-      return (
-        <p className="meridian-artifact-payload__note">
-          {payload.reason === "not-utf8"
-            ? "These bytes are not text, so there is nothing to preview. They " +
-              "arrived whole and are unchanged."
-            : "These bytes did not decode under the encoding the reply " +
-              "declared, so there is nothing to preview."}{" "}
-          <WireFigure value={payload.encoding} />
-        </p>
-      );
+      return <p className="meridian-artifact-payload__note">{NO_PREVIEW_LINE}</p>;
     case "text":
       return (
         <>
-          <p className="meridian-artifact-payload__note">
-            The whole payload. <WireFigure value={payload.encoding} />
-          </p>
+          <p className="meridian-artifact-payload__note">The whole payload.</p>
           <ArtifactPayloadPreview text={payload.text} />
         </>
       );

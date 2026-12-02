@@ -8663,6 +8663,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -8677,10 +8678,10 @@ dependencies = [
  "serde_json",
  "sidekicks-client",
  "sidekicks-contracts",
+ "sidekicks-platforms",
  "sidekicks-std",
  "tokio",
  "tokio-util",
- "tracing",
 ]
 
 [[package]]

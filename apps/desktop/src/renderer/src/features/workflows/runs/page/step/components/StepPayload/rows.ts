@@ -9,7 +9,7 @@ import type {
   WorkflowBinaryRef,
   WorkflowItem,
   WorkflowPairedItem,
-} from "@ai-sidekicks/contracts/workflow/definition/document";
+} from "@ai-sidekicks/contracts/workflow/definition/item";
 
 import type { MarkdownDocumentRow, ParsedMarkdownDocument } from "./markdown-document-rows.js";
 import type { MarkdownRenderContext } from "#renderer/components/Markdown/MarkdownNodes.js";
@@ -87,7 +87,8 @@ export class PayloadTableRows {
             : { kind: "ready", row: { kind: "value", place, text: valueText(value) } },
         );
       });
-      for (const file of Object.values(item.binary ?? {})) {
+      // Parsed from JSON and checked, the map holds no absent member its type admits.
+      for (const file of Object.values(item.binary ?? {}) as readonly WorkflowBinaryRef[]) {
         this.#wait({ kind: "ready", row: { kind: "file", line: fileLine(file) } });
       }
     });

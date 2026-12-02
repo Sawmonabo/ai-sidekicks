@@ -1,9 +1,13 @@
 // One pair of stub calls (paged enumeration and run start) shared by the workflow suites.
 
-import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type {
+  WorkflowDefinitionId,
+  WorkflowVersionId,
+} from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
+import type { WorkflowRunStartRequest } from "@ai-sidekicks/contracts/workflow/run/control";
 import type { ReadWorkflowDefinitionPage } from "./definition/enumeration.js";
-import type { WorkflowStartOperations, WorkflowStartRequest } from "./start-from-line.js";
+import type { WorkflowStartOperations } from "./start-from-line.js";
 
 /** The session every case in this suite addresses. */
 export const WORKFLOW_TEST_SESSION_ID = "session-workflow-start";
@@ -25,7 +29,7 @@ export interface WorkflowDefinitionPageSeed {
 /** The requests each of the two operations received, in call order. */
 export interface WorkflowCalls {
   readonly listed: Parameters<ReadWorkflowDefinitionPage>[0][];
-  readonly started: WorkflowStartRequest[];
+  readonly started: WorkflowRunStartRequest[];
 }
 
 /** What a workflow fixture is built from. */
@@ -48,7 +52,8 @@ export function workflowDefinition(seed: WorkflowDefinitionSeed): WorkflowDefini
     id: `definition-${seed.name}` as WorkflowDefinitionId,
     name: seed.name,
     latestVersionNumber: 1,
-    latestWorkflowVersionId: seed.latestWorkflowVersionId ?? `version-${seed.name}`,
+    latestWorkflowVersionId: (seed.latestWorkflowVersionId ??
+      `version-${seed.name}`) as WorkflowVersionId,
     contentHash: `hash-${seed.name}`,
     triggerKind: "trigger.manual",
     enabled: true,

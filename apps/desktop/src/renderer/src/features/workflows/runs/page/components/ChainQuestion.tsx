@@ -77,7 +77,7 @@ function OpenChainQuestion(props: {
   const [answered, setAnswered] = useState<AnsweredChainQuestion | undefined>();
   const answer = useWorkflowCall(
     (decision: ApprovalDecision) =>
-      callDaemon(bridge, "workflow.gateResolve", {
+      callDaemon(bridge, "workflow.gate.resolve", {
         workflowRunId: chainRoot.runId,
         decision,
       }),
@@ -139,9 +139,7 @@ function OpenChainQuestion(props: {
           </ActionButton>
         ))}
       </div>
-      {answer.state.kind === "refused" ? (
-        <InlineRefusal code={answer.state.refusal.code} detail={answer.state.refusal.detail} />
-      ) : null}
+      {answer.state.kind === "refused" ? <InlineRefusal {...answer.state.refusal} /> : null}
     </div>
   );
 }

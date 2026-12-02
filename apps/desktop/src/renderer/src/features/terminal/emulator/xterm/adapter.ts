@@ -15,12 +15,19 @@ import { Terminal, type ITerminalOptions } from "@xterm/xterm";
 
 import { TERMINAL_DEFAULT_SCROLLBACK_LINES } from "../../caps.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
+import { Emitter } from "#renderer/lib/emitter.js";
 import { TerminalRendererPool, terminalRendererPool } from "../renderer-pool.js";
 import { TerminalAddonSuite, type TerminalRendererMode } from "./addons.js";
 import { XtermMountBinding } from "./mount-binding.js";
 import { ignoreTerminalQueries } from "./queries.js";
 import { buildTerminalLinkHandler, buildTerminalWebLinksAddon } from "./links.js";
 import { applyDeclaredMonospaceTypeface } from "./typeface.js";
+
+/** A grid's size in character cells. */
+export interface TerminalGridSize {
+  readonly columns: number;
+  readonly rows: number;
+}
 
 /** What one adapter is built with: its terminal id, renderer pool, and callbacks. */
 export interface XtermTerminalAdapterOptions {
@@ -34,6 +41,8 @@ export interface XtermTerminalAdapterOptions {
   readonly isWriteEnabled?: boolean | undefined;
   /** Where a user's keystrokes go. Absent means this terminal never writes. */
   readonly onKeystroke?: ((data: string) => void) | undefined;
+  /** Where pasted text goes, whole. Absent leaves a paste to the library, as typed keys. */
+  readonly onPaste?: ((text: string) => void) | undefined;
   /** Where an allowed link goes. Absent means links render and never activate. */
   readonly onActivateLink?: ((url: string) => void) | undefined;
 }
@@ -49,6 +58,9 @@ export class XtermTerminalAdapter {
   readonly #onActivateLink: ((url: string) => void) | undefined;
   readonly #addons: TerminalAddonSuite;
   readonly #mountBinding: XtermMountBinding;
+  readonly #gridSizeChanges = new Emitter<TerminalGridSize>("terminal grid size");
+  /** The size the last fit settled on, `undefined` before the first. */
+  #gridSize: TerminalGridSize | undefined;
   // Built on the first attach and dropped with the adapter, so no reference to a disposed
   // emulator and its buffer outlives it.
   #terminal: Terminal | undefined;
@@ -60,6 +72,7 @@ export class XtermTerminalAdapter {
     this.#mountBinding = new XtermMountBinding({
       isWriteEnabled: options.isWriteEnabled,
       onKeystroke: options.onKeystroke,
+      onPaste: options.onPaste,
       onMountResize: () => {
         this.fitToMountPoint();
       },
@@ -77,6 +90,17 @@ export class XtermTerminalAdapter {
    */
   public subscribeToRendererMode(sink: (mode: TerminalRendererMode) => void): Unsubscribe {
     return this.#addons.subscribeToRendererMode(sink);
+  }
+
+  /**
+   * Be told the grid's size each time a fit changes it, and now if one has settled. A scrollback
+   * redraw's passing size is never told: only the fit after it is.
+   */
+  public subscribeToGridSize(sink: (size: TerminalGridSize) => void): Unsubscribe {
+    if (this.#gridSize !== undefined) {
+      sink(this.#gridSize);
+    }
+    return this.#gridSizeChanges.subscribe(sink);
   }
 
   /** Whether an emulator exists yet. False before the first attach and after disposal. */
@@ -124,6 +148,11 @@ export class XtermTerminalAdapter {
     this.#mountBinding.detach();
   }
 
+  /** Put the typing cursor in the emulator, once it is on screen. */
+  public focus(): void {
+    this.#terminal?.focus();
+  }
+
   /** Say whether this user may type. The answer is the lease's, handed down. */
   public setWriteEnabled(isWriteEnabled: boolean): void {
     this.#mountBinding.setWriteEnabled(isWriteEnabled);
@@ -139,9 +168,35 @@ export class XtermTerminalAdapter {
     return this.#mountBinding.isStdinDisabled;
   }
 
-  /** Write daemon output into the buffer. The only way bytes reach the screen. */
-  public write(chunk: string, onWritten?: (() => void) | undefined): void {
+  /**
+   * Write the shell's output bytes into the buffer, as the daemon sent them. The only way output
+   * reaches the screen; the emulator decodes UTF-8 itself, so a character split across two chunks
+   * is joined.
+   */
+  public write(chunk: Uint8Array, onWritten?: (() => void) | undefined): void {
     this.#terminal?.write(chunk, onWritten);
+  }
+
+  /**
+   * Draw a scrollback window afresh: clear the screen and its history, size the grid to the
+   * columns and rows the window was last drawn at so a program's boxes come back unwrapped, write
+   * the window, then fit the grid back to its mount element. The clear and the resize take effect
+   * at once rather than in write order, so call it only once every earlier write has been parsed.
+   */
+  public redrawScrollback(
+    window: { readonly data: Uint8Array; readonly columns: number; readonly rows: number },
+    onDrawn?: (() => void) | undefined,
+  ): void {
+    const terminal = this.#terminal;
+    if (terminal === undefined) {
+      return;
+    }
+    terminal.reset();
+    terminal.resize(window.columns, window.rows);
+    terminal.write(window.data, () => {
+      this.fitToMountPoint();
+      onDrawn?.();
+    });
   }
 
   /**
@@ -149,10 +204,17 @@ export class XtermTerminalAdapter {
    * before the emulator is built or while detached, when there is no grid or no box.
    */
   public fitToMountPoint(): void {
-    if (this.#terminal === undefined || this.#mountBinding.mountElement === undefined) {
+    const terminal = this.#terminal;
+    if (terminal === undefined || this.#mountBinding.mountElement === undefined) {
       return;
     }
     this.#addons.fitGrid();
+    const { cols: columns, rows } = terminal;
+    const previous = this.#gridSize;
+    if (previous === undefined || previous.columns !== columns || previous.rows !== rows) {
+      this.#gridSize = { columns, rows };
+      this.#gridSizeChanges.emit(this.#gridSize);
+    }
   }
 
   /**
@@ -188,6 +250,7 @@ export class XtermTerminalAdapter {
       return;
     }
     this.#isDisposed = true;
+    this.#gridSizeChanges.clear();
     this.#addons.releaseBeforeEmulatorDisposal();
     this.#mountBinding.dispose();
     this.#terminal?.dispose();
@@ -204,7 +267,9 @@ export class XtermTerminalAdapter {
       // DOM. xterm builds its accessible row list and live region only under this option, and
       // `XtermMountPoint.tsx` names the region without announcing anything itself.
       screenReaderMode: true,
-      convertEol: true,
+      // The bytes are the PTY's own, which already end a line with CR LF; a bare LF is a cursor
+      // move a full-screen program relies on, so no line ending is rewritten.
+      convertEol: false,
       // A row exactly as tall as the face, which the library rounds up to whole device pixels at
       // every size and density, so rows abut. Past 1 the cell grows and a glyph the font draws is
       // centered in it, leaving a band of ground between one row's block glyphs and the next's.

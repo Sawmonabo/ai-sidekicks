@@ -1,8 +1,8 @@
-// `Take the shell` and its confirm: whether the confirm is open, whether the take is out, and why
-// the last one was refused. The hook never derives the holder; the fold in `state.ts` owns it, so
-// a served take closes the confirm and the line moves only when the change reaches the fold. The
-// take is always forced, since it is offered only while another device holds the shell, and it is
-// bound to the pane's own output subscription to that shell, whose end gives the hold back.
+// `Take the terminal` and its confirm: whether the confirm is open, whether the take is out, and
+// why the last one was refused. The hook never derives the holder; the fold in `state.ts` owns it,
+// so a served take closes the confirm and the line moves only when the change reaches the fold.
+// The take is always forced, since it is offered only while another device holds the shell, and
+// it is bound to the pane's own output subscription to that shell, whose end gives the hold back.
 //
 // The state is scoped to the shell, that subscription and the device the take would move the shell
 // off, so a pane showing another shell, or the same one through a new subscription, starts closed
@@ -12,7 +12,8 @@
 
 import { useCallback } from "react";
 
-import type { SessionTakeControlRequest } from "@ai-sidekicks/contracts/pty";
+import type { TerminalControlTakeRequest } from "@ai-sidekicks/contracts/terminal";
+import type { DeviceId } from "@ai-sidekicks/contracts/trust-statement";
 
 import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
@@ -22,13 +23,13 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 
 /** The shell a take is for, and the pane's output subscription the hold is bound to. */
 export type TakeShellTarget = Pick<
-  SessionTakeControlRequest,
+  TerminalControlTakeRequest,
   "sessionId" | "terminalId" | "outputSubscriptionId"
 >;
 
 /** Where the take stands, and the presses that move it. */
 export interface UseTakeShellResult {
-  /** Whether the confirm is open in place of `Take the shell`. */
+  /** Whether the confirm is open in place of `Take the terminal`. */
   readonly isConfirming: boolean;
   /**
    * Whether a take is out; meanwhile the confirm's buttons say they are unavailable, and their
@@ -57,15 +58,15 @@ const CONFIRMING_TAKE_SHELL: TakeShellPhase = {
 };
 
 /**
- * Drive `Take the shell`, its confirm and the forced `session.takeControl` it sends, against the
- * shell's holder as the fold read it (`holderDeviceId`, `null` while nobody holds it). A served
- * take closes the confirm and sets no holder: the daemon accepting a take is not this device now
- * holding the shell. A refused take keeps the confirm open with the refusal beside it.
+ * Drive `Take the terminal`, its confirm and the forced `terminal.control.take` it sends, against
+ * the shell's holder as the fold read it (`holderDeviceId`, `null` while nobody holds it). A
+ * served take closes the confirm and sets no holder: the daemon accepting a take is not this
+ * device now holding the shell. A refused take keeps the confirm open with the refusal beside it.
  */
 export function useTakeShell(
   bridge: PlatformBridge,
   target: TakeShellTarget,
-  holderDeviceId: string | null,
+  holderDeviceId: DeviceId | null,
 ): UseTakeShellResult {
   const { sessionId, terminalId, outputSubscriptionId } = target;
   const { value: phase, publish } = useSubjectScopedState(
@@ -84,7 +85,7 @@ export function useTakeShell(
       return;
     }
     publish({ isConfirming: true, isInFlight: true, refusal: undefined });
-    const reply = await callDaemon(bridge, "session.takeControl", {
+    const reply = await callDaemon(bridge, "terminal.control.take", {
       sessionId,
       terminalId,
       outputSubscriptionId,

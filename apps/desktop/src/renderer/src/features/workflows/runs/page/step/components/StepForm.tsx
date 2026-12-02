@@ -8,6 +8,7 @@ import type {
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { refusalCause } from "#renderer/lib/code-words.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -20,8 +21,8 @@ import { ActionButton } from "#renderer/features/workflows/components/ActionButt
 /**
  * A step blocked on a form, answered in the step panel: the node's prompt over one field per
  * entry of its input, and `Submit`, which is what `Answer this run` presses. Until the form is
- * read it reads `Loading the form…`; a read that fails reads `Could not load the form` with
- * `Try again`.
+ * read it reads `Loading…`; a read that fails reads `Couldn't load form` with
+ * `Try again`. A press the field checks hold is sent once they answer, under the form's own line.
  */
 export function StepForm(props: {
   readonly bridge: PlatformBridge;
@@ -41,15 +42,15 @@ export function StepForm(props: {
     read.kind === "read",
   );
   if (read.kind === "reading") {
-    return <LoadingNotice clock={clock} placement="block" title="Loading the form…" />;
+    return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
   }
   if (read.kind === "failed") {
     return (
       <Nothing
         kind="error"
         placement="block"
-        title="Could not load the form"
-        detail={read.refusal.detail}
+        title="Couldn't load form"
+        detail={refusalCause(read.refusal.code, read.refusal.reason, read.refusal.detail)}
         action={<TryAgainButton onPress={form.readAgain} />}
         attempt={read.refusal}
       />
@@ -74,18 +75,13 @@ export function StepForm(props: {
         idPrefix={idPrefix}
         pickFolder={() => props.bridge.native.showOpenDialog({ purpose: "pickFolder" })}
       />
-      {form.draftRefusal === undefined ? null : (
-        <InlineRefusal code={form.draftRefusal.code} detail={form.draftRefusal.detail} />
-      )}
+      {form.draftRefusal === undefined ? null : <InlineRefusal {...form.draftRefusal} />}
       <div className="meridian-workflow-step__answer">
         <ActionButton type="submit" tone="primary" disabled={isSending}>
           Submit
         </ActionButton>
         {form.submitState.kind === "refused" ? (
-          <InlineRefusal
-            code={form.submitState.refusal.code}
-            detail={form.submitState.refusal.detail}
-          />
+          <InlineRefusal {...form.submitState.refusal} />
         ) : null}
       </div>
     </form>

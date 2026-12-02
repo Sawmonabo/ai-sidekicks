@@ -2,18 +2,21 @@
 // app will soon draw markdown or on the first request, and hands it the parser: the module the
 // first worker compiled and sent back, which every later worker only instantiates. That module is
 // handed to the page's own parser too, at an idle moment, which parses the blocks a body mounts,
-// and the compression module a worker compiles while the page's text codec wants one goes to
-// that codec; the worker parses what the page does not: a streaming tail, a block too long to parse
-// on the page, a long table's pieces, and every block while the page's parser could not start. It
-// sends each text to parse and hands back the parser's binary tree; a reply's markdown as the UTF-8
-// bytes of its pieces, moved to the worker, or a drawn part's tree as a copy, to be made into what
-// it copies as; and it answers each of the worker's asks for a long table's undrawn rows from the
-// table the page drew, with the rows one slice writes, so no task on the page grows with a text or
-// a table. When the worker stops, fails to load or run the parser, sends what cannot be read or an
-// ask no copied table answers, or leaves a request unanswered past its deadline, it ends that
-// worker and fails every request still waiting; the next request starts a new one. A worker left
-// unused for a minute, with no turn holding it awake, is ended to give its memory back while the
-// compiled module stays; a request sent while a new worker loads waits in the worker's own queue.
+// and the compression module, the fuzzy matcher and the workflow checks a worker compiles while the
+// page's text codec, matcher or checks want one go to them, the checks' only once something first
+// asks for them and the matcher's again when a list asks after its load failed; the worker
+// parses what the page does not: a streaming tail, a block too long to parse on the page, a long
+// table's pieces, and every block while the page's parser could not start. It sends each text to
+// parse and hands back the parser's binary tree; a reply's markdown as the UTF-8 bytes of its
+// pieces, moved to the worker, or a drawn part's tree as a copy, to be made into what it copies
+// as; and it answers each of the worker's asks for a long table's undrawn rows from the table the
+// page drew, with the rows one slice writes, so no task on the page grows with a text or a table.
+// When the worker stops, fails to load or run the parser, sends what cannot be read or an ask no
+// copied table answers, or leaves a request unanswered past its deadline, it ends that worker and
+// fails every request still waiting; the next request starts a new one, and a module still on its
+// way starts one at once. A worker left unused for a minute, with no turn holding it awake, is
+// ended to give its memory back while the compiled module stays; a request sent while a new
+// worker loads waits in the worker's own queue.
 
 import type { Table } from "mdast";
 
@@ -35,14 +38,16 @@ import { drawnTreeLength, drawnTreeText, type CopyFlavor, type DrawnTree } from 
 import { appPageParser, type PageParser } from "../parse/page-parser.js";
 import { piecedRowsOf } from "../parse/pieced-table.js";
 import { holdTableRows, passTableRows } from "../parse/table-rows.js";
+import { appFuzzyMatcherLoad, appWorkflowChecks, type PageModuleLoad } from "./page-module-load.js";
 import type {
-  CompiledTextCompression,
+  CompiledPageModule,
   MarkdownCutAnswer,
   MarkdownParseAnswer,
   MarkdownWorkerMade,
   MarkdownWorkerMessage,
   MarkdownWorkerReply,
   MarkdownWorkerRequest,
+  PageModuleCompileRequest,
 } from "./messages.js";
 
 /** What a drawn part copies as: its text, and its HTML when the worker made it with the text. */
@@ -86,6 +91,10 @@ export class MarkdownWorkerConnection {
   public readonly pageParser: PageParser;
   /** The page's text codec, which this connection hands the compression module to. */
   public readonly textCompression: TextCompression;
+  /** The page's fuzzy matcher's module, which every worker compiles until it is in hand. */
+  public readonly fuzzyMatcher: PageModuleLoad;
+  /** The page's workflow checks, which this connection has compiled on first need. */
+  public readonly workflowChecks: PageModuleLoad;
   readonly #startWorker: MarkdownWorkerStart;
   readonly #view: Window;
   /** Each request to make a copy sent and not answered, by its id. */
@@ -120,18 +129,23 @@ export class MarkdownWorkerConnection {
 
   /**
    * `view` is the window whose thread encodes and decodes the texts, a slice at a time, and starts
-   * `pageParser` in an idle moment; `textCompression` takes the codec module the worker compiles.
+   * `pageParser` in an idle moment; `textCompression` takes the codec module the worker compiles,
+   * `fuzzyMatcher` the matcher's and `workflowChecks` the checks'.
    */
   public constructor(
     startWorker: MarkdownWorkerStart,
     view: Window,
     pageParser: PageParser,
     textCompression: TextCompression,
+    fuzzyMatcher: PageModuleLoad,
+    workflowChecks: PageModuleLoad,
   ) {
     this.#startWorker = startWorker;
     this.#view = view;
     this.pageParser = pageParser;
     this.textCompression = textCompression;
+    this.fuzzyMatcher = fuzzyMatcher;
+    this.workflowChecks = workflowChecks;
   }
 
   /**
@@ -140,6 +154,22 @@ export class MarkdownWorkerConnection {
    */
   public get startCount(): number {
     return this.#startCount;
+  }
+
+  /**
+   * Asks a worker to compile the workflow checks' module where it is neither in hand nor on its
+   * way, starting one if none runs; a worker that cannot start leaves the checks failed.
+   */
+  public wantWorkflowChecks(): void {
+    this.#want(this.workflowChecks, "compile-workflow-checks");
+  }
+
+  /**
+   * Asks a worker to compile the fuzzy matcher's module again where its load failed, starting one
+   * if none runs; a worker that cannot start leaves the matcher failed.
+   */
+  public wantFuzzyMatcher(): void {
+    this.#want(this.fuzzyMatcher, "compile-fuzzy-matcher");
   }
 
   /**
@@ -308,6 +338,25 @@ export class MarkdownWorkerConnection {
     }, deadlineMs);
   }
 
+  /** Asks for `load`'s module with `kind` where it is neither in hand nor on its way. */
+  #want(load: PageModuleLoad, kind: PageModuleCompileRequest["kind"]): void {
+    if (!load.want()) {
+      return;
+    }
+    this.#lastUseMs = performance.now();
+    const port = this.#port;
+    if (port !== undefined) {
+      port.postMessage({ kind });
+      return;
+    }
+    try {
+      // The new worker's load asks for the module, which is wanted now.
+      this.#open();
+    } catch (error: unknown) {
+      load.fail(error);
+    }
+  }
+
   #open(): MarkdownWorkerPort {
     const port = this.#startWorker();
     this.#startCount += 1;
@@ -322,10 +371,14 @@ export class MarkdownWorkerConnection {
     };
     this.#port = port;
     this.#armIdleCheck(port, MARKDOWN_WORKER_IDLE_STOP_MS);
+    // Every worker compiles the matcher's module until one is in hand, after a failure too.
+    this.fuzzyMatcher.want();
     port.postMessage({
       kind: "load",
       parser: this.#parser,
       shouldCompileTextCompression: this.textCompression.isModuleWanted,
+      shouldCompileFuzzyMatcher: this.fuzzyMatcher.isModuleWanted,
+      shouldCompileWorkflowChecks: this.workflowChecks.isModuleWanted,
     });
     return port;
   }
@@ -341,6 +394,12 @@ export class MarkdownWorkerConnection {
         return;
       case "text-compression":
         this.#handToTextCompression(reply.textCompression);
+        return;
+      case "fuzzy-matcher":
+        this.fuzzyMatcher.provide(reply.fuzzyMatcher);
+        return;
+      case "workflow-checks":
+        this.workflowChecks.provide(reply.workflowChecks);
         return;
       case "load-failed":
         // Compiled again by the next worker, since what failed may have been the module handed.
@@ -395,7 +454,7 @@ export class MarkdownWorkerConnection {
    * compiled none, which is recorded, and after which the page holds every chunk plain until a
    * later worker compiles one.
    */
-  #handToTextCompression(textCompression: CompiledTextCompression): void {
+  #handToTextCompression(textCompression: CompiledPageModule): void {
     if (textCompression.status === "compiled") {
       this.textCompression.provide(textCompression.module);
       return;
@@ -621,6 +680,26 @@ export class MarkdownWorkerConnection {
     clearTimeout(this.#parseWatchdog);
     clearTimeout(this.#idleCheck);
     this.#port = undefined;
+    // A module's compile, if one was asked of this worker, is gone with it; one still wanted after
+    // that is asked of a new worker at once, since nothing else would start one.
+    this.fuzzyMatcher.dropLoad();
+    this.workflowChecks.dropLoad();
+    if (this.fuzzyMatcher.isModuleWanted || this.workflowChecks.isModuleWanted) {
+      try {
+        this.#open();
+      } catch (error: unknown) {
+        this.#failWantedModules(error);
+      }
+    }
+  }
+
+  /** Fails each module still wanted when no worker can start to compile it. */
+  #failWantedModules(failure: unknown): void {
+    for (const load of [this.fuzzyMatcher, this.workflowChecks]) {
+      if (load.isModuleWanted) {
+        load.fail(failure);
+      }
+    }
   }
 }
 
@@ -720,4 +799,6 @@ export const markdownWorker: MarkdownWorkerConnection = new MarkdownWorkerConnec
   window,
   appPageParser,
   appTextCompression,
+  appFuzzyMatcherLoad,
+  appWorkflowChecks,
 );

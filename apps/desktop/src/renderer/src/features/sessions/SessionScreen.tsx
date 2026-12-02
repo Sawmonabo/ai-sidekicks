@@ -8,10 +8,16 @@
 // transcript's and each pane's frame at its place and width, with no body, since each reads the
 // session, and the composer's resting space held empty below them, so nothing moves when the store
 // opens. A pane another screen asked this session for (Review from a workflow run's page) opens
-// once the restore has landed. A save that failed raises one banner under the header; its code goes
-// to the window's diagnostic capture, as does every part of a saved arrangement the restore left
-// closed. The screen is not remounted between two open sessions, so banners are scoped to (bridge,
-// session): the arriving session reads an empty column, and a bridge replacement clears it too.
+// once the restore has landed. A save that failed raises one banner under the header, beside the
+// banners the session's standing notices raise; its code goes to the window's diagnostic capture,
+// as does every part of a saved arrangement the restore left closed. The router keys the screen by
+// session, so the arriving session mounts its own screen and reads an empty column; banners are
+// scoped to the bridge too, so a bridge replacement clears the column.
+//
+// Each region draws under its own error boundary: the header, the save-failure banners, the notice
+// banners, the catching-up line and the composer here, the transcript and every pane in their pane
+// bodies. A region that throws while drawing reads as one line with `Retry` where it stood, and the
+// rest keep drawing.
 //
 // The screen carries the height the transcript and the composer share as a custom property, so the
 // composer's draft can cap itself at a share of the conversation's. It is measured on resize only:
@@ -21,6 +27,8 @@
 import "./SessionScreen.css";
 
 import { useCallback, useMemo } from "react";
+
+import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 
 import {
   diagnosticStampAt,
@@ -35,12 +43,14 @@ import { routeSessionId } from "#renderer/routing/readers.js";
 import { type AppRoute } from "#renderer/routing/routes.js";
 import { type WindowStore } from "#renderer/store/window/store.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
+import { type DismissedSessionNotices } from "#renderer/store/session/open/dismissed-notices.js";
 import { type DraftStore } from "#renderer/store/drafts.js";
 import { isUnreadableRecordRefusal } from "#renderer/store/persistence/durable-view-state.js";
 import { type UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 
 import { SessionHeader } from "./header/components/SessionHeader.js";
-import { SessionBannerRow } from "./components/SessionBannerRow.js";
+import { SessionBannerRow } from "./banners/components/SessionBannerRow.js";
+import { SessionNoticeBanners } from "./banners/components/SessionNoticeBanners.js";
 import { SessionCatchUpLine } from "./components/SessionCatchUpLine.js";
 import { SessionPaneLayout } from "./pane-layout/components/SessionPaneLayout.js";
 import { PaneBody } from "./pane-layout/components/PaneBody.js";
@@ -48,7 +58,11 @@ import { usePaneLayoutStore } from "./pane-layout/hooks/usePaneLayoutStore.js";
 import type { SessionPane } from "./pane-layout/state.js";
 import { usePaneLayoutPersistence } from "./pane-layout/hooks/usePaneLayoutPersistence.js";
 import { usePaneOpenRequests } from "./pane-layout/hooks/usePaneOpenRequests.js";
-import { findComposerRenderers } from "#renderer/registries/composer/registry.js";
+import {
+  findComposerRenderers,
+  type ComposerProps,
+  type ComposerRenderer,
+} from "#renderer/registries/composer/registry.js";
 import { parsePaneAddress } from "#renderer/routing/panes/parse-address.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
@@ -60,7 +74,7 @@ import {
   raiseSessionBanner,
   sessionBannerKey,
   type SessionBanner,
-} from "./banners.js";
+} from "./banners/column.js";
 
 /** What the session screen is handed: the stores it reads and the pane board it mounts. */
 export interface SessionScreenProps {
@@ -81,6 +95,11 @@ export interface SessionScreenProps {
    * session is not open, and this screen sends it to the window's diagnostic capture.
    */
   readonly rereadSession: (sessionId: string) => Refusal | undefined;
+  /**
+   * The notice banners put away in one session, held on its open entry so a dismissal outlives
+   * this screen; `undefined` while the session is not open.
+   */
+  readonly dismissedNoticesFor: (sessionId: string) => DismissedSessionNotices | undefined;
 }
 
 /** The session screen: header, banners, catching-up line, pane layout and composer region. */
@@ -109,6 +128,13 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       );
     },
     [clock, settleBanners],
+  );
+
+  const folderReadRefused = useCallback(
+    (repoMountId: string, refusal: Refusal) => {
+      recordRefusal(clock, "lost-folder-not-read", `mount ${repoMountId}`, refusal);
+    },
+    [clock],
   );
 
   const dismiss = useCallback(
@@ -216,15 +242,42 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     throw new Error("no body is registered for the transcript pane kind");
   }
 
+  const dismissedNotices =
+    sessionId === undefined ? undefined : props.dismissedNoticesFor(sessionId);
   const conversation = (
     <div className="meridian-session-screen__conversation">
       <div className="meridian-session-screen__head">
-        <SessionHeader sessionId={sessionId} />
-        {banners.map((banner) => (
-          <SessionBannerRow key={sessionBannerKey(banner)} banner={banner} onDismiss={dismiss} />
-        ))}
+        <ErrorBoundary regionName="The session header" clock={clock}>
+          <SessionHeader sessionId={sessionId} />
+        </ErrorBoundary>
+        <ErrorBoundary regionName="The save-failure banners" clock={clock}>
+          {banners.map((banner) => (
+            <SessionBannerRow
+              key={sessionBannerKey(banner)}
+              words={banner.words}
+              onDismiss={() => {
+                dismiss(sessionBannerKey(banner));
+              }}
+            />
+          ))}
+        </ErrorBoundary>
+        {props.sessionStore === undefined ||
+        sessionId === undefined ||
+        dismissedNotices === undefined ? null : (
+          <ErrorBoundary regionName="The notice banners" clock={clock}>
+            <SessionNoticeBanners
+              bridge={props.bridge}
+              sessionId={sessionId}
+              sessionStore={props.sessionStore}
+              dismissed={dismissedNotices}
+              onFolderReadRefused={folderReadRefused}
+            />
+          </ErrorBoundary>
+        )}
         {props.sessionStore === undefined ? null : (
-          <SessionCatchUpLine sessionStore={props.sessionStore} onTryAgain={tryAgain} />
+          <ErrorBoundary regionName="The catching-up line" clock={clock}>
+            <SessionCatchUpLine sessionStore={props.sessionStore} onTryAgain={tryAgain} />
+          </ErrorBoundary>
         )}
       </div>
       <div className="meridian-session-screen__transcript">
@@ -243,13 +296,16 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
         </div>
       ) : (
         <div className="meridian-session-screen__composer">
-          {composer.open({
-            sessionStore: props.sessionStore,
-            bridge: props.bridge,
-            frameStore: props.frameStore,
-            draftStore: props.draftStore,
-            route: props.route,
-          })}
+          <ErrorBoundary regionName="The composer" clock={clock}>
+            <OpenComposer
+              renderOpen={composer.open}
+              sessionStore={props.sessionStore}
+              bridge={props.bridge}
+              frameStore={props.frameStore}
+              draftStore={props.draftStore}
+              route={props.route}
+            />
+          </ErrorBoundary>
         </div>
       )}
     </div>
@@ -273,6 +329,14 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
 
 /** The transcript's identity as a pane, the one the conversation mounts. */
 const CONVERSATION_PANE_ID = "conversation";
+
+/** The open composer, drawn from its own render so a throw in the renderer lands in its boundary. */
+function OpenComposer(
+  props: ComposerProps & { readonly renderOpen: ComposerRenderer },
+): React.ReactNode {
+  const { renderOpen, ...composerProps } = props;
+  return renderOpen(composerProps);
+}
 
 /**
  * Write the height the transcript and the composer share onto the screen as

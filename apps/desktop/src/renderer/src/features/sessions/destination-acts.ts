@@ -8,17 +8,15 @@
 // heuristic standing in for it.
 
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
-import type { AttentionItem } from "@ai-sidekicks/contracts/attention";
+import type { SessionAttentionItem } from "#renderer/store/attention/summary.js";
 import { settleSessionStart } from "./start.js";
 
 /** Every act the sessions destination performs, already bound to its context. */
 export interface SessionDestinationActs {
   readonly openSession: (sessionId: string) => void;
-  readonly openAttentionItem: (item: AttentionItem) => void;
+  readonly openAttentionItem: (item: SessionAttentionItem) => void;
   /** What a session started here settles into, for both ways of starting one. */
   readonly settleStartedSession: (sessionId: string) => void;
-  /** Declares the daemon's directory stale, so this destination's list re-reads it. */
-  readonly recheckSessionDirectory: () => void;
 }
 
 /**
@@ -46,8 +44,5 @@ export function sessionDestinationActs(
         sessionId,
       });
     },
-    // After a create whose reply could not be read, the session may exist under an id nothing
-    // in this window holds; the directory read is what would name it.
-    recheckSessionDirectory: recheckDirectory,
   };
 }

@@ -1,163 +1,283 @@
-// A background service played by a test, for the supervisor's suites: what each connect meets,
-// how each call is answered, and the processes main starts, finds and ends, each exiting a second
-// after it is ended.
+// A background service played by a test behind a fake client helper, for the supervisor's suites:
+// what each connect meets, how each call is answered, the processes main starts and the endings it
+// asks the helper for, each ending settling a second after it began.
 
+import type { DaemonEndingOutcome, DaemonEndingRequest } from "@ai-sidekicks/client-sdk";
 import {
-  JsonRpcClient,
-  JsonRpcRemoteError,
-  JsonRpcTransportUnavailableError,
-  type ClientTransport,
-  type DaemonConnection as DaemonClientConnection,
-  type DaemonConnectionObserver,
-} from "@ai-sidekicks/client-sdk";
-import { JSONRPC_VERSION, type JsonRpcRequest } from "@ai-sidekicks/contracts/jsonrpc/message";
+  DAEMON_REPAIRING_CODE,
+  type DaemonRepairingDetails,
+} from "@ai-sidekicks/contracts/daemon/recovery";
+import type { ServiceStatusFile } from "@ai-sidekicks/contracts/daemon/service-status";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import {
+  CONNECTION_UNAVAILABLE_CODE,
+  type JsonRpcError,
+} from "@ai-sidekicks/contracts/jsonrpc/message";
+import {
+  CONNECTION_VERSION_MISMATCH_CODE,
   CURRENT_PROTOCOL_VERSION,
-  NEGOTIATION_VERSION_MISMATCH_CODE,
-  type DaemonHelloAck,
+  type ConnectionInitializeResponse,
 } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
-import { DAEMON_REPAIRING_CODE } from "@ai-sidekicks/contracts/daemon/recovery";
-import type { DaemonStatusReadResponse } from "@ai-sidekicks/contracts/daemon/status";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
-import { DeviceIdSchema, type DeviceId } from "@ai-sidekicks/contracts/trust-statement";
+import type { DeviceId } from "@ai-sidekicks/contracts/trust-statement";
 import { expect, vi } from "vitest";
 
-import type { DaemonConnection } from "#shared/daemon/status-topic.js";
+import { NOT_ANSWERING_MESSAGE, type DaemonConnection } from "#shared/daemon/status-topic.js";
 import type { MainDiagnosticLog } from "../diagnostic-log.js";
+import {
+  DaemonRefusal,
+  type ClientHelperConnectOutcome,
+  type ClientHelperListener,
+} from "./client/process.js";
 import { DaemonLink } from "./link/status.js";
-import { DaemonSupervisor } from "./supervisor.js";
-import type { ServiceEnding, ServiceExit, ServiceProcess } from "./service/process.js";
+import type { ServiceExit, StartedService } from "./service/start.js";
+import { DaemonSupervisor, type DaemonSupervisorOptions } from "./supervisor.js";
 
 /** The process id of the service the supervisor finds running. */
 export const FOUND_SERVICE_PROCESS_ID = 3000;
 
-/** The service's own device id, which its hello names as the calling device. */
-export const SERVICE_DEVICE_ID: DeviceId = DeviceIdSchema.parse("service-device");
+/** How long each ending the fake helper runs takes to settle, as the process ends. */
+export const ENDING_MS = 1_000;
 
-/** A service on the protocol main speaks. */
-export const COMPATIBLE_HELLO: DaemonHelloAck = {
-  compatible: true,
-  protocolVersion: CURRENT_PROTOCOL_VERSION,
-  deviceId: SERVICE_DEVICE_ID,
-};
+/** The handshake deadline the fake helper reports. */
+export const HANDSHAKE_DEADLINE_MS = 8_000;
 
-/** A service on a newer protocol than main speaks. */
-export const INCOMPATIBLE_HELLO: DaemonHelloAck = {
-  compatible: false,
-  protocolVersion: "2027-01-01",
-  deviceId: SERVICE_DEVICE_ID,
-  reason: "version.floor_exceeded",
-  daemonSupportedProtocols: ["2027-01-01"],
-};
-
-/** One connection the scripted service opened: the requests main sent, and its close. */
+/** One link a connect opened: the methods main called on it, and whether main closed it. */
 export interface ScriptedLink {
   readonly requests: string[];
-  /** The service drops the connection with `reason`. */
-  closeWith(reason: Error): void;
   /** Whether main closed it. */
   readonly isClosedByMain: () => boolean;
 }
 
-/** How the scripted service answers a call: at once, after `delayMs`, refused, or never. */
-export type CallAnswer = "answered" | { readonly delayMs: number } | "refused" | "silent";
+/** The link a connect opened, and the rejections of the calls still unanswered on it. */
+interface OpenLink {
+  readonly link: ScriptedLink;
+  isClosed: boolean;
+  readonly unanswered: Set<(failure: Error) => void>;
+}
+
+/** How the scripted service answers a call: at once, refused, or never. */
+export type CallAnswer = "answered" | "refused" | "silent";
 
 /**
- * How the scripted service answers the next connect; `repairing` refuses the hello while so, with
- * the refusal's `fields` as the service sends them.
+ * What a connect meets: no socket, a link (`compatible` or not), a service still writing its
+ * token, one repairing with the refusal's `fields`, or nothing until the client's wait runs out.
  */
 export type ConnectAnswer =
   | { readonly kind: "absent" }
-  | { readonly kind: "answering"; readonly hello: DaemonHelloAck; readonly answersPing: boolean }
+  | { readonly kind: "answering"; readonly isCompatible?: boolean }
+  | { readonly kind: "noToken" }
   | { readonly kind: "repairing"; readonly fields: Record<string, unknown> }
   | { readonly kind: "silent" };
+
+/** One connect main made: when, and whether it waited for a starting service. */
+export interface ScriptedConnect {
+  readonly at: number;
+  readonly waitsForStart: boolean;
+}
+
+/** The refusal a connect meets where no socket answers. */
+const NO_SOCKET: JsonRpcError = {
+  code: JsonRpcErrorCode.DomainRefusal,
+  message: "the service is not listening",
+  data: { type: CONNECTION_UNAVAILABLE_CODE, category: "unavailable" },
+};
 
 /** A background service played by the test: what each connect meets, and the starts asked for. */
 export class ScriptedService {
   public readonly links: ScriptedLink[] = [];
-  public readonly connectTimes: number[] = [];
+  public readonly connects: ScriptedConnect[] = [];
   public readonly startTimes: number[] = [];
-  /** Each process main ended, as its id and the cause it gave. */
-  public readonly endedServices: string[] = [];
-  /** Each ending main asked for, in order. */
-  public readonly endings: ServiceEnding[] = [];
-  /** When each `daemon.stop` or `daemon.restart` reached the service. */
-  public readonly stopsReceivedAt: number[] = [];
+  /** Each ending main asked for, in order: `stop`, `restart`, or `process <id>`, with when. */
+  public readonly endings: { readonly at: number; readonly ending: string }[] = [];
   /** The process id the status read reports: the found service's until a start replaces it. */
   public runningProcessId: number = FOUND_SERVICE_PROCESS_ID;
-  /** Whether the status read names the service's process; an older protocol's reply may not. */
-  public isIdentityReported = true;
-  /** Whether ending a process fails, as a failed look at the system would. */
-  public isEndingFailing = false;
+  /** What the client's ending answers. */
+  public endingOutcome: DaemonEndingOutcome = { end: "exited" };
+  /** What the status file holds. */
+  public statusFile: ServiceStatusFile | undefined;
   readonly #exits = new Map<number, PromiseWithResolvers<ServiceExit>>();
   /** How a link answers `daemon.flush`. */
   public flushAnswer: CallAnswer = "answered";
-  /** How a link answers `daemon.stop` and `daemon.restart`. */
-  public stopAnswer: CallAnswer = "answered";
   /** How a link answers `daemon.status.read`. */
   public statusReadAnswer: CallAnswer = "answered";
-  /** The abort signal each connect was handed, in order. */
-  public readonly connectSignals: AbortSignal[] = [];
-  /** Failures the next connects meet, in order, before `connectAnswer` applies. */
-  public readonly connectFailures: Error[] = [];
+  /** What a probe meets. */
   public connectAnswer: ConnectAnswer = { kind: "absent" };
-  /** What a start leaves the next connect meeting; `undefined` makes the start fail. */
-  public afterStart: ConnectAnswer | undefined = {
-    kind: "answering",
-    hello: COMPATIBLE_HELLO,
-    answersPing: true,
+  /** What the wait for a starting service meets; `undefined` meets what a probe does. */
+  public waitAnswer: ConnectAnswer | undefined;
+  /** What a start leaves connects meeting; `undefined` makes the start fail. */
+  public afterStart: ConnectAnswer | undefined = { kind: "answering" };
+  /** Whether main ended the helper at quit. */
+  public isHelperDisposed = false;
+  #listener: ClientHelperListener | undefined;
+  #current: OpenLink | undefined;
+
+  /** The client helper the supervisor drives, over this service. */
+  public readonly helper: DaemonSupervisorOptions["helper"] = {
+    listen: (listener) => {
+      this.#listener = listener;
+    },
+    connect: (waitsForStart) => this.#connect(waitsForStart),
+    closeLink: () => {
+      this.#closeCurrent();
+    },
+    dispose: () => {
+      this.isHelperDisposed = true;
+      this.#closeCurrent();
+    },
+    call: (method) => this.#call(method),
+    subscribe: () => () => undefined,
+    facts: () =>
+      Promise.resolve({
+        kind: "helper.started",
+        handshakeDeadlineMs: HANDSHAKE_DEADLINE_MS,
+        flushWaitMs: ENDING_MS,
+        statusFile: { path: "status.json" },
+      }),
+    endDaemon: (request: DaemonEndingRequest) => this.#ending(request),
+    endDaemonProcess: (identity: ProcessIdentity) =>
+      this.#ending(`process ${String(identity.processId)}`),
+    readProcessIdentity: (processId: number) => Promise.resolve(identityOf(processId)),
   };
 
-  public connect = (
-    observer: DaemonConnectionObserver,
-    signal: AbortSignal,
-  ): Promise<DaemonClientConnection> => {
-    this.connectTimes.push(Date.now());
-    this.connectSignals.push(signal);
-    const failure = this.connectFailures.shift();
-    if (failure !== undefined) {
-      return Promise.reject(failure);
-    }
-    const answer = this.connectAnswer;
-    if (answer.kind === "absent") {
-      return Promise.reject(
-        new JsonRpcTransportUnavailableError(
-          "/run/daemon.sock",
-          Object.assign(new Error("no"), { code: "ENOENT" }),
-        ),
-      );
-    }
-    if (answer.kind === "repairing") {
-      return Promise.reject(
-        new JsonRpcRemoteError(JsonRpcErrorCode.InvalidRequest, "repairing the database file", {
-          type: DAEMON_REPAIRING_CODE,
-          fields: answer.fields,
-        }),
-      );
-    }
-    if (answer.kind === "silent") {
-      return new Promise(() => undefined);
-    }
-    return Promise.resolve(this.#open(observer, answer.hello, answer.answersPing));
-  };
-
-  public startService = (): Promise<ServiceProcess> => {
+  public startService = (): Promise<StartedService> => {
     this.startTimes.push(Date.now());
     if (this.afterStart === undefined) {
-      return Promise.reject(Object.assign(new Error("spawn node ENOENT"), { code: "ENOENT" }));
+      return Promise.reject(
+        Object.assign(new Error("spawn sidekicks-daemon ENOENT"), { code: "ENOENT" }),
+      );
     }
     this.connectAnswer = this.afterStart;
+    this.waitAnswer = undefined;
     this.runningProcessId = 4000 + this.startTimes.length;
-    return Promise.resolve(this.#processOf(this.runningProcessId));
+    const processId = this.runningProcessId;
+    const exited = this.#exitOf(processId);
+    let hasExited = false;
+    void exited.promise.then(() => {
+      hasExited = true;
+    });
+    return Promise.resolve({
+      processId,
+      hasExited: () => hasExited,
+      whenExited: () => exited.promise,
+    });
   };
 
-  public attachServiceProcess = (identity: ProcessIdentity): ServiceProcess =>
-    this.#processOf(identity.processId);
+  public readServiceStatus = (): Promise<ServiceStatusFile | undefined> =>
+    Promise.resolve(this.statusFile);
 
-  /** The process with `processId` exits as `exit` says. */
+  /** The started process with `processId` exits as `exit` says. */
   public exit(processId: number, exit: ServiceExit): void {
     this.#exitOf(processId).resolve(exit);
+  }
+
+  /** The open link is lost: the client fails the calls on it and reports it `state`. */
+  public loseLink(state: "silent" | "down" = "silent"): void {
+    this.#failUnanswered();
+    this.#listener?.linkStateChanged(state);
+  }
+
+  /** The client helper exits. */
+  public exitHelper(): void {
+    this.#closeCurrent();
+    this.#listener?.exited();
+  }
+
+  /** A starting service answers the client's wait that it is repairing, as `details` say. */
+  public answerRepairing(details: DaemonRepairingDetails): void {
+    this.#listener?.repairing(details);
+  }
+
+  #ending(ending: string): Promise<DaemonEndingOutcome> {
+    this.endings.push({ at: Date.now(), ending });
+    const outcome = this.endingOutcome;
+    return new Promise((resolve) => {
+      setTimeout(() => {
+        resolve(outcome);
+      }, ENDING_MS);
+    });
+  }
+
+  /** Closes the open link, failing every call still unanswered on it as the helper does. */
+  #closeCurrent(): void {
+    const current = this.#current;
+    if (current === undefined || current.isClosed) {
+      return;
+    }
+    current.isClosed = true;
+    this.#failUnanswered();
+  }
+
+  #failUnanswered(): void {
+    const unanswered = this.#current?.unanswered ?? new Set();
+    for (const fail of unanswered) {
+      fail(new Error(NOT_ANSWERING_MESSAGE));
+    }
+    unanswered.clear();
+  }
+
+  #connect(waitsForStart: boolean): Promise<ClientHelperConnectOutcome> {
+    this.connects.push({ at: Date.now(), waitsForStart });
+    const answer = (waitsForStart ? this.waitAnswer : undefined) ?? this.connectAnswer;
+    switch (answer.kind) {
+      case "absent":
+        return Promise.resolve({ error: NO_SOCKET });
+      case "noToken":
+        return Promise.resolve({
+          error: {
+            code: JsonRpcErrorCode.InternalError,
+            message: "The background service's token file could not be read",
+          },
+        });
+      case "repairing":
+        return Promise.resolve({
+          error: {
+            code: JsonRpcErrorCode.DomainRefusal,
+            message: "repairing the database file",
+            data: { type: DAEMON_REPAIRING_CODE, category: "unavailable", fields: answer.fields },
+          },
+        });
+      case "silent":
+        return new Promise(() => undefined);
+      case "answering": {
+        const requests: string[] = [];
+        const current: OpenLink = {
+          link: { requests, isClosedByMain: () => current.isClosed },
+          isClosed: false,
+          unanswered: new Set(),
+        };
+        this.links.push(current.link);
+        this.#current = current;
+        return Promise.resolve({
+          initializeResponse: initializeResponseOf(answer.isCompatible ?? true),
+        });
+      }
+    }
+  }
+
+  #call<Response>(method: string): Promise<Response> {
+    const current = this.#current;
+    if (current === undefined || current.isClosed) {
+      return Promise.reject(new Error(NOT_ANSWERING_MESSAGE));
+    }
+    current.link.requests.push(method);
+    const answered = Promise.withResolvers<Response>();
+    current.unanswered.add(answered.reject);
+    void this.#answer<Response>(method).then(answered.resolve, answered.reject);
+    return answered.promise;
+  }
+
+  #answer<Response>(method: string): Promise<Response> {
+    switch (method) {
+      case "daemon.flush":
+        return scripted(this.flushAnswer, { flushed: true });
+      case "daemon.status.read":
+        return scripted(this.statusReadAnswer, {
+          processIdentity: identityOf(this.runningProcessId),
+        });
+      default:
+        return new Promise(() => undefined);
+    }
   }
 
   #exitOf(processId: number): PromiseWithResolvers<ServiceExit> {
@@ -165,161 +285,45 @@ export class ScriptedService {
     this.#exits.set(processId, exited);
     return exited;
   }
-
-  /** The process with `processId`; every handle to one process id sees the same exit. */
-  #processOf(processId: number): ServiceProcess {
-    const exited = this.#exitOf(processId);
-    let hasExited = false;
-    void exited.promise.then(() => {
-      hasExited = true;
-    });
-    return {
-      processId,
-      hasExited: () => hasExited,
-      whenExited: () => exited.promise,
-      // An ended service exits 1 second later, inside the 2 seconds before its kill.
-      end: (ending) => {
-        this.endedServices.push(`${String(processId)} ${ending.cause}`);
-        this.endings.push(ending);
-        if (this.isEndingFailing) {
-          return Promise.reject(new Error("ps could not run"));
-        }
-        setTimeout(() => {
-          exited.resolve({ code: 0, signal: null });
-        }, 1_000);
-        return Promise.resolve();
-      },
-    };
-  }
-
-  #open(
-    observer: DaemonConnectionObserver,
-    hello: DaemonHelloAck,
-    answersPing: boolean,
-  ): DaemonClientConnection {
-    const requests: string[] = [];
-    let deliver: ((message: never) => void) | undefined;
-    let onClose: ((reason?: Error) => void) | undefined;
-    let isClosedByMain = false;
-    const transport: ClientTransport = {
-      send: (envelope) => {
-        if (!("id" in envelope)) {
-          return;
-        }
-        const request = envelope as JsonRpcRequest;
-        requests.push(request.method);
-        if (request.method === "daemon.stop" || request.method === "daemon.restart") {
-          this.stopsReceivedAt.push(performance.now());
-        }
-        const answer = this.#answerOf(request.method, answersPing);
-        if (answer !== undefined) {
-          const reply = (): void => {
-            observer.frameReceived();
-            deliver?.({ jsonrpc: JSONRPC_VERSION, id: request.id, ...answer.frame } as never);
-          };
-          if (answer.delayMs === 0) {
-            queueMicrotask(reply);
-          } else {
-            setTimeout(reply, answer.delayMs);
-          }
-        }
-      },
-      onMessage: (handler) => {
-        deliver = handler as (message: never) => void;
-      },
-      onClose: (handler) => {
-        onClose = handler;
-      },
-      close: () => {
-        isClosedByMain = true;
-        observer.closed(undefined);
-        onClose?.(undefined);
-        return Promise.resolve();
-      },
-    };
-    const client = new JsonRpcClient(transport, {
-      protocolVersion: CURRENT_PROTOCOL_VERSION,
-      maxQueuedValuesPerSubscription: 8,
-    });
-    // The handshake's own reply is the link's first frame.
-    observer.frameReceived();
-    this.links.push({
-      requests,
-      closeWith: (reason) => {
-        observer.closed(reason);
-        onClose?.(reason);
-      },
-      isClosedByMain: () => isClosedByMain,
-    });
-    return { client, hello, close: transport.close };
-  }
-
-  /** How the service answers `method`, or `undefined` when it leaves the call unanswered. */
-  #answerOf(
-    method: string,
-    answersPing: boolean,
-  ): { frame: { result: unknown } | { error: unknown }; delayMs: number } | undefined {
-    switch (method) {
-      case "daemon.ping":
-        return answersPing ? { frame: { result: {} }, delayMs: 0 } : undefined;
-      case "daemon.flush":
-        return scriptedAnswer(this.flushAnswer, { flushed: true });
-      case "daemon.status.read":
-        return scriptedAnswer(this.statusReadAnswer, this.#statusRead());
-      case "daemon.stop":
-      case "daemon.restart":
-        return scriptedAnswer(this.stopAnswer, { accepted: true });
-      default:
-        return undefined;
-    }
-  }
-
-  #statusRead(): DaemonStatusReadResponse | Record<string, never> {
-    if (!this.isIdentityReported) {
-      return {};
-    }
-    const readAt = new Date().toISOString();
-    return {
-      processState: "running",
-      processIdentity: {
-        processId: this.runningProcessId,
-        bootId: "boot-1",
-        processStartTime: `start of ${String(this.runningProcessId)}`,
-      },
-      version: "1.0.0",
-      protocolVersion: CURRENT_PROTOCOL_VERSION,
-      transportEndpoint: "/run/daemon.sock",
-      startedAt: readAt,
-      uptimeMs: 0,
-      dataDirectory: "/home/person/.ai-sidekicks",
-      processor: { percent: 0, readAt },
-      memory: { residentBytes: 1, readAt },
-      recovery: { overall: "healthy", sessions: [] },
-    };
-  }
 }
 
-/** The frame a scripted call answers with, or `undefined` when it never answers. */
-function scriptedAnswer(
-  answer: CallAnswer,
-  result: unknown,
-): { frame: { result: unknown } | { error: unknown }; delayMs: number } | undefined {
+/** The identity the system reads for `processId`. */
+function identityOf(processId: number): ProcessIdentity {
+  return { processId, bootId: "boot-1", processStartTime: `start of ${String(processId)}` };
+}
+
+/** The daemon's handshake answer, refusing this app's version as too old when not compatible. */
+function initializeResponseOf(isCompatible: boolean): ConnectionInitializeResponse {
+  return isCompatible
+    ? {
+        compatible: true,
+        protocolVersion: CURRENT_PROTOCOL_VERSION,
+        deviceId: "device-1" as DeviceId,
+      }
+    : {
+        compatible: false,
+        protocolVersion: "2027-01-01",
+        deviceId: "device-1" as DeviceId,
+        reason: "connection.version.floorExceeded",
+        daemonSupportedProtocols: ["2027-01-01"],
+      };
+}
+
+/** A call's answer as the scripted service gives it. */
+function scripted<Response>(answer: CallAnswer, result: unknown): Promise<Response> {
   if (answer === "silent") {
-    return undefined;
+    return new Promise(() => undefined);
   }
   if (answer === "refused") {
-    return {
-      frame: {
-        error: {
-          code: JsonRpcErrorCode.InvalidRequest,
-          message: "protocol version mismatch",
-          data: { type: NEGOTIATION_VERSION_MISMATCH_CODE },
-        },
-      },
-      delayMs: 0,
-    };
+    return Promise.reject(
+      new DaemonRefusal({
+        code: JsonRpcErrorCode.DomainRefusal,
+        message: "protocol version mismatch",
+        data: { type: CONNECTION_VERSION_MISMATCH_CODE, category: "failedPrecondition" },
+      }),
+    );
   }
-  return { frame: { result }, delayMs: answer === "answered" ? 0 : answer.delayMs };
+  return Promise.resolve(result as Response);
 }
 
 /** A supervisor over a scripted service, and every connection state its link reported. */
@@ -342,20 +346,17 @@ export function supervisorOverScriptedService(): SupervisorUnderTest {
   const log = { write: vi.fn() };
   const supervisor = new DaemonSupervisor({
     link,
-    connect: service.connect,
+    helper: service.helper,
     startService: service.startService,
-    attachServiceProcess: service.attachServiceProcess,
+    readServiceStatus: service.readServiceStatus,
     log,
   });
   return { service, link, log, supervisor, connections };
 }
 
 /** Start the supervisor with the service found running, and let the link come up. */
-export async function linkToRunningService(
-  under: SupervisorUnderTest,
-  answersPing = true,
-): Promise<void> {
-  under.service.connectAnswer = { kind: "answering", hello: COMPATIBLE_HELLO, answersPing };
+export async function linkToRunningService(under: SupervisorUnderTest): Promise<void> {
+  under.service.connectAnswer = { kind: "answering" };
   under.supervisor.start();
   await vi.advanceTimersByTimeAsync(0);
   expect(under.link.state.connection).toStrictEqual({ kind: "connected" });

@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
+import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import type { ChildRunSummary } from "@ai-sidekicks/contracts/transcript/child-run-summary";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 
@@ -30,7 +31,13 @@ function rowCarryingChildRun(
   summary: ChildRunSummary,
 ): ProjectedTranscriptRow {
   return {
-    ...runRow({ id, sequence, type: "run.started", runId: "run-parent", position: sequence }),
+    ...runRow({
+      id,
+      sequence,
+      type: "agent.run.starting",
+      runId: "run-parent",
+      position: sequence,
+    }),
     childRunSummary: summary,
   } as ProjectedTranscriptRow;
 }
@@ -74,7 +81,7 @@ describe("child-run entries — one card per child, at the row that first named 
         state: "completed",
         completeness: {
           state: "incomplete",
-          cause: "detail_fetch_failed",
+          cause: "detailFetchFailed",
           observedAt: OBSERVED_AT,
         },
       }),
@@ -86,7 +93,7 @@ describe("child-run entries — one card per child, at the row that first named 
     expect(entries[0]?.summary.state).toBe("completed");
     expect(entries[0]?.summary.completeness).toEqual({
       state: "incomplete",
-      cause: "detail_fetch_failed",
+      cause: "detailFetchFailed",
       observedAt: OBSERVED_AT,
     });
   });
@@ -105,7 +112,11 @@ describe("child-run entries — one card per child, at the row that first named 
   it("admits a child summarized onto a non-run row, which carries no attribution", () => {
     const entries = childRunEntriesOf([
       {
-        ...generalRow({ id: "g1", sequence: 1, type: "session.note" }),
+        ...generalRow({
+          id: "g1",
+          sequence: 1,
+          type: "session.renamed" satisfies SessionEventType,
+        }),
         childRunSummary: completeSummary("run-child", 2),
       } as ProjectedTranscriptRow,
     ]);
@@ -119,7 +130,7 @@ describe("handoff entries — the three members, each read as itself", () => {
       runRow({
         id: "h1",
         sequence: 1,
-        type: "subagent.started",
+        type: "agent.subagent.started",
         runId: "run-a",
         position: 1,
         payload: {
@@ -130,7 +141,7 @@ describe("handoff entries — the three members, each read as itself", () => {
       }),
     ]);
     expect(entries[0]).toMatchObject({
-      wireType: "subagent.started",
+      wireType: "agent.subagent.started",
       fromActor: "user-ana",
       toActor: "agent-reviewer",
       reason: "review requested",
@@ -142,7 +153,7 @@ describe("handoff entries — the three members, each read as itself", () => {
       runRow({
         id: "h1",
         sequence: 1,
-        type: "subagent.started",
+        type: "agent.subagent.started",
         runId: "run-a",
         position: 1,
         actor: "agent-reviewer",
@@ -159,7 +170,7 @@ describe("handoff entries — the three members, each read as itself", () => {
         runRow({
           id: "r1",
           sequence: 1,
-          type: "user.message",
+          type: "user.message.sent",
           runId: "run-a",
           position: 1,
           payload: { fromActor: "user-ana", toActor: "agent-reviewer" },
@@ -174,7 +185,7 @@ describe("handoff entries — the three members, each read as itself", () => {
       runRow({
         id: "start",
         sequence: 1,
-        type: "subagent.started",
+        type: "agent.subagent.started",
         runId: "run-a",
         position: 1,
         payload: { ...identity, toActor: "agent-reviewer" },
@@ -182,7 +193,7 @@ describe("handoff entries — the three members, each read as itself", () => {
       runRow({
         id: "done",
         sequence: 2,
-        type: "subagent.completed",
+        type: "agent.subagent.completed",
         runId: "run-a",
         position: 2,
         payload: { ...identity, toActor: "agent-reviewer" },
@@ -196,7 +207,7 @@ describe("handoff entries — the three members, each read as itself", () => {
       ...runRow({
         id: "h1",
         sequence: 1,
-        type: "subagent.started",
+        type: "agent.subagent.started",
         runId: "run-a",
         position: 1,
         payload: { childRunId: "run-from-payload" },

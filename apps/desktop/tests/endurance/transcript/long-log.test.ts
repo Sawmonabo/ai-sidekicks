@@ -52,11 +52,12 @@ import {
 } from "#renderer/features/transcript/viewport/caps.js";
 import {
   deriveTranscriptWindow,
-  type TranscriptPipelineStage,
+  type TranscriptWindowModel,
 } from "#renderer/features/transcript/window/transcript-window.js";
 import { BudgetRegistry } from "../../helpers/budget/registry.js";
 import { evaluateBudget } from "../../helpers/budget/evaluation.js";
 import { runEntitiesOf } from "#test/helpers/transcript/run-facts.js";
+import { fixtureProviderNameOf } from "#renderer/features/transcript/system-messages/provider-names.test-support.js";
 
 /**
  * The length of log this tier measures the transcript at.
@@ -119,7 +120,11 @@ function enduranceTranscript(rowCount: number): readonly ProjectedSessionEvent[]
  */
 function foldCpuMilliseconds(transcript: readonly ProjectedSessionEvent[]): number {
   const before = process.threadCpuUsage();
-  const transcriptWindow = deriveTranscriptWindow(transcript, runEntitiesOf(transcript));
+  const transcriptWindow = deriveTranscriptWindow(
+    transcript,
+    runEntitiesOf(transcript),
+    fixtureProviderNameOf,
+  );
   const spent = process.threadCpuUsage(before);
   if (transcriptWindow.rows.length === 0) {
     throw new Error("the fold produced no rows, so its timing describes nothing");
@@ -134,7 +139,11 @@ describe("endurance — the transcript's fold over a long session", () => {
     const transcript = enduranceTranscript(ENDURANCE_ROW_COUNT);
     expect(transcript).toHaveLength(ENDURANCE_ROW_COUNT);
 
-    const transcriptWindow = deriveTranscriptWindow(transcript, runEntitiesOf(transcript));
+    const transcriptWindow = deriveTranscriptWindow(
+      transcript,
+      runEntitiesOf(transcript),
+      fixtureProviderNameOf,
+    );
 
     // Every event the generator scripts is a registered kind the projection places, so every one
     // becomes a row; a window that dropped an event category would otherwise still read complete.
@@ -256,21 +265,21 @@ describe("endurance — the transcript's fold over a long session", () => {
     // Without this the walk above could pass over a fold that never cut the run: such a fold costs
     // a press about as little as a cut one, so only the rows it lists tell the two apart.
     const events = longRunEvents(LONG_RUN_EVENT_COUNT);
-    const model = deriveTranscriptWindow(events, runEntitiesOf(events));
+    const model = deriveTranscriptWindow(events, runEntitiesOf(events), fixtureProviderNameOf);
     const listRowBound = mostListRowsUnderLetGo(model.viewportRows.length, onlyRunGroupOf(model));
 
     const stage = new RunGroupFold().fold(model, new Set(), wholeRunWindowInputs());
 
-    expect(stage.window.viewportRows.length).toBeGreaterThan(listRowBound);
+    expect(stage.viewportRows.length).toBeGreaterThan(listRowBound);
   });
 
   it("negative control: a press that walks every admitted row and keeps its stage crosses the press and retention ceilings", async () => {
     // Without this the walk's ceilings could pass over a reading that timed nothing of the press
     // or a heap sample that saw nothing it kept. Each press resolves the window again for every
     // row it admits, and keeps the stage it folded.
-    const keptStages: TranscriptPipelineStage[] = [];
+    const keptStages: TranscriptWindowModel[] = [];
     const walk = await walkRunWindow(PLANTED_SWEEP_COUNT, (press) => {
-      for (let row = 0; row < press.stage.window.viewportRows.length; row += 1) {
+      for (let row = 0; row < press.stage.viewportRows.length; row += 1) {
         press.inputs.windows.windowOf(press.runGroup, RUN_WINDOW_MEASURE);
       }
       keptStages.push(press.stage);
@@ -290,7 +299,7 @@ describe("endurance — the transcript's fold over a long session", () => {
 
 /** One press of the walk, as a planted regression sees it inside the press's timing. */
 interface RunWindowPress {
-  readonly stage: TranscriptPipelineStage;
+  readonly stage: TranscriptWindowModel;
   readonly inputs: ReturnType<typeof measuredRunWindowInputs>;
   readonly runGroup: RunGroup;
 }
@@ -325,7 +334,7 @@ async function walkRunWindow(
   const heapSampler = new HeapSampler();
   expect(heapSampler.isCollectorAvailable, "this runtime gives no collector").toBe(true);
   const events = longRunEvents(LONG_RUN_EVENT_COUNT);
-  const model = deriveTranscriptWindow(events, runEntitiesOf(events));
+  const model = deriveTranscriptWindow(events, runEntitiesOf(events), fixtureProviderNameOf);
   const runGroup = onlyRunGroupOf(model);
   const inputs = measuredRunWindowInputs(RUN_WINDOW_MEASURE);
   const fold = new RunGroupFold();
@@ -357,7 +366,7 @@ async function walkRunWindow(
         const spent = process.threadCpuUsage(before);
         pressCpuMs[pressCount] = (spent.user + spent.system) / 1000;
         pressCount += 1;
-        mostListRows = Math.max(mostListRows, stage.window.viewportRows.length);
+        mostListRows = Math.max(mostListRows, stage.viewportRows.length);
       }
     }
     // The warm-up sweep's presses compile the walk; they are timed but not read.
@@ -430,7 +439,11 @@ function mostListRowsUnderLetGo(unfoldedRowCount: number, runGroup: RunGroup): n
  * length is read so the fold cannot be eliminated as dead.
  */
 function dropFoldOf(transcript: readonly ProjectedSessionEvent[]): void {
-  const rowCount = deriveTranscriptWindow(transcript, runEntitiesOf(transcript)).rows.length;
+  const rowCount = deriveTranscriptWindow(
+    transcript,
+    runEntitiesOf(transcript),
+    fixtureProviderNameOf,
+  ).rows.length;
   if (rowCount === 0) {
     throw new Error("the fold produced no rows, so nothing was measured");
   }

@@ -1,0 +1,109 @@
+// A window's message to the client helper, read as a request before anything acts on it: the
+// window is another process, so its message is checked for the shape of a request, a shell input
+// or a shell input's close, and a request that opens a call or stream under an id its asker holds
+// open is told apart.
+
+import type { ClientHelperWindowRequest } from "#shared/daemon/port-message.js";
+
+/**
+ * A window's message read as a request, a shell input or its close, or `undefined` for anything
+ * else.
+ */
+export function readWindowRequest(data: unknown): ClientHelperWindowRequest | undefined {
+  if (data === null || typeof data !== "object") {
+    return undefined;
+  }
+  const message = data as Record<string, unknown>;
+  switch (message["kind"]) {
+    case "call":
+      return isId(message["callId"]) && isRequestBody(message)
+        ? (message as ClientHelperWindowRequest)
+        : undefined;
+    case "stream.open":
+      return isId(message["streamId"]) && isRequestBody(message)
+        ? (message as ClientHelperWindowRequest)
+        : undefined;
+    case "call.cancel":
+      return isId(message["callId"]) ? (message as ClientHelperWindowRequest) : undefined;
+    case "stream.close":
+      return isId(message["streamId"]) ? (message as ClientHelperWindowRequest) : undefined;
+    case "shell.keys":
+      return isShellInput(message, "data") ? (message as ClientHelperWindowRequest) : undefined;
+    case "shell.paste":
+      return isShellInput(message, "text") ? (message as ClientHelperWindowRequest) : undefined;
+    case "shell.resubmit":
+      return isShellResubmit(message) ? (message as ClientHelperWindowRequest) : undefined;
+    case "shell.close":
+      return typeof message["outputSubscriptionId"] === "string"
+        ? (message as ClientHelperWindowRequest)
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/** The calls and streams one asker holds open, by id. */
+interface HeldRequests {
+  readonly calls: ReadonlyMap<number, unknown>;
+  readonly streams: ReadonlyMap<number, unknown>;
+}
+
+/** Whether `request` opens a call or stream under an id its asker already holds open. */
+export function isOpenedTwice(held: HeldRequests, request: ClientHelperWindowRequest): boolean {
+  switch (request.kind) {
+    case "call":
+      return held.calls.has(request.callId);
+    case "stream.open":
+      return held.streams.has(request.streamId);
+    default:
+      return false;
+  }
+}
+
+function isId(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+function isRequestBody(message: Record<string, unknown>): boolean {
+  const attachments = message["attachments"];
+  return (
+    typeof message["method"] === "string" &&
+    Array.isArray(attachments) &&
+    attachments.every((attachment) => attachment instanceof Uint8Array)
+  );
+}
+
+function isShellInput(message: Record<string, unknown>, textMember: "data" | "text"): boolean {
+  return (
+    typeof message["outputSubscriptionId"] === "string" && typeof message[textMember] === "string"
+  );
+}
+
+function isShellResubmit(message: Record<string, unknown>): boolean {
+  const writes = message["writes"];
+  return (
+    typeof message["outputSubscriptionId"] === "string" &&
+    Array.isArray(writes) &&
+    writes.every(isUnsentShellWrite)
+  );
+}
+
+// A handed-back write returns from the page, so its shape is checked against the page's copy of
+// the addon's type before the addon takes it.
+function isUnsentShellWrite(write: unknown): boolean {
+  if (write === null || typeof write !== "object") {
+    return false;
+  }
+  const { data, paste } = write as Record<string, unknown>;
+  if (typeof data !== "string") {
+    return false;
+  }
+  if (paste === undefined) {
+    return true;
+  }
+  if (paste === null || typeof paste !== "object") {
+    return false;
+  }
+  const { pasteId, isLastPart } = paste as Record<string, unknown>;
+  return typeof pasteId === "string" && typeof isLastPart === "boolean";
+}

@@ -2,11 +2,12 @@
 
 import { useEffect, type ReactElement } from "react";
 import { act, render } from "@testing-library/react";
-import {
-  QueueItemSummarySchema,
-  type QueueItemCreateRequest,
-  type QueueItemSummary,
-  type RunQueueStreamFrame,
+import type {
+  AgentQueueItemCreateRequest,
+  AgentQueueItemReorderRequest,
+  QueueItemId,
+  QueueItemSummary,
+  RunQueueStreamFrame,
 } from "@ai-sidekicks/contracts/run/queue";
 import { encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 
@@ -29,22 +30,28 @@ export const QUEUE_ITEM_A = "1a2b3c4d-5e6f-4071-8283-94a5b6c7d8e9";
 /** The second of two distinct queue items. */
 export const QUEUE_ITEM_B = "2b3c4d5e-6f70-4182-9394-a5b6c7d8e9f0";
 
-/** One row of the registered shape, at one state, one `updatedAt` and one place in the queue. */
+/**
+ * One message row of the contract's type, at one state, one `updatedAt` and one place; a
+ * not-delivered row carries a failed delivery as its reason.
+ */
 export function queueRow(
   id: string,
   state: QueueItemSummary["state"],
   updatedAt: string,
   position = 0,
 ): QueueItemSummary {
-  return QueueItemSummarySchema.parse({
-    id,
-    state,
+  const message = {
+    kind: "message",
+    id: id as QueueItemId,
     position,
     content: "Also run the linter",
-    ...(state === "not_delivered" ? { notDeliveredReason: "failed" } : {}),
+    isSentNow: false,
     createdAt: "2026-09-02T09:00:00.000Z",
     updatedAt,
-  });
+  } as const;
+  return state === "notDelivered"
+    ? { ...message, state, notDeliveredReason: { kind: "failed" } }
+    : { ...message, state };
 }
 
 /** A queued row, as the tail or the snapshot carries it. */
@@ -68,12 +75,14 @@ export function queueFeedBridge(snapshot: readonly QueueItemSummary[] = []): {
   tailedSessionIds: readonly string[];
   listedSessionIds: readonly string[];
   canceledItemIds: readonly string[];
-  retryRequests: readonly QueueItemCreateRequest[];
+  retryRequests: readonly AgentQueueItemCreateRequest[];
+  reorderRequests: readonly AgentQueueItemReorderRequest[];
 } {
   const tailedSessionIds: string[] = [];
   const listedSessionIds: string[] = [];
   const canceledItemIds: string[] = [];
-  const retryRequests: QueueItemCreateRequest[] = [];
+  const retryRequests: AgentQueueItemCreateRequest[] = [];
+  const reorderRequests: AgentQueueItemReorderRequest[] = [];
   const tails = new Set<(frame: RunQueueStreamFrame) => void>();
   const deliverFrame = (frame: RunQueueStreamFrame): void => {
     for (const onFrame of tails) {
@@ -101,6 +110,14 @@ export function queueFeedBridge(snapshot: readonly QueueItemSummary[] = []): {
       },
       retry: async (request) => {
         retryRequests.push(request);
+        return {
+          state: "queued",
+          queueItemId: request.clientIdempotencyKey as string as QueueItemId,
+          createdAt: "2026-09-02T09:00:00.000Z",
+        };
+      },
+      reorder: async (request) => {
+        reorderRequests.push(request);
       },
     },
     deliver: (item) => {
@@ -112,6 +129,7 @@ export function queueFeedBridge(snapshot: readonly QueueItemSummary[] = []): {
     listedSessionIds,
     canceledItemIds,
     retryRequests,
+    reorderRequests,
   };
 }
 
@@ -132,15 +150,16 @@ export function QueueFeedProbe(props: {
 
 /**
  * Mounts one view on a fresh reading, settles the snapshot, and returns the feed it reads and
- * the cancels and retries the stub calls recorded.
+ * the cancels, retries and reorders the stub calls recorded.
  */
 export async function openFeed(snapshot: readonly QueueItemSummary[] = []): Promise<{
   deliver: (item: QueueItemSummary) => void;
   latest: () => QueueFeed;
   canceledItemIds: readonly string[];
-  retryRequests: readonly QueueItemCreateRequest[];
+  retryRequests: readonly AgentQueueItemCreateRequest[];
+  reorderRequests: readonly AgentQueueItemReorderRequest[];
 }> {
-  const { bridge, clock, queueCalls, deliver, canceledItemIds, retryRequests } =
+  const { bridge, clock, queueCalls, deliver, canceledItemIds, retryRequests, reorderRequests } =
     queueFeedBridge(snapshot);
   let held: QueueFeed | undefined;
   render(
@@ -167,6 +186,7 @@ export async function openFeed(snapshot: readonly QueueItemSummary[] = []): Prom
     },
     canceledItemIds,
     retryRequests,
+    reorderRequests,
   };
 }
 

@@ -32,7 +32,8 @@ import {
 } from "../data/script-entries.js";
 import { defineScenario, type Scenario, type ScenarioBeat } from "../scenario.js";
 import { composeOpeningEntry, composeResolvedAgent } from "../data/opening-entries.js";
-import { SESSION_LIST_OPENING_NOTICES, SETTINGS_REPLIES } from "../data/settings-replies.js";
+import { SESSION_LIST_OPENING_NOTICES } from "../data/session-list.js";
+import { SETTINGS_REPLIES } from "../data/settings/replies.js";
 import { WORKFLOW_FIXTURE_NOW_MS } from "../data/workflow/clock.js";
 import {
   CONCURRENT_STREAMING_AGENTS,
@@ -50,6 +51,7 @@ import {
   bodyOf,
 } from "../data/transcript-bodies.js";
 import { sessionReadReply } from "../data/session-record.js";
+import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
 
 // The session and its id stems. Ids are UUID v7 values whose leading bytes are a fixed instant.
 const SESSION_ID = "019b7c40-0280-75e5-8510-ada11a5a77a5";
@@ -154,7 +156,7 @@ export function composeConversationTurn(input: ConversationTurnInput): readonly 
   const entries: ScriptEntry[] = [
     {
       atMs: nextAtMs(),
-      kind: "user.message",
+      kind: "user.message.sent",
       // The payload's actor repeats the envelope's.
       actorId: USER_YOU,
       payload: {
@@ -200,7 +202,7 @@ export function composeConversationTurn(input: ConversationTurnInput): readonly 
       }),
       lane.output(runId, {
         atMs: nextAtMs(),
-        kind: "assistant.thinking_update",
+        kind: "agent.thinking.updated",
         // The first reply's message, which Claude Code's thinking belongs to.
         providerMessageId: providerMessageIdOf(runId, 0),
         contentType: "text/plain",
@@ -215,7 +217,7 @@ export function composeConversationTurn(input: ConversationTurnInput): readonly 
       entries.push(
         lane.output(runId, {
           atMs: nextAtMs(),
-          kind: "assistant.message",
+          kind: "agent.message.sent",
           providerMessageId: providerMessageIdOf(runId, replyIndex),
           contentType: "text/markdown",
           body: bodyOf(replyBlocks(turnIndex, agentIndex, replyIndex)),
@@ -229,10 +231,15 @@ export function composeConversationTurn(input: ConversationTurnInput): readonly 
           `call-${String(turnIndex)}-${String(agentIndex)}-` +
           `${String(replyIndex)}-${String(toolIndex)}`;
         entries.push(
-          lane.tool(runId, { atMs: nextAtMs(), kind: "tool.invoked", toolName, toolCallId }),
           lane.tool(runId, {
             atMs: nextAtMs(),
-            kind: "tool.result",
+            kind: "agent.toolCall.invoked",
+            toolName,
+            toolCallId,
+          }),
+          lane.tool(runId, {
+            atMs: nextAtMs(),
+            kind: "agent.toolCall.completed",
             toolName,
             toolCallId,
             durationMs: 40 + ((seed * 37) % 900),
@@ -249,7 +256,6 @@ export function composeConversationTurn(input: ConversationTurnInput): readonly 
           runVersion: 4,
           previousState: "running",
           newState: "completed",
-          completionKind: "turn",
         }),
       );
     }
@@ -315,6 +321,7 @@ export const LONG_CONVERSATION_SCENARIO: Scenario = defineScenario(
     return {
       beats,
       replies: [
+        PROVIDER_LIST_REPLY,
         sessionReadReply({
           sessionId: SESSION_ID,
           state: "active",

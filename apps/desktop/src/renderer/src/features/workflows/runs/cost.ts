@@ -4,15 +4,13 @@
 // daemon sent is a wire figure; the `$0.00` of a run nothing was billed for is the app's own,
 // since the daemon sends no cost for it.
 
-import { accountLabel } from "@ai-sidekicks/contracts/provider/account/label";
 import type { ProviderAccount } from "@ai-sidekicks/contracts/provider/account/record";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { WorkflowCost } from "@ai-sidekicks/contracts/workflow/run/step/record";
 
-import { formatMoney } from "#renderer/lib/wire/figures.js";
+import { listedAccount } from "#renderer/lib/provider-accounts/listing.js";
+import { formatUsdMicros } from "#renderer/lib/wire/figures.js";
 import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
-
-/** How many micro-dollars make a dollar. */
-const MICROS_PER_DOLLAR = 1_000_000;
 
 /**
  * What the account registry says about the account a cost was paid from: not read yet, read
@@ -27,16 +25,18 @@ export type PayerReading =
 
 /** The cost alone, `$0.1865` or `$7.30`; a plain `$0.00` where nothing was spent. */
 export function costFigure(cost: WorkflowCost | undefined): FigureSentencePart {
-  const amount = formatMoney((cost?.usdMicros ?? 0) / MICROS_PER_DOLLAR);
+  const amount = formatUsdMicros(cost?.usdMicros ?? 0);
   return cost === undefined ? amount : { wire: amount };
 }
 
 /**
  * What `accounts`, the registry as read or `undefined` before the read, says about the account
- * `providerAccountId` names.
+ * `providerAccountId` names, its label worded from its provider's section in `sections`. A payer
+ * whose provider the sections lack, one no installed driver serves, has no name to word.
  */
 export function readPayer(
   accounts: readonly ProviderAccount[] | undefined,
+  sections: readonly ProviderSection[],
   providerAccountId: string,
 ): PayerReading {
   if (accounts === undefined) {
@@ -46,8 +46,9 @@ export function readPayer(
   if (payer === undefined) {
     return { kind: "removed" };
   }
-  const label = accountLabel(payer);
-  return label === undefined ? { kind: "unnamed" } : { kind: "named", label };
+  const section = sections.find((held) => held.provider === payer.provider);
+  const listed = section === undefined ? undefined : listedAccount(payer, section);
+  return listed === undefined ? { kind: "unnamed" } : { kind: "named", label: listed.label };
 }
 
 /**

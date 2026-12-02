@@ -1,15 +1,12 @@
 // What a reading is when it is not the whole of what was asked for, and the one sentence set
 // that says so, so every view words it the same way.
 //
-// A view never claims a completeness it cannot prove: `served` is the only state with no notice,
-// and `readingNoticeFor` is total over the union, so a state without a sentence fails to compile.
-// `partialReadNotices` takes every reading a view holds, so a served snapshot beside an unreadable
-// tail cannot render as exhaustive.
-//
-// The subject is a caller-written noun phrase of unknown number ("the queue", "these quotas"), so
-// no arm puts it in front of a verb.
+// A view never claims a completeness it cannot prove: `served` and a read still in flight, which
+// its view draws its own loading line for, are the only states with no notice, and
+// `partialReadNotices` is total over the union, so a state without a sentence fails to compile.
+// It takes every reading a view holds, so a served snapshot beside an unreadable tail cannot
+// render as exhaustive.
 
-import type { Refusal } from "./refusal/contract.js";
 import { formatCount } from "./wire/figures.js";
 
 /**
@@ -25,93 +22,52 @@ export type ReadingState =
    * Deliveries arrived that this build could not read. They changed no row, so the rows alone
    * cannot show it. `unreadableCount` is at least one; `unreadableDeliveryReading` holds that.
    */
-  | {
-      readonly kind: "partial";
-      readonly unreadableCount: number;
-      /** The newest unreadable delivery's own parse refusal, where one was kept. */
-      readonly newestRefusal: Refusal | undefined;
-    }
-  /**
-   * The producer cut its own enumeration. How many were dropped is not on the wire, so
-   * `servedCount`, what did arrive, is the only figure.
-   */
-  | { readonly kind: "cut"; readonly servedCount: number };
+  | { readonly kind: "partial"; readonly unreadableCount: number };
 
-/**
- * What a notice renders, so the component branches on a closed instruction. `"reading"` renders
- * as the skeleton; the counted sentence sits beside the rows it qualifies, led by its figure.
- */
-export type PartialReadNotice =
-  | { readonly shape: "none" }
-  | { readonly shape: "reading"; readonly title: string }
-  | {
-      readonly shape: "counted-sentence";
-      /** The count, already `Intl`-formatted. */
-      readonly figure: string;
-      /** The rest of the sentence, which the figure leads. */
-      readonly copy: string;
-      readonly refusal: Refusal | undefined;
-    };
-
-/** The one shape that claims the reading is whole. */
-const COMPLETE_NOTICE: PartialReadNotice = { shape: "none" };
-
-/**
- * The reading a count of unreadable deliveries is: a running count and the newest parse refusal
- * kept. Zero is `served`, since nothing this producer received failed to parse; that is a claim
- * about the deliveries, not the read they follow, so a view holding both hands both to
- * `partialReadNotices`.
- */
-export function unreadableDeliveryReading(
-  unreadableCount: number,
-  newestRefusal: Refusal | undefined,
-): ReadingState {
-  if (!Number.isInteger(unreadableCount) || unreadableCount < 1) {
-    return { kind: "served" };
-  }
-  return { kind: "partial", unreadableCount, newestRefusal };
+/** What a reading that is not the whole of it says: a counted sentence, led by its figure. */
+export interface PartialReadNotice {
+  /** The count, already `Intl`-formatted. */
+  readonly figure: string;
+  /** The rest of the sentence, which the figure leads. */
+  readonly copy: string;
 }
 
 /**
- * The sentence a reading state says of itself, about `subject`: a lowercase noun phrase such as
- * "the queue" or "these quotas", placed mid-sentence in every arm so callers never capitalize it.
- * Total over `ReadingState`.
+ * The reading a running count of unreadable deliveries is. Zero is `served`, since nothing this
+ * producer received failed to parse; that is a claim about the deliveries, not the read they
+ * follow, so a view holding both hands both to `partialReadNotices`.
  */
-export function readingNoticeFor(state: ReadingState, subject: string): PartialReadNotice {
-  switch (state.kind) {
-    case "served":
-      return COMPLETE_NOTICE;
-    case "reading":
-      return { shape: "reading", title: `Reading ${subject}.` };
-    case "partial":
-      return {
-        shape: "counted-sentence",
-        figure: formatCount(state.unreadableCount),
-        copy: `${state.unreadableCount === 1 ? "delivery" : "deliveries"} could not be read.`,
-        refusal: state.newestRefusal,
-      };
-    case "cut":
-      return {
-        shape: "counted-sentence",
-        figure: formatCount(state.servedCount),
-        // "the answer for ${subject}" so the verb agrees with a noun supplied here.
-        copy:
-          `read before the answer for ${subject} was cut ` +
-          `short, so what is not shown here may still exist.`,
-        refusal: undefined,
-      };
+export function unreadableDeliveryReading(unreadableCount: number): ReadingState {
+  if (!Number.isInteger(unreadableCount) || unreadableCount < 1) {
+    return { kind: "served" };
   }
+  return { kind: "partial", unreadableCount };
 }
 
 /**
  * Every notice a view's readings owe, in the order the view holds them. An empty answer means
- * every reading is served, the only way this module says a view shows the whole of it.
+ * every reading is served or still in flight, the only way this module says a view owes no notice.
  */
-export function partialReadNotices(
-  states: readonly ReadingState[],
-  subject: string,
-): readonly PartialReadNotice[] {
-  return states
-    .map((state) => readingNoticeFor(state, subject))
-    .filter((notice) => notice.shape !== "none");
+export function partialReadNotices(states: readonly ReadingState[]): readonly PartialReadNotice[] {
+  return states.flatMap((state) => {
+    const notice = readingNoticeFor(state);
+    return notice === "none" ? [] : [notice];
+  });
+}
+
+/**
+ * The notice a reading state owes, or `none` for a reading that is whole or still in flight. Total
+ * over `ReadingState`.
+ */
+function readingNoticeFor(state: ReadingState): PartialReadNotice | "none" {
+  switch (state.kind) {
+    case "served":
+    case "reading":
+      return "none";
+    case "partial":
+      return {
+        figure: formatCount(state.unreadableCount),
+        copy: `${state.unreadableCount === 1 ? "delivery" : "deliveries"} could not be read.`,
+      };
+  }
 }

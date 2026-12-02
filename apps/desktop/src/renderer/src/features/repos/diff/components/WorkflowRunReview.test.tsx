@@ -5,7 +5,8 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
-import { WORKFLOW_OWN_SESSION, WORKFLOW_RUN_IDS } from "#fixtures/data/workflow/run/records.js";
+import { WORKFLOW_RUN_IDS } from "#fixtures/data/workflow/run/records.js";
+import { WORKFLOW_OWN_SESSION } from "#fixtures/data/workflow/run/seeds.js";
 import { bridgeWrapper, withAnnouncer } from "#test/helpers/app/frame-fixtures.js";
 import { withAlignmentWorker } from "#test/helpers/diff/alignment-worker.js";
 import { bridgeAnswering, type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
@@ -72,7 +73,7 @@ describe("Review over a workflow run", () => {
     expect(calls.map((call) => call.params)).toStrictEqual([
       {
         sessionId: WORKFLOW_OWN_SESSION,
-        scope: "workflow_run",
+        scope: "workflowRun",
         workflowRunId: FINISHED_RUN.id,
         from: FINISHED_RUN.from,
         to: FINISHED_RUN.to,
@@ -103,16 +104,16 @@ describe("Review over a workflow run", () => {
     expect(screen.queryByRole("button", { name: /All files/u })).toBeNull();
   });
 
-  it("shows the daemon's refusal, not an empty change set, and reads again on Try again", async () => {
+  it("shows the refusal in its code's words, not an empty change set, and reads again on Try again", async () => {
     let diffReads = 0;
     const { calls, engine } = await renderRunReview(
       FINISHED_RUN,
       async (call, passThrough) => {
-        if (call.method === "gitflow.diffRead") {
+        if (call.method === "git.diff.read") {
           diffReads += 1;
           if (diffReads === 1) {
             throw {
-              code: "gitflow.read_failed",
+              code: "git.readFailed",
               message: "The run's snapshots could not be read.",
             };
           }
@@ -120,11 +121,12 @@ describe("Review over a workflow run", () => {
         return passThrough();
       },
       () => {
-        expect(screen.getByText("Could not load the changes")).toBeDefined();
+        expect(screen.getByText("Couldn't load changes")).toBeDefined();
       },
     );
 
-    expect(screen.getByText("The run's snapshots could not be read.")).toBeDefined();
+    expect(screen.getByText("Git read failed")).toBeDefined();
+    expect(screen.queryByText("The run's snapshots could not be read.")).toBeNull();
     expect(screen.queryByText("This run changed no files")).toBeNull();
 
     act(() => {
@@ -133,7 +135,7 @@ describe("Review over a workflow run", () => {
     await advanceScenarioUntil(engine, () => {
       expect(screen.getByRole("button", { name: /reviews\/pr-412\.md/u })).toBeDefined();
     });
-    expect(calls.filter((call) => call.method === "gitflow.diffRead")).toHaveLength(2);
-    expect(screen.queryByText("Could not load the changes")).toBeNull();
+    expect(calls.filter((call) => call.method === "git.diff.read")).toHaveLength(2);
+    expect(screen.queryByText("Couldn't load changes")).toBeNull();
   });
 });

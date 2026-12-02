@@ -4,9 +4,9 @@
 // all-or-none; a literal could write a row the projector never emits.
 
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
-import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { EventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
-import type { TranscriptRowContent } from "@ai-sidekicks/contracts/transcript/content";
+import type { EventCursor, SessionId } from "@ai-sidekicks/contracts/session/id";
+import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
+import type { TranscriptRowContent } from "@ai-sidekicks/contracts/transcript/row";
 
 import { clockLocaleFor, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { FIXTURE_APP_META } from "#renderer/services/platform/bridge.fixture.js";
@@ -70,8 +70,8 @@ export function sampleRunRow(overrides: SampleRowOverrides = {}): ProjectedTrans
     sessionId: SAMPLE_SESSION_ID,
     sequence: 1,
     cursor: "cursor-at-1" as EventCursor,
-    category: "run_lifecycle",
-    type: overrides.type ?? "assistant.message",
+    category: "runLifecycle",
+    type: overrides.type ?? "agent.message.sent",
     timestamp: overrides.timestamp ?? SAMPLE_RUN_ROW_TIMESTAMP,
     payload: { ...overrides.payload },
     runId: (overrides.runId ?? SAMPLE_RUN_ID) as RunId,
@@ -82,13 +82,13 @@ export function sampleRunRow(overrides: SampleRowOverrides = {}): ProjectedTrans
   };
 }
 
-/** A person's message row, its payload the `user.message` shape the body reads it from. */
+/** A person's message row, its payload the `user.message.sent` shape the body reads it from. */
 export function sampleUserMessageRow(
   overrides: Omit<SampleRowOverrides, "payload" | "type"> & { readonly message: string },
 ): ProjectedTranscriptRow {
   return sampleRunRow({
     ...overrides,
-    type: "user.message",
+    type: USER_MESSAGE_EVENT_TYPE,
     payload: { sessionId: SAMPLE_PAYLOAD_SESSION_ID, actor: "user", message: overrides.message },
   });
 }
@@ -101,7 +101,7 @@ export function sampleGeneralRow(overrides: SampleRowOverrides = {}): ProjectedT
     sessionId: SAMPLE_SESSION_ID,
     sequence: 2,
     cursor: "cursor-at-2" as EventCursor,
-    category: "session_lifecycle",
+    category: "sessionLifecycle",
     type: overrides.type ?? "session.created",
     timestamp: overrides.timestamp ?? "2026-09-02T10:00:01.000Z",
     payload: { ...overrides.payload },

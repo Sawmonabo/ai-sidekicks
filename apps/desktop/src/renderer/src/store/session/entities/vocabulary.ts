@@ -7,13 +7,15 @@
 //     cannot heal.
 //   - Projections never persist. `persistence/` holds UI state only, and every entity here is
 //     re-derived from the daemon on reconnect.
-import type { TranscriptRowContent } from "@ai-sidekicks/contracts/transcript/content";
+import type { SessionEvent } from "@ai-sidekicks/contracts/event/session";
 import type {
-  TranscriptEventRow,
+  TranscriptReadRow,
+  TranscriptRowContent,
   TranscriptRunStamp,
 } from "@ai-sidekicks/contracts/transcript/row";
 import type { TranscriptRunFactsFold } from "@ai-sidekicks/contracts/transcript/run-facts";
 
+import type { FilePathRef } from "#shared/preload-api.js";
 import { ENTITY_KINDS, type EntityKind, type EntityRef } from "#renderer/lib/entity-kinds.js";
 import type { StoredText } from "#renderer/lib/text/published.js";
 
@@ -83,7 +85,7 @@ export interface ProjectedSessionEvent {
    * a backward `transcript.read` page with each row.
    */
   readonly cursor: string;
-  /** Wire-verbatim event type, e.g. `run.queued`. Rendered as received. */
+  /** Wire-verbatim event type, e.g. `agent.run.queued`. Rendered as received. */
   readonly kind: string;
   /** ISO-8601, wire-verbatim. Formatted at render time, never re-parsed into a store. */
   readonly occurredAt: string;
@@ -105,6 +107,11 @@ export interface ProjectedSessionEvent {
    */
   readonly runStamp?: TranscriptRunStamp;
   /**
+   * The token main minted to open each file the payload names, keyed by the path as the payload
+   * spells it; absent when the event names no file a person can open.
+   */
+  readonly fileRefs?: Readonly<Record<string, FilePathRef>>;
+  /**
    * The event's body as a `transcript.read` row brought it, its text packed, a large one as its
    * size; absent on an event the stream delivered, which carries no body.
    */
@@ -124,10 +131,12 @@ export type ProjectedFullBody = Exclude<ProjectedRowContent, { readonly status: 
 
 /**
  * A transcript row as the console consumes it: the contract's row, discriminated on `kind`, with
- * its body held as {@link ProjectedRowContent}. The contract's own row is read only at the wire.
+ * its body optional and held as {@link ProjectedRowContent}. A row projected from a stream change
+ * carries no body, so a stand-in would claim one it never lacked. The contract's own row is read
+ * only at the wire.
  */
-export type ProjectedTranscriptRow = TranscriptEventRow extends infer Row
-  ? Row extends TranscriptEventRow
+export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
+  ? Row extends TranscriptReadRow
     ? Omit<Row, "content"> & { readonly content?: ProjectedRowContent }
     : never
   : never;
@@ -144,6 +153,12 @@ export type EntityProjector = (event: ProjectedSessionEvent) => readonly EntityM
 /** The projector registry: event kind to the projector that claims it. */
 export type EntityProjectorTable = Readonly<Record<string, EntityProjector>>;
 
+/** The payload the contracts give an event of `Type`. */
+export type SessionEventPayload<Type extends SessionEvent["type"]> = Extract<
+  SessionEvent,
+  { readonly type: Type }
+>["payload"];
+
 /** An empty partition set, one map per kind. */
 export function emptyPartitions(): Record<EntityKind, Readonly<Record<string, StoredEntity>>> {
   const partitions = {} as Record<EntityKind, Readonly<Record<string, StoredEntity>>>;
@@ -151,6 +166,22 @@ export function emptyPartitions(): Record<EntityKind, Readonly<Record<string, St
     partitions[kind] = {};
   }
   return partitions;
+}
+
+/**
+ * `event`'s payload as the contracts type an event of `type`, or `undefined` for an event of
+ * another type. Matched on the type alone: the service checks an event when it stores it, and the
+ * store refuses a file whose schema another build made, but that fingerprint is the SQL's, so a
+ * row another build stored under the same type reaches its reader as today's type.
+ */
+export function payloadOf<Type extends SessionEvent["type"]>(
+  event: ProjectedSessionEvent,
+  type: Type,
+): SessionEventPayload<Type> | undefined;
+// The store holds every payload as an open record, its type known only from `kind`, so the body
+// reads it untyped and the signature above names the contract's type.
+export function payloadOf(event: ProjectedSessionEvent, type: string): unknown {
+  return event.kind === type ? event.payload : undefined;
 }
 
 /** The wire's `available` arm, which carries a body's text as a string. */

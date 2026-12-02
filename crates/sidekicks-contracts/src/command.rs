@@ -395,19 +395,19 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     doc: "The shell commands an agent started: one live list, and the acts stop, background, \
           write and end input.",
     definitions: &[
-        Definition::read::<CommandId>().checked(),
+        Definition::read::<CommandId>(),
         Definition::read::<CommandPrompt>(),
         Definition::read::<RunningCommand>(),
         Definition::read::<AgentCommandSubscribeRequest>(),
-        Definition::read::<AgentCommandSubscribeFrame>().checked(),
+        Definition::read::<AgentCommandSubscribeFrame>(),
         Definition::read::<AgentCommandStopRequest>(),
         Definition::read::<AgentCommandStopResponse>(),
         Definition::read::<AgentCommandBackgroundTarget>(),
         Definition::read::<AgentCommandBackgroundRequest>(),
         Definition::read::<AgentCommandBackgroundResponse>(),
-        Definition::read::<AgentCommandWriteRequest>().checked(),
+        Definition::read::<AgentCommandWriteRequest>(),
         Definition::read::<CommandEnding>(),
-        Definition::read::<AgentCommandEndedPayload>().checked(),
+        Definition::read::<AgentCommandEndedPayload>(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[&COMMAND_METHOD_DESCRIPTORS],
@@ -415,6 +415,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
 
 impl ListKey for RunningCommand {
     type Key = CommandId;
+    const KEY_MEMBER: Option<&'static str> = Some("commandId");
 
     fn list_key(&self) -> CommandId {
         self.command_id.clone()

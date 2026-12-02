@@ -117,7 +117,7 @@ describe("SessionCatchUpLine", () => {
       clock,
       refreshDebounceMs: 20,
       projectors: {
-        "run.starting": (event) => {
+        "agent.run.starting": (event) => {
           if (event.sequence === 7) {
             throw new TypeError("the payload was not the shape this projector claims");
           }
@@ -145,7 +145,9 @@ describe("SessionCatchUpLine", () => {
     function deliver(sequences: readonly number[]): void {
       act(() => {
         entry.applyQueue.enqueueAll(
-          sequences.map((sequence) => eventOfKind(entry.store.sessionId, "run.starting", sequence)),
+          sequences.map((sequence) =>
+            eventOfKind(entry.store.sessionId, "agent.run.starting", sequence),
+          ),
         );
         entry.applyQueue.flush();
       });
@@ -301,7 +303,7 @@ describe("SessionCatchUpLine", () => {
     }
     fireEvent.click(tryAgain);
 
-    expect(drawnOnTheFailure).toBe("Could not load this session · Try again");
+    expect(drawnOnTheFailure).toBe("Couldn't load session · Try again");
     expect(rereads).toStrictEqual([SESSION_ID]);
   });
 
@@ -335,8 +337,8 @@ describe("SessionCatchUpLine", () => {
         detail: `session ${SESSION_ID}: read-failed`,
       }),
     ]);
-    expect(drawnText(container)).toBe("Could not load this session · Try again");
-    expect(liveRegionText(container, "assertive")).toBe("Could not load this session");
+    expect(drawnText(container)).toBe("Couldn't load session · Try again");
+    expect(liveRegionText(container, "assertive")).toBe("Couldn't load session");
     expect(container.textContent).not.toContain("read-failed");
   });
 });

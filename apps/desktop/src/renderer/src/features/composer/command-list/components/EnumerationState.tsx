@@ -34,13 +34,13 @@ export function EnumerationState(props: {
     case "not-loaded":
       return (
         <div className="meridian-command-discovery__state">
-          <Nothing kind="not-loaded" title="Reading the provider's commands and skills" />
+          <Nothing kind="not-loaded" title="Loading…" />
         </div>
       );
     case "refused":
       return (
         <div className="meridian-command-discovery__state">
-          <InlineRefusal code={enumeration.refusal.code} detail={enumeration.refusal.detail} />
+          <InlineRefusal {...enumeration.refusal} />
         </div>
       );
     case "served":

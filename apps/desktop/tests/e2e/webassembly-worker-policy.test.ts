@@ -246,7 +246,13 @@ describe.skipIf(!bundleIsBuilt)(
                   }
                 });
                 const messages: MarkdownWorkerMessage[] = [
-                  { kind: "load", parser, shouldCompileTextCompression: false },
+                  {
+                    kind: "load",
+                    parser,
+                    shouldCompileTextCompression: false,
+                    shouldCompileFuzzyMatcher: false,
+                    shouldCompileWorkflowChecks: false,
+                  },
                   { kind: "parse", requestId: 1, source },
                 ];
                 for (const message of messages) {
@@ -347,6 +353,8 @@ describe.skipIf(!bundleIsBuilt)(
                   kind: "load",
                   parser: undefined,
                   shouldCompileTextCompression: true,
+                  shouldCompileFuzzyMatcher: false,
+                  shouldCompileWorkflowChecks: false,
                 };
                 worker.postMessage(load);
               });

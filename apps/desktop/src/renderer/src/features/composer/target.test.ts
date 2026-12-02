@@ -2,6 +2,7 @@
 // lead's live run whenever there is one, wherever focus is, and never a child's: a child is steered
 // in its own view, never from the composer.
 
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import { describe, expect, it } from "vitest";
 
 import type { ScenarioAgent } from "#fixtures/data/opening-entries.js";
@@ -14,7 +15,7 @@ const SESSION_ID = "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b";
 const LEAD: ScenarioAgent = {
   agentId: "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
   name: "Ada",
-  driverName: "claude",
+  providerName: "claude",
   modelId: "opus",
 };
 
@@ -43,7 +44,7 @@ const LEAD_RUN_TARGET = {
   kind: "run",
   sessionId: SESSION_ID,
   agentId: LEAD.agentId,
-  driverName: "claude",
+  providerName: "claude" as ProviderId,
   targetRunId: RUN.id,
 } as const;
 

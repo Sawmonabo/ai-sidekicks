@@ -5,7 +5,8 @@
 // fails every text it holds with the reason, so a copy waiting on it says it could not copy, and
 // the next text starts a new worker that answers; a worker asking for rows the copy holds no table
 // for fails the copy; a cut the worker could not make fails that cut alone, and the worker goes on
-// with the texts it holds.
+// with the texts it holds; a matcher whose load failed is asked of the running worker again, and
+// the module it then compiles is handed over.
 
 import type { Table, TableCell } from "mdast";
 import { expect, it, vi } from "vitest";
@@ -27,8 +28,9 @@ import type {
 import { MarkdownWorkerConnection, type MarkdownWorkerPort } from "./connection.js";
 import { inThreadParserModule } from "./connection.test-support.js";
 import { appTextCompression } from "#renderer/lib/text/compression.js";
+import { appFuzzyMatcherLoad, appWorkflowChecks, PageModuleLoad } from "./page-module-load.js";
 
-/** A stand-in worker that keeps the requests to make a copy it is sent and answers only when told. */
+/** A stand-in worker that keeps each copy request it is sent and answers only when told. */
 class StandInWorker implements MarkdownWorkerPort {
   public onmessage: ((event: MessageEvent<MarkdownWorkerReply>) => void) | null = null;
   public onerror: ((event: ErrorEvent) => void) | null = null;
@@ -38,12 +40,19 @@ class StandInWorker implements MarkdownWorkerPort {
 
   /** The parser each load handed it, `undefined` where it was asked to compile one. */
   public readonly loads: (WebAssembly.Module | undefined)[] = [];
+  /** Each page module it was asked to compile while it ran. */
+  public readonly compiles: string[] = [];
 
   public postMessage(message: MarkdownWorkerMessage): void {
     if (message.kind === "html" || message.kind === "drawn-text") {
       this.requests.push(message);
     } else if (message.kind === "load") {
       this.loads.push(message.parser);
+    } else if (
+      message.kind === "compile-fuzzy-matcher" ||
+      message.kind === "compile-workflow-checks"
+    ) {
+      this.compiles.push(message.kind);
     }
   }
 
@@ -100,7 +109,7 @@ async function settledAt(parser: PageParser, state: PageParser["state"]): Promis
   });
 }
 
-it("hands the compiled parser to the page; a worker's later load failure leaves it ready", async () => {
+it("hands the page the compiled parser; a later worker load failure leaves it ready", async () => {
   const workers: StandInWorker[] = [];
   const { view, runIdleTasks } = idleTasksView();
   const pageParser = new PageParser(loadMarkdownParserCalls);
@@ -113,6 +122,8 @@ it("hands the compiled parser to the page; a worker's later load failure leaves 
     view,
     pageParser,
     appTextCompression,
+    appFuzzyMatcherLoad,
+    appWorkflowChecks,
   );
   void connection.html("# one").catch(() => undefined);
   await vi.waitFor(() => {
@@ -137,7 +148,7 @@ it("hands the compiled parser to the page; a worker's later load failure leaves 
   expect(pageParser.parse("# kept").children.map((node) => node.type)).toStrictEqual(["heading"]);
 });
 
-it("reports a page parser that fails to start as failed for good, while the worker still answers", async () => {
+it("fails a page parser that cannot start for good, while the worker still answers", async () => {
   const worker = new StandInWorker();
   const { view, runIdleTasks } = idleTasksView();
   let loadCount = 0;
@@ -150,6 +161,8 @@ it("reports a page parser that fails to start as failed for good, while the work
     view,
     pageParser,
     appTextCompression,
+    appFuzzyMatcherLoad,
+    appWorkflowChecks,
   );
   const first = connection.html("# one");
   await vi.waitFor(() => {
@@ -179,6 +192,8 @@ it("hands over an answer's trees a slice at a time, in the order the texts were 
     tasks.window,
     new PageParser(loadMarkdownParserCalls),
     appTextCompression,
+    appFuzzyMatcherLoad,
+    appWorkflowChecks,
   );
   const handed: string[] = [];
   for (const source of ["first", "second", "third"]) {
@@ -216,6 +231,8 @@ it("fails every text when its worker stops, and starts a new one for the next", 
     TASKS_AT_ONCE,
     new PageParser(loadMarkdownParserCalls),
     appTextCompression,
+    appFuzzyMatcherLoad,
+    appWorkflowChecks,
   );
 
   const first = connection.html("# one");
@@ -240,13 +257,15 @@ it("fails every text when its worker stops, and starts a new one for the next", 
   expect((await third).text).toBe("<h1>three</h1>");
 });
 
-it("fails only a cut the worker could not make, and keeps the worker for the texts it holds", () => {
+it("fails only a cut the worker could not make, keeping the worker for the texts it holds", () => {
   const worker = new StandInWorker();
   const connection = new MarkdownWorkerConnection(
     () => worker,
     TASKS_AT_ONCE,
     new PageParser(loadMarkdownParserCalls),
     appTextCompression,
+    appFuzzyMatcherLoad,
+    appWorkflowChecks,
   );
   const cuts: MarkdownCutAnswer[] = [];
   const parses: MarkdownParseAnswer[] = [];
@@ -276,6 +295,8 @@ it.each([
     TASKS_AT_ONCE,
     new PageParser(loadMarkdownParserCalls),
     appTextCompression,
+    appFuzzyMatcherLoad,
+    appWorkflowChecks,
   );
   const cell: TableCell = { type: "tableCell", children: [{ type: "text", value: "x" }] };
   const table: Table = {
@@ -302,4 +323,41 @@ it.each([
     new Error("The markdown worker asked for rows no copied table holds"),
   );
   expect(worker.isEnded).toBe(true);
+});
+
+it("asks the running worker again for a failed matcher, and hands over what it compiles", () => {
+  const handedOver: WebAssembly.Module[] = [];
+  const matcherLoad = new PageModuleLoad(
+    {
+      isProvided: () => handedOver.length > 0,
+      provide: (module) => {
+        handedOver.push(module);
+      },
+      subscribe: () => () => undefined,
+    },
+    "fuzzy-matcher-not-started",
+  );
+  const worker = new StandInWorker();
+  const connection = new MarkdownWorkerConnection(
+    () => worker,
+    idleTasksView().view,
+    new PageParser(loadMarkdownParserCalls),
+    appTextCompression,
+    matcherLoad,
+    appWorkflowChecks,
+  );
+  connection.wake();
+  worker.say({ status: "fuzzy-matcher", fuzzyMatcher: { status: "absent", reason: "no module" } });
+  expect(matcherLoad.state).toBe("failed");
+
+  connection.wantFuzzyMatcher();
+  expect(worker.compiles).toStrictEqual(["compile-fuzzy-matcher"]);
+  expect(matcherLoad.state).toBe("loading");
+  // The smallest valid module: the magic number and the version, nothing else.
+  const compiled = new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
+  worker.say({ status: "fuzzy-matcher", fuzzyMatcher: { status: "compiled", module: compiled } });
+
+  expect(handedOver).toHaveLength(1);
+  expect(handedOver[0]).toBe(compiled);
+  expect(matcherLoad.state).toBe("ready");
 });

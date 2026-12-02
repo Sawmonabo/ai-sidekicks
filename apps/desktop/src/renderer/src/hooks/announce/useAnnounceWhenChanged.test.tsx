@@ -87,14 +87,14 @@ describe("a drawn line", () => {
     expect(
       spokenAcross(
         [
-          { sentence: "Could not load the terminal", attempt: firstFailure },
+          { sentence: "Couldn't load terminal", attempt: firstFailure },
           { sentence: undefined },
-          { sentence: "Could not load the terminal", attempt: firstFailure },
+          { sentence: "Couldn't load terminal", attempt: firstFailure },
           { sentence: undefined },
-          { sentence: "Could not load the terminal", attempt: retriedFailure },
+          { sentence: "Couldn't load terminal", attempt: retriedFailure },
         ],
         { isReadSettlement: false },
       ),
-    ).toStrictEqual(["Could not load the terminal", "Could not load the terminal"]);
+    ).toStrictEqual(["Couldn't load terminal", "Couldn't load terminal"]);
   });
 });

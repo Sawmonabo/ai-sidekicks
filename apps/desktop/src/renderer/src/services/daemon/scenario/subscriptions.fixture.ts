@@ -6,11 +6,13 @@
 // sequence gap, and one re-opened after a cursor catches up only past it; each change carries the
 // run stamp `turn-attribution.fixture.ts` folds. `wire.fixture.ts` composes this function.
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
+import type { HeldSessionDraft } from "@ai-sidekicks/contracts/session/draft";
+import type { QueueItemSummary } from "@ai-sidekicks/contracts/run/queue";
+import { encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 import {
-  encodeEventCursor,
-  EVENT_CURSOR_UNRESOLVABLE_CODE,
+  SESSION_EVENT_CURSOR_UNRESOLVABLE_CODE,
   START_OF_LOG_POSITION,
-} from "@ai-sidekicks/contracts/session/event-cursor";
+} from "@ai-sidekicks/contracts/session/id";
 
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
@@ -22,16 +24,20 @@ import {
   type ScenarioRunStreamChange,
 } from "../../run-streams/projection.fixture.js";
 import { ScenarioEngine } from "../engine.fixture.js";
-import { assertOpeningOnContract, requestStampReaderFor } from "../scripted/reply.fixture.js";
+import { requestStampReaderFor } from "../scripted/reply.fixture.js";
 import {
   composeScenarioEventEnvelope,
   composeScenarioSessionFrames,
   composeScenarioStreamFrames,
 } from "../event/envelope.fixture.js";
 import { sessionEventStreamFor, subscriptionDeliversEventKind } from "../session/event/streams.js";
+import { subscribeToScenarioShells } from "./shells.fixture.js";
 import { ScenarioTurnAttribution } from "./turn-attribution.fixture.js";
 
 const START_OF_LOG_CURSOR = encodeEventCursor(START_OF_LOG_POSITION);
+
+/** The draft a session holds before anyone saved one. */
+const NO_HELD_DRAFT: HeldSessionDraft = { draft: { text: "", extras: {} }, revision: 0 };
 
 /**
  * Deliver a scenario's beats to one subscriber, filtered by what it subscribed to.
@@ -42,21 +48,24 @@ const START_OF_LOG_CURSOR = encodeEventCursor(START_OF_LOG_POSITION);
  * catches up on what follows that change alone (on the whole log after the start-of-log cursor),
  * and one this playback never delivered ends the subscription refused, as the daemon refuses a
  * cursor it cannot resolve. A bare event-type name carries only itself, one envelope per beat. The
- * two `run.*` streams send frames of registered projections (`RunStateChangeEvent |
- * RunRolledBackEvent` and `QueueItemSummary`) built by `projection.fixture.ts`, each at its beat's
- * cursor, with no catch-up because they are live; the envelope would teach subscribers a frame the
- * live bridge cannot send. A beat the projection
+ * run streams, `agent.run.subscribe` and `agent.queueItem.subscribe`, send frames of registered
+ * projections (`RunStateChangeEvent | AgentRunRolledBackEvent` and `QueueItemSummary`) built by
+ * `projection.fixture.ts`, each at its beat's cursor, with no catch-up because they are live; the
+ * envelope would teach subscribers a frame the live bridge cannot send. A beat the projection
  * cannot build throws, and `lib/emitter.ts` re-raises after every sink has run, so the authoring
  * error reaches whoever advanced the clock without silencing other subscribers. The presence
  * subscription is not an event feed: the fixture scripts no device, so it is accepted and never
  * delivers. The machine's notice streams deliver the frame the scenario opens them with, then the
- * notices its settled replies push, live, with no catch-up.
+ * notices its settled replies push, live, with no catch-up. The shell streams deliver the
+ * scenario's scripted shells (`shells.fixture.ts`), the only frames here that carry bytes. The
+ * draft stream delivers the empty draft at revision 0 on open, as the daemon does for a session no
+ * one has typed in; the agent, skill and running-command streams are accepted and deliver nothing.
  */
 export function subscribeToScenario(
   engine: ScenarioEngine,
   subscriptionName: string,
   request: unknown,
-  deliver: (delivered: unknown) => void,
+  deliver: (delivered: unknown, attachments?: readonly Uint8Array[]) => void,
   onEnded: ((end: DaemonSubscriptionEnd) => void) | undefined,
 ): Unsubscribe {
   // Only the whole-session stream catches up; the stream's `scope` from
@@ -66,6 +75,13 @@ export function subscribeToScenario(
   if (stream?.scope === "machine-presence") {
     return () => undefined;
   }
+  if (stream?.scope === "session-draft") {
+    deliver(NO_HELD_DRAFT);
+    return () => undefined;
+  }
+  if (stream?.scope === "shell") {
+    return subscribeToScenarioShells(engine, subscriptionName, request, deliver);
+  }
   if (stream?.scope === "machine-notices") {
     const unsubscribe = engine.subscribeToNotices(subscriptionName, deliver);
     for (const opening of engine.scenario.openingNotices ?? []) {
@@ -74,7 +90,7 @@ export function subscribeToScenario(
           (...calls) => engine.answeredRequests(...calls),
           requestStampReaderFor(opening.stream),
         );
-        deliver(assertOpeningOnContract(opening.stream, payload));
+        deliver(payload);
       }
     }
     return unsubscribe;
@@ -93,9 +109,9 @@ export function subscribeToScenario(
         onEnded?.({
           reason: "refused",
           refusal: {
-            code: JsonRpcErrorCode.InvalidParams,
+            code: JsonRpcErrorCode.DomainRefusal,
             message: "That cursor is not in this session's log.",
-            data: { type: EVENT_CURSOR_UNRESOLVABLE_CODE },
+            data: { type: SESSION_EVENT_CURSOR_UNRESOLVABLE_CODE, category: "invalidArgument" },
           },
         });
       });
@@ -130,7 +146,7 @@ export function subscribeToScenario(
       // The queue payload projects the queue row, whose stand-in is the reply the scenario
       // scripts for that read. Resolved per beat, so a replaced scenario is read afresh.
       const projection = projectRunStreamChange(subscriptionName, event, (queueItemId) =>
-        scriptedQueueRowFor(engine, queueItemId),
+        scriptedQueueRowFor(engine, event.sessionId, queueItemId),
       );
       if (projection === undefined) {
         deliver(composeScenarioEventEnvelope(event));
@@ -147,24 +163,33 @@ export function subscribeToScenario(
   });
 }
 
-/** The registered read whose reply carries the queue rows, `QueueItemListResponse`. */
-const RUN_QUEUE_ROW_READ = "run.queueList";
+/** The registered read whose reply carries the queue rows, `AgentQueueItemListResponse`. */
+const RUN_QUEUE_ROW_READ = "agent.queueItem.list";
 
 /**
- * The row for one queue item in the scenario's scripted queue read, or `undefined`
- * when the scenario scripts no such read or its rows do not include this item.
+ * The row for one queue item in the scenario's scripted queue read of the session, or `undefined`
+ * when the scenario scripts no such read, refuses it, or its rows do not include this item. A
+ * computed read is asked as a call to it is, with the session's request, but takes no ordinal, so
+ * a later call's answer does not depend on how many queue beats came first.
  */
 function scriptedQueueRowFor(
   engine: ScenarioEngine,
+  sessionId: string,
   queueItemId: string,
-): Readonly<Record<string, unknown>> | undefined {
-  const scriptedReadResult = engine.replyFor(RUN_QUEUE_ROW_READ)?.result;
-  if (!isWireRecord(scriptedReadResult)) {
+): QueueItemSummary | undefined {
+  const reply = engine.replyFor(RUN_QUEUE_ROW_READ);
+  if (reply === undefined || reply.refusal !== undefined) {
     return undefined;
   }
-  const items = scriptedReadResult["items"];
-  if (!Array.isArray(items)) {
-    return undefined;
-  }
-  return items.filter(isWireRecord).find((row) => row["id"] === queueItemId);
+  const read =
+    reply.resultFor === undefined
+      ? reply.result
+      : reply.resultFor(
+          { sessionId },
+          engine.clock.now(),
+          engine.readNextComputedReplyOrdinal(RUN_QUEUE_ROW_READ),
+          (...answeredCalls) => engine.answeredRequests(...answeredCalls),
+          requestStampReaderFor(RUN_QUEUE_ROW_READ),
+        );
+  return read?.items.find((row) => row.id === queueItemId);
 }

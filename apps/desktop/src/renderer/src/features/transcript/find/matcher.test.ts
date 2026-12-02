@@ -1,13 +1,12 @@
 // The find matcher: what each row is searched by, the cap asserted beside the uncapped total so a
 // capped count cannot understate how broad the query is, and what a held search reads again.
 
-import type { TranscriptRowContent } from "@ai-sidekicks/contracts/transcript/content";
+import type { TranscriptRowContent } from "@ai-sidekicks/contracts/transcript/row";
 import { describe, expect, it } from "vitest";
 
 import {
   FIND_MATCH_CAP,
   FindMatchList,
-  FoldedMatchCount,
   findInTranscript,
   stepFindMatch,
   type FindResult,
@@ -33,17 +32,17 @@ function searchWindow(): readonly ProjectedTranscriptRow[] {
     runRow({
       id: "t1",
       sequence: 2,
-      type: "tool.invoked",
+      type: "agent.toolCall.invoked",
       runId: "run-a",
       position: 2,
       payload: { toolName: "run_checks" },
     }),
-    generalRow({ id: "s1", sequence: 3, type: "run.rolled_back" }),
+    generalRow({ id: "s1", sequence: 3, type: "agent.run.rolledBack" }),
     generalRow({
       id: "g1",
       sequence: 4,
       type: "session.renamed",
-      category: "session_lifecycle",
+      category: "sessionLifecycle",
       payload: { newName: "deploy war room" },
     }),
   ];
@@ -80,7 +79,7 @@ describe("find — what a query matches", () => {
       ...runRow({
         id,
         sequence,
-        type: "tool.result",
+        type: "agent.toolCall.completed",
         runId: "run-a",
         position: sequence,
         payload: { toolName: "read_file" },
@@ -88,14 +87,12 @@ describe("find — what a query matches", () => {
       content: projectedContentOf(content),
     });
     const rows = [
-      resultRow("cut", 1, { status: "available", body: "lines", contentTruncated: true }),
-      resultRow("lost", 2, { status: "unavailable", reason: "absent" }),
-      resultRow("whole", 3, { status: "available", body: "lines" }),
+      resultRow("lost", 1, { status: "unavailable", reason: "absent" }),
+      resultRow("whole", 2, { status: "available", body: "lines" }),
     ];
     const rowIdsMatching = (query: string): readonly string[] =>
       findInTranscript(rows, query, NO_SYSTEM_MESSAGES).matches.map((match) => match.rowId);
 
-    expect(rowIdsMatching("read_file truncated")).toStrictEqual(["cut"]);
     expect(rowIdsMatching("body unavailable")).toStrictEqual(["lost"]);
   });
 
@@ -104,7 +101,7 @@ describe("find — what a query matches", () => {
   });
 
   it("matches no wire type, and no payload a row does not draw", () => {
-    for (const query of ["user.message", "invoked", "run.rolled_back", "war room"]) {
+    for (const query of ["user.message.sent", "invoked", "agent.run.rolledBack", "war room"]) {
       expect(matchedRowIds(query)).toStrictEqual([]);
     }
   });
@@ -114,12 +111,11 @@ describe("find — what a query matches", () => {
       const result = findInTranscript(searchWindow(), query, rollbackLine());
       expect(result.matches).toStrictEqual([]);
       expect(result.totalMatchCount).toBe(0);
-      expect(result.searchedRowCount).toBe(4);
     }
   });
 });
 
-describe("find — the cap bounds the walk and never the count", () => {
+describe("find — the cap bounds what is held and never the count", () => {
   function oversizedWindow(): readonly ProjectedTranscriptRow[] {
     return Array.from({ length: FIND_MATCH_CAP + 5 }, (_unused, index) =>
       userMessageRow({
@@ -130,16 +126,15 @@ describe("find — the cap bounds the walk and never the count", () => {
     );
   }
 
-  it("walks at most the cap and reports the true total", () => {
+  it("holds at most the cap and reports the true total", () => {
     const result = findInTranscript(oversizedWindow(), "recurring", new Map());
     expect(result.matches).toHaveLength(FIND_MATCH_CAP);
     expect(result.totalMatchCount).toBe(FIND_MATCH_CAP + 5);
-    expect(result.searchedRowCount).toBe(FIND_MATCH_CAP + 5);
   });
 
   it("reads, held across a list growing past the cap, what a whole search reads", () => {
     // Every third row says nothing the query finds, so the held list must skip rows, and the
-    // matches run past the cap, so it must stop the walk there and keep counting.
+    // matches run past the cap, so it must stop holding there and keep counting.
     const grown = Array.from({ length: FIND_MATCH_CAP * 2 }, (_unused, index) =>
       userMessageRow({
         id: `row-${String(index)}`,
@@ -191,7 +186,7 @@ describe("find — a held search over a growing log", () => {
     }
     const rowsAt = (count: number): readonly ProjectedTranscriptRow[] =>
       Array.from({ length: count }, (_unused, index) =>
-        generalRow({ id: `s${String(index)}`, sequence: index + 1, type: "run.rolled_back" }),
+        generalRow({ id: `s${String(index)}`, sequence: index + 1, type: "agent.run.rolledBack" }),
       );
     const linesAt = (rows: readonly ProjectedTranscriptRow[]) =>
       new Map(rows.map((row) => [row.id, countedLine(row.id)]));
@@ -304,55 +299,5 @@ describe("find — the first step, before anything is selected", () => {
     const result = resultOver(7);
     expect(stepFindMatch(result, result.matches[2], "previous")?.index).toBe(1);
     expect(stepFindMatch(result, result.matches[2], "next")?.index).toBe(3);
-  });
-});
-
-describe("find — the matches a run fold withholds, held across what it reports", () => {
-  function foldedRow(sequence: number, message: string): ProjectedTranscriptRow {
-    return userMessageRow({ id: `folded-${String(sequence)}`, sequence, message });
-  }
-
-  it("counts what a whole count over each list counts", () => {
-    const hit = foldedRow(10, "hit");
-    const undrawn = foldedRow(20, "hit, drawn as nothing");
-    const systemMessage = foldedRow(30, "hit, a system message");
-    const miss = foldedRow(40, "miss");
-    const joined = foldedRow(25, "hit, let go into the middle");
-    const reworded = userMessageRow({ id: hit.id, sequence: hit.sequence, message: "reworded" });
-    const outOfOrder = [foldedRow(50, "hit"), foldedRow(45, "hit")];
-    const systemMessages = new Map<string, SystemMessageReading>([
-      [
-        systemMessage.id,
-        {
-          kind: "rollback",
-          label: "Rolled back to the hit",
-          rowId: systemMessage.id,
-          timestamp: "",
-        },
-      ],
-    ]);
-    // The system message's row left the window with the third list, so its reading went with it;
-    // the fourth list is out of log order.
-    const steps: readonly {
-      readonly rows: readonly ProjectedTranscriptRow[];
-      readonly systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>;
-      readonly count: number;
-    }[] = [
-      { rows: [hit, undrawn, systemMessage, miss], systemMessageByRowId: systemMessages, count: 2 },
-      {
-        rows: [hit, undrawn, joined, systemMessage, miss],
-        systemMessageByRowId: systemMessages,
-        count: 3,
-      },
-      { rows: [reworded, undrawn, joined, miss], systemMessageByRowId: new Map(), count: 1 },
-      { rows: [reworded, ...outOfOrder], systemMessageByRowId: new Map(), count: 2 },
-    ];
-    const drawsBody = (row: ProjectedTranscriptRow): boolean =>
-      row.id !== undrawn.id && row.id !== systemMessage.id;
-    const held = new FoldedMatchCount();
-    const counted = steps.map((step) =>
-      held.countOf(step.rows, "HIT", step.systemMessageByRowId, drawsBody),
-    );
-    expect(counted).toStrictEqual(steps.map((step) => step.count));
   });
 });

@@ -3,18 +3,19 @@
 // and faded there, with a footer counting the lines drawn, lifting the cut, and copying the
 // file's whole patch. A file inside the cut is drawn whole and its footer has nothing to lift. A
 // file with no lines to draw keeps its header and writes what changed where its lines would be,
-// with a footer only where it has a patch to copy.
+// with a footer only where it has a patch to copy; a patch this version cannot read is drawn under
+// that line as the provider sent it, cut and opened as rows are, with no count of lines.
 //
 // The rows are drawn in steps of a fixed count, each step one box, laid out and painted on its own,
 // so a step that lands or wraps again costs the browser its own rows rather than every row above
 // it. Whether a block is open whole is its host's to hold, so it stays open while its row scrolls
-// out and back. Inside a transcript viewport a block opened whole draws as a window over its steps,
-// only those near the reader mounted and a spacer holding the room of each run of the rest, its
-// steps measured off screen a slice at a time so the spacers hold their real room, and a copy across
-// the undrawn steps reads their rows' text. Outside one, Show all mounts the rows to a screen past
-// the screen in the press itself and the rest one step per task, so no task mounts thousands of
-// rows; rows not mounted yet hold no room, so no scroll, however the browser runs it, can reach a
-// part of the block with no rows drawn.
+// out and back. Inside a transcript viewport a block opened whole draws as a window over its
+// steps, only those near the reader mounted and a spacer holding the room of each run of the rest,
+// its steps measured off screen a slice at a time so the spacers hold their real room, and a copy
+// across the undrawn steps reads their rows' text. Outside one, Show all mounts the rows to a
+// screen past the screen in the press itself and the rest one step per task, so no task mounts
+// thousands of rows; rows not mounted yet hold no room, so no scroll, however the browser runs
+// it, can reach a part of the block with no rows drawn.
 
 // The rows' own sheet, shared with Review's renderer so a change reads the same in both, then the
 // block's and the flow's look.
@@ -35,6 +36,7 @@ import {
   UNDRAWN_TEXT_SOURCE_ATTRIBUTE,
 } from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
 import { type OffScreenMeasurement } from "#renderer/lib/off-screen-measurement.js";
+import { isHighSurrogate } from "#renderer/lib/text/pieces.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { useIntralineSegmentCache } from "../hooks/useIntralineSegmentCache.js";
@@ -43,14 +45,16 @@ import { useRowsCut } from "../hooks/useRowsCut.js";
 import { useRowsMountedInSteps } from "../hooks/useRowsMountedInSteps.js";
 import type { IntralineSegmentCache } from "../intraline/segment-cache.js";
 import { DIFF_FLOW_STEP_ROWS, DIFF_ROW_HEIGHT_REM } from "../measures.js";
-import type { DiffFile } from "../model.js";
+import { diffFileCopiedPatch, type DiffFile } from "../model.js";
 import { DIFF_FLOW_STEP_ATTRIBUTE, diffFlowCutRowCount, type DiffFlowRows } from "../rows/flow.js";
 import { DiffRowView } from "./DiffRowView.js";
 
 /** What one file's block is drawn from: the file, its rows in the flow, and the flow's measures. */
 export interface InlineDiffBlockProps {
   readonly file: DiffFile;
-  /** The transcript row the block is drawn in, which a block opened whole lays its rows out from. */
+  /**
+   * The transcript row the block is drawn in, which a block opened whole lays its rows out from.
+   */
   readonly rowKey: string;
   readonly flowRows: DiffFlowRows;
   /** The visible flow's height, in CSS pixels, which the cut is read from. */
@@ -69,10 +73,21 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
   const rowCount = flowRows.rows.length;
   const intraline = useIntralineSegmentCache(flowRows.index.model);
   const [rowsElement, setRowsElement] = useState<HTMLDivElement | null>(null);
+  const [rawElement, setRawElement] = useState<HTMLPreElement | null>(null);
+  const { patchUnavailable } = props.file;
+  const rawPatch =
+    patchUnavailable?.reason === "unreadable" ? patchUnavailable.rawPatch : undefined;
+  // A patch shown as sent is what the cut holds; the rows above it are the header alone.
+  const cutElement = rawPatch === undefined ? rowsElement : rawElement;
+  const copiedPatch = diffFileCopiedPatch(props.file);
   const viewport = useContext(TranscriptBodyViewportContext);
   const isWindowed = isOpen && viewport !== undefined;
 
   const cutRowCount = diffFlowCutRowCount(flowHeightPx, rowHeightPx);
+  // A cut patch shown as sent mounts only the lines the cut can show: each takes a row's height
+  // at least, so the lines past them are under the cut however they wrap.
+  const drawnRawPatch =
+    rawPatch === undefined || isOpen ? rawPatch : leadingLinesOf(rawPatch, cutRowCount);
   // Opening draws the rows to a screen past the screen at once, so a scroll that follows the
   // press meets rows rather than the block's end coming up early.
   const mountedRowCount = useRowsMountedInSteps(
@@ -83,11 +98,12 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
   const drawnRowCount = mountedRowCount ?? Math.min(rowCount, cutRowCount);
   const cutHeightPx = isOpen ? undefined : cutRowCount * rowHeightPx;
   const { isCut, drawnLineCount } = useRowsCut(
-    rowsElement,
+    cutElement,
     cutHeightPx,
     flowRows.lineCount,
-    !isWindowed && drawnRowCount < rowCount,
+    rawPatch === undefined ? !isWindowed && drawnRowCount < rowCount : drawnRawPatch !== rawPatch,
   );
+  const rowsCutHeightPx = rawPatch === undefined ? cutHeightPx : undefined;
 
   // One element per step, so a step mounts its own rows and every other step's memo holds. A
   // window draws its own steps once the rows' element it lays them out in is mounted.
@@ -107,7 +123,7 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
   const rowsClassName = [
     "meridian-diff-block__rows",
     "meridian-focus-inset",
-    isCut ? "meridian-diff-block__rows--cut" : "",
+    isCut && rawPatch === undefined ? "meridian-diff-block__rows--cut" : "",
   ]
     .filter((part) => part !== "")
     .join(" ");
@@ -130,7 +146,7 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
         style={
           {
             ...gutterStyleOf(flowRows),
-            ...(cutHeightPx === undefined ? {} : { maxBlockSize: cutHeightPx }),
+            ...(rowsCutHeightPx === undefined ? {} : { maxBlockSize: rowsCutHeightPx }),
           } as React.CSSProperties
         }
       >
@@ -150,6 +166,22 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
       {flowRows.bodyNotes.length === 0 ? null : (
         <p className="meridian-diff-block__note">{flowRows.bodyNotes.join(", ")}</p>
       )}
+      {rawPatch === undefined ? null : (
+        <pre
+          ref={setRawElement}
+          className={[
+            "meridian-diff-block__raw",
+            "meridian-focus-inset",
+            isCut ? "meridian-diff-block__raw--cut" : "",
+          ]
+            .filter((part) => part !== "")
+            .join(" ")}
+          tabIndex={-1}
+          style={cutHeightPx === undefined ? undefined : { maxBlockSize: cutHeightPx }}
+        >
+          {drawnRawPatch}
+        </pre>
+      )}
       {flowRows.hasFooter ? (
         <div className="meridian-diff-block__footer">
           {flowRows.lineCount === 0 ? null : (
@@ -157,7 +189,7 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
           )}
           {isCut ? (
             <>
-              <span aria-hidden="true">·</span>
+              {flowRows.lineCount === 0 ? null : <span aria-hidden="true">·</span>}
               <button
                 type="button"
                 className="meridian-link-button"
@@ -165,15 +197,15 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
                   props.onOpen();
                   // The control leaves with the cut, so focus goes to the rows it opened rather
                   // than to the page; `preventScroll` keeps the rows above where they were.
-                  rowsElement?.focus({ preventScroll: true });
+                  cutElement?.focus({ preventScroll: true });
                 }}
               >
                 Show all
               </button>
             </>
           ) : null}
-          {props.file.patch === undefined ? null : (
-            <PatchCopy patch={props.file.patch} hasSeparator={flowRows.lineCount > 0} />
+          {copiedPatch === undefined ? null : (
+            <PatchCopy patch={copiedPatch} hasSeparator={flowRows.lineCount > 0 || isCut} />
           )}
         </div>
       ) : null}
@@ -191,6 +223,35 @@ function gutterStyleOf(flowRows: DiffFlowRows): React.CSSProperties {
   return {
     "--meridian-diff-gutter-digits": String(flowRows.gutterDigitCount),
   } as React.CSSProperties;
+}
+
+/**
+ * The most characters one wrapped row of a patch shown as sent can hold: a 12-pixel monospace
+ * character is about 7 CSS pixels wide, so a row on a window 7,680 pixels wide holds about 1,000.
+ */
+const RAW_PATCH_ROW_CHARACTER_LIMIT = 1024;
+
+/**
+ * The first `lineCount` lines of `text`, one or more, and no more characters than that many rows
+ * can hold, so a patch with few line breaks is cut too; `text` itself when it holds no more. A
+ * cut never splits a surrogate pair.
+ */
+function leadingLinesOf(text: string, lineCount: number): string {
+  const characterLimit = lineCount * RAW_PATCH_ROW_CHARACTER_LIMIT;
+  let lineEnd = -1;
+  for (let line = 0; line < lineCount; line += 1) {
+    lineEnd = text.indexOf("\n", lineEnd + 1);
+    if (lineEnd === -1 || lineEnd >= characterLimit) {
+      if (text.length <= characterLimit) {
+        return text;
+      }
+      const cut = isHighSurrogate(text.charCodeAt(characterLimit - 1))
+        ? characterLimit - 1
+        : characterLimit;
+      return text.slice(0, cut);
+    }
+  }
+  return lineEnd === text.length - 1 ? text : text.slice(0, lineEnd);
 }
 
 /** The row after step `step`'s last, of a block drawing `rowCount` rows. */

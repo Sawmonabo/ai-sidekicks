@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
-import type {
-  WorkflowRunAttentionListResponse,
-  WorkflowRunsPauseState,
-} from "@ai-sidekicks/contracts/workflow/run/records";
+import type { WorkflowRunAttentionListResponse } from "@ai-sidekicks/contracts/workflow/run/attention";
+import type { WorkflowNewRunHoldState } from "@ai-sidekicks/contracts/workflow/run/new-run-hold";
 
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
@@ -17,6 +15,8 @@ import {
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
+import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useRunFilters, type RunFiltersHold } from "../runs/hooks/useRunFilters.js";
 import type { RunListAnswer, RunListAsk } from "../runs/list-pages.js";
 import { readPayer, type PayerReading } from "../runs/cost.js";
@@ -34,7 +34,6 @@ import type { WorkflowCommandTarget } from "../command-target.js";
 import { useWorkflowCommandTarget } from "./useWorkflowCommandTarget.js";
 import { useWorkflowCall, type WorkflowCallState } from "./useWorkflowCall.js";
 import { useWorkflowNoticeFeed } from "./useWorkflowNoticeFeed.js";
-import { useWorkflowRead } from "./useWorkflowRead.js";
 
 /**
  * What `Next waiting` stands on: the attention read in flight, the read refused, or the next run
@@ -73,8 +72,8 @@ export interface WorkflowsScreenHold {
   /** A saved workflow's current name, while the saved workflows are read and list it. */
   readonly definitionNameFor: (definitionId: string) => string | undefined;
   readonly nextWaiting: NextWaiting;
-  readonly pauseAct: WorkflowCallState<WorkflowRunsPauseState>;
-  readonly setPaused: (paused: boolean) => void;
+  readonly pauseAct: WorkflowCallState<WorkflowNewRunHoldState>;
+  readonly setPaused: (held: boolean) => void;
   /**
    * How many runs a person answered since this screen opened, each once, on their pages or on a
    * session's question card.
@@ -151,34 +150,46 @@ export function useWorkflowsScreen(
   // One list read for the screen's life, asking what this ref holds when it reads: a new ask
   // refreshes it in place, so the rows already drawn stay until the new answer replaces them.
   const listAskRef = useRef(listAsk);
-  const { read: listRead, state: listState } = useWorkflowRead(bridge, sources, undefined, () =>
-    createRunListRead(sources, () => listAskRef.current),
+  const { read: listRead, state: listState } = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    sources,
+    undefined,
+    () => createRunListRead(sources, () => listAskRef.current),
   );
   useEffect(() => {
     if (listAskRef.current === listAsk) {
       return;
     }
     listAskRef.current = listAsk;
-    listRead?.refresh("user-request");
+    listRead.refresh("user-request");
   }, [listAsk, listRead]);
   // The count of every run, apart from the filtered list, so the tab's count never moves under
   // the filters.
-  const { state: runCountState } = useWorkflowRead(bridge, sources, undefined, () =>
-    createRunCountRead(sources),
+  const { state: runCountState } = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    sources,
+    undefined,
+    () => createRunCountRead(sources),
   );
   // Read only while the Runs tab draws them; the key moving opens or drops each one.
   const runsTabKey = isOnRunsTab ? RUNS_TAB_KEY : undefined;
-  const { read: attentionRead, state: attentionState } = useWorkflowRead(
-    bridge,
+  const { read: attentionRead, state: attentionState } = useWindowTriggeredRead(
+    bridge.transportReconnect,
     sources,
     runsTabKey,
     () => (isOnRunsTab ? createAttentionRead(sources) : undefined),
   );
-  const { state: definitionsState } = useWorkflowRead(bridge, sources, runsTabKey, () =>
-    isOnRunsTab ? createDefinitionListRead(sources) : undefined,
+  const { state: definitionsState } = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    sources,
+    runsTabKey,
+    () => (isOnRunsTab ? createDefinitionListRead(sources) : undefined),
   );
-  const { state: accountsState } = useWorkflowRead(bridge, sources, runsTabKey, () =>
-    isOnRunsTab ? createProviderAccountRead(bridge, clock) : undefined,
+  const { state: accountsState } = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    sources,
+    runsTabKey,
+    () => (isOnRunsTab ? createProviderAccountRead(bridge, clock) : undefined),
   );
 
   const openRunId = workflowsRunId(route);
@@ -211,13 +222,15 @@ export function useWorkflowsScreen(
     [feed, countAnswered],
   );
 
+  const providerSections = useProviderSections();
   const payerOf = useCallback(
     (providerAccountId: string): PayerReading =>
       readPayer(
         accountsState.kind === "loaded" ? accountsState.value.accounts : undefined,
+        providerSections,
         providerAccountId,
       ),
-    [accountsState],
+    [accountsState, providerSections],
   );
   const definitions = useMemo(
     () => (definitionsState.kind === "loaded" ? definitionsState.value.definitions : []),
@@ -290,8 +303,8 @@ export function useWorkflowsScreen(
       countAnswered(openRunId);
     }
   }, [openRunId, countAnswered]);
-  const pause = useWorkflowCall((paused: boolean) =>
-    callDaemon(bridge, "workflow.runsPauseSet", { paused }),
+  const pause = useWorkflowCall((held: boolean) =>
+    callDaemon(bridge, "workflow.newRunHold.update", { held }),
   );
 
   const nextWaiting = nextWaitingOf(attentionState, openRunId);
@@ -311,7 +324,7 @@ export function useWorkflowsScreen(
     listState,
     runCountState,
     readListAgain: () => {
-      listRead?.refresh("user-request");
+      listRead.refresh("user-request");
     },
     loadEarlierRuns: () => {
       setPagesAsked({ filters: filters.filters, pageCount: pageCount + 1 });
@@ -364,7 +377,7 @@ function nextWaitingUnavailable(
     case "not-loaded":
       return "Still reading what is waiting.";
     case "failed":
-      return nextWaiting.refusal.detail;
+      return "Couldn't load pending runs";
     case "loaded":
       return nextWaiting.workflowRunId === undefined ? "Nothing waiting" : undefined;
   }

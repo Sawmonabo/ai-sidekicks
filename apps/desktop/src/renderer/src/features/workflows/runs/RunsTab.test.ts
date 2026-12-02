@@ -7,7 +7,7 @@
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
-import type { WorkflowRunSummary } from "@ai-sidekicks/contracts/workflow/run/records";
+import type { WorkflowRunSummary } from "@ai-sidekicks/contracts/workflow/run/list";
 
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { advanceScenarioUntil } from "#test/helpers/scenario/manual-clock.js";
@@ -129,7 +129,7 @@ describe("the runs table's pages", () => {
       route: workflowRunsRoute(undefined),
       answer: async (call, passThrough) => {
         if (
-          call.method === "workflow.runList" &&
+          call.method === "workflow.run.list" &&
           isPageRefused &&
           (call.params as { cursor?: string }).cursor !== undefined
         ) {
@@ -145,7 +145,7 @@ describe("the runs table's pages", () => {
 
     await press("Load older runs");
     await advanceScenarioUntil(mounted.engine, () => {
-      expect(screen.getByText("Could not load older runs")).toBeDefined();
+      expect(screen.getByText("Couldn't load older runs")).toBeDefined();
     });
     // A rejection with no code of its own reads as the service not answering.
     expect(screen.getByText("The background service is not answering.")).toBeDefined();
@@ -160,6 +160,6 @@ describe("the runs table's pages", () => {
     await advanceScenarioUntil(mounted.engine, () => {
       expect(drawnRunIds()).toStrictEqual(idsOf(loaded));
     });
-    expect(screen.queryByText("Could not load older runs")).toBeNull();
+    expect(screen.queryByText("Couldn't load older runs")).toBeNull();
   });
 });

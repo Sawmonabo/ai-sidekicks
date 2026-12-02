@@ -8,6 +8,12 @@ export interface CommandDefinition {
   readonly id: string;
   /** Sentence case, no trailing punctuation, names the act. */
   readonly title: string;
+  /**
+   * The command's own name, for a title that adds what it acts on (`Approve once` under
+   * `Approve once · src/a.ts`): its failure line reads it in the title's place, so the line names
+   * no subject and no id.
+   */
+  readonly name?: string;
   /** The palette category this row sits under. Also a secondary match field. */
   readonly group: string;
   /** A `when-clause/semantics.ts` expression. Absent means unconditional. */
@@ -15,9 +21,9 @@ export interface CommandDefinition {
   /** Extra words a person might type for this command. Matched below the title. */
   readonly keywords?: readonly string[];
   /**
-   * Performs the act. The registry never awaits it and the palette drops the promise, so a
-   * rejection becomes an unhandled rejection: a command that can fail must catch and render
-   * its own failure (see `raiseCommandRefusal`).
+   * Performs the act. The registry never awaits it; the palette, a chord and the `/` list state a
+   * rejection on the window (see `stateCommandFailure`), so a command that can fail may throw its
+   * refusal, whose words become the failure's cause.
    */
   readonly run: () => void | Promise<void>;
   /**
@@ -39,4 +45,9 @@ export interface CommandDefinition {
    * Absent for every other command.
    */
   readonly takesChord?: false;
+  /**
+   * `false` for a title that is no verb phrase, whose failure reads `<Title> failed` rather than
+   * `Couldn't <title>`. Absent for every command whose title starts with its verb.
+   */
+  readonly isTitleVerbPhrase?: false;
 }

@@ -4,14 +4,15 @@
 // `bridge.daemon`. No auth material (daemon session token, PASETO tokens, DPoP key) appears here:
 // `preload-api.test-d.ts` fails the typecheck when a property name the page can reach, daemon
 // results and delivered values included, matches /token|dpop|secret/i and is not a credential-free
-// name, a question's masked-answer flag, or one of the two credentials shown to the person once,
-// each allowed only where it is sent. Paths reach the renderer only as opaque `FilePathRef` values,
-// which main mints and dereferences. Raw `ipcRenderer`, `require`, `process` and Node built-ins
-// never appear.
+// name or the webhook token shown to the person once, allowed only on the reply that sends it.
+// Paths reach the renderer only as opaque `FilePathRef` values, which main mints and dereferences.
+// Raw `ipcRenderer`, `require`, `process` and Node built-ins never appear.
 //
-// The daemon's calls and subscriptions are typed by the daemon's method map in
-// `@ai-sidekicks/contracts`. Every other shape is declared here or beside this file in
-// `src/shared/`, with no dependency on the `electron` package.
+// The daemon's calls and subscriptions ride a port the preload hands the page, straight to the
+// client helper, and are typed by the generated method tables `daemon/method-bindings.ts` binds; a
+// pane's typing into a shell rides the same port to the helper's queue for that shell.
+// Every other shape is declared here or beside this file in `src/shared/`, with no dependency on
+// the `electron` package.
 //
 // `PreloadApi` carries the members main answers and the members the renderer already calls.
 // `createStubBridge` is the same object with every round-trip member throwing
@@ -19,28 +20,30 @@
 // The request and reply types of the bridge calls not built yet are declared here as well, and
 // each call joins `PreloadApi` with its main handler.
 
-import type {
-  DaemonEvent,
-  DaemonEventPayload,
-  DaemonMethod,
-  DaemonParams,
-  DaemonResult,
-  DaemonSubscribeParams,
-} from "@ai-sidekicks/contracts/daemon/method-map";
+import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
 import type {
   MachineSettings,
   MachineSettingsChange,
   MachineSettingsReading,
   SettingsFileRepair,
-} from "@ai-sidekicks/contracts/machine-settings";
-import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link";
-import type { ServicePlaceLocation } from "@ai-sidekicks/contracts/service-place";
+} from "@ai-sidekicks/contracts/machine/settings";
+import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
+import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
+import type { Place } from "@ai-sidekicks/contracts/place";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 
 import type { AppFacts, MachineClock } from "./app-facts.js";
 import type { AppearanceChoice, AppearanceGrounds, AppearanceRecord } from "./appearance.js";
 import type { DaemonSubscriptionEnd } from "./daemon/forwarding.js";
+import type {
+  DaemonParams,
+  DaemonResult,
+  DaemonStreamEmission,
+  DaemonStreamMethod,
+  DaemonStreamRequest,
+  RegisteredDaemonMethod,
+} from "./daemon/method-bindings.js";
 import type {
   DaemonStatusRequest,
   DaemonStatusTopic,
@@ -188,12 +191,20 @@ export type UpdateSelfBlock =
   | { readonly kind: "outsideApplications" };
 
 /**
+ * The step of the update path the updater failed on: the check, the download, the signature
+ * check, or the restart into the downloaded update.
+ */
+export type UpdateFailedStep = "check" | "download" | "verify" | "restart";
+
+/**
  * Auto-update state surfaced to the renderer: one arm, and the members every arm may carry.
  *
  * `idle` carries the instant of the last completed check so the settings read-out can say when
  * its answer was established; a build that has never completed a check has none. `available`
  * is an update found and not downloaded, with its version and release instant as the update
  * feed states them. `verifying` is the updater checking the downloaded update's signature.
+ * `ready` names the version it installs on restart. `error` names the step that failed and the
+ * updater's own message, which goes to the diagnostic log and never to the screen.
  */
 export type UpdateState = (
   | { readonly status: "idle"; readonly lastCheckedAt?: string }
@@ -201,8 +212,8 @@ export type UpdateState = (
   | { readonly status: "available"; readonly version: string; readonly releasedAt: string }
   | { readonly status: "downloading"; readonly percent: number }
   | { readonly status: "verifying" }
-  | { readonly status: "ready" }
-  | { readonly status: "error"; readonly message: string }
+  | { readonly status: "ready"; readonly version: string }
+  | { readonly status: "error"; readonly step: UpdateFailedStep; readonly message: string }
 ) & {
   /** The version the updater found, on an arm that names one. */
   readonly version?: string;
@@ -234,12 +245,12 @@ export interface ServiceUpdateWaitingOn {
 export type ServiceUpdateOutcome =
   | { readonly kind: "landed"; readonly fromVersion: string; readonly toVersion: string }
   | {
-      readonly kind: "rolled-back";
+      readonly kind: "rolledBack";
       readonly fromVersion: string;
       readonly toVersion: string;
       readonly reason: string;
     }
-  | { readonly kind: "already-newest" };
+  | { readonly kind: "alreadyNewest" };
 
 /**
  * One delivery of a service update's progress, the first being the current state.
@@ -273,7 +284,7 @@ export type ServicePlaceReading =
  * @consumedBy the places list on Windows, when main answers it
  */
 export interface ServicePlace {
-  readonly place: ServicePlaceLocation;
+  readonly place: Place;
   readonly inUse: boolean;
   /** A distribution's WSL version; absent for Windows itself. */
   readonly wslVersion?: 1 | 2;
@@ -369,50 +380,72 @@ export type BrowserPaneEvent =
   | { readonly kind: "pageCrashed" };
 
 /** What `daemon.subscribe` opens: one of the daemon's subscriptions, or main's status topic. */
-export type DaemonWireTopic = DaemonEvent | DaemonStatusTopic;
+export type DaemonWireTopic = DaemonStreamMethod | DaemonStatusTopic;
 
 /** What a topic is opened with: the request its daemon method registers, or nothing. */
-export type DaemonWireRequest<E extends DaemonWireTopic> = E extends DaemonEvent
-  ? DaemonSubscribeParams<E>
+export type DaemonWireRequest<E extends DaemonWireTopic> = E extends DaemonStreamMethod
+  ? DaemonStreamRequest<E>
   : DaemonStatusRequest;
 
 /** One value a topic delivers: its daemon method's emission, or main's state. */
-export type DaemonWirePayload<E extends DaemonWireTopic> = E extends DaemonEvent
-  ? DaemonEventPayload<E>
+export type DaemonWirePayload<E extends DaemonWireTopic> = E extends DaemonStreamMethod
+  ? DaemonStreamEmission<E>
   : MainProcessState;
 
 /**
- * What a served daemon call answers: the daemon's result, and the token main minted for each path
- * the result offers to open, keyed by the path; absent when it offers none.
+ * What a served daemon call answers: the daemon's result, the bytes its `{"$bytes": n}` members
+ * name, and the token main minted for each path the result offers to open, keyed by the path. The
+ * bytes and the tokens are absent when it carries none.
  */
 export interface ServedDaemonCall<Value> {
   readonly value: Value;
+  readonly attachments?: readonly Uint8Array[];
   readonly fileRefs?: Readonly<Record<string, FilePathRef>>;
 }
 
 /**
- * The daemon's own wire: its JSON-RPC calls, and its subscriptions, each opened with the
- * request its method registers. A call the daemon refuses rejects with the wire error itself
- * (`{code, message, data}`), and any other failed call with an `Error`; a subscription that
- * cannot open throws.
+ * The daemon's own wire as the page holds it: its calls, its subscriptions, each opened with the
+ * request its method registers, and a pane's typing into a shell. A call the daemon or the client
+ * helper refuses rejects with the wire error itself (`{code, message, data}`), one the helper did
+ * not send with the app's `request-unsendable` error, and any other failed call, one cut off by a
+ * helper that exited among them, with an `Error`.
  */
 export interface DaemonWire {
-  call<M extends DaemonMethod>(
+  call<M extends RegisteredDaemonMethod>(
     method: M,
     params: DaemonParams<M>,
   ): Promise<ServedDaemonCall<DaemonResult<M>>>;
   /**
    * Open one subscription. `daemon.status` is main's own topic: it opens while no service
    * answers, its first delivery is the current state, and it never ends. A daemon subscription
-   * that ends after it opened, because the daemon completed or refused it or the link under it
-   * failed, calls `onEnded` once and delivers nothing more; closing it before then never does.
+   * that ends, because the daemon completed or refused it, the helper did not send it, or the link
+   * or the helper under it failed, calls `onEnded` once and delivers nothing more; closing it
+   * before then never does.
+   * Each value comes with the bytes its `{"$bytes": n}` members name, and the token main minted
+   * for each path it offers to open, keyed by the path, where it offers one. `onOpened` is told
+   * the subscription's id once the daemon acknowledges a subscribe answered with the id alone.
    */
   subscribe<E extends DaemonWireTopic>(
     event: E,
     params: DaemonWireRequest<E>,
-    handler: (payload: DaemonWirePayload<E>) => void,
+    handler: (
+      payload: DaemonWirePayload<E>,
+      attachments: readonly Uint8Array[],
+      fileRefs?: Readonly<Record<string, FilePathRef>>,
+    ) => void,
     onEnded?: (end: DaemonSubscriptionEnd) => void,
+    onOpened?: (subscriptionId: SubscriptionId) => void,
   ): Unsubscribe;
+  /**
+   * Type into one shell through the client helper, whose client keeps one queue for the shell that
+   * every pane's input shares, each input bound to `outputSubscriptionId`, the typing pane's own
+   * open output subscription. `onAnswer` hears what the pane is told of its writes, and the input
+   * handed back once that subscription ends or the input is closed, until it hears `closed`.
+   */
+  openShellInput(
+    outputSubscriptionId: SubscriptionId,
+    onAnswer: (answer: ShellWriteAnswer) => void,
+  ): ShellInput;
   /**
    * Start the background service again with a full set of attempts: the boot card's `Retry`.
    * Resolves once main has begun; the service's state reports how the start goes.
@@ -421,13 +454,78 @@ export interface DaemonWire {
 }
 
 /**
- * The one object the preload exposes on `window.desktopBridge`: the daemon's wire, the OS calls
+ * A pane's typing into one shell, in order; `resubmit` sends again, ahead of what is typed after,
+ * the writes an earlier input of the pane handed back. `close` ends the input: nothing more is
+ * sent through it, what the helper holds of it comes back unsent, and then `closed` is told.
+ */
+export interface ShellInput {
+  typeKeys(data: string): void;
+  pasteText(text: string): void;
+  resubmit(writes: readonly UnsentShellWrite[]): void;
+  close(): void;
+}
+
+/**
+ * What a pane is told of its writes to a shell: one refused, in the wire's error shape; one taken,
+ * for its first write and for the first after a refusal; input handed back unsent because the
+ * output subscription it was bound to ended or the input closed, for the pane to send on its next
+ * one; or, last, that the closed input hands back nothing more, told once its writes are answered,
+ * its shell has ended or its connection has.
+ */
+export type ShellWriteAnswer =
+  | { readonly kind: "refused"; readonly refusal: JsonRpcError }
+  | { readonly kind: "taken" }
+  | { readonly kind: "unsent"; readonly input: UnsentShellInput }
+  | { readonly kind: "closed" };
+
+/**
+ * A pane's input that has not reached its shell: keys or a paste as typed, or the writes the
+ * client's queue had cut and not sent, which go again as they are.
+ */
+export type UnsentShellInput =
+  | { readonly kind: "keys"; readonly data: string }
+  | { readonly kind: "paste"; readonly text: string }
+  | { readonly kind: "queued"; readonly writes: readonly UnsentShellWrite[] };
+
+/**
+ * One write the client's queue handed back: typed keys, or text of a paste with its place in the
+ * paste, which goes again as part of that paste. The page's copy of the client addon's type of the
+ * same name: shared code imports only the contracts package, and the addon's type is not one of
+ * its contracts, so the client helper checks each write the page sends back against this shape.
+ */
+export interface UnsentShellWrite {
+  readonly data: string;
+  readonly paste?: { readonly pasteId: string; readonly isLastPart: boolean };
+}
+
+/**
+ * The preload's daemon members, from which the page builds its `DaemonWire`: the port to the
+ * client helper, main's status topic, and the boot card's `Retry`.
+ */
+export interface DaemonPreload {
+  /**
+   * Ask for a new channel to the client helper. The page's end arrives as a window message whose
+   * data is `DAEMON_PORT_MESSAGE`, carrying the port; main hands the other end to the helper, or
+   * holds it until the helper is running again.
+   */
+  openPort(): void;
+  /** Main's `daemon.status` topic: the current state first, then each new one; it never ends. */
+  subscribeStatus(handler: (state: MainProcessState) => void): Unsubscribe;
+  /**
+   * Start the background service again with a full set of attempts: the boot card's `Retry`.
+   * Resolves once main has begun; the service's state reports how the start goes.
+   */
+  requestStart(): Promise<void>;
+}
+
+/**
+ * The one object the preload exposes on `window.desktopBridge`: the daemon's members, the OS calls
  * main makes for the renderer, the updater, the machine settings, the keyboard map, and build
  * facts. A member's rejection carries a message for the log, never words for a screen: the
  * renderer says what failed in its own words.
  */
 export interface PreloadApi {
-  readonly daemon: DaemonWire;
+  readonly daemon: DaemonPreload;
 
   readonly native: {
     showOpenDialog<Purpose extends OpenDialogPurpose>(
@@ -440,7 +538,7 @@ export interface PreloadApi {
     getDroppedFileRef(file: File): Promise<FilePathRef>;
     /**
      * Write a pasted picture to a file only the person can read and answer its token. The file
-     * lasts until `session.attachmentAdd` has copied it, or the page that pasted it goes; empty
+     * lasts until `session.attachment.add` has copied it, or the page that pasted it goes; empty
      * bytes are refused.
      */
     savePastedImage(bytes: ArrayBuffer): Promise<FilePathRef>;
@@ -632,8 +730,8 @@ function stubThrow(member: string): never {
 export function createStubBridge(app: AppFacts, lastUsedWindowId: string): PreloadApi {
   return {
     daemon: {
-      call: () => stubThrow("daemon.call"),
-      subscribe: () => stubThrow("daemon.subscribe"),
+      openPort: () => stubThrow("daemon.openPort"),
+      subscribeStatus: () => stubThrow("daemon.subscribeStatus"),
       requestStart: () => stubThrow("daemon.requestStart"),
     },
     native: {

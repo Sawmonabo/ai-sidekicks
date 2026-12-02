@@ -1,7 +1,7 @@
-// What the preload and main send each other to carry the daemon's wire. Electron keeps only an
-// error's message across IPC, so main answers a call with an outcome rather than throwing, the
-// preload turns a refusal back into a rejection the renderer can read, and a subscription that
-// ends is told to the page as an end rather than left to go quiet.
+// How a call or subscription the app carries to the daemon ends, as the page, main and the client
+// helper pass it to each other: a message port keeps no error, so a call ends with an outcome
+// rather than a throw, and a subscription that ends is told as an end rather than left to go
+// quiet.
 
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 
@@ -15,10 +15,12 @@ export const REQUEST_UNSENDABLE_CODE = "request-unsendable";
 export const REQUEST_UNSENDABLE_MESSAGE =
   "This request could not be sent to the background service.";
 
-/** A daemon call the renderer asks main to forward. */
-export interface DaemonCallRequest {
-  readonly method: string;
-  readonly params: unknown;
+/**
+ * The app's own refusal of a request that was not sent, as the page's call rejects with it: an
+ * `Error` keeps its message across to the page, and the page reads it by the code beside it.
+ */
+export function requestUnsendable(): Error {
+  return Object.assign(new Error(REQUEST_UNSENDABLE_MESSAGE), { code: REQUEST_UNSENDABLE_CODE });
 }
 
 /**
@@ -60,13 +62,15 @@ export interface DaemonRequestUnsendable {
 }
 
 /**
- * How a subscription that opened ended without the page closing it: the daemon completed it, the
- * daemon refused it, carrying only the wire error's code, message and data, or the link under it
+ * How a subscription ended without the page closing it: the daemon completed it, the daemon
+ * refused it, carrying only the wire error's code, message and data, the client did not send it
+ * because it broke its method's contract, which only main's log says why, or the link under it
  * failed, by its message alone. Main sends it once, and nothing follows it on that subscription.
  */
 export type DaemonSubscriptionEnd =
   | { readonly reason: "completed" }
   | { readonly reason: "refused"; readonly refusal: JsonRpcError }
+  | { readonly reason: "unsendable" }
   | { readonly reason: "failed"; readonly message: string };
 
 /** One line saying how a subscription ended, for a diagnostic record. */
@@ -76,6 +80,8 @@ export function describeSubscriptionEnd(end: DaemonSubscriptionEnd): string {
       return "completed";
     case "refused":
       return `refused: ${end.refusal.message}`;
+    case "unsendable":
+      return `unsendable: ${REQUEST_UNSENDABLE_MESSAGE}`;
     case "failed":
       return `failed: ${end.message}`;
   }

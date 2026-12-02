@@ -1,12 +1,14 @@
-// The mount point's life and its write gate: one emulator per terminal id, kept across callback
-// and lease changes so scrollback survives, disposed on unmount or a failed setup, keystrokes
-// sent to the newest handler, and a keyboard that stays shut for a device that does not hold
-// the shell. The readers are in `XtermMountPoint.test-support.ts`.
+// The mount point's life and its write gate: one emulator per terminal id, kept across callback and
+// lease changes so scrollback survives, disposed on unmount or a failed setup, the shell's output
+// fed only while it is on screen, keystrokes sent to the newest handler, and a keyboard that stays
+// shut for a device that does not hold the shell. The readers are in
+// `XtermMountPoint.test-support.ts`.
 
 import { act, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { terminalRendererPool } from "../renderer-pool.js";
 import { XtermTerminalAdapter } from "../xterm/adapter.js";
+import { ManualClock } from "#renderer/lib/clock.js";
 import { XtermMountPoint } from "./XtermMountPoint.js";
 import {
   COMPONENT_TERMINAL_IDS,
@@ -23,10 +25,18 @@ afterEach(() => {
   reclaimComponentHolds(COMPONENT_TERMINAL_IDS);
 });
 
+/** The window clock the box's loading line waits on; these cases never reach the delay. */
+const MOUNT_POINT_CLOCK = new ManualClock();
+
 describe("the mount point — one adapter per mount", () => {
   it("disposes on unmount, tearing the emulator's DOM down", async () => {
     const { unmount, container } = await renderSettledMountPoint(
-      <XtermMountPoint terminalId="terminal-1" isWriteEnabled={false} label="Shell output" />,
+      <XtermMountPoint
+        clock={MOUNT_POINT_CLOCK}
+        terminalId="terminal-1"
+        isWriteEnabled={false}
+        label="Terminal output"
+      />,
     );
     const mountElement = emulatorElementOf(container);
     expect(mountElement.childElementCount).toBeGreaterThan(0);
@@ -35,6 +45,35 @@ describe("the mount point — one adapter per mount", () => {
     // a box React is about to drop.
     expect(mountElement.childElementCount).toBe(0);
   });
+
+  it("opens the shell's output once on screen and closes it with the pane, before the emulator goes", async () => {
+    const outputOpens: XtermTerminalAdapter[] = [];
+    const emulatorChildrenAtClose: number[] = [];
+    // Read through the element itself: React takes the box out of the container before cleanup.
+    const shown: { mountElement?: HTMLElement } = {};
+    const { unmount, container } = await renderSettledMountPoint(
+      <XtermMountPoint
+        clock={MOUNT_POINT_CLOCK}
+        terminalId="terminal-1"
+        isWriteEnabled={false}
+        label="Terminal output"
+        openOutput={(adapter) => {
+          outputOpens.push(adapter);
+          return () => {
+            emulatorChildrenAtClose.push(shown.mountElement?.childElementCount ?? 0);
+          };
+        }}
+      />,
+    );
+    shown.mountElement = emulatorElementOf(container);
+    expect(outputOpens).toHaveLength(1);
+    expect(outputOpens[0]?.isEmulatorLive).toBe(true);
+    expect(emulatorChildrenAtClose).toStrictEqual([]);
+
+    unmount();
+    expect(emulatorChildrenAtClose).toHaveLength(1);
+    expect(emulatorChildrenAtClose[0]).toBeGreaterThan(0);
+  });
 });
 
 describe("the emulator outlives the parent's callback identities", () => {
@@ -42,9 +81,10 @@ describe("the emulator outlives the parent's callback identities", () => {
     const observedAtMount = vi.fn();
     const { container, rerender } = await renderSettledMountPoint(
       <XtermMountPoint
+        clock={MOUNT_POINT_CLOCK}
         terminalId="terminal-1"
         isWriteEnabled
-        label="Shell output"
+        label="Terminal output"
         onKeystroke={() => undefined}
         onActivateLink={() => undefined}
         onRendererMode={observedAtMount}
@@ -56,9 +96,10 @@ describe("the emulator outlives the parent's callback identities", () => {
     act(() => {
       rerender(
         <XtermMountPoint
+          clock={MOUNT_POINT_CLOCK}
           terminalId="terminal-1"
           isWriteEnabled
-          label="Shell output"
+          label="Terminal output"
           onKeystroke={() => undefined}
           onActivateLink={() => undefined}
           onRendererMode={observedAfterRerender}
@@ -76,11 +117,23 @@ describe("the emulator outlives the parent's callback identities", () => {
   it("builds a new emulator for a different terminal id", async () => {
     // Reusing the emulator would show one shell's scrollback under another's name.
     const { container, rerender } = await renderSettledMountPoint(
-      <XtermMountPoint terminalId="terminal-1" isWriteEnabled label="Shell output" />,
+      <XtermMountPoint
+        clock={MOUNT_POINT_CLOCK}
+        terminalId="terminal-1"
+        isWriteEnabled
+        label="Terminal output"
+      />,
     );
     const emulatorBefore = emulatorElementOf(container).firstElementChild;
     act(() => {
-      rerender(<XtermMountPoint terminalId="terminal-2" isWriteEnabled label="Shell output" />);
+      rerender(
+        <XtermMountPoint
+          clock={MOUNT_POINT_CLOCK}
+          terminalId="terminal-2"
+          isWriteEnabled
+          label="Terminal output"
+        />,
+      );
     });
     expect(emulatorElementOf(container).firstElementChild).not.toBe(emulatorBefore);
   });
@@ -90,18 +143,20 @@ describe("the emulator outlives the parent's callback identities", () => {
     const latestKeystrokeHandler = vi.fn();
     const { container, rerender } = await renderSettledMountPoint(
       <XtermMountPoint
+        clock={MOUNT_POINT_CLOCK}
         terminalId="terminal-1"
         isWriteEnabled
-        label="Shell output"
+        label="Terminal output"
         onKeystroke={firstKeystrokeHandler}
       />,
     );
     act(() => {
       rerender(
         <XtermMountPoint
+          clock={MOUNT_POINT_CLOCK}
           terminalId="terminal-1"
           isWriteEnabled
-          label="Shell output"
+          label="Terminal output"
           onKeystroke={latestKeystrokeHandler}
         />,
       );
@@ -120,9 +175,10 @@ describe("the emulator outlives the parent's callback identities", () => {
     const watcherKeystrokeHandler = vi.fn();
     const { container } = await renderSettledMountPoint(
       <XtermMountPoint
+        clock={MOUNT_POINT_CLOCK}
         terminalId="terminal-2"
         isWriteEnabled={false}
-        label="Shell output"
+        label="Terminal output"
         onKeystroke={watcherKeystrokeHandler}
       />,
     );
@@ -140,9 +196,10 @@ describe("the write gate", () => {
     // forwarded only when the lease moves would leave a holder watching a shell they hold.
     const { container } = await renderSettledMountPoint(
       <XtermMountPoint
+        clock={MOUNT_POINT_CLOCK}
         terminalId="terminal-1"
         isWriteEnabled
-        label="Shell output"
+        label="Terminal output"
         onKeystroke={sendToWire}
       />,
     );
@@ -153,9 +210,10 @@ describe("the write gate", () => {
     const observed = vi.fn();
     const { container, rerender } = await renderSettledMountPoint(
       <XtermMountPoint
+        clock={MOUNT_POINT_CLOCK}
         terminalId="terminal-1"
         isWriteEnabled={false}
-        label="Shell output"
+        label="Terminal output"
         onKeystroke={sendToWire}
         onRendererMode={observed}
       />,
@@ -165,9 +223,10 @@ describe("the write gate", () => {
       act(() => {
         rerender(
           <XtermMountPoint
+            clock={MOUNT_POINT_CLOCK}
             terminalId="terminal-1"
             isWriteEnabled={isWriteEnabled}
-            label="Shell output"
+            label="Terminal output"
             onKeystroke={sendToWire}
             onRendererMode={observed}
           />,
@@ -179,7 +238,7 @@ describe("the write gate", () => {
     // only the gate moves.
     expect(observed).toHaveBeenCalledTimes(1);
     expect(emulatorElementOf(container).firstElementChild).toBe(emulatorBefore);
-    expect(emulatorElementOf(container).getAttribute("aria-label")).toBe("Shell output");
+    expect(emulatorElementOf(container).getAttribute("aria-label")).toBe("Terminal output");
     expect(isEmulatorAcceptingInput(emulatorElementOf(container))).toBe(true);
     // The shell taken by another device: this device must stop typing into it.
     renderWithLease(false);
@@ -190,18 +249,20 @@ describe("the write gate", () => {
     // A fresh adapter is built with the lease's answer, never an open stdin by default.
     const { container, rerender } = await renderSettledMountPoint(
       <XtermMountPoint
+        clock={MOUNT_POINT_CLOCK}
         terminalId="terminal-1"
         isWriteEnabled={false}
-        label="Shell output"
+        label="Terminal output"
         onKeystroke={sendToWire}
       />,
     );
     act(() => {
       rerender(
         <XtermMountPoint
+          clock={MOUNT_POINT_CLOCK}
           terminalId="terminal-2"
           isWriteEnabled={false}
-          label="Shell output"
+          label="Terminal output"
           onKeystroke={sendToWire}
         />,
       );
@@ -220,9 +281,10 @@ describe("a renderer-mode consumer that throws during the first delivery", () =>
     const consumerFailure = new Error("the renderer-mode consumer refused the delivery");
     render(
       <XtermMountPoint
+        clock={MOUNT_POINT_CLOCK}
         terminalId="terminal-1"
         isWriteEnabled={false}
-        label="Shell output"
+        label="Terminal output"
         onRendererMode={() => {
           throw consumerFailure;
         }}

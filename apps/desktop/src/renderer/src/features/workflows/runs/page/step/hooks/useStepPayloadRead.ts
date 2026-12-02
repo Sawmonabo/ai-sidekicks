@@ -1,14 +1,18 @@
 import { useState } from "react";
 
-import type { WorkflowItem } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { WorkflowItem } from "@ai-sidekicks/contracts/workflow/definition/item";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
-import type { WorkflowStepPayloadKind } from "@ai-sidekicks/contracts/workflow/run/step/methods";
+import type {
+  WorkflowStepPayloadKind,
+  WorkflowStepReadCursor,
+} from "@ai-sidekicks/contracts/workflow/run/step/methods";
 
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { readWorkflowPayloadItems } from "#renderer/services/artifacts/workflow-payload-items.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { recordedReadFailure } from "../../read-failure.js";
 
 /** Where a payload's items were kept: inline on the step's row, or as an artifact of its size. */
 export type StepPayloadStorage =
@@ -32,11 +36,12 @@ export interface StepPayloadReadHold {
 }
 
 /**
- * Read one of a step's three payloads through `workflow.stepRead`, page by page until the daemon
+ * Read one of a step's three payloads through `workflow.step.read`, page by page until the daemon
  * names no next page. An inline payload is capped in size, so its pages are bounded; one kept as
  * an artifact comes back as its reference in one page, and its items are then read from the
  * artifact, so the tab draws both the same way and says which it was. The read starts over when
  * the step moves on, so a step that finishes while its panel is open shows what it finished with.
+ * A failed read's cause goes to diagnostics, since the tab names none.
  */
 export function useStepPayloadRead(
   bridge: PlatformBridge,
@@ -53,11 +58,11 @@ export function useStepPayloadRead(
     subject,
     async (_subject, signal) => {
       const items: WorkflowItem[] = [];
-      let cursor: string | undefined;
+      let cursor: WorkflowStepReadCursor | undefined;
       do {
         const reply = await callDaemon(
           bridge,
-          "workflow.stepRead",
+          "workflow.step.read",
           {
             workflowRunId,
             nodeId,
@@ -69,7 +74,7 @@ export function useStepPayloadRead(
           { signal },
         );
         if (reply.status === "refused") {
-          return { kind: "failed", refusal: reply.refusal };
+          return recordedReadFailure(reply.refusal);
         }
         const { payload, nextCursor } = reply.value;
         if (payload.kind === "artifact") {
@@ -80,7 +85,7 @@ export function useStepPayloadRead(
                 items: kept.value,
                 storage: { kind: "artifact", sizeBytes: payload.sizeBytes },
               }
-            : { kind: "failed", refusal: kept.refusal };
+            : recordedReadFailure(kept.refusal);
         }
         items.push(...payload.items);
         cursor = nextCursor;

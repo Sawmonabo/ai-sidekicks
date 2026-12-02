@@ -1,7 +1,7 @@
 // One loaded transcript window, derived from a session's log on every store revision. The
 // virtualizer's rows are identity only (`key`, `parentKey`, `rootCursor`); `rowsByKey` joins a key
 // to its projected row. The window is unfurled (every member of every run group) because the fold
-// in `feed/run-group-fold.ts` runs after it, and Find counts a folded group's rows.
+// in `feed/run-group-fold.ts` runs after it.
 //
 // A log the store grew at its end is derived a stretch at a time: the appended events are projected
 // and joined to every index, and only what they touched is published anew. Anything else the store
@@ -25,28 +25,12 @@ import {
   SystemMessageClassifier,
   type SystemMessageReading,
 } from "../system-messages/classifier.js";
+import { type ProviderNameOf } from "../system-messages/kinds.js";
 import { type ViewportRow } from "../viewport/snapshot.js";
 import { PublishedKeyedList } from "./published-keyed-list.js";
 import { ReplyIndex } from "./reply-rows.js";
 import { appendedStretchOf } from "./row-positions.js";
 import { hasSameMembers } from "./row-retention.js";
-
-/**
- * What one pipeline stage admitted and the rows it removed. The stage reports its own removals
- * because it already has them; deriving them downstream costs two whole-projection passes per
- * stage on every append while a query is in the find field.
- */
-export interface TranscriptPipelineStage {
-  readonly window: TranscriptWindowModel;
-  /** The rows this stage took out of the window it was handed, in log order. */
-  readonly removedRows: readonly ProjectedTranscriptRow[];
-}
-
-/**
- * The removal a pass-through stage reports. One shared array: a consumer keys a memo on its
- * identity, and a fresh `[]` per pass would re-run that memo on every append.
- */
-export const NO_ROWS_REMOVED: readonly ProjectedTranscriptRow[] = [];
 
 /**
  * Everything one render of the transcript needs, derived once per store revision. A member that
@@ -104,11 +88,13 @@ export class TranscriptWindowDerivation {
 
   /**
    * The window of `transcript`, which may be any log: grown, rewritten or another altogether, its
-   * run groups reading `runEntities`, the store's run entities.
+   * run groups reading `runEntities`, the store's run entities, and its system messages naming a
+   * provider through `providerNameOf`, a crashed run's by the provider its run entity names.
    */
   public derive(
     transcript: readonly ProjectedSessionEvent[],
     runEntities: RunEntitiesByRunId,
+    providerNameOf: ProviderNameOf,
   ): TranscriptWindowModel {
     const held = this.#held;
     const isSameRunEntities = runEntities === this.#runEntities;
@@ -122,11 +108,19 @@ export class TranscriptWindowDerivation {
     this.#transcript = transcript;
     if (held === undefined || appended === undefined) {
       const accumulation = new WindowAccumulation(this.#rowByEvent, runEntities);
-      this.#held = { model: accumulation.admitWholeLog(transcript, held?.model), accumulation };
+      this.#held = {
+        model: accumulation.admitWholeLog(transcript, held?.model, providerNameOf),
+        accumulation,
+      };
       return this.#held.model;
     }
     if (appended.length > 0) {
-      held.model = held.accumulation.admitStretch(appended, runEntities, held.model);
+      held.model = held.accumulation.admitStretch(
+        appended,
+        runEntities,
+        held.model,
+        providerNameOf,
+      );
     } else if (!isSameRunEntities) {
       held.model = held.accumulation.admitRunEntities(runEntities, held.model);
     }
@@ -138,8 +132,9 @@ export class TranscriptWindowDerivation {
 export function deriveTranscriptWindow(
   transcript: readonly ProjectedSessionEvent[],
   runEntities: RunEntitiesByRunId,
+  providerNameOf: ProviderNameOf,
 ): TranscriptWindowModel {
-  return new TranscriptWindowDerivation().derive(transcript, runEntities);
+  return new TranscriptWindowDerivation().derive(transcript, runEntities, providerNameOf);
 }
 
 /**
@@ -155,6 +150,8 @@ class WindowAccumulation {
   /** The identity list under construction, or `undefined` while the published one stands. */
   #viewportRows: ViewportRow[] | undefined;
   readonly #runGroupIndex: RunGroupIndex;
+  /** The store's run entities the rows now joining read, which name a crashed run's provider. */
+  #runEntities: RunEntitiesByRunId;
   readonly #runGroups = new PublishedKeyedList<RunGroup, RunGroup>(
     (runGroup) => runGroup.key,
     (runGroup) => runGroup,
@@ -182,6 +179,7 @@ class WindowAccumulation {
   ) {
     this.#projector = new TranscriptRowProjector(rowByEvent);
     this.#runGroupIndex = new RunGroupIndex(runEntities);
+    this.#runEntities = runEntities;
   }
 
   /**
@@ -192,6 +190,7 @@ class WindowAccumulation {
   public admitWholeLog(
     transcript: readonly ProjectedSessionEvent[],
     previous: TranscriptWindowModel | undefined,
+    providerNameOf: ProviderNameOf,
   ): TranscriptWindowModel {
     const previousIdentityByKey = new Map(
       (previous?.viewportRows ?? []).map((identity) => [identity.key, identity]),
@@ -207,7 +206,7 @@ class WindowAccumulation {
       this.#runGroupIndex.followPrevious(previous);
     }
     for (const row of this.#projector.project(transcript, retain).rows) {
-      this.#admitRow(row);
+      this.#admitRow(row, providerNameOf);
       admittedRows.push(row);
     }
     if (previous !== undefined) {
@@ -235,9 +234,11 @@ class WindowAccumulation {
     events: readonly ProjectedSessionEvent[],
     runEntities: RunEntitiesByRunId,
     previous: TranscriptWindowModel,
+    providerNameOf: ProviderNameOf,
   ): TranscriptWindowModel {
     // Read first, so a run the stretch first names takes its facts as they stand now.
     this.#runGroupIndex.admitRunEntities(runEntities);
+    this.#runEntities = runEntities;
     const batch = this.#projector.project(events);
     // A child run the stretch moved restamps its creation row, which an earlier stretch projected.
     for (const eventId of batch.movedSummaryEventIds) {
@@ -252,7 +253,7 @@ class WindowAccumulation {
     }
     for (const row of batch.rows) {
       this.#viewportRows ??= [...previous.viewportRows];
-      this.#viewportRows.push(identityOf(row, this.#admitRow(row), undefined));
+      this.#viewportRows.push(identityOf(row, this.#admitRow(row, providerNameOf), undefined));
     }
     return this.#publish(previous);
   }
@@ -269,8 +270,8 @@ class WindowAccumulation {
   }
 
   /** Join `row` to every index, answering the key of the run group it joined, if any. */
-  #admitRow(row: ProjectedTranscriptRow): string | undefined {
-    const systemMessage = this.#classifier.classify(row);
+  #admitRow(row: ProjectedTranscriptRow, providerNameOf: ProviderNameOf): string | undefined {
+    const systemMessage = this.#classifier.classify(row, providerNameOf, this.#runEntities);
     // The group is decided here, before anything is drawn, so every stage and the window cap read
     // one membership.
     const parentKey = this.#runGroupIndex.admit(row, systemMessage !== undefined);

@@ -19,10 +19,10 @@ napi-derive.workspace = true
 serde_json.workspace = true
 sidekicks-client.workspace = true
 sidekicks-contracts.workspace = true
+sidekicks-platforms.workspace = true
 sidekicks-std.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-tracing.workspace = true
 
 [build-dependencies]
 napi-build.workspace = true

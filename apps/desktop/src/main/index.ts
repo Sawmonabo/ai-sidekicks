@@ -17,20 +17,24 @@ import path from "node:path";
 
 import {
   app,
+  BaseWindow,
   crashReporter,
   nativeImage,
   nativeTheme,
+  powerMonitor,
   screen,
   Tray,
   type NativeImage,
 } from "electron";
+
+import { DAEMON_DATA_FOLDER_NAME } from "@ai-sidekicks/contracts/daemon/data";
 import { appFactsSwitches } from "#shared/app-facts.js";
 import { fixtureLaunchSwitches, type FixtureLaunch } from "#shared/fixture-launch.js";
 import { ConsoleThemeReport } from "./appearance/console-theme-report.js";
 import { KeptAppearance } from "./appearance/kept-record.js";
 import { APPEARANCE_FILE_NAME, AppearanceRecordFile } from "./appearance/record-file.js";
 import { readAppFacts } from "./bridge/app-facts.js";
-import { DaemonForwarding } from "./bridge/daemon.js";
+import { answerFilePathAsk } from "./bridge/daemon.js";
 import { FilePathRefs } from "./bridge/file-path/refs.js";
 import { installBridgeHandlers } from "./bridge/install-handlers.js";
 import { PASTED_IMAGES_FOLDER_NAME, PastedImages } from "./bridge/native/file-intake.js";
@@ -44,20 +48,20 @@ import { installReadinessBreadcrumbs, runSmokeProbe } from "./probes/smoke.js";
 import { installAppLinkHandler } from "./services/app-link.js";
 import { createCrashReporterDependencies, startCrashReporter } from "./services/crash-reporter.js";
 import { DaemonLink } from "./services/daemon/link/status.js";
-import { connectMainToDaemon, DaemonSupervisor } from "./services/daemon/supervisor.js";
+import { ClientHelperProcess } from "./services/daemon/client/process.js";
+import { isTokenPresented, startClientHelper } from "./services/daemon/client/start.js";
+import { DaemonSupervisor } from "./services/daemon/supervisor.js";
 import { installQuitFlush } from "./services/daemon/quit-flush.js";
-import {
-  attachToServiceProcess,
-  NODE_PROCESS_IDENTITY_SYSTEM,
-} from "./services/daemon/service/process.js";
 import { resolveServiceProgram } from "./services/daemon/service/program.js";
 import { startServiceDetached } from "./services/daemon/service/start.js";
+import { readServiceStatusFile } from "./services/daemon/service/status-file.js";
 import {
   createMainDiagnosticLog,
   reportUnwrittenDiagnostics,
   type MainDiagnosticLog,
 } from "./services/diagnostic-log.js";
 import { keyProfileToInstall } from "./services/install-profile.js";
+import { PresenceHeartbeat } from "./services/presence-heartbeat.js";
 import { logRefusedRemoteDebugging, refuseRemoteDebugging } from "./services/remote-debugging.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { installRendererProtocol, registerRendererScheme } from "./services/renderer/protocol.js";
@@ -100,6 +104,9 @@ registerRendererScheme();
 // the install first: a development build and a shipped one never share a lock or a profile.
 keyProfileToInstall(app);
 
+/** The service's data folder; its absence at start means an erase ran while the app was closed. */
+const DAEMON_DATA_FOLDER = path.join(homedir(), DAEMON_DATA_FOLDER_NAME);
+
 // Main's one log, handed to everything that writes it: two logs over one file could interleave a
 // line. Opened before the crash reporter, which records in it a settings file it could not read; a
 // logs folder that cannot be resolved fails the startup below, and until then stderr stands in.
@@ -139,11 +146,11 @@ process.on("uncaughtException", (error) => {
   if (!isBrokenPipe(error)) {
     console.error("[ai-sidekicks/desktop] uncaught exception:", error);
   }
-  appDiagnosticRelay.reportFromMain(error, "uncaught-error");
+  appDiagnosticRelay.reportFromMain(error, "uncaughtError");
 });
 process.on("unhandledRejection", (reason) => {
   console.error("[ai-sidekicks/desktop] unhandled rejection:", reason);
-  appDiagnosticRelay.reportFromMain(reason, "unhandled-rejection");
+  appDiagnosticRelay.reportFromMain(reason, "unhandledRejection");
 });
 
 // Compile-time flag: `true` in `electron-vite build --mode=smoke`, `false` in the default
@@ -188,7 +195,7 @@ if (!gotTheLock) {
 /** Main's log, or why its folder could not be resolved. */
 function openMainLog(): { readonly log: MainDiagnosticLog } | { readonly failure: unknown } {
   try {
-    return { log: createMainDiagnosticLog(app.getPath("logs")) };
+    return { log: createMainDiagnosticLog(app.getPath("logs"), DAEMON_DATA_FOLDER) };
   } catch (failure) {
     return { failure };
   }
@@ -304,18 +311,15 @@ function startApplication(): void {
       }
       // Before the supervisor starts, so the first link that comes up is told the console theme.
       new ConsoleThemeReport({ link: daemonLink, appearance, log }).start();
-      // Built once: it keeps the boot it read for every later attach.
-      const readServiceProcessIdentity = operatingSystem.createProcessIdentityReader(
-        NODE_PROCESS_IDENTITY_SYSTEM,
-      );
-      const supervisor = new DaemonSupervisor({
-        link: daemonLink,
-        connect: (observer, signal) => connectMainToDaemon(operatingSystem, observer, signal),
-        startService: () =>
-          startServiceDetached(resolveServiceProgram(installLocation), process.env),
-        attachServiceProcess: (identity) =>
-          attachToServiceProcess(identity, readServiceProcessIdentity),
-        log,
+      // Before the supervisor starts too, so the first link that comes up is sent the presence.
+      new PresenceHeartbeat({
+        app,
+        powerMonitor,
+        isAnyWindowFocused: () => BaseWindow.getFocusedWindow() !== null,
+        daemonLink,
+        logWarning: (message) => {
+          log.write({ level: "warning", source: "main/presence-heartbeat", message });
+        },
       });
       // One table of the file tokens handed to the pages: the native members mint them and the
       // daemon relay swaps them for paths.
@@ -327,18 +331,37 @@ function startApplication(): void {
         filePathRefs,
         log,
       });
+      // The one connection to the service, held in its own utility process for main and every
+      // window; the supervisor forks it again after it exits.
+      const helperProcess = new ClientHelperProcess({
+        start: startClientHelper,
+        presentsToken: isTokenPresented(),
+        answerFilePathAsk: (window, ask) =>
+          answerFilePathAsk({ filePathRefs, pastedImages }, window, ask),
+        logWarning: (message) => {
+          log.write({ level: "warning", source: "main/client-helper", message });
+        },
+      });
+      const supervisor = new DaemonSupervisor({
+        link: daemonLink,
+        helper: helperProcess,
+        startService: () =>
+          startServiceDetached(resolveServiceProgram(installLocation), process.env),
+        readServiceStatus: async () => {
+          const { statusFile } = await helperProcess.facts();
+          if ("error" in statusFile) {
+            throw new Error(statusFile.error);
+          }
+          return readServiceStatusFile(statusFile.path);
+        },
+        log,
+      });
       installBridgeHandlers({
         userData: app.getPath("userData"),
-        daemonForwarding: new DaemonForwarding({
-          link: daemonLink,
-          filePathRefs,
-          pastedImages,
-          supervisor,
-          log,
-        }),
         filePathRefs,
         pastedImages,
         supervisor,
+        helperProcess,
         daemonLink,
         log,
         appDiagnosticRelay,
@@ -389,11 +412,12 @@ function startApplication(): void {
 
       // A fixture launch plays its scenario against the fixture bridge, so no service is
       // reached. Otherwise main looks for the service and starts it when none answers; a quit
-      // waits for the service's flush, at most 10 seconds, and leaves it, every run and every
-      // shell running.
+      // waits for the service's flush, within the client's flush bound, and leaves it, every run
+      // and every shell running.
       if (fixtureLaunch === undefined) {
         supervisor.start();
         installQuitFlush(app, () => supervisor.flushAtQuit(), {
+          flushWaitMs: () => helperProcess.flushWaitMs,
           log,
           reportUnwrittenLog: (message) => {
             console.error(message);
@@ -417,7 +441,7 @@ function startApplication(): void {
         const startupLog =
           "log" in mainLogOpening
             ? mainLogOpening.log
-            : createMainDiagnosticLog(app.getPath("logs"));
+            : createMainDiagnosticLog(app.getPath("logs"), DAEMON_DATA_FOLDER);
         startupLog.write({
           level: "error",
           source: "main/index",

@@ -463,8 +463,9 @@ impl ShellRecord {
     }
 
     // Takes out the open output subscriptions of `transport_id` that `is_ended` picks, stops
-    // counting the connection as a watcher once none of its own is left, and closes the pastes
-    // those panes left open; answers the subscriptions it took out.
+    // counting the connection as a watcher once none of its own is left, and leaves open the paste
+    // each of those panes had open, for its next subscription, before the hold's release closes
+    // every paste not left open; answers the subscriptions it took out.
     fn end_streams(
         &self,
         transport_id: TransportId,
@@ -494,7 +495,7 @@ impl ShellRecord {
             self.apply_read_change(change);
         }
         for subscription_id in &ended {
-            self.input.close_paste_of(*subscription_id);
+            self.input.leave_paste_of(*subscription_id);
         }
         ended
     }
@@ -598,7 +599,8 @@ fn lock_screen(screen: &ShellScreen) -> MutexGuard<'_, TerminalScreen<ShellScree
 }
 
 // Each change of holder forgets the last holder's pane appearance and closes a paste the shell
-// had open, then is appended, and the session's list is sent again either way.
+// had open, but one left open across its stream's end, then is appended, and the session's list is
+// sent again either way.
 fn broadcast_change(record: Weak<ShellRecord>, append: LeaseBroadcast) -> LeaseBroadcast {
     Arc::new(move |change| {
         let record = record.upgrade();

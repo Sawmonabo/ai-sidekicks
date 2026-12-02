@@ -7,7 +7,7 @@
 // would each hold half the stream. It reads no wire; the composition root supplies `read`, which
 // keeps `store/` below `services/` in the import direction.
 
-import type { EventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
+import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 
 import { RefusalError, refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
@@ -22,6 +22,7 @@ import {
 import type { RefreshReason } from "#renderer/lib/reads/refresh/scheduler.js";
 import { isRaisedAgainOnReplay, type SessionDegradedCause } from "./degradation.js";
 import type { SessionStore } from "./store.js";
+import type { DismissedSessionNotices } from "./open/dismissed-notices.js";
 
 /** The origin every refusal this module raises names. */
 export const SESSION_REGISTRY_ORIGIN = "session-store-registry";
@@ -101,6 +102,11 @@ export class SessionStoreRegistry {
   /** The store for an open session, or `undefined`. Never opens one as a side effect. */
   public peek(sessionId: string): SessionStore | undefined {
     return this.#entriesBySessionId.get(sessionId)?.store;
+  }
+
+  /** The notice banners the person put away in an open session, or `undefined`. */
+  public dismissedNoticesFor(sessionId: string): DismissedSessionNotices | undefined {
+    return this.#entriesBySessionId.get(sessionId)?.dismissedNotices;
   }
 
   /** Whether a session is open. */
@@ -197,9 +203,9 @@ export class SessionStoreRegistry {
   }
 
   /**
-   * Tell a session its stream can no longer be followed, as when it dropped a hole too wide to
-   * fill, so the session is marked degraded and re-read. Answers with a refusal, not a throw, when
-   * the session is not open.
+   * Tell a session its stream can no longer be followed, as when the daemon marked it far behind
+   * its head, so the session is marked degraded and takes a snapshot read. Answers with a refusal,
+   * not a throw, when the session is not open.
    */
   public loseStream(sessionId: string): Refusal | undefined {
     const entry = this.#entriesBySessionId.get(sessionId);

@@ -12,8 +12,9 @@ import { Collapsible } from "@base-ui/react/collapsible";
 import { useMemo } from "react";
 
 import type { ProviderImportOutcome } from "@ai-sidekicks/contracts/provider/import";
-import { PROVIDER_LABELS } from "@ai-sidekicks/contracts/provider/name";
+import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { refusalCause } from "#renderer/lib/code-words.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { joinFigureSentence, type FigureSentencePart } from "#renderer/lib/figure-sentence.js";
@@ -36,7 +37,7 @@ const PROGRESS_CLASS = "meridian-provider-import__progress";
 export function ImportProgressLine(props: ImportProgressLineProps): React.JSX.Element | null {
   const { model } = props;
   const { progress } = model;
-  const providerLabel = PROVIDER_LABELS[model.provider];
+  const providerLabel = useProviderName(model.provider);
   // The row speaks through the app's announcer; a refused row's refusal speaks for itself. A
   // running import is said once, without the count it redraws on every frame, which would
   // otherwise be read out frame by frame. What the stream replayed as it opened is not news; a
@@ -62,7 +63,11 @@ export function ImportProgressLine(props: ImportProgressLineProps): React.JSX.El
     return (
       <InlineRefusal
         code={progress.refusal.code}
-        detail={progress.refusal.detail}
+        detail={refusalCause(
+          progress.refusal.code,
+          progress.refusal.reason,
+          progress.refusal.detail,
+        )}
         onTryAgain={model.reopen}
         attempt={progress.refusal}
       />
@@ -91,9 +96,7 @@ export function ImportProgressLine(props: ImportProgressLineProps): React.JSX.El
           className="meridian-provider-import__bar"
           aria-label={`Importing from ${providerLabel}`}
         />
-        {model.stopRefusal === undefined ? null : (
-          <InlineRefusal code={model.stopRefusal.code} detail={model.stopRefusal.detail} />
-        )}
+        {model.stopRefusal === undefined ? null : <InlineRefusal {...model.stopRefusal} />}
       </div>
     );
   }
@@ -190,9 +193,9 @@ function SettledLine(props: {
               <WireFigure value={failure.source} /> {formatWireString(failure.reason)}
             </li>
           ))}
-          {settlement.unreadableFiles.map((path) => (
-            <li key={path}>
-              <WireFigure value={path} />
+          {settlement.unreadableFiles.map((unreadable) => (
+            <li key={unreadable.path}>
+              <WireFigure value={unreadable.path} />
             </li>
           ))}
         </ul>

@@ -15,11 +15,19 @@ import { piecedRowsOf } from "./pieced-table.js";
 import { MarkdownTrees, type MarkdownParseOutcome } from "./trees.js";
 import { appTextCompression } from "#renderer/lib/text/compression.js";
 import { giveEverySliceTime } from "#test/helpers/slice-clock.js";
+import { appFuzzyMatcherLoad, appWorkflowChecks } from "../worker/page-module-load.js";
 
 /** Trees of their own, parsed by stand-in workers that `start` starts and the app's page parser. */
 function treesOn(start: MarkdownWorkerStart): MarkdownTrees {
   return new MarkdownTrees(
-    new MarkdownWorkerConnection(start, window, appPageParser, appTextCompression),
+    new MarkdownWorkerConnection(
+      start,
+      window,
+      appPageParser,
+      appTextCompression,
+      appFuzzyMatcherLoad,
+      appWorkflowChecks,
+    ),
   );
 }
 
@@ -185,7 +193,14 @@ describe("a long table's piece trees", () => {
     const workers = new InThreadMarkdownWorkers();
     // Room for about two pieces' trees.
     const trees = new MarkdownTrees(
-      new MarkdownWorkerConnection(workers.start, window, appPageParser, appTextCompression),
+      new MarkdownWorkerConnection(
+        workers.start,
+        window,
+        appPageParser,
+        appTextCompression,
+        appFuzzyMatcherLoad,
+        appWorkflowChecks,
+      ),
       1_000_000,
     );
     const block = longTable("\n");

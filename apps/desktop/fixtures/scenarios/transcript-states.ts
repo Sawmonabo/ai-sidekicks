@@ -15,20 +15,20 @@
 // empty session is the one composition no script reaches, and it lives in `empty-session.ts`.
 //
 // Every beat is a registered event with its registered payload.
-// `tests/helpers/scenario/contract-check/all-axes.ts` holds the beats to the census
-// (`SESSION_EVENT_CATEGORY_BY_TYPE`) and the strict layer (`SessionEventSchema`) in
-// `packages/contracts/src/event/session.ts`, and `fixtures/data/script-entries.ts` carries
+// `tests/helpers/scenario/contract-check/all-axes.ts` holds each beat to its category and to the
+// generated check of its whole event, and `fixtures/data/script-entries.ts` carries
 // the payload builders so a member cannot drift between two beats of one kind.
 //
 // Deliberately not scripted:
 //
-//   - An approval card. The run reaches `waiting_for_approval` and returns to `running`, the
+//   - An approval card. The run reaches `waitingForApproval` and returns to `running`, the
 //     part of that story the log tells; the card belongs to the approvals view.
 //   - A cost or token reading. No meter is on the transcript frame, the run groups or the
 //     seams; `concurrent-streaming.ts` moves the meter.
 //
-// `assistant.*` and `tool.*` payloads describe their body and never carry it; the body is stored
-// beside the beat, as `content_payload` holds it, and a read returns it with its row.
+// `agent.message.*`, `agent.thinking.*` and `agent.toolCall.*` payloads describe their body and
+// never carry it; the body is stored beside the beat, as `content_payload` holds it, and a read
+// returns it with its row.
 
 import {
   composeScenarioInstant,
@@ -54,6 +54,8 @@ import {
   findScenarioMember,
 } from "../data/opening-entries.js";
 import { sessionReadReply } from "../data/session-record.js";
+import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
+import { NO_CHILD_RUN_LINKS_REPLY } from "../data/child-run-links.js";
 
 // The cast and its clock: every identifier in one place. Ids are UUID v7 values whose leading
 // bytes are this scenario's start instant.
@@ -66,6 +68,10 @@ export const SESSION_ID = "019b793b-7b60-75e5-8510-ada11a5a44a5";
  * so a row id cannot be rebuilt from the session and the sequence.
  */
 export const EVENT_ID_STEM = "019b793b-7b60-7ea1-8110-e5e0d115";
+
+// The row the reasoning read's entries belong to: an id past every beat's, since no beat here
+// writes those entries.
+const REASONING_ROW_ID = `${EVENT_ID_STEM}0900`;
 const USER_YOU = "019b793b-7b60-79a4-8110-cca0117a0410";
 const AGENT_ARCHITECT = "019b793b-7b60-7a6e-8110-d1a4c1150101";
 const AGENT_IMPLEMENTER = "019b793b-7b60-7a6e-8120-d1a4c1150102";
@@ -103,20 +109,20 @@ const TRANSCRIPT_STATES_AGENTS: readonly ScenarioAgent[] = [
   {
     agentId: AGENT_ARCHITECT,
     name: "Architect",
-    driverName: "claude",
+    providerName: "claude",
     modelId: "claude-opus-5-5",
   },
   {
     agentId: AGENT_IMPLEMENTER,
     name: "Implementer",
-    driverName: "claude",
+    providerName: "claude",
     modelId: "claude-sonnet-5",
     definitionId: "019b793b-7b60-7de1-8120-d1a4c1150122",
   },
   {
     agentId: AGENT_REVIEWER,
     name: "Reviewer",
-    driverName: "codex",
+    providerName: "codex",
     modelId: "gpt-5.6-sol",
     definitionId: "019b793b-7b60-7de1-8130-d1a4c1150123",
   },
@@ -136,7 +142,7 @@ const REVIEWER_TOOL_CALL_ID = "call-reviewer-1";
 
 // The reviewer's provider, read off the cast: a subagent is keyed by
 // `(runId, provider, subagentId)`, so it must match the reviewer's own runs.
-const REVIEWER_PROVIDER = findScenarioMember(TRANSCRIPT_STATES_AGENTS, AGENT_REVIEWER).driverName;
+const REVIEWER_PROVIDER = findScenarioMember(TRANSCRIPT_STATES_AGENTS, AGENT_REVIEWER).providerName;
 
 const lane = createRunEntryBuilders(SESSION_ID);
 
@@ -150,7 +156,7 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
   }),
   {
     atMs: 280,
-    kind: "user.message",
+    kind: "user.message.sent",
     // The payload's actor repeats the envelope's.
     actorId: USER_YOU,
     payload: {
@@ -186,27 +192,27 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
   }),
   lane.output(RUN_IMPLEMENTER, {
     atMs: 520,
-    kind: "assistant.thinking_update",
+    kind: "agent.thinking.updated",
     providerMessageId: "msg_implementer_1",
     contentType: "text/plain",
     body: blockAt(PROSE_BLOCKS, 0),
   }),
   lane.output(RUN_IMPLEMENTER, {
     atMs: 640,
-    kind: "assistant.message",
+    kind: "agent.message.sent",
     providerMessageId: "msg_implementer_1",
     contentType: "text/markdown",
     body: bodyOf([blockAt(PROSE_BLOCKS, 1), blockAt(BODY_BLOCKS, 3)]),
   }),
   lane.tool(RUN_IMPLEMENTER, {
     atMs: 760,
-    kind: "tool.invoked",
+    kind: "agent.toolCall.invoked",
     toolName: "edit_file",
     toolCallId: "call-implementer-1",
   }),
   lane.tool(RUN_IMPLEMENTER, {
     atMs: 900,
-    kind: "tool.result",
+    kind: "agent.toolCall.completed",
     toolName: "edit_file",
     toolCallId: "call-implementer-1",
     durationMs: 140,
@@ -239,14 +245,14 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
   }),
   lane.output(RUN_REVIEWER, {
     atMs: 1_180,
-    kind: "assistant.message",
+    kind: "agent.message.sent",
     providerMessageId: "item-reviewer-message-1",
     contentType: "text/markdown",
     body: bodyOf([blockAt(PROSE_BLOCKS, 3), blockAt(BODY_BLOCKS, 9)]),
   }),
   lane.tool(RUN_REVIEWER, {
     atMs: 1_240,
-    kind: "tool.invoked",
+    kind: "agent.toolCall.invoked",
     toolName: "run_tests",
     toolCallId: REVIEWER_TOOL_CALL_ID,
   }),
@@ -257,48 +263,46 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
   // so one beat could not show that.
   lane.subagent(RUN_REVIEWER, {
     atMs: 1_300,
-    kind: "subagent.started",
+    kind: "agent.subagent.started",
     provider: REVIEWER_PROVIDER,
     subagentId: SUBAGENT_REVIEWER,
     parentToolCallId: REVIEWER_TOOL_CALL_ID,
   }),
   lane.subagent(RUN_REVIEWER, {
     atMs: 1_380,
-    kind: "subagent.completed",
+    kind: "agent.subagent.completed",
     provider: REVIEWER_PROVIDER,
     subagentId: SUBAGENT_REVIEWER,
     parentToolCallId: REVIEWER_TOOL_CALL_ID,
   }),
   lane.tool(RUN_REVIEWER, {
     atMs: 1_420,
-    kind: "tool.error",
+    kind: "agent.toolCall.failed",
     toolName: "run_tests",
     toolCallId: REVIEWER_TOOL_CALL_ID,
     durationMs: 180,
     body: COMMAND_OUTPUT,
   }),
 
-  // A wait for approval and its return: the run enters `waiting_for_approval` and
-  // comes back through `run.running`, which is the transition the daemon emits.
+  // A wait for approval and its return: the run enters `waitingForApproval` and
+  // comes back through `agent.run.running`, which is the transition the daemon emits.
   lane.transition(RUN_IMPLEMENTER, {
     atMs: 1_620,
     runVersion: 4,
     previousState: "running",
-    newState: "waiting_for_approval",
+    newState: "waitingForApproval",
   }),
   lane.transition(RUN_IMPLEMENTER, {
     atMs: 1_960,
     runVersion: 5,
-    previousState: "waiting_for_approval",
+    previousState: "waitingForApproval",
     newState: "running",
   }),
   {
     atMs: 2_100,
-    kind: "usage.context_compacted",
-    // The compaction seam. `usage.context_compacted` has no strict payload variant in
-    // `packages/contracts`, so the beat carries only the two members every run-scoped payload
-    // has, and the seam's boundary position is not here.
-    payload: { sessionId: SESSION_ID, runId: RUN_IMPLEMENTER },
+    kind: "agent.run.context.compacted",
+    // The compaction seam, with no token counts or summary, so the seam draws its bare form.
+    payload: { sessionId: SESSION_ID, runId: RUN_IMPLEMENTER, provider: "claude" },
   },
   // The pause seam; the lane stays parked at the last beat.
   lane.transition(RUN_REVIEWER, {
@@ -331,7 +335,7 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
   }),
   lane.output(RUN_ARCHITECT, {
     atMs: 2_540,
-    kind: "assistant.thinking_update",
+    kind: "agent.thinking.updated",
     providerMessageId: "msg_architect_1",
     contentType: "text/plain",
     body: blockAt(PROSE_BLOCKS, 5),
@@ -349,7 +353,7 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
 
   {
     atMs: 2_600,
-    kind: "run.rolled_back",
+    kind: "agent.run.rolledBack",
     // `RunRolledBackEvent`'s members (`packages/contracts/src/run/control.ts`): the
     // post-rollback progression value and the turn boundary the run landed at, which the
     // superseded turns above it are measured against.
@@ -375,21 +379,21 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
   }),
   lane.output(RUN_IMPLEMENTER, {
     atMs: 2_700,
-    kind: "assistant.message",
+    kind: "agent.message.sent",
     providerMessageId: "msg_implementer_2",
     contentType: "text/markdown",
     body: bodyOf([blockAt(PROSE_BLOCKS, 6), blockAt(BODY_BLOCKS, 18)]),
   }),
   lane.output(RUN_ARCHITECT_CHILD, {
     atMs: 2_740,
-    kind: "assistant.thinking_update",
+    kind: "agent.thinking.updated",
     providerMessageId: "msg_architect_child_1",
     contentType: "text/plain",
     body: blockAt(PROSE_BLOCKS, 7),
   }),
   lane.tool(RUN_IMPLEMENTER, {
     atMs: 2_820,
-    kind: "tool.invoked",
+    kind: "agent.toolCall.invoked",
     toolName: "read_file",
     toolCallId: "call-implementer-2",
   }),
@@ -397,12 +401,12 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
     atMs: 2_860,
     // The compaction inside the child folds the provider's context, not the session's log, so
     // the child's summary stays whole across it.
-    kind: "usage.context_compacted",
-    payload: { sessionId: SESSION_ID, runId: RUN_ARCHITECT_CHILD },
+    kind: "agent.run.context.compacted",
+    payload: { sessionId: SESSION_ID, runId: RUN_ARCHITECT_CHILD, provider: "claude" },
   },
   lane.tool(RUN_IMPLEMENTER, {
     atMs: 2_900,
-    kind: "tool.result",
+    kind: "agent.toolCall.completed",
     toolName: "read_file",
     toolCallId: "call-implementer-2",
     durationMs: 62,
@@ -413,18 +417,16 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
     runVersion: 4,
     previousState: "running",
     newState: "completed",
-    completionKind: "turn",
   }),
   lane.transition(RUN_IMPLEMENTER, {
     atMs: 2_980,
     runVersion: 7,
     previousState: "running",
     newState: "completed",
-    completionKind: "turn",
   }),
   lane.output(RUN_ARCHITECT, {
     atMs: 3_060,
-    kind: "assistant.message",
+    kind: "agent.message.sent",
     providerMessageId: "msg_architect_2",
     contentType: "text/markdown",
     body: bodyOf([blockAt(PROSE_BLOCKS, 9), blockAt(BODY_BLOCKS, 27)]),
@@ -440,6 +442,7 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
       questionId: "019b793b-7b60-7a21-9f14-6b0c2a7d0e11",
       sessionId: SESSION_ID,
       runId: RUN_ARCHITECT,
+      state: "open",
       isAgentWaiting: true,
       questions: [
         {
@@ -462,9 +465,6 @@ function composeTranscriptStatesBeats(): readonly ScenarioBeat[] {
   });
 }
 
-/** The acknowledged log position: the implementer's answer after its rewind. */
-const ACKNOWLEDGED_LOG_POSITION = 29;
-
 /** The id of the transcript-states scenario. */
 export const TRANSCRIPT_STATES_SCENARIO_ID = "transcript-states";
 
@@ -485,32 +485,33 @@ export const TRANSCRIPT_STATES_SCENARIO: Scenario = defineScenario(
     return {
       beats,
       replies: [
+        PROVIDER_LIST_REPLY,
+        NO_CHILD_RUN_LINKS_REPLY,
         // The run-scoped reasoning read, on its `available` arm with a bounded page. The empty arms
         // need no scripted entries (a run this reply does not name gets the fixture's refusal),
         // while the entries are what no beat in this session produces.
         {
-          call: "transcript.reasoningSurfaceRead",
+          call: "transcript.reasoning.read",
           result: {
             availability: "available",
             hasMore: false,
             reasoningEntries: [
               {
                 sequence: 12,
+                rowId: REASONING_ROW_ID,
                 content:
                   "The two storage backends differ in who owns the row, not in what it holds.",
                 timestamp: composeScenarioInstant(startedAtMs, 2_500),
               },
               {
                 sequence: 13,
+                rowId: REASONING_ROW_ID,
                 content: "An answer kept on this machine is reversible; a hosted answer is not.",
                 timestamp: composeScenarioInstant(startedAtMs, 2_520),
               },
             ],
           },
         },
-        // An acknowledged position beside `latest` makes the resume cycle reachable: the store
-        // submits the acknowledged position on its next read. It sits behind `latest`, the newest
-        // row, as a real one does.
         sessionReadReply({
           sessionId: SESSION_ID,
           state: "active",
@@ -518,7 +519,6 @@ export const TRANSCRIPT_STATES_SCENARIO: Scenario = defineScenario(
           createdAt: STARTED_AT_ISO,
           updatedAt: newestBeatInstant(beats),
           beats,
-          acknowledgedPosition: ACKNOWLEDGED_LOG_POSITION,
         }),
       ],
     };

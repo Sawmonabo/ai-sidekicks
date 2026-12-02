@@ -1,12 +1,14 @@
 // One session's queue reading: the feed views read, its watchers, and the refresh scheduler.
-// The list, tail, cancel and retry are calls it is handed. The tail opens first and the snapshot
-// is read behind it, since a list read with no stream up is stale on arrival. Rows change only
-// when the daemon says so (a cancel or retry only confirms the request); canceled and replaced
-// rows stay in the feed.
-// A frame marked dropped means the daemon left changes out, so the list is read again.
+// The list, tail, cancel, retry and reorder are calls it is handed. The tail opens first and the
+// snapshot is read behind it, since a list read with no stream up is stale on arrival. Rows change
+// only when the daemon says so (a cancel, retry or reorder only confirms the request); canceled
+// and replaced rows stay in the feed.
 
 import type {
-  QueueItemCreateRequest,
+  AgentQueueItemCreateRequest,
+  AgentQueueItemCreateResponse,
+  AgentQueueItemReorderRequest,
+  QueueItemId,
   QueueItemSummary,
   RunQueueStreamFrame,
 } from "@ai-sidekicks/contracts/run/queue";
@@ -21,7 +23,8 @@ import { PendingItemCalls, type QueueItemCall } from "./pending-calls.js";
 import { QueueOrder } from "./order.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import { readQueueItemCreateRequest } from "#renderer/services/daemon/wire/requests.js";
+import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
+import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { type ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { type WireReadPhase, type WireReadState } from "#renderer/lib/reads/wire-state.js";
 
@@ -40,10 +43,19 @@ export type QueueTailCall = (
 ) => () => void;
 
 /**
- * Sends a not-delivered message again through `run.queueCreate`, the request replacing it in its
- * own words. Rejects where the daemon refuses or cannot be reached.
+ * Sends a not-delivered message again through `agent.queueItem.create`, the request replacing it
+ * in its own words, answering the item it queued. Rejects where the daemon refuses or cannot be
+ * reached.
  */
-export type QueueRetryCall = (request: QueueItemCreateRequest) => Promise<void>;
+export type QueueRetryCall = (
+  request: AgentQueueItemCreateRequest,
+) => Promise<AgentQueueItemCreateResponse>;
+
+/**
+ * Puts the waiting items in a new order through `agent.queueItem.reorder`. Rejects where the
+ * daemon refuses or cannot be reached.
+ */
+export type QueueReorderCall = (request: AgentQueueItemReorderRequest) => Promise<void>;
 
 /** The calls one queue reading makes. */
 export interface QueueCalls {
@@ -52,6 +64,7 @@ export interface QueueCalls {
   /** Cancels one waiting item before it is admitted. */
   readonly cancel: QueueItemCall;
   readonly retry: QueueRetryCall;
+  readonly reorder: QueueReorderCall;
 }
 
 /**
@@ -69,6 +82,18 @@ export interface QueueFeed extends WireReadState {
   readonly pendingRetryIds: ReadonlySet<string>;
   /** Sends one not-delivered item again; a second ask while one is in flight does nothing. */
   readonly retryItem: (queueItemId: string) => Promise<void>;
+  /**
+   * Each item this reading's retries queued, to the item it sent again, so a retry that fails
+   * again is told apart and its row keeps the place and key of the row it sent again.
+   */
+  readonly retriedItemFrom: ReadonlyMap<string, string>;
+  /**
+   * Puts the waiting items in `queueItemIds`' order, which names each waiting item once. Rejects
+   * with the daemon's refusal; the rows move when the tail reports the new order.
+   */
+  readonly reorderItems: (queueItemIds: readonly string[]) => Promise<void>;
+  /** Reads the queue again on a person's press, as `Try again` on a failed read asks. */
+  readonly readAgain: () => void;
 }
 
 /**
@@ -78,7 +103,7 @@ export interface QueueFeed extends WireReadState {
 export class SessionQueueReading implements ReadTriggerTarget {
   /**
    * Empty: the tail carries every row change, so no session event makes this list stale. Only
-   * the window returning, a repaired connection or a dropped frame does.
+   * the window returning or a repaired connection does.
    */
   public readonly triggeringEventKinds: ReadonlySet<string> = NO_TRIGGERING_EVENT_KINDS;
   readonly #sessionId: string;
@@ -100,10 +125,27 @@ export class SessionQueueReading implements ReadTriggerTarget {
   #phase: WireReadPhase = "reading";
   #readRefusal: ExtendedRefusal | undefined = undefined;
   #items: readonly QueueItemSummary[] = EMPTY_ITEMS;
+  #retriedItemFrom: ReadonlyMap<string, string> = new Map<string, string>();
   #feed: QueueFeed;
+  readonly #readAgain = (): void => {
+    this.requestRead("user-request");
+  };
 
   /** The reading as it stands. One object for every watcher, stable between changes. */
   public snapshot = (): QueueFeed => this.#feed;
+
+  readonly #reorderItems = async (queueItemIds: readonly string[]): Promise<void> => {
+    const [first, ...rest] = queueItemIds.map((queueItemId) =>
+      heldIdAsWireId<QueueItemId>(queueItemId),
+    );
+    if (first === undefined) {
+      return;
+    }
+    await this.#calls.reorder({
+      sessionId: heldIdAsWireId(this.#sessionId),
+      queueItemIds: [first, ...rest],
+    });
+  };
 
   public constructor(clock: Clock, sessionId: string, calls: QueueCalls, onIdle: () => void) {
     this.#sessionId = sessionId;
@@ -166,17 +208,11 @@ export class SessionQueueReading implements ReadTriggerTarget {
       return;
     }
     this.#closeTail = this.#calls.tail(this.#sessionId, (frame) => {
-      if (frame.changes.length > 0) {
-        for (const change of frame.changes) {
-          this.#order.merge(change.item);
-        }
-        this.#items = this.#order.items();
-        this.#publish();
+      for (const change of frame.changes) {
+        this.#order.merge(change.item);
       }
-      if (frame.dropped === true) {
-        // The changes that did not fit are gone from the stream; only a fresh list has them.
-        this.#refresh.request("gap-repull");
-      }
+      this.#items = this.#order.items();
+      this.#publish();
     });
     // Taken now rather than behind the scheduler's window: the tail is already up, and the
     // fold accounts for the rows it delivers before the snapshot lands.
@@ -192,8 +228,10 @@ export class SessionQueueReading implements ReadTriggerTarget {
     try {
       items = await this.#calls.list(this.#sessionId);
     } catch (rejection) {
-      // The rows already folded stay; only the read failed, and the view says so.
+      // The rows already folded stay; only the read failed, and the view says so. Its cause goes
+      // to the diagnostic capture, since the view's line names none.
       round.settle(() => {
+        recordRejectedRequest(QUEUE_LIST_ORIGIN, "queue-not-read", rejection);
         this.#phase = "refused";
         this.#readRefusal = coerceToRefusal(rejection, QUEUE_LIST_ORIGIN);
         this.#publish();
@@ -210,23 +248,22 @@ export class SessionQueueReading implements ReadTriggerTarget {
     });
   }
 
-  // Replaces the row's item with its own words, keyed by its id, so a second press answers as the
-  // first did.
+  // Replaces the row's message with its own words, keyed by its id, so a second press answers as
+  // the first did. Only a message carries words to send again.
   async #retry(queueItemId: string): Promise<void> {
     const item = this.#items.find((held) => held.id === queueItemId);
-    const request =
-      item === undefined
-        ? undefined
-        : readQueueItemCreateRequest({
-            sessionId: this.#sessionId,
-            clientIdempotencyKey: item.id,
-            content: item.content,
-            replacesQueueItemId: item.id,
-          });
-    if (request === undefined) {
+    if (item?.kind !== "message") {
       throw new Error(`Queue item ${queueItemId} could not be sent again from this queue`);
     }
-    await this.#calls.retry(request);
+    const request: AgentQueueItemCreateRequest = {
+      sessionId: heldIdAsWireId(this.#sessionId),
+      clientIdempotencyKey: item.id,
+      content: item.content,
+      replacesQueueItemId: item.id,
+    };
+    const queued = await this.#calls.retry(request);
+    this.#retriedItemFrom = new Map([...this.#retriedItemFrom, [queued.queueItemId, item.id]]);
+    this.#publish();
   }
 
   #composeFeed(): QueueFeed {
@@ -237,6 +274,9 @@ export class SessionQueueReading implements ReadTriggerTarget {
       cancelItem: cancels.ask,
       pendingRetryIds: retries.pendingIds,
       retryItem: retries.ask,
+      retriedItemFrom: this.#retriedItemFrom,
+      reorderItems: this.#reorderItems,
+      readAgain: this.#readAgain,
       phase: this.#phase,
       readRefusal: this.#readRefusal,
       items: this.#items,

@@ -9,8 +9,8 @@
 //
 // Module system per target:
 //
-//   • main: `format: "es"` (`index.js`). The package is `"type": "module"` and Electron runs an
-//     ESM main process.
+//   • main: `format: "es"` (`index.js`, and the client helper's `client-helper.js`). The package
+//     is `"type": "module"` and Electron runs an ESM main process.
 //   • preload: `format: "cjs"` (`index.cjs`). The sandboxed preload (`sandbox: true` in
 //     `src/main/windows/factory.ts`) loads only CommonJS; an ESM preload fails with "Cannot use
 //     import statement outside a module". The `.cjs` extension is what lets Node load it as CJS
@@ -47,11 +47,13 @@ import {
   RENDERER_DEV_SERVER_PORT,
   WEBASSEMBLY_WORKER_DEV_CONTENT_SECURITY_POLICY,
 } from "./src/main/services/renderer/scheme.js";
-import { FONT_EXTENSIONS } from "./tests/budget/built-renderer-tree.ts";
 import { iconCompilationPlugin } from "./vitest/icon-compilation.js";
 import { overlayScrollbarBundlePlugin } from "./vitest/overlay-scrollbar-bundle.js";
 
 const ELECTRON_EXTERNAL: readonly (string | RegExp)[] = ["electron", /^electron\/.+/];
+
+/** A font file by its extension: a face the renderer's sheets reference. */
+const FONT_EXTENSIONS = /\.(?:woff2?|ttf|otf)$/iu;
 
 /** The scenario catalog: scenario definitions and the scripted data they play. */
 const FIXTURE_CATALOG_DIRECTORY: string = fileURLToPath(new URL("./fixtures/", import.meta.url))
@@ -61,30 +63,19 @@ const FIXTURE_CATALOG_DIRECTORY: string = fileURLToPath(new URL("./fixtures/", i
 /** A fixture implementation, which sits beside the real boundary it substitutes. */
 const FIXTURE_IMPLEMENTATION_PATTERN = /\.fixture\.[cm]?tsx?$/u;
 
-/** A feature's `fixtures/` folder, which holds a fixture of a boundary that feature owns. */
-const FEATURE_FIXTURES_PATTERN = /\/src\/renderer\/src\/features\/.+\/fixtures\//u;
-
 /**
- * Does this module belong to the fixture corpus: the catalog, a fixture implementation, or a
- * feature's `fixtures/` folder?
+ * Does this module belong to the fixture corpus: the catalog or a fixture implementation?
  *
  * The corpus holds components and pure readings and runs nothing at import time, so the renderer
  * build declares it side-effect-free and drops what nothing references. The declaration is
  * path-scoped rather than a package-wide `sideEffects` claim, because it is true only here: the
  * renderer installs its token sheet and registers its feature contributions at module scope
  * elsewhere, and a blanket declaration would invite the bundler to drop those.
- *
- * A feature's `fixtures/` folder needs it for its stylesheet. Its JavaScript is referenced only
- * from folded fixture branches and leaves the bundle on its own, but the module that imports the
- * folder's stylesheet is a side effect the bundler keeps, and Vite's CSS transform marks the sheet
- * itself `"no-treeshake"`. Declaring that module side-effect-free drops the edge that would pull
- * the sheet into a release renderer.
  */
 function isFixtureCorpusModule(moduleId: string): boolean {
   const normalized = moduleId.split("\\").join("/");
   return (
     FIXTURE_IMPLEMENTATION_PATTERN.test(normalized) ||
-    FEATURE_FIXTURES_PATTERN.test(normalized) ||
     normalized.includes(FIXTURE_CATALOG_DIRECTORY)
   );
 }
@@ -153,8 +144,15 @@ const WORKER_BUNDLE_NAMES: Readonly<Record<string, string>> = {
   [PARSER_THREAD_WORKER_ENTRY]: "markdown-parser-thread-worker",
 };
 
-/** A worker's bundle name, by its entry module. Throws for a worker the table does not name. */
-function workerBundleNameOf(entryModuleId: string): string {
+/**
+ * A worker's bundle name, by its one entry module. Throws for a worker with other than one entry,
+ * or one the table does not name.
+ */
+function workerBundleNameOf(entryModuleIds: readonly string[]): string {
+  const [entryModuleId] = entryModuleIds;
+  if (entryModuleId === undefined || entryModuleIds.length !== 1) {
+    throw new Error(`a worker builds one entry, and it has ${String(entryModuleIds.length)}`);
+  }
   const sourceEntry = path
     .relative(RENDERER_SOURCE_DIRECTORY, entryModuleId)
     .split(path.sep)
@@ -291,13 +289,16 @@ const electronViteConfig: ElectronViteConfigFnObject = defineConfig(({ command, 
         outDir: "out/main",
         sourcemap: "hidden",
         rollupOptions: {
+          // The client helper is its own entry, which main forks as a utility process.
           input: {
             index: "src/main/index.ts",
+            "client-helper": "src/main/services/daemon/client/entry.ts",
           },
-          external: [...ELECTRON_EXTERNAL],
+          // The client helper loads the daemon client's addon at run time, its `.node` beside it.
+          external: [...ELECTRON_EXTERNAL, "@ai-sidekicks/client-sdk"],
           output: {
             format: "es",
-            entryFileNames: "index.js",
+            entryFileNames: "[name].js",
           },
         },
       },
@@ -354,7 +355,7 @@ const electronViteConfig: ElectronViteConfigFnObject = defineConfig(({ command, 
               if (chunk.facadeModuleId === null) {
                 throw new Error(`the worker entry chunk ${chunk.name} has no entry module`);
               }
-              return `assets/${workerBundleNameOf(chunk.facadeModuleId)}-[hash].js`;
+              return `assets/${workerBundleNameOf([chunk.facadeModuleId])}-[hash].js`;
             },
           },
         },
@@ -368,8 +369,8 @@ const electronViteConfig: ElectronViteConfigFnObject = defineConfig(({ command, 
       },
       // The renderer's fixture gate, beside the smoke gate above and for the same reason: a
       // build-time literal, not a runtime flag. A runtime environment variable would ship every
-      // scenario, the engine and the manifest to users, charge them the bytes on every
-      // bundle-budget run, and leave a switch that flips the app into fixture data in production.
+      // scenario, the engine and the manifest to users, charge them the bytes at every start, and
+      // leave a switch that flips the app into fixture data in production.
       // As a literal, Rollup folds `if (false)` and drops the whole subtree, which
       // `tests/budget/release-absence.test.ts` asserts by reading the release build's source maps:
       // no module `isFixtureOnlyModule` names may appear in them.
@@ -390,20 +391,10 @@ const electronViteConfig: ElectronViteConfigFnObject = defineConfig(({ command, 
         // Minified, because electron-vite is not Vite here. Vite's production default is `minify:
         // "oxc"`; electron-vite overrides it to `false` for every target on the reasoning that a
         // desktop bundle loads from disk. Unminified, the bundle carries the renderer's source
-        // text and the initial-code budgets in `.size-limit.ts` measure bytes the app would not
-        // need (measured: 443 585 B gzip unminified, 244 546 B minified). Vite's worker bundles
-        // read this value too, and minify only for `"oxc"`. Source maps stay `hidden` above, so a
-        // stack trace is still resolvable by anyone holding the map.
+        // text, bytes the app would load and parse at every start for nothing. Vite's worker
+        // bundles read this value too, and minify only for `"oxc"`. Source maps stay `hidden`
+        // above, so a stack trace is still resolvable by anyone holding the map.
         minify: "oxc",
-        // `.vite/manifest.json`: the chunk graph Rollup already computed, written out on request.
-        // It carries `isEntry`, the static `imports` of every chunk, its `dynamicImports`, `css`
-        // and `assets`, which is the initial-versus-lazy split the bundle budgets bound (lazy
-        // chunks excluded). `readInitialGraphOrFailLoudly` in `tests/budget/built-renderer-tree.ts`
-        // reads it to hand size-limit the initial graph, instead of re-deriving the graph from
-        // emitted text: the bundler that made the split is the authority on it. The manifest is
-        // build metadata, not a shipped asset (nothing links it, and the protocol handler serves
-        // only what `index.html` reaches), so no budget counts it.
-        manifest: true,
         rollupOptions: {
           input: {
             index: "src/renderer/index.html",

@@ -39,13 +39,10 @@ import {
   runWindowPositionsOf,
 } from "../feed/run-group-fold.test-support.js";
 import { type RunWindowInputs } from "../feed/run-group-fold.js";
-import { FindMatchList, FoldedMatchCount, type FindResult } from "../find/matcher.js";
+import { FindMatchList, type FindResult } from "../find/matcher.js";
 import { ChangingRowIndex } from "./changing-rows.js";
-import {
-  TranscriptWindowDerivation,
-  type TranscriptPipelineStage,
-  type TranscriptWindowModel,
-} from "./transcript-window.js";
+import { TranscriptWindowDerivation, type TranscriptWindowModel } from "./transcript-window.js";
+import { fixtureProviderNameOf } from "#renderer/features/transcript/system-messages/provider-names.test-support.js";
 
 /**
  * The run the script streams long past its window, rewinds, and folds. It is a child run, so each
@@ -70,22 +67,17 @@ const FIND_QUERIES = ["read", "4 ms"] as const;
 
 /** A stand-in renderer that draws nothing for two wire types, one of them a system message. */
 function drawsBody(row: ProjectedTranscriptRow): boolean {
-  return row.type !== "run.starting" && row.type !== "usage.context_compacted";
+  return row.type !== "agent.run.starting" && row.type !== "agent.run.context.compacted";
 }
 
 /** Every window the feed derives from one log, the rows still changing in it, and each find. */
 interface Windows {
   readonly unfurled: TranscriptWindowModel;
-  readonly fold: TranscriptPipelineStage;
+  readonly fold: TranscriptWindowModel;
   readonly drawn: TranscriptWindowModel;
   readonly changingRowIds: ReadonlySet<string>;
-  readonly finds: readonly HeldFind[];
-}
-
-/** What one find query reads over the drawn rows, and counts among the rows the fold withheld. */
-interface HeldFind {
-  readonly result: FindResult;
-  readonly foldedAwayMatchCount: number;
+  /** What each find query reads over the drawn rows. */
+  readonly finds: readonly FindResult[];
 }
 
 /** The held derivations of one session, as the feed keeps them across revisions. */
@@ -97,11 +89,7 @@ class HeldWindows {
   readonly #changingRowIndex = new ChangingRowIndex();
   /** The keys of the folded runs' groups, one set object while no group joins or leaves it. */
   #foldedRunGroupKeys: ReadonlySet<string> = new Set<string>();
-  readonly #finds = FIND_QUERIES.map((query) => ({
-    query,
-    matchList: new FindMatchList(),
-    foldedMatchCount: new FoldedMatchCount(),
-  }));
+  readonly #finds = FIND_QUERIES.map((query) => ({ query, matchList: new FindMatchList() }));
 
   public constructor(runWindowInputs: RunWindowInputs) {
     this.#runWindowInputs = runWindowInputs;
@@ -113,7 +101,7 @@ class HeldWindows {
     foldedRunIds: ReadonlySet<string>,
     waitingOnPerson: WaitingOnPersonRecords,
   ): Windows {
-    const unfurled = this.#derivation.derive(transcript, runEntities);
+    const unfurled = this.#derivation.derive(transcript, runEntities, fixtureProviderNameOf);
     // A person folds every group of a run, as `Fold every run` does, so a run's new stretch is
     // folded too.
     const foldedRunGroupKeys = [...unfurled.runGroupByHeaderKey.values()]
@@ -126,21 +114,15 @@ class HeldWindows {
       this.#foldedRunGroupKeys = new Set(foldedRunGroupKeys);
     }
     const fold = this.#fold.fold(unfurled, this.#foldedRunGroupKeys, this.#runWindowInputs);
-    const drawn = this.#drawnRowFilter.filter(fold.window, drawsBody);
+    const drawn = this.#drawnRowFilter.filter(fold, drawsBody);
     return {
       unfurled,
       fold,
       drawn,
       changingRowIds: this.#changingRowIndex.changingRowIdsOf(unfurled, waitingOnPerson),
-      finds: this.#finds.map(({ query, matchList, foldedMatchCount }) => ({
-        result: matchList.resultOf(drawn.rows, query, unfurled.systemMessageByRowId),
-        foldedAwayMatchCount: foldedMatchCount.countOf(
-          fold.removedRows,
-          query,
-          unfurled.systemMessageByRowId,
-          drawsBody,
-        ),
-      })),
+      finds: this.#finds.map(({ query, matchList }) =>
+        matchList.resultOf(drawn.rows, query, unfurled.systemMessageByRowId),
+      ),
     };
   }
 }
@@ -166,7 +148,6 @@ describe("the transcript windows held across a session's revisions", () => {
       rebuilds: 0,
       runWindowLetGo: 0,
       restampedCreationRows: 0,
-      foldedMatches: 0,
       splitRuns: 0,
       headersBelowUndrawnRows: 0,
     };
@@ -227,11 +208,12 @@ describe("the transcript windows held across a session's revisions", () => {
           entryTexts,
         );
       }
-      if (windows.fold.removedRows.some((row) => !foldedRunIds.has(rowRunId(row)))) {
+      if (
+        windows.unfurled.rows.some(
+          (row) => !windows.fold.rowsByKey.has(row.id) && !foldedRunIds.has(rowRunId(row)),
+        )
+      ) {
         coverage.runWindowLetGo += 1;
-      }
-      if (windows.finds.every((find) => find.foldedAwayMatchCount > 0)) {
-        coverage.foldedMatches += 1;
       }
       const runGroups = [...windows.unfurled.runGroupByHeaderKey.values()];
       if (new Set(runGroups.map((runGroup) => runGroup.runId)).size < runGroups.length) {
@@ -298,15 +280,14 @@ describe("the transcript windows held across a session's revisions", () => {
     expect(check().transcript.at(-1)).toBe(keptLast);
 
     // The script reaches every path the held windows take: a rollback and the release and read
-    // rewrite the log, an open run past its window lets rows go, a child restamps its row, each
-    // find has matches the fold withholds, other rows break a run into stretches, and a header
-    // stands at its group's first card below rows that draw nothing.
+    // rewrite the log, an open run past its window lets rows go, a child restamps its row, other
+    // rows break a run into stretches, and a header stands at its group's first card below rows
+    // that draw nothing.
     expect(coverage.splitRuns).toBeGreaterThan(0);
     expect(coverage.headersBelowUndrawnRows).toBeGreaterThan(0);
     expect(coverage.rebuilds).toBeGreaterThanOrEqual(3);
     expect(coverage.runWindowLetGo).toBeGreaterThan(0);
     expect(coverage.restampedCreationRows).toBeGreaterThan(0);
-    expect(coverage.foldedMatches).toBeGreaterThan(0);
     expect(restored.windows.unfurled.supersededRowIds.size).toBeGreaterThan(0);
     // Every revision is checked against a whole derivation and its own earlier text, about two and
     // a half seconds alone and over the default five on a loaded machine.
@@ -325,7 +306,7 @@ interface CheckedStep {
 
 /**
  * Everything the windows publish, as plain values: every list, every map walked, the size each map
- * reports, the fold's withheld rows, the rows still changing and what each find reads.
+ * reports, the rows still changing and what each find reads.
  */
 function contentOf(windows: Windows): unknown {
   const runGroupKeyByRowId = windows.unfurled.runGroupKeyByRowId;
@@ -333,8 +314,7 @@ function contentOf(windows: Windows): unknown {
     unfurled: modelContentOf(windows.unfurled),
     // One map every stage hands on, so it is walked once.
     runGroupKeyByRowId: { entries: [...runGroupKeyByRowId], size: runGroupKeyByRowId.size },
-    fold: modelContentOf(windows.fold.window),
-    removedRows: windows.fold.removedRows,
+    fold: modelContentOf(windows.fold),
     drawn: modelContentOf(windows.drawn),
     changingRowIds: [...windows.changingRowIds].sort(),
     finds: windows.finds,
@@ -384,7 +364,7 @@ function keysAnsweredApartFromEntries(
 ): readonly string[] {
   const mismatched: string[] = [];
   const namedMaps: [string, ReadonlyMap<string, unknown>][] = [
-    ...[windows.unfurled, windows.fold.window, windows.drawn].flatMap((model) =>
+    ...[windows.unfurled, windows.fold, windows.drawn].flatMap((model) =>
       Object.entries(mapsOf(model)),
     ),
     ["runGroupKeyByRowId", windows.unfurled.runGroupKeyByRowId],
@@ -435,6 +415,7 @@ function expectStretchesAsInWholeLog(
   const whole = new TranscriptWindowDerivation().derive(
     wholeLog.toSorted((left, right) => left.sequence - right.sequence),
     runEntities,
+    fixtureProviderNameOf,
   );
   const stretchOf = (model: TranscriptWindowModel, rowId: string) => {
     const runGroupKey = model.runGroupKeyByRowId.get(rowId);
@@ -621,13 +602,13 @@ function longRunScript(): readonly ScriptEntry[] {
   const toolPair = (runId: string, callId: string): ScriptEntry[] => [
     lane.tool(runId, {
       atMs: nextAtMs(),
-      kind: "tool.invoked",
+      kind: "agent.toolCall.invoked",
       toolName: "read",
       toolCallId: callId,
     }),
     lane.tool(runId, {
       atMs: nextAtMs(),
-      kind: "tool.result",
+      kind: "agent.toolCall.completed",
       toolName: "read",
       toolCallId: callId,
       durationMs: 4,
@@ -636,25 +617,25 @@ function longRunScript(): readonly ScriptEntry[] {
   ];
   const turnStarted = (): ScriptEntry => ({
     atMs: nextAtMs(),
-    kind: "run.turn_started",
+    kind: "agent.turn.started",
     payload: { sessionId: SESSION_ID, runId: LONG_RUN },
   });
   const reply = (runId: string): ScriptEntry =>
     lane.output(runId, {
       atMs: nextAtMs(),
-      kind: "assistant.message",
+      kind: "agent.message.sent",
       providerMessageId: `msg_${runId}`,
       contentType: "text/markdown",
       body: "The reply.",
     });
   const compacted = (runId: string): ScriptEntry => ({
     atMs: nextAtMs(),
-    kind: "usage.context_compacted",
+    kind: "agent.run.context.compacted",
     payload: { sessionId: SESSION_ID, runId },
   });
   const personSays = (message: string): ScriptEntry => ({
     atMs: nextAtMs(),
-    kind: "user.message",
+    kind: "user.message.sent",
     actorId: PERSON,
     payload: { sessionId: SESSION_ID, actor: PERSON, message },
   });
@@ -718,7 +699,7 @@ function longRunScript(): readonly ScriptEntry[] {
   entries.push(
     {
       atMs: nextAtMs(),
-      kind: "tool.invoked",
+      kind: "agent.toolCall.invoked",
       payload: { sessionId: SESSION_ID, runId: LONG_RUN, toolName: "shell" },
     },
     lane.transition(LONG_RUN_CHILD, {
@@ -726,11 +707,10 @@ function longRunScript(): readonly ScriptEntry[] {
       runVersion: 2,
       previousState: "queued",
       newState: "completed",
-      completionKind: "turn",
     }),
     {
       atMs: nextAtMs(),
-      kind: "run.rolled_back",
+      kind: "agent.run.rolledBack",
       actorId: PERSON,
       payload: {
         sessionId: SESSION_ID,
@@ -750,7 +730,7 @@ function longRunScript(): readonly ScriptEntry[] {
     reply(RUN_ARCHITECT_CHILD),
     lane.tool(LONG_RUN, {
       atMs: nextAtMs(),
-      kind: "tool.invoked",
+      kind: "agent.toolCall.invoked",
       toolName: "write",
       toolCallId: "call-last",
     }),

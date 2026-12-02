@@ -10,16 +10,13 @@
 
 import {
   APP_DIAGNOSTIC_TEXT_BOUNDS,
-  DAEMON_APP_DIAGNOSTIC_METHOD_DESCRIPTORS,
   type AppDiagnosticHeldBackCause,
   type AppDiagnosticRecord,
-  type AppErrorThrown,
-  type AppCapturedDiagnostic,
 } from "@ai-sidekicks/contracts/daemon/app-diagnostic";
-import type { JsonRpcClient } from "@ai-sidekicks/client-sdk";
 
 import { describeFailure } from "#shared/failure-message.js";
 import { DiagnosticRateLimit, fingerprintOf } from "#shared/app-diagnostic/rate-limit.js";
+import type { AppCapturedDiagnostic, AppErrorThrown } from "#shared/app-diagnostic/record.js";
 import { bounded } from "#shared/app-diagnostic/redaction.js";
 import {
   readThrownValue,
@@ -27,6 +24,7 @@ import {
   type WindowDiagnosticReport,
 } from "#shared/app-diagnostic/report.js";
 
+import type { MainDaemonClient } from "../daemon/client/process.js";
 import type { DaemonLink } from "../daemon/link/status.js";
 import type { MainDiagnosticLog } from "../diagnostic-log.js";
 import { boundAppError, boundCapturedDiagnostic } from "./record.js";
@@ -61,7 +59,7 @@ export class AppDiagnosticRelay {
     this.#options = options;
     this.#limit = new DiagnosticRateLimit(
       (count) => {
-        this.#send(this.#heldBack(count, "past-rate"));
+        this.#send(this.#heldBack(count, "pastRate"));
       },
       // Unreferenced, so a count still waiting never keeps main from quitting.
       (end, ms) => {
@@ -77,7 +75,7 @@ export class AppDiagnosticRelay {
   public reportFromWindow(reports: readonly WindowDiagnosticReport[]): void {
     for (const report of reports) {
       switch (report.kind) {
-        case "held-back":
+        case "heldBack":
           // Held back here too, the count still stands for every record the window held back.
           if (this.#limit.admit(fingerprintOf(report), report.count)) {
             this.#send(this.#heldBack(report.count, report.cause));
@@ -114,7 +112,7 @@ export class AppDiagnosticRelay {
   /** The process drawing every window went away, for `reason` with `exitCode`. */
   public reportRendererGone(reason: string, exitCode: number): void {
     this.#send({
-      kind: "renderer-gone",
+      kind: "rendererGone",
       at: this.#options.now().toISOString(),
       reason: bounded(reason, APP_DIAGNOSTIC_TEXT_BOUNDS.reason),
       exitCode,
@@ -140,32 +138,29 @@ export class AppDiagnosticRelay {
       }
       return;
     }
-    const descriptor = DAEMON_APP_DIAGNOSTIC_METHOD_DESCRIPTORS["daemon.appDiagnostic.record"];
-    client
-      .call(descriptor.method, record, descriptor.requestSchema, descriptor.responseSchema)
-      .then(
-        () => {
-          this.#isRefusalLogged = false;
-          if (this.#refusedCount > 0) {
-            const count = this.#refusedCount;
-            this.#refusedCount = 0;
-            this.#send(this.#heldBack(count, "service-refused"));
-          }
-        },
-        (failure: unknown) => {
-          this.#refusedCount += recordCountOf(record);
-          if (!this.#isRefusalLogged) {
-            this.#isRefusalLogged = true;
-            this.#options.log.write({
-              level: "warning",
-              source: LOG_SOURCE,
-              message:
-                "The background service did not take an app diagnostic, so the ones it does not " +
-                `take are counted until it does: ${describeFailure(failure)}`,
-            });
-          }
-        },
-      );
+    client.call("daemon.appDiagnostic.record", record).then(
+      () => {
+        this.#isRefusalLogged = false;
+        if (this.#refusedCount > 0) {
+          const count = this.#refusedCount;
+          this.#refusedCount = 0;
+          this.#send(this.#heldBack(count, "serviceRefused"));
+        }
+      },
+      (failure: unknown) => {
+        this.#refusedCount += recordCountOf(record);
+        if (!this.#isRefusalLogged) {
+          this.#isRefusalLogged = true;
+          this.#options.log.write({
+            level: "warning",
+            source: LOG_SOURCE,
+            message:
+              "The background service did not take an app diagnostic, so the ones it does not " +
+              `take are counted until it does: ${describeFailure(failure)}`,
+          });
+        }
+      },
+    );
   }
 
   #sendWaiting(): void {
@@ -178,16 +173,16 @@ export class AppDiagnosticRelay {
     if (this.#unheldCount > 0) {
       const count = this.#unheldCount;
       this.#unheldCount = 0;
-      this.#send(this.#heldBack(count, "service-unreachable"));
+      this.#send(this.#heldBack(count, "serviceUnreachable"));
     }
   }
 
-  #connectedClient(): JsonRpcClient | undefined {
+  #connectedClient(): MainDaemonClient | undefined {
     const { link } = this.#options;
     return link.state.connection.kind === "connected" ? link.client : undefined;
   }
 
   #heldBack(count: number, cause: AppDiagnosticHeldBackCause): AppDiagnosticRecord {
-    return { kind: "held-back", at: this.#options.now().toISOString(), count, cause };
+    return { kind: "heldBack", at: this.#options.now().toISOString(), count, cause };
   }
 }
