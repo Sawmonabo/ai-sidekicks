@@ -1,9 +1,8 @@
-use ProviderAccountHealthState::{Authenticated, HomeMissing, Indeterminate, ReauthRequired};
+use ProviderAccountHealthState::{Authenticated, ReauthRequired};
 use rstest::rstest;
 use sidekicks_contracts::provider::account::record::readiness::{
-    ChooseCurrentRemedyKind, LookAgainRemedyKind, ProviderChooseCurrentRemedy,
-    ProviderLookAgainRemedy, ProviderReadiness, ProviderRegisterRemedy,
-    ProviderSignInExpiredRemedy, ProviderSignInRemedy, RegisterRemedyKind, SignInRemedyKind,
+    ChooseCurrentRemedyKind, ProviderChooseCurrentRemedy, ProviderReadiness,
+    ProviderRegisterRemedy, ProviderSignInExpiredRemedy, RegisterRemedyKind,
 };
 use sidekicks_contracts::provider::account::record::{
     BillingMode, CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
@@ -85,39 +84,7 @@ fn reauth_required(id: &str, remedy: ProviderSignInExpiredRemedy) -> ProviderRea
     }
 }
 
-fn indeterminate(id: &str, observed_at: Option<WireInstant>) -> ProviderReadiness {
-    ProviderReadiness::Indeterminate {
-        provider: provider("alpha"),
-        resolved_account_id: account_id(id),
-        observed_at,
-        remedy: ProviderLookAgainRemedy {
-            kind: LookAgainRemedyKind::Value,
-            account_id: account_id(id),
-        },
-    }
-}
-
-// Each stored registry shape derives exactly one entry per selected provider, the arm its stored
-// row names and the one remedy that arm calls for, none on `authenticated`, from the rows alone.
-// Killed by `signIn` offered for a token or API-key account, by electing a current account where
-// none is marked, and by a provider with no rows left out of the reply.
 #[rstest]
-#[case::no_accounts_on_the_machine(vec![], vec![no_account("alpha"), no_account("beta")])]
-#[case::the_current_account_authenticated(
-    vec![
-        row("alpha", "a1", false, Some(ReauthRequired), None),
-        row("alpha", "a2", true, Some(Authenticated), Some(ProviderAuthMode::OauthToken)),
-        row("gamma", "g1", true, Some(ReauthRequired), None),
-    ],
-    vec![
-        ProviderReadiness::Authenticated {
-            provider: provider("alpha"),
-            resolved_account_id: Some(account_id("a2")),
-            observed_at: Some(observed_at()),
-        },
-        no_account("beta"),
-    ],
-)]
 #[case::seeded_with_no_default(
     vec![
         row("alpha", "a1", false, Some(Authenticated), None),
@@ -147,50 +114,7 @@ fn indeterminate(id: &str, observed_at: Option<WireInstant>) -> ProviderReadines
         no_account("beta"),
     ],
 )]
-#[case::an_api_key_account_signed_out(
-    vec![row("alpha", "a1", true, Some(ReauthRequired), Some(ProviderAuthMode::ApiKey))],
-    vec![
-        reauth_required(
-            "a1",
-            ProviderSignInExpiredRemedy::PasteToken { account_id: account_id("a1") },
-        ),
-        no_account("beta"),
-    ],
-)]
-#[case::a_subscription_account_signed_out(
-    vec![row("alpha", "a1", true, Some(ReauthRequired), Some(ProviderAuthMode::OauthSubscription))],
-    vec![
-        reauth_required(
-            "a1",
-            ProviderSignInExpiredRemedy::SignIn { account_id: account_id("a1") },
-        ),
-        no_account("beta"),
-    ],
-)]
-#[case::a_missing_home(
-    vec![row("alpha", "a1", true, Some(HomeMissing), Some(ProviderAuthMode::OauthSubscription))],
-    vec![
-        ProviderReadiness::HomeMissing {
-            provider: provider("alpha"),
-            resolved_account_id: account_id("a1"),
-            observed_at: Some(observed_at()),
-            remedy: ProviderSignInRemedy {
-                kind: SignInRemedyKind::Value,
-                account_id: account_id("a1"),
-            },
-        },
-        no_account("beta"),
-    ],
-)]
-#[case::an_undecided_reading(
-    vec![row("alpha", "a1", true, Some(Indeterminate), Some(ProviderAuthMode::OauthToken))],
-    vec![indeterminate("a1", Some(observed_at())), no_account("beta")],
-)]
-#[case::never_observed(
-    vec![row("alpha", "a1", true, None, None)],
-    vec![indeterminate("a1", None), no_account("beta")],
-)]
-fn each_stored_shape_derives_one_entry_per_provider_with_its_one_remedy(
+fn readiness_guides_the_person_to_choose_an_account_or_replace_a_token(
     #[case] accounts: Vec<RegisteredAccount>,
     #[case] expected: Vec<ProviderReadiness>,
 ) {

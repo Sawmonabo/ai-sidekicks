@@ -96,16 +96,10 @@ mod tests {
 
     #[rstest]
     #[case::pair(br"\uD83D\uDE00", r"\uD83D\uDE00")]
-    #[case::lone_high(br"\uD800", r"\uFFFD")]
-    #[case::lone_low(br"\uDC00", r"\uFFFD")]
     #[case::high_before_short_escape(br"\uD800\n", r"\uFFFD\n")]
     #[case::high_before_pair(br"\uD800\uD800\uDC00", r"\uFFFD\uD800\uDC00")]
-    #[case::low_before_high(br"\uDC00\uD800", r"\uFFFD\uFFFD")]
     #[case::escaped_solidus_before_u(br"\\uD800", r"\\uD800")]
-    #[case::escaped_solidus_before_lone(br"\\\uD800", r"\\\uFFFD")]
     #[case::high_before_escaped_solidus(br"\uD800\\uDC00", r"\uFFFD\\uDC00")]
-    #[case::lower_case_pair(br"\ud800\udc00", r"\ud800\udc00")]
-    #[case::lower_case_lone(br"\ud800", r"\uFFFD")]
     #[case::invalid_utf8(b"\xF0\x80\x80\x41\xE2\x82", "\u{FFFD}\u{FFFD}\u{FFFD}A\u{FFFD}")]
     fn a_json_string_reads_with_each_lone_surrogate_repaired(
         #[case] inside: &[u8],

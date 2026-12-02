@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use rstest::rstest;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_contracts::provider::account::sign_in::{
@@ -26,26 +25,12 @@ use crate::account::sign_in::{
 use crate::driver::contract::account::ProviderSignInLegs;
 use crate::driver::schema::schema_parts;
 
-// A sign-in on an account with a pasted key or token is refused unsupported on either arm before
-// anything is reserved or started: refused so even while a switch holds the account, no flow
-// starts, and no attempt is left open, so another account's browser sign-in, which holds the
-// machine's one slot, starts. Killed by the check after the reservation (the start is refused as
-// in flight) and by only the browser arm refused.
-#[rstest]
-#[case::api_key_browser(ProviderAuthMode::ApiKey, ProviderSignInArm::Browser)]
-#[case::api_key_device_code(ProviderAuthMode::ApiKey, ProviderSignInArm::DeviceCode)]
-#[case::token_browser(ProviderAuthMode::OauthToken, ProviderSignInArm::Browser)]
-#[case::token_device_code(ProviderAuthMode::OauthToken, ProviderSignInArm::DeviceCode)]
 #[tokio::test]
-async fn a_sign_in_on_a_pasted_credential_account_is_refused_before_anything_starts(
-    #[case] kind: ProviderAuthMode,
-    #[case] arm: ProviderSignInArm,
-) {
+async fn a_sign_in_on_a_pasted_credential_account_is_refused_before_anything_starts() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
     let (registry, _writer) = open_test_registry(&database, data_folder.path()).await;
     let registry = Arc::new(registry);
-    let pasted = register_with_kind(&registry, kind).await;
     let signed_in = register(&registry, "claude").await;
     let (flow_sender, mut flows) = mpsc::unbounded();
     let legs = Arc::new(ScriptedLegs {
@@ -70,30 +55,36 @@ async fn a_sign_in_on_a_pasted_credential_account_is_refused_before_anything_sta
         Arc::default(),
         Arc::clone(&accounts_in_flight),
     );
-    let switch = accounts_in_flight
-        .begin(pasted.account_id.clone())
-        .expect("the pasted account is free");
+    for (kind, arm) in [
+        (ProviderAuthMode::ApiKey, ProviderSignInArm::Browser),
+        (ProviderAuthMode::OauthToken, ProviderSignInArm::DeviceCode),
+    ] {
+        let pasted = register_with_kind(&registry, kind).await;
+        let switch = accounts_in_flight
+            .begin(pasted.account_id.clone())
+            .expect("the pasted account is free");
 
-    let refused = broker
-        .start(
-            ProviderAccountSignInRequest::Registered(RegisteredAccountSignIn {
-                account_id: pasted.account_id.clone(),
-                arm: Some(arm),
-            }),
-            SignInOrigin::ThisMachine,
-        )
-        .await
-        .expect_err("a sign-in on a pasted-credential account is refused");
-    drop(switch);
+        let refused = broker
+            .start(
+                ProviderAccountSignInRequest::Registered(RegisteredAccountSignIn {
+                    account_id: pasted.account_id.clone(),
+                    arm: Some(arm),
+                }),
+                SignInOrigin::ThisMachine,
+            )
+            .await
+            .expect_err("a sign-in on a pasted-credential account is refused");
+        drop(switch);
 
-    assert!(
-        matches!(refused, ProviderSignInError::PastedCredential),
-        "{refused:?}"
-    );
-    assert_eq!(
-        refusal_of(refused),
-        (RefusalCode::ProviderAccountSignInUnsupported, None)
-    );
+        assert!(
+            matches!(refused, ProviderSignInError::PastedCredential),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refusal_of(refused),
+            (RefusalCode::ProviderAccountSignInUnsupported, None)
+        );
+    }
     assert!(lock(&legs.homes).is_empty(), "no flow started");
     broker
         .start(

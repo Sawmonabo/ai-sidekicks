@@ -558,7 +558,6 @@ mod tests {
 
     use axum::http::StatusCode;
     use futures::FutureExt as _;
-    use rstest::rstest;
     use sidekicks_std::scheduler::armed_instant::InstantJob as _;
     use sidekicks_std::scheduler::test_wall_clock::{TEST_CLOCK_START, TestWallClock};
 
@@ -591,41 +590,51 @@ mod tests {
         held.wake.notified().now_or_never().is_some()
     }
 
-    // With a held copy on disk, an answer that is not JSON, a 304 and a copy lacking a model in
-    // use each leave the held file's bytes and its rows, and the fetch sent the held tag back.
-    // Killed by replacing the copy before checking it.
-    #[rstest]
-    #[case::not_json(StatusCode::OK, Some(r#"W/"new""#), b"not json".as_slice())]
-    #[case::not_modified(StatusCode::NOT_MODIFIED, None, b"".as_slice())]
-    #[case::lacks_a_model_in_use(
-        StatusCode::OK,
-        Some(r#"W/"new""#),
-        br#"{"other": {"input_cost_per_token": 1e-06}}"#.as_slice()
-    )]
     #[tokio::test]
-    async fn an_answer_it_cannot_take_keeps_the_held_copy(
-        #[case] status: StatusCode,
-        #[case] etag: Option<&'static str>,
-        #[case] body: &'static [u8],
-    ) {
+    async fn a_refused_update_keeps_the_held_copy_and_reschedules_the_fetch() {
         let scratch = tempfile::tempdir().expect("a scratch folder is made");
         let folder = scratch.path().join("price-list");
         hold_copy(&folder, HELD_COPY);
         let server = Arc::new(ListServer::default());
-        server.script(status, etag, body);
         let clock = Arc::new(TestWallClock::default());
         let held = open_held(&folder, serve(&server).await, &clock).await;
         let held_table = held.table();
         assert!(held_table.row("m1").is_some());
 
+        let initial = SystemTime::UNIX_EPOCH + TEST_CLOCK_START;
+        server.script(StatusCode::NOT_MODIFIED, None, b"");
         held.pass().await;
-
         assert_eq!(
-            fs::read(folder.join(COPY_FILE)).expect("the held copy reads"),
-            HELD_COPY
+            held.armed_instant().instant(),
+            Some(initial + Duration::from_hours(24))
         );
         assert!(Arc::ptr_eq(&held_table, &held.table()));
-        assert_eq!(server.if_none_match(), [Some(HELD_ETAG.to_owned())]);
+
+        held.set_requests_held(true);
+        for (status, etag, body) in [
+            (StatusCode::SERVICE_UNAVAILABLE, None, b"".as_slice()),
+            (StatusCode::OK, Some(r#"W/"new""#), b"not json".as_slice()),
+            (
+                StatusCode::OK,
+                Some(r#"W/"new""#),
+                br#"{"other": {"input_cost_per_token": 1e-06}}"#.as_slice(),
+            ),
+        ] {
+            let attempt = initial + Duration::from_mins(1);
+            clock.set_now(attempt);
+            server.script(status, etag, body);
+            held.pass().await;
+            assert_eq!(
+                fs::read(folder.join(COPY_FILE)).expect("the held copy reads"),
+                HELD_COPY
+            );
+            assert!(Arc::ptr_eq(&held_table, &held.table()));
+            assert_eq!(
+                held.armed_instant().instant(),
+                Some(attempt + Duration::from_hours(1))
+            );
+        }
+        assert_eq!(server.if_none_match(), vec![Some(HELD_ETAG.to_owned()); 4]);
     }
 
     // A held copy that fails to decode at open gives the built-in copy's rows, and the first fetch
@@ -645,36 +654,6 @@ mod tests {
         held.pass().await;
 
         assert_eq!(server.if_none_match(), [None]);
-    }
-
-    // An attempt arms the next fetch an hour after it began while requests are held, and a day
-    // after otherwise, whatever it answered. Killed by the daily delay while requests are held.
-    #[rstest]
-    #[case::requests_held(true, Duration::from_hours(1))]
-    #[case::none_held(false, Duration::from_hours(24))]
-    #[tokio::test]
-    async fn the_next_fetch_is_armed_from_the_attempt(
-        #[case] are_requests_held: bool,
-        #[case] delay: Duration,
-    ) {
-        let scratch = tempfile::tempdir().expect("a scratch folder is made");
-        let server = Arc::new(ListServer::default());
-        server.script(StatusCode::SERVICE_UNAVAILABLE, None, b"");
-        let clock = Arc::new(TestWallClock::default());
-        let held = open_held(
-            &scratch.path().join("price-list"),
-            serve(&server).await,
-            &clock,
-        )
-        .await;
-        held.set_requests_held(are_requests_held);
-
-        held.pass().await;
-
-        assert_eq!(
-            held.armed_instant().instant(),
-            Some(SystemTime::UNIX_EPOCH + TEST_CLOCK_START + delay)
-        );
     }
 
     // A key the copy lacks wakes one fetch per tag: missed again under the same tag it wakes none,

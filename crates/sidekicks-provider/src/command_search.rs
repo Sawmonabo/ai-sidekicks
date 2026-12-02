@@ -416,10 +416,11 @@ mod tests {
     // build again. Each build prints its report, its first read first waiting past the deadline
     // where its case says; each search in turn finds the build `winners` names.
     #[rstest]
-    #[case::newest_last(&[("tool 1.2.3\n", false), ("tool 1.10.0\n", false)], &[1])]
-    #[case::newest_first(&[("tool 2.0.0\n", false), ("tool 1.9.9\n", false)], &[0])]
-    #[case::unreadable_first(&[("tool \n", false), ("tool 0.0.1\n", false)], &[1])]
-    #[case::equal_versions(&[("tool 1.2.3\n", false), ("tool 1.2.3\n", false)], &[0])]
+    #[case::newest_readable_first_of_a_tie(
+        &[("tool \n", false), ("tool 1.2.3\n", false), ("tool 1.10.0\n", false),
+          ("tool 1.10.0\n", false)],
+        &[2]
+    )]
     #[case::timed_out_read_again(&[("tool 2.0.0\n", true), ("tool 1.0.0\n", false)], &[1, 0])]
     #[tokio::test]
     async fn the_newest_readable_build_wins_and_ties_keep_the_earlier_folder(
