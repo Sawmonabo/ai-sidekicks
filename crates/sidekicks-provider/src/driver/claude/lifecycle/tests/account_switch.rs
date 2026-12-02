@@ -31,7 +31,7 @@ use crate::driver::claude::session::scripted::channel::ScriptedChannel;
 use crate::driver::claude::session::scripted::driver::ScriptedDriver;
 use crate::driver::claude::session::scripted::starts::ScriptedStartRecord;
 use crate::driver::claude::session::scripted::{
-    SCRIPTED_PROVIDER_SESSION_ID, binding_id, hand_scripted_frame, settle,
+    SCRIPTED_PROVIDER_SESSION_ID, await_within_wall_clock, binding_id, hand_scripted_frame, settle,
 };
 use crate::driver::claude::spawn::arguments::ClaudeConversationStart;
 use crate::driver::contract::account::{
@@ -440,7 +440,8 @@ async fn a_switch_asked_as_the_turn_settles_lands_at_that_settle() {
     // The `result` lets the turn go at once; the session's task settles it only once polled.
     switch.fixture.end_turn(&switch.start, switch.session_id);
     let landing = switch.ask_move(&switch.to, ClaudeAccountMoveAsker::Person);
-    let (relaunched, landed) = tokio::time::timeout(Duration::from_secs(60), async {
+    // Bound on the wall clock: the relaunch's start waits on the spawner thread.
+    let (relaunched, landed) = await_within_wall_clock(Duration::from_secs(60), async {
         tokio::join!(switch.fixture.next_start(), landing)
     })
     .await
