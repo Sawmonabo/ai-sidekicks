@@ -21,7 +21,6 @@
       "Read(./**/*.pem)",
       "Read(./**/*.key)",
       "Read(**/.credentials*)",
-      "Read(**/credentials)",
       "Read(**/credentials.json)"
     ],
     "ask": []
