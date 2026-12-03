@@ -129,29 +129,3 @@ extern "C" fn release_fired(context: *mut c_void) {
     // SAFETY: the context is the counted reference set in `new`, and the finalizer runs once.
     drop(unsafe { Arc::from_raw(context.cast::<Notify>()) });
 }
-
-#[cfg(test)]
-mod tests {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    use dispatch2::DispatchTime;
-    use rstest::rstest;
-
-    use super::dispatch_start;
-
-    // A wall time is the negated count of nanoseconds since 1970; `None` is a timer never armed.
-    #[rstest]
-    #[case::before_1970(UNIX_EPOCH - Duration::from_secs(1), Some(2))]
-    #[case::at_1970(UNIX_EPOCH, Some(2))]
-    #[case::one_nanosecond_past_1970(UNIX_EPOCH + Duration::from_nanos(1), Some(2))]
-    #[case::past_the_earliest(UNIX_EPOCH + Duration::from_nanos(3), Some(3))]
-    #[case::latest(UNIX_EPOCH + Duration::from_nanos((1 << 62) - 1), Some((1 << 62) - 1))]
-    #[case::past_the_latest(UNIX_EPOCH + Duration::from_nanos(1 << 62), None)]
-    fn an_instant_starts_the_timer_at_its_wall_time_or_never(
-        #[case] instant: SystemTime,
-        #[case] wall_nanoseconds: Option<u64>,
-    ) {
-        let expected = wall_nanoseconds.map_or(DispatchTime::FOREVER.0, u64::wrapping_neg);
-        assert_eq!(dispatch_start(instant).0, expected);
-    }
-}

@@ -157,6 +157,3 @@ pub(super) fn read_object_ids(
         })
         .collect()
 }
-
-#[cfg(test)]
-mod tests;

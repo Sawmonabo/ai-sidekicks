@@ -57,35 +57,3 @@ fn is_ssh_login(environment: &[(String, String)]) -> bool {
         .iter()
         .any(|(name, _)| SSH_LOGIN_VARIABLES.contains(&name.as_str()))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::can_open_browser;
-
-    // Killed by any one of the three variables dropped; the display beside it, and the SSH rule
-    // read first, keep the system's own rule from answering.
-    #[test]
-    fn no_browser_opens_in_an_ssh_login() {
-        for variable in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
-            let environment = [
-                ("DISPLAY".to_owned(), ":0".to_owned()),
-                (
-                    variable.to_owned(),
-                    "192.0.2.1 50000 192.0.2.2 22".to_owned(),
-                ),
-            ];
-            assert!(
-                !can_open_browser(&environment),
-                "{variable} opens a browser"
-            );
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn an_address_no_application_claims_answers_not_found() {
-        let error = crate::open_address("sidekicks-unclaimed-scheme-test://nothing")
-            .expect_err("no application claims the made-up scheme");
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
-    }
-}

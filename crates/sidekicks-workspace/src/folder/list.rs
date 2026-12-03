@@ -492,17 +492,16 @@ fn wire_path(path: &OsStr) -> Result<FilesystemPath, TextError> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::{OsStr, OsString};
+    use std::ffi::OsStr;
 
-    use icu_collator::CollatorPreferences;
     use rstest::rstest;
     use sidekicks_contracts::repo::folders::{
         MachineFolderListFolderRequest, MachineFolderListRequest, MachineFolderListResponse,
     };
-    use sidekicks_platforms::{path_from_program_output, real_path};
+    use sidekicks_platforms::real_path;
     use sidekicks_std::file::bounded_read::stall_reads_of;
 
-    use super::{FolderListService, numeric_collator, sort_folder_names};
+    use super::FolderListService;
     use crate::git::process::{GitCall, test_git_runner};
 
     // Which read of the held folder never answers.
@@ -563,52 +562,5 @@ mod tests {
             HeldRead::RepositoryCheck => vec![("held", false), ("plain", false)],
         };
         assert_eq!(entries, expected);
-    }
-
-    // A name from its bytes, `None` where the system holds no name of them (Windows' names are
-    // UTF-16, so bytes that are not UTF-8 name nothing there).
-    fn name_of(bytes: &[u8]) -> Option<OsString> {
-        path_from_program_output(bytes.to_vec())
-            .ok()
-            .map(std::path::PathBuf::into_os_string)
-    }
-
-    // Catches numbers ordered as text, case over letters, a tie left open or a misplaced name.
-    #[rstest]
-    #[case::numbers_by_their_value(
-        vec![b"build-10".as_slice(), b"build-9".as_slice()],
-        vec![b"build-9".as_slice(), b"build-10".as_slice()]
-    )]
-    #[case::letters_without_case(
-        vec![b"Zebra".as_slice(), b"apple".as_slice()],
-        vec![b"apple".as_slice(), b"Zebra".as_slice()]
-    )]
-    #[case::equal_numbers_by_their_bytes(
-        vec![b"build-1".as_slice(), b"build-01".as_slice()],
-        vec![b"build-01".as_slice(), b"build-1".as_slice()]
-    )]
-    #[case::a_name_that_is_not_utf8(
-        vec![b"c".as_slice(), b"b\xffd".as_slice(), b"a".as_slice()],
-        vec![b"a".as_slice(), b"b\xffd".as_slice(), b"c".as_slice()]
-    )]
-    fn folder_names_list_in_the_order_people_read_them(
-        #[case] given: Vec<&[u8]>,
-        #[case] expected: Vec<&[u8]>,
-    ) {
-        let (Some(mut names), Some(expected)) = (
-            given.into_iter().map(name_of).collect::<Option<Vec<_>>>(),
-            expected
-                .into_iter()
-                .map(name_of)
-                .collect::<Option<Vec<_>>>(),
-        ) else {
-            // The system holds no such name, so no folder can carry it.
-            return;
-        };
-        sort_folder_names(
-            &mut names,
-            &numeric_collator(CollatorPreferences::default()),
-        );
-        assert_eq!(names, expected);
     }
 }

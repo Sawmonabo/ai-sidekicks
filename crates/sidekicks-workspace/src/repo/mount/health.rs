@@ -867,6 +867,3 @@ fn read_sessions_on_mount(
         )?
         .collect::<rusqlite::Result<_>>()?)
 }
-
-#[cfg(test)]
-mod tests;

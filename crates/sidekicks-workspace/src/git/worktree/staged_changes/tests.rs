@@ -52,7 +52,8 @@ async fn a_close_and_a_sweep_remove_only_the_review_trees_records() {
         .await
         .expect("the sibling's folder goes missing");
     let sibling_git_file = vec![sibling.join(".git")];
-    let worktrees = StagedChangesWorktrees::new(&scratch_path.join("worktrees"), git.clone());
+    let worktrees_folder = scratch_path.join("worktrees");
+    let worktrees = StagedChangesWorktrees::new(&worktrees_folder, git.clone());
 
     let closed = worktrees
         .open_staged_worktree(None, &repository)
@@ -73,21 +74,7 @@ async fn a_close_and_a_sweep_remove_only_the_review_trees_records() {
     .await;
     // Dropped unclosed, as a stopped daemon leaves it.
     drop(left);
-    let failures = worktrees.sweep_left_worktrees().await;
-    assert!(failures.is_empty(), "{failures:?}");
-    assert_eq!(recorded_git_files(&repository).await, sibling_git_file);
-}
-
-// A daemon ended mid-`worktree add` leaves a tree with no `.git` and its record locked. Kills a
-// sweep that finds the repository only through the tree's `.git`.
-#[tokio::test]
-async fn a_sweep_removes_the_locked_record_of_a_tree_left_without_its_git_file() {
-    let scratch = tempfile::tempdir().expect("a scratch folder");
-    let scratch_path = real_path(scratch.path()).expect("the scratch folder resolves");
-    let git = test_git_runner();
-    let repository = make_test_repository(&git, &scratch_path, "app").await;
-    let worktrees_folder = scratch_path.join("worktrees");
-    let worktrees = StagedChangesWorktrees::new(&worktrees_folder, git.clone());
+    // A stop during worktree creation can leave a locked record before the tree gets its .git.
     let left = worktrees
         .open_staged_worktree(None, &repository)
         .await
@@ -109,7 +96,7 @@ async fn a_sweep_removes_the_locked_record_of_a_tree_left_without_its_git_file()
     let failures = worktrees.sweep_left_worktrees().await;
 
     assert!(failures.is_empty(), "{failures:?}");
-    assert_eq!(recorded_git_files(&repository).await, Vec::<PathBuf>::new());
+    assert_eq!(recorded_git_files(&repository).await, sibling_git_file);
     assert!(!Path::new(&record).exists(), "the locked record is left");
     let mut staged = tokio::fs::read_dir(worktrees_folder.join(".staged-changes"))
         .await

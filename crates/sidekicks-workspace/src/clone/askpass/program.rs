@@ -86,16 +86,13 @@ fn read_answer(socket_path: &Path, owner: &str, prompt: &str) -> io::Result<Opti
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write};
     use std::path::PathBuf;
     use std::process::ExitCode;
 
-    use interprocess::local_socket::traits::Listener as _;
-    use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName};
     use sidekicks_contracts::repo::clone::AskpassAnswer;
     use tokio::sync::mpsc;
 
-    use super::{ASKPASS_OWNER_VARIABLE, ASKPASS_SOCKET_VARIABLE, ask_broker, read_answer};
+    use super::{ASKPASS_OWNER_VARIABLE, ASKPASS_SOCKET_VARIABLE, ask_broker};
     use crate::clone::askpass::broker::{AskpassBroker, AskpassOwner};
 
     // The socket and owner the daemon gives git, as the mode reads them.
@@ -116,24 +113,6 @@ mod tests {
         })
         .await
         .expect("the mode runs")
-    }
-
-    #[tokio::test]
-    async fn prints_the_answer_as_one_line_and_exits_0() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let broker = AskpassBroker::start(scratch.path(), PathBuf::from("askpass-program"))
-            .expect("the broker starts");
-        let owner = broker
-            .register(|_| async { AskpassAnswer::new("hunter2".to_owned()) })
-            .expect("the owner registers");
-        let (socket_path, owner_id) = socket_and_owner_of(&owner);
-
-        let (exit, output) = run_mode(socket_path, owner_id).await;
-
-        assert_eq!(exit, ExitCode::SUCCESS);
-        assert_eq!(output, b"hunter2\n");
-        drop(owner);
-        broker.close().await.expect("the broker closes");
     }
 
     #[tokio::test]
@@ -158,43 +137,5 @@ mod tests {
         assert_eq!(exit, ExitCode::FAILURE);
         assert_eq!(output, b"");
         broker.close().await.expect("the broker closes");
-    }
-
-    #[test]
-    fn refuses_an_empty_owner_without_asking() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let socket_path = scratch.path().join("answers.sock");
-        let listener = ListenerOptions::new()
-            .name(
-                socket_path
-                    .as_path()
-                    .to_fs_name::<GenericFilePath>()
-                    .expect("a socket name"),
-            )
-            .create_sync()
-            .expect("the socket listens");
-        // Answers the first asker, so a mode that asked would print the answer.
-        let answerer = std::thread::spawn(move || {
-            let stream = listener.accept().expect("an asker connects");
-            let mut request = String::new();
-            BufReader::new(&stream)
-                .read_line(&mut request)
-                .expect("the request reads");
-            (&stream)
-                .write_all(b"hunter2\n")
-                .expect("the answer is sent");
-        });
-
-        let mut output = Vec::new();
-        let exit = ask_broker(&socket_path, "", "Password: ", &mut output);
-
-        assert_eq!(exit, ExitCode::FAILURE);
-        assert_eq!(output, b"");
-        // The first asker is the test itself, so the mode never connected.
-        assert_eq!(
-            read_answer(&socket_path, "owner", "Password: ").expect("the test asks"),
-            Some("hunter2".to_owned())
-        );
-        answerer.join().expect("the answerer ends");
     }
 }

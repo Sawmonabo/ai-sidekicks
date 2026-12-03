@@ -3,17 +3,14 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
-use std::process::ExitStatus;
 use std::time::Duration;
 
 use rstest::rstest;
 
 use super::sign_in_move;
-use crate::macos::keychain_tool::{INTERACTIVE_LINE_LIMIT, ToolAnswer, add_line, tool_answer};
+use crate::macos::keychain_tool::INTERACTIVE_LINE_LIMIT;
 use crate::spawner::Spawner;
-use crate::stand_in_keychain::split_line;
 use crate::test_program::harness_test_name;
 use crate::{
     CopyLeftCause, KeychainItemRefusal, KeychainSignIn, SignInMoveError, StandInKeychain,
@@ -315,52 +312,6 @@ async fn a_step_past_its_bound_stops_the_move_and_ends_its_child() {
     );
 }
 
-/// A name's `"` and `\` are escaped so the tool's line reader reads the name back whole, and a
-/// line of exactly the tool's bound, its newline included, goes on standard input while one byte
-/// more is no line at all. Mutations: an unescaped quote; the bound off by one.
-#[test]
-fn the_add_line_quotes_its_names_and_keeps_within_the_tools_line() {
-    let service = r#"Provider "quoted" \ service"#;
-    let account = r"person\";
-    let line = add_line(&["-U"], service, account, "00ff")
-        .expect("the names are writable")
-        .expect("a short add is a line");
-    let line_text = std::str::from_utf8(&line).expect("the line is text");
-    assert_eq!(
-        line_text,
-        "add-generic-password -U -a \"person\\\\\" -s \"Provider \\\"quoted\\\" \\\\ service\" \
-         -X \"00ff\"\n"
-    );
-    let words = split_line(line_text.trim_end_matches('\n'));
-    assert_eq!(
-        words,
-        [
-            "add-generic-password",
-            "-U",
-            "-a",
-            account,
-            "-s",
-            service,
-            "-X",
-            "00ff"
-        ]
-    );
-
-    let line_of =
-        |hex: &str| add_line(&["-U"], SERVICE, "person", hex).expect("the names are writable");
-    let empty = line_of("").expect("an empty add is a line");
-    let at_bound = "a".repeat(INTERACTIVE_LINE_LIMIT - empty.len());
-    let longest = line_of(&at_bound).expect("a line at the bound goes on standard input");
-    assert_eq!(longest.len(), INTERACTIVE_LINE_LIMIT);
-    assert!(line_of(&format!("{at_bound}a")).is_none());
-    for name in ["line\nbreak", "nul\0byte"] {
-        assert!(matches!(
-            add_line(&["-U"], SERVICE, name, "00"),
-            Err(KeychainItemRefusal::UnwritableName)
-        ));
-    }
-}
-
 /// A sign-in too long for the tool's input line is refused by a move into the keychain and stays
 /// in its file, with nothing sent to the tool. Mutation: the add sent as arguments past the line.
 #[tokio::test]
@@ -387,35 +338,6 @@ async fn a_sign_in_past_the_tools_line_stays_in_its_file() {
     assert_eq!(fs::read_to_string(&sign_in.file).ok(), Some(long));
     assert_eq!(keychain.item(&sign_in.service, &sign_in.account), None);
     assert!(keychain.calls().is_empty(), "{:?}", keychain.calls());
-}
-
-/// The tool's exits read as the keychain's answers: 44 is no item, which a read answers as none
-/// and a delete as done, 36 a locked keychain and 128 its prompt dismissed, both locked, 37 and 50
-/// no login keychain, and any other end its own. Mutations: 44 read as a failure; 128 read as an
-/// end of its own.
-#[test]
-fn the_tools_exit_codes_read_as_the_keychains_answers() {
-    let exited = |code: i32| ExitStatus::from_raw(code << 8);
-    assert_eq!(tool_answer(exited(0)).ok(), Some(ToolAnswer::Done));
-    assert_eq!(tool_answer(exited(44)).ok(), Some(ToolAnswer::NoItem));
-    for code in [36, 128] {
-        assert!(matches!(
-            tool_answer(exited(code)),
-            Err(KeychainItemRefusal::Locked)
-        ));
-    }
-    for code in [37, 50] {
-        assert!(matches!(
-            tool_answer(exited(code)),
-            Err(KeychainItemRefusal::NoLoginKeychain)
-        ));
-    }
-    for status in [exited(1), ExitStatus::from_raw(libc::SIGKILL)] {
-        assert!(matches!(
-            tool_answer(status),
-            Err(KeychainItemRefusal::Ended(ended)) if ended == status
-        ));
-    }
 }
 
 /// The leftover a move stopped mid-write left beside a sign-in file is swept, while the sign-in

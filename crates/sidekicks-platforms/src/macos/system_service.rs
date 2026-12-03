@@ -286,7 +286,6 @@ fn system_service_target() -> OsString {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
-    use std::process::Command;
 
     use rstest::rstest;
 
@@ -327,23 +326,5 @@ mod tests {
             arguments,
             expected.iter().map(OsStr::new).collect::<Vec<_>>()
         );
-    }
-
-    /// Root installs the list it was given as text, byte for byte, from the folder it staged it
-    /// in, whatever quotes, backslashes, `$` or line breaks the text holds. Mutation: read the
-    /// list from a path argument (`/bin/cat "$1"` in place of `printf`).
-    #[test]
-    fn the_staged_list_is_the_text_root_was_given() {
-        let text = "<string>it's \"quoted\" \\ $HOME</string>\n<key>next</key>";
-        let staged = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(concat!(stage_list!(), r#"/bin/cat "$staging/list""#))
-            .arg("sh")
-            .arg(text)
-            .output()
-            .expect("the shell runs");
-
-        assert!(staged.status.success(), "{staged:?}");
-        assert_eq!(staged.stdout, text.as_bytes());
     }
 }

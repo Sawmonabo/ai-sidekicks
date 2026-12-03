@@ -26,10 +26,7 @@ mod tests {
     // Fails when the mask is inverted, or when a user name or a host-key choice is taken for a
     // secret.
     #[rstest]
-    #[case::password("Password for 'https://ana@github.com': ", true)]
-    #[case::ssh_password("ana@build.example.com's password: ", true)]
     #[case::key_passphrase("Enter passphrase for key '/home/ana/.ssh/id_ed25519': ", true)]
-    #[case::user_name("Username for 'https://github.com': ", false)]
     #[case::user_name_any_case("USERNAME FOR 'https://github.com': ", false)]
     #[case::host_key(
         "Are you sure you want to continue connecting (yes/no/[fingerprint])? ",

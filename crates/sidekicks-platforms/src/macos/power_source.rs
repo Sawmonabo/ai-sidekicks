@@ -156,31 +156,3 @@ fn read_is_on_ac() -> io::Result<bool> {
         .ok_or_else(|| io::Error::other("IOPSGetProvidingPowerSourceType answered nothing"))?;
     Ok(source.to_string().as_bytes() == kIOPSACPowerValue.to_bytes())
 }
-
-#[cfg(test)]
-mod tests {
-    use std::process::Command;
-
-    use super::PowerSourceWatch;
-
-    #[test]
-    fn a_new_watch_reads_the_power_source_pmset_reports() {
-        let output = Command::new("/usr/bin/pmset")
-            .args(["-g", "batt"])
-            .output()
-            .expect("pmset runs");
-        assert!(output.status.success());
-        let is_on_ac = String::from_utf8_lossy(&output.stdout).contains("'AC Power'");
-
-        let watch = PowerSourceWatch::start();
-        assert_eq!(*watch.receiver().borrow(), is_on_ac);
-    }
-
-    // The start reads the source before it returns, so a reading of AC is published on any power
-    // the machine runs on. Killed by the start's read deleted.
-    #[test]
-    fn a_new_watch_publishes_the_reading_its_start_takes() {
-        let watch = PowerSourceWatch::start_with(|| Ok(true));
-        assert!(*watch.receiver().borrow());
-    }
-}

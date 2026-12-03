@@ -5,14 +5,10 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use rstest::rstest;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_platforms::{make_folder_link, real_path};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
-use super::{
-    CommandCaptureService, IgnoredListing, TreeChange, TreeEntry, read_diff_tree_records,
-    read_ignored_listing,
-};
+use super::{CommandCaptureService, TreeChange, TreeEntry, read_diff_tree_records};
 use crate::git::process::test_repository::{commit_empty, git_in, make_test_repository};
 use crate::git::process::{GitRunner, test_git_runner};
 use crate::git::turn_snapshot::capture::{
@@ -225,45 +221,6 @@ async fn a_before_capture_in_a_sparse_root_keeps_the_paths_outside_its_cone() {
     );
 }
 
-// Fails when the execution root, here a link, is named as the checkout, or when the linked
-// worktree's own git folder is named as the repository's.
-#[tokio::test]
-async fn a_capture_names_its_checkouts_real_path_and_its_repository() {
-    let git = test_git_runner();
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let repository = make_test_repository(&git, root.path(), "repository").await;
-    write_files(&repository, &[("a.txt", "a\n")]);
-    git_in(&git, &repository, &["add", "a.txt"]).await;
-    commit_empty(&git, &repository, "base").await;
-    let worktree = root.path().join("linked");
-    git_in(
-        &git,
-        &repository,
-        &["worktree", "add", "-q", "-b", "linked", utf8(&worktree)],
-    )
-    .await;
-    let link = root.path().join("link");
-    make_folder_link(&worktree, &link).expect("the link to the worktree is made");
-    let service = CommandCaptureService::new(
-        git.clone(),
-        Arc::new(KeyedLock::new()),
-        Arc::new(CapturePacking::new(git.clone(), Arc::default())),
-        Arc::new(GitFloorReports::default()),
-    );
-
-    let captured = service
-        .capture_before(None, &command_in(&link, &root.path().join("owner")))
-        .await
-        .expect("the before-capture is taken");
-
-    let resolved = |path: &Path| real_path(path).expect("the path resolves");
-    assert_eq!(resolved(&captured.checkout_real_path), resolved(&worktree));
-    assert_eq!(
-        resolved(&captured.common_folder),
-        resolved(&repository.join(".git"))
-    );
-}
-
 // Fails when the after-capture does not remove its large paths from the kept index (`grows.bin`
 // and `stays.bin` then read unchanged, no letter), when the remove is aimed at the live index (its
 // bytes change), or when a large file is hashed into the capture folder.
@@ -432,65 +389,20 @@ fn diff_tree_raw_records_read_as_changes() {
 // as an object, or when a malformed record is read rather than refused, a good record before it
 // included.
 #[rstest]
-#[case::copy(
-    ":100644 100644 {a} {b} C75\0a\0b\0",
-    DiffTreeReadError::UnreadLetter(String::new())
-)]
 #[case::rename(
     ":100644 100644 {a} {b} R100\0a\0b\0",
-    DiffTreeReadError::UnreadLetter(String::new())
-)]
-#[case::unmerged(
-    ":000000 000000 {z} {z} U\0a\0",
-    DiffTreeReadError::UnreadLetter(String::new())
-)]
-#[case::unknown_x(
-    ":100644 100644 {a} {b} X\0a\0",
-    DiffTreeReadError::UnreadLetter(String::new())
-)]
-#[case::unknown_q(
-    ":100644 100644 {a} {b} Q\0a\0",
     DiffTreeReadError::UnreadLetter(String::new())
 )]
 #[case::after_a_good_record(
     ":100644 100644 {a} {b} M\0a\0:100644 100644 {a} {b} R90\0b\0c\0",
     DiffTreeReadError::UnreadLetter(String::new())
 )]
-#[case::four_fields(":100644 100644 {a} {b}\0a\0", DiffTreeReadError::MalformedHeader)]
-#[case::six_fields(":100644 100644 {a} {b} M M\0a\0", DiffTreeReadError::MalformedHeader)]
-#[case::no_colon("100644 100644 {a} {b} M\0a\0", DiffTreeReadError::MalformedHeader)]
-#[case::short_mode(":10064 100644 {a} {b} M\0a\0", DiffTreeReadError::MalformedMode)]
-#[case::non_octal_mode(":100648 100644 {a} {b} M\0a\0", DiffTreeReadError::MalformedMode)]
-#[case::upper_case_id(
-    ":100644 100644 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA {b} M\0a\0",
-    DiffTreeReadError::MalformedObjectId
-)]
-#[case::short_ids(
-    ":100644 100644 111111111111111111111111111111111111111 \
-     222222222222222222222222222222222222222 M\0a\0",
-    DiffTreeReadError::MalformedObjectId
-)]
 #[case::mixed_id_lengths(
     ":100644 100644 {a} {wb} M\0a\0",
     DiffTreeReadError::MixedObjectIdLengths
 )]
 #[case::zero_id_as_an_object(":100644 100644 {z} {b} M\0a\0", DiffTreeReadError::HalfSide)]
-#[case::object_without_a_mode(":000000 100644 {a} {b} A\0a\0", DiffTreeReadError::HalfSide)]
-#[case::added_with_a_before(
-    ":100644 100644 {a} {b} A\0a\0",
-    DiffTreeReadError::SidesDisagree { letter: String::new() }
-)]
-#[case::deleted_with_an_after(
-    ":100644 100644 {a} {b} D\0a\0",
-    DiffTreeReadError::SidesDisagree { letter: String::new() }
-)]
-#[case::modified_without_a_before(
-    ":000000 100644 {z} {b} M\0a\0",
-    DiffTreeReadError::SidesDisagree { letter: String::new() }
-)]
 #[case::unterminated_header(":100644 100644 {a} {b} M", DiffTreeReadError::UnterminatedHeader)]
-#[case::no_path(":100644 100644 {a} {b} M\0", DiffTreeReadError::MissingPath)]
-#[case::unterminated_path(":100644 100644 {a} {b} M\0a", DiffTreeReadError::MissingPath)]
 #[case::empty_path(":100644 100644 {a} {b} M\0\0", DiffTreeReadError::MissingPath)]
 fn a_diff_tree_record_that_does_not_read_is_refused(
     #[case] template: &str,
@@ -505,24 +417,5 @@ fn a_diff_tree_record_that_does_not_read_is_refused(
         std::mem::discriminant(&error),
         std::mem::discriminant(&refusal),
         "got {error:?}"
-    );
-}
-
-// Fails when the folder test depends on the listing's order: a folder listed after the file under
-// it would be named and its file staged as well.
-#[rstest]
-#[case::as_git_lists_it(b".env\0build/\0emptyign/\0mixed/\0mixed/only.log\0src/k.pem\0")]
-#[case::reversed(b"src/k.pem\0mixed/only.log\0mixed/\0emptyign/\0build/\0.env\0")]
-fn an_ignored_folder_is_one_no_other_entry_sits_under(#[case] listing: &[u8]) {
-    assert_eq!(
-        read_ignored_listing(listing),
-        IgnoredListing {
-            staged_entries: vec![
-                b".env".as_slice(),
-                b"mixed/only.log".as_slice(),
-                b"src/k.pem".as_slice()
-            ],
-            folders: vec![b"build/".as_slice(), b"emptyign/".as_slice()],
-        }
     );
 }

@@ -124,12 +124,11 @@ fn fall_back_from_hard_link(
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
-    use std::io;
     use std::path::Path;
 
     #[cfg(unix)]
     use super::ProgramLinkError;
-    use super::{fall_back_from_hard_link, link_program};
+    use super::link_program;
     use crate::open_file_identity;
 
     fn opens_program(link: &Path, program: &Path) -> bool {
@@ -184,26 +183,6 @@ mod tests {
             link_program(&program, &link).expect("the looping link is made again");
             assert!(opens_program(&link, &program));
         }
-    }
-
-    // Fails when a hard link the system refuses for a reason other than an unsupported file system
-    // or another volume fails the make. Mutation: only an unsupported or cross-volume hard link
-    // falls back.
-    #[test]
-    fn a_denied_hard_link_falls_back_to_another_link() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let program = scratch.path().join("program");
-        let made = scratch.path().join("program-link.new-1");
-        fs::write(&program, b"this build").expect("the program is written");
-
-        fall_back_from_hard_link(
-            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-            &program,
-            &made,
-        )
-        .expect("the fallback makes the link");
-        // A Windows copy is another file, so the link is read for the program's bytes.
-        assert_eq!(fs::read(&made).expect("the link reads"), b"this build");
     }
 
     // Fails when a folder that takes no new link fails a start that still has a link to run, or

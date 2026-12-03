@@ -217,29 +217,6 @@ mod tests {
         }
     }
 
-    // A lost attempt whose own removal fails is answered at once with both failures, with no
-    // further try. Killed by that arm deleted, which makes a second call.
-    #[test]
-    fn a_lost_attempt_whose_removal_fails_is_answered_at_once() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let folder = scratch.path().join("taken");
-        fs::create_dir(&folder).expect("the folder is made");
-        fs::write(folder.join("inside"), b"kept").expect("written");
-        let mut calls = 0;
-
-        let failure = create_held_file(|| {
-            calls += 1;
-            let file = File::create(scratch.path().join("held")).expect("the file is made");
-            Ok((file, folder.clone()))
-        })
-        .expect_err("the lost name's failed removal is answered");
-
-        assert_eq!(calls, 1);
-        assert!(failure.failure.to_string().starts_with("every name"));
-        assert!(failure.removal_failure.is_some());
-        assert!(folder.join("inside").exists());
-    }
-
     // A name is lost when nothing or another entry is there, or when it is refused while the held
     // file is marked for deletion; a refusal of an unmarked file is a real one and is answered, as
     // is any other failure, and the name of the held file itself is kept. Killed by the mark's

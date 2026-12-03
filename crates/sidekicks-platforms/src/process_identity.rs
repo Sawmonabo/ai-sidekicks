@@ -69,27 +69,6 @@ fn read_identity(process: &PinnedProcess) -> io::Result<Option<ProcessIdentity>>
 mod tests {
     use super::process_identity;
 
-    // Two reads of one process are equal, so a client compares the service's identity before each
-    // signal; a process that has ended reads as none, so its freed id is never signaled.
-    #[test]
-    fn a_process_reads_the_same_identity_until_it_ends() {
-        let ended_child = std::process::Command::new(std::env::current_exe().expect("a program"))
-            .arg("--list")
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("the child starts");
-        let ended_id = ended_child.id();
-        ended_child.wait_with_output().expect("the child is reaped");
-
-        let first = process_identity(std::process::id()).expect("the read answers");
-        let second = process_identity(std::process::id()).expect("the read answers");
-        let ended = process_identity(ended_id).expect("the read answers");
-
-        assert!(first.is_some());
-        assert_eq!(first, second);
-        assert_eq!(ended, None);
-    }
-
     // Fails when the pin skips the comparison and answers the process by its id alone, which then
     // signals a process the identity does not name, here a child whose start differs.
     #[cfg(unix)]

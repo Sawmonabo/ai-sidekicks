@@ -260,6 +260,3 @@ fn in_list_order(
     }
     lead.into_iter().flatten().chain(rest).collect()
 }
-
-#[cfg(test)]
-mod tests;

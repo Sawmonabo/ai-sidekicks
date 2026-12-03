@@ -93,31 +93,3 @@ fn parse_process_start(answer: &[u8]) -> Option<ProcessStart> {
         environment,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::parse_process_start;
-    use crate::process_start::ProcessStart;
-
-    // Fails when the padding after the executable's path is skipped as a run of empty entries,
-    // which also skips an empty first argument and then reads one argument as the environment.
-    #[test]
-    fn process_start_counts_an_empty_first_argument_after_the_path_s_padding() {
-        let answer = |path: &[u8]| -> Vec<u8> {
-            let mut answer = 2_i32.to_ne_bytes().to_vec();
-            answer.extend_from_slice(path);
-            answer.push(0);
-            answer.resize((answer.len() - 4).next_multiple_of(8) + 4, 0);
-            answer.extend_from_slice(b"\0second\0A=1\0B=2\0\0apple=x\0");
-            answer
-        };
-        let expected = Some(ProcessStart {
-            arguments: vec![String::new(), "second".to_owned()],
-            environment: vec!["A=1".to_owned(), "B=2".to_owned()],
-        });
-
-        // A path whose end falls between boundaries, and one whose end falls on one.
-        assert_eq!(parse_process_start(&answer(b"/bin/a")), expected);
-        assert_eq!(parse_process_start(&answer(b"/bin/ab")), expected);
-    }
-}

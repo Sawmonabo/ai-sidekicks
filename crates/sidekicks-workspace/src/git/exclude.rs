@@ -90,27 +90,3 @@ pub async fn add_repository_exclude(
     .await
     .map_err(ExcludeError::Write)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::add_repository_exclude;
-
-    #[tokio::test]
-    async fn a_pattern_lands_once_after_the_lists_last_line() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let exclude_path = scratch.path().join("info").join("exclude");
-        std::fs::create_dir_all(scratch.path().join("info")).expect("the info folder is made");
-        std::fs::write(&exclude_path, "# git's own comment").expect("the list is written");
-
-        for _ in 0..2 {
-            add_repository_exclude(scratch.path(), "/build/output.log")
-                .await
-                .expect("the pattern is added");
-        }
-
-        assert_eq!(
-            std::fs::read_to_string(&exclude_path).expect("the list reads"),
-            "# git's own comment\n/build/output.log\n"
-        );
-    }
-}

@@ -330,10 +330,8 @@ mod tests {
         replace_file_atomically, replace_file_atomically_while,
     };
 
-    // A rename that cannot replace its target must leave the old target whole and no temporary
-    // file beside it.
     #[test]
-    fn a_failed_replace_leaves_the_old_target_and_no_temporary_file() {
+    fn a_failed_or_refused_replace_preserves_the_target_and_cleans_up() {
         let scratch = tempfile::tempdir().expect("a scratch folder");
         let target = scratch.path().join("target");
         fs::create_dir(&target).expect("the target folder is made");
@@ -347,32 +345,31 @@ mod tests {
             fs::read(target.join("kept")).expect("the target's file reads"),
             b"kept"
         );
-        let entries = fs::read_dir(scratch.path())
-            .expect("the scratch folder lists")
-            .map(|entry| entry.expect("an entry reads").file_name())
-            .collect::<Vec<_>>();
-        assert_eq!(entries, ["target"]);
-    }
+        assert_eq!(
+            fs::read_dir(scratch.path())
+                .expect("the scratch folder lists")
+                .count(),
+            1
+        );
 
-    // A write whose check says the target changed since it was read leaves the target as it stands
-    // and no temporary file beside it. Killed by a rename that ignores the check.
-    #[test]
-    fn a_write_the_check_refuses_leaves_the_target_and_no_temporary_file() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let target = scratch.path().join("target");
-        fs::write(&target, b"theirs").expect("the target is written");
+        fs::remove_dir_all(&target).expect("the target folder is removed");
+        fs::write(&target, b"theirs").expect("the competing file is written");
 
         let is_written =
             replace_file_atomically_while(&target, b"ours", LeftoverSweep::Unswept, || Ok(false))
                 .expect("a refused write is no failure");
 
         assert!(!is_written);
-        assert_eq!(fs::read(&target).expect("the target reads"), b"theirs");
-        let entries = fs::read_dir(scratch.path())
-            .expect("the scratch folder lists")
-            .map(|entry| entry.expect("an entry reads").file_name())
-            .collect::<Vec<_>>();
-        assert_eq!(entries, ["target"]);
+        assert_eq!(
+            fs::read(&target).expect("the competing file reads"),
+            b"theirs"
+        );
+        assert_eq!(
+            fs::read_dir(scratch.path())
+                .expect("the scratch folder lists")
+                .count(),
+            1
+        );
     }
 
     // A write the disk refuses partway: half the contents, then a failure.

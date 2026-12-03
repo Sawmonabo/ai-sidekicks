@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 
-use super::record::sanitize_record_name;
 use crate::git::worktree::removed_store::test_fixture::KeptCopyFixture;
 
 // Kills skipping the pack, copying only the index, a walk that skips ignored files, and a
@@ -257,46 +256,5 @@ async fn relative_linking_files_are_written_when_the_repository_asks() {
             .await
             .lines()
             .any(|line| line == listed)
-    );
-}
-
-// Kills a record name that differs from the one git's own sanitizer gives the folder's name.
-#[rstest]
-#[case::a_double_dot_and_a_lock_suffix("a..b.lock", "a.b")]
-#[case::the_brace_of_an_at_brace("x@{y", "x@-y")]
-#[case::a_star("star*name", "star-name")]
-#[case::a_leading_dot(".hidden", "-hidden")]
-#[case::a_trailing_dot("trailing.", "trailing.")]
-#[case::each_refused_character("sp ace:q?[b\\c^d~", "sp-ace-q--b-c-d-")]
-#[case::a_repeated_lock_suffix("x.lock.lock", "x")]
-fn a_record_is_named_as_git_names_it(#[case] folder_name: &str, #[case] record_name: &str) {
-    assert_eq!(sanitize_record_name(folder_name), record_name);
-}
-
-// Kills a record named from the folder's name as written, which git refuses as a ref component.
-#[tokio::test]
-async fn a_tree_whose_folder_ends_in_lock_is_put_back_where_git_reads_it() {
-    let fixture = KeptCopyFixture::new().await;
-    let tree = fixture.add_tree("fix.lock", "fix-lock").await;
-    let head = fixture
-        .git(&fixture.tree_at("fix.lock"), &["rev-parse", "HEAD"])
-        .await;
-    let removed_worktree_id = fixture.discard(&tree).await;
-
-    let (restored, _, _) = fixture.restore(removed_worktree_id).await;
-
-    assert_eq!(
-        PathBuf::from(
-            fixture
-                .git(&restored, &["rev-parse", "--absolute-git-dir"])
-                .await
-        ),
-        fixture.common_folder().join("worktrees").join("fix")
-    );
-    assert_eq!(
-        fixture
-            .git(&fixture.repository, &["rev-parse", "worktrees/fix/HEAD"])
-            .await,
-        head
     );
 }

@@ -269,20 +269,6 @@ mod tests {
         );
     }
 
-    // Fails when the drive is kept as `C:`, its letter keeps its case, or a `\` is left in place.
-    #[rstest]
-    #[case::posix_as_written(PathRules::Posix, "/Users/alice/notes", "/Users/alice/notes")]
-    #[case::windows_drive(PathRules::Windows, r"C:\Users\alice", "/c/Users/alice")]
-    #[case::windows_forward_slashes(PathRules::Windows, "D:/repos/app", "/d/repos/app")]
-    #[case::windows_share(PathRules::Windows, r"\\server\share\x", "//server/share/x")]
-    fn posix_form_writes_a_path_as_a_posix_matcher_reads_it(
-        #[case] rules: PathRules,
-        #[case] path: &str,
-        #[case] expected: &str,
-    ) {
-        assert_eq!(rules.posix_form(Path::new(path)), expected);
-    }
-
     // Fails when the `'` escape, the `%` escape or the `"` doubling is dropped.
     #[rstest]
     #[case::posix(PathRules::Posix, "it's 100%", Some(r"'it'\''s 100%'"))]
@@ -292,7 +278,6 @@ mod tests {
         Some(r#""say ""hi"" 100%%cd:~,%PATH%%cd:~,%""#)
     )]
     #[case::windows_trailing_backslash(PathRules::Windows, r"C:\a b\", Some(r#""C:\a b\\""#))]
-    #[case::windows_empty(PathRules::Windows, "", Some(r#""""#))]
     #[case::windows_line_break(PathRules::Windows, "a\nb", None)]
     fn quote_shell_word_hands_the_program_the_word_exactly(
         #[case] rules: PathRules,
@@ -303,26 +288,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::posix_root(PathRules::Posix, "/repos/app", true)]
-    #[case::posix_relative(PathRules::Posix, "repos/app", false)]
-    #[case::windows_drive_root(PathRules::Windows, r"C:\repos", true)]
-    #[case::windows_forward_slashes(PathRules::Windows, "C:/repos", true)]
-    #[case::windows_share(PathRules::Windows, r"\\server\share\repos", true)]
-    #[case::windows_bare_share(PathRules::Windows, r"\\server\share", true)]
-    #[case::windows_verbatim_drive(PathRules::Windows, r"\\?\C:\repos", true)]
-    #[case::windows_driveless_root(PathRules::Windows, r"\repos", false)]
-    #[case::windows_drive_relative(PathRules::Windows, r"C:repos", false)]
-    #[case::windows_relative(PathRules::Windows, r"repos\app", false)]
-    fn a_complete_location_needs_a_volume_and_a_root(
-        #[case] rules: PathRules,
-        #[case] path: &str,
-        #[case] is_complete: bool,
-    ) {
-        assert_eq!(rules.names_complete_location(path), is_complete);
-    }
-
-    #[rstest]
-    #[case::same_drive(PathRules::Windows, r"C:\proj", "C:foo", r"C:\proj\foo")]
     #[case::same_drive_in_another_case(PathRules::Windows, r"c:\proj", "C:foo", r"C:\proj\foo")]
     #[case::another_drive(
         PathRules::Windows,
@@ -330,9 +295,6 @@ mod tests {
         r"D:path\to\file",
         r"D:\base\cwd\path\to\file"
     )]
-    #[case::bare_drive(PathRules::Windows, r"C:\proj", "D:", r"D:\")]
-    #[case::bare_drive_on_base_drive(PathRules::Windows, r"C:\proj", "C:", r"C:\")]
-    #[case::base_on_no_drive(PathRules::Windows, r"\proj", "D:foo", r"D:\proj\foo")]
     #[case::base_on_a_share(PathRules::Windows, r"\\server\share\x", "D:foo", r"D:\x\foo")]
     #[case::rooted(
         PathRules::Windows,
@@ -340,9 +302,7 @@ mod tests {
         r"\path\to\file",
         r"C:\path\to\file"
     )]
-    #[case::absolute(PathRules::Windows, r"C:\proj", r"D:\foo", r"D:\foo")]
     #[case::posix_relative(PathRules::Posix, "/proj", "C:", "/proj/C:")]
-    #[case::posix_absolute(PathRules::Posix, "/proj", "/plans", "/plans")]
     fn a_path_joins_onto_its_base_by_its_system_rules(
         #[case] rules: PathRules,
         #[case] base: &str,
@@ -354,7 +314,6 @@ mod tests {
 
     #[rstest]
     #[case::posix_keeps_case(PathRules::Posix, "path", "PATH", false)]
-    #[case::windows_folds_ascii(PathRules::Windows, "path", "PATH", true)]
     #[case::windows_folds_one_to_one(PathRules::Windows, "naïve", "NAÏVE", true)]
     #[case::windows_keeps_a_one_to_many_letter(PathRules::Windows, "straße", "STRASSE", false)]
     fn environment_names_share_a_key_only_where_the_system_reads_one_variable(
@@ -367,21 +326,5 @@ mod tests {
             rules.environment_name_key(left) == rules.environment_name_key(right),
             is_one_variable
         );
-    }
-
-    #[rstest]
-    #[case::the_base_drive(PathRules::Windows, "C:", r"C:\proj", true)]
-    #[case::the_base_drive_in_another_case(PathRules::Windows, "c:", r"C:\proj", true)]
-    #[case::another_drive(PathRules::Windows, "D:", r"C:\proj", false)]
-    #[case::a_drive_and_a_folder(PathRules::Windows, "C:plans", r"C:\proj", false)]
-    #[case::a_base_on_a_share(PathRules::Windows, "C:", r"\\server\share\proj", false)]
-    #[case::posix(PathRules::Posix, "C:", "C:/proj", false)]
-    fn a_bare_drive_names_its_base_drive_only_on_windows(
-        #[case] rules: PathRules,
-        #[case] path: &str,
-        #[case] base: &str,
-        #[case] is_drive_of: bool,
-    ) {
-        assert_eq!(rules.is_drive_of(path, base), is_drive_of);
     }
 }

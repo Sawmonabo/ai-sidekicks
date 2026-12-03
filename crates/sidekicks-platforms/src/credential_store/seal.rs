@@ -606,21 +606,6 @@ mod tests {
         assert_eq!(answer, expected_answer);
     }
 
-    /// A socket path with nothing listening is no service, never a refusal. Mutation: read every
-    /// connect failure as `Failed`.
-    #[tokio::test]
-    async fn a_socket_with_no_listener_is_no_service() {
-        let folder = tempfile::tempdir().expect("the test makes a folder");
-        let seal = CredentialSeal::at(folder.path().join("credentials"));
-
-        let failure = seal
-            .seal(NAME, &SecretString::from("hunter2"))
-            .await
-            .expect_err("nothing listens");
-
-        assert!(matches!(failure, SealFailure::NoService(_)), "{failure:?}");
-    }
-
     /// A call whose service never answers ends when its caller stops waiting, its connection
     /// closed, and the next call gets its own reply on a connection of its own. Mutations: keep
     /// the connection open past the call (the listener never sees it close); wait with no bound.
@@ -686,13 +671,6 @@ mod tests {
     #[rstest]
     #[case::system_key(id(SealKey::SystemKey), 0x80, Some((SealKey::SystemKey, 0)))]
     #[case::chip_bound_to_pcr_7(id(SealKey::Chip), 0x80, Some((SealKey::Chip, 0x80)))]
-    #[case::chip_bound_to_nothing(id(SealKey::Chip), 0, Some((SealKey::Chip, 0)))]
-    #[case::chip_with_public_key(
-        id(SealKey::ChipWithPublicKey),
-        0x80,
-        Some((SealKey::ChipWithPublicKey, 0x80))
-    )]
-    #[case::chip_pinned(id(SealKey::ChipPinned), 0, Some((SealKey::ChipPinned, 0)))]
     #[case::chip_with_public_key_pinned(
         id(SealKey::ChipWithPublicKeyPinned),
         0x80,

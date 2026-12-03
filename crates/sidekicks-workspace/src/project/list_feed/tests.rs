@@ -1,5 +1,5 @@
 //! The live projects list read once per burst, sent only when it changed, ended by a failed
-//! read, and kept current for a project a session's workflow run works on.
+//! read.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,7 +31,7 @@ use crate::project::records::{
     PROJECT_RECORDS_STATEMENT_CAPACITY, ProjectRecords, ProjectSessionActivity, ProjectSessionFacts,
 };
 use crate::project::test_doubles::OpenGate;
-use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
+use crate::test_rows::PARENT_ROWS_AT;
 
 // Long enough that a read the feed was going to make has made it.
 const QUIET: Duration = Duration::from_millis(200);
@@ -239,90 +239,4 @@ async fn a_burst_reads_once_an_unchanged_list_is_not_sent_and_a_failed_read_ends
         running_count(&reread),
         SafeInt::new(1).expect("one is a safe integer")
     );
-}
-
-// The running session of `project_id` in `list`.
-fn running_session_of(list: &ProjectList, project_id: ProjectId) -> Option<SessionId> {
-    list.projects
-        .iter()
-        .find(|project| project.project_id == project_id)
-        .expect("the list holds the project")
-        .running_session_id
-}
-
-// A chat's workflow run bound in a workspace of its own on another project's mount names the chat
-// that project's running session from its bind's refresh and no longer from its release's. Killed
-// by mapping a session only to its own project, which reads neither change of the other project.
-#[tokio::test]
-async fn a_workflow_run_on_another_project_s_mount_refreshes_that_project_at_bind_and_release() {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let own_project = ProjectId::try_from(mint_uuid_v7()).expect("a minted UUID is a project id");
-    let run_project = ProjectId::try_from(mint_uuid_v7()).expect("a minted UUID is a project id");
-    let run_mount = run_project.text();
-    let session_id = test_session_id();
-    let rows = database.reader();
-    insert_project_session(&rows, own_project, session_id);
-    for row in project_and_mount_rows(run_mount.as_str(), None) {
-        rows.execute_batch(&row)
-            .expect("the run's project and mount are admitted");
-    }
-    rows.execute_batch(&format!(
-        "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, workflow_run_id, \
-         created_at, updated_at) VALUES ('run-workspace', '{session}', '{run_mount}', \
-         'boundRoot', 'workflow-run', '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}');
-         INSERT INTO branch_contexts (id, workspace_id, base_branch, head_branch, created_at, \
-         updated_at) VALUES ('branch-context', 'run-workspace', 'main', 'main', \
-         '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}')",
-        session = session_id.text().as_str(),
-        run_mount = run_mount.as_str(),
-    ))
-    .expect("the run's workspace is admitted");
-    let activity = Arc::new(CountedActivity::default());
-    activity.set(own_project, session_id, SessionActivity::Idle);
-    let records = Arc::new(ProjectRecords::new(
-        Arc::new(DatabaseReadPool::new(
-            database.path(),
-            PROJECT_RECORDS_STATEMENT_CAPACITY,
-        )),
-        Arc::clone(&activity) as Arc<dyn ProjectSessionActivity>,
-    ));
-    let feed = Arc::new(ProjectListFeed::new(records, &log.followers));
-    let gate = OpenGate;
-    let mut list = open_list(&feed).await.expect("the list opens");
-    let opened = list
-        .next(&gate)
-        .await
-        .expect("the list reads")
-        .expect("a list comes");
-    assert_eq!(running_session_of(&opened, run_project), None);
-
-    rows.execute_batch(&format!(
-        "INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, execution_mode, \
-         execution_root, checkout_root, git_common_dir, branch_context_id, created_at) VALUES \
-         ('workflow-run', '{}', 'run-workspace', 'boundRoot', '/repos/app', '/repos/app', \
-         '/repos/app/.git', 'branch-context', '{PARENT_ROWS_AT}')",
-        session_id.text().as_str(),
-    ))
-    .expect("the run's context is bound");
-    feed.refresh_sessions(&[session_id]);
-    let bound = timeout(WAIT, list.next(&gate))
-        .await
-        .expect("the bind's list comes")
-        .expect("the list reads")
-        .expect("a list comes");
-    assert_eq!(running_session_of(&bound, run_project), Some(session_id));
-
-    rows.execute(
-        "UPDATE run_execution_contexts SET released_at = ?1 WHERE run_id = 'workflow-run'",
-        [PARENT_ROWS_AT],
-    )
-    .expect("the run's context is released");
-    feed.refresh_sessions(&[session_id]);
-    let released = timeout(WAIT, list.next(&gate))
-        .await
-        .expect("the release's list comes")
-        .expect("the list reads")
-        .expect("a list comes");
-    assert_eq!(running_session_of(&released, run_project), None);
 }

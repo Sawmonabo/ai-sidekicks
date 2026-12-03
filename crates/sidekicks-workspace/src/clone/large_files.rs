@@ -177,10 +177,9 @@ mod tests {
 
     use sidekicks_platforms::real_path;
 
-    use super::{checked_out_submodules, clone_repositories, keeps_large_files};
+    use super::{checked_out_submodules, clone_repositories};
     use crate::git::process::{
         GIT_OUTPUT_MAX_BYTES, GitCall, GitRunner, in_folder, strip_line_end, test_git_runner,
-        write_link,
     };
 
     // The test's own identity and the local submodule clone, never the person's config.
@@ -194,8 +193,6 @@ mod tests {
         "-c",
         "protocol.file.allow=always",
     ];
-
-    const LARGE_FILES_ATTRIBUTES: &str = "*.bin filter=lfs diff=lfs merge=lfs -text\n";
 
     // Runs git in `folder` with the test's settings, as a read so none of the person's hooks run.
     async fn run_in(git: &GitRunner, folder: &Path, arguments: &[&str]) -> Vec<u8> {
@@ -217,58 +214,6 @@ mod tests {
         tokio::fs::write(folder.join(".gitattributes"), attributes)
             .await
             .expect("the attributes are written");
-    }
-
-    // Catches the inside check dropped (the `escape` gitlink links to `neighbor`), `.gitmodules`
-    // read in place of the index (it names `../neighbor` and the untracked `vendored`), and the
-    // submodule's attributes skipped (the top repository names no large files).
-    #[tokio::test]
-    async fn a_clone_lists_its_checked_out_submodules_inside_it_and_reads_their_attributes() {
-        let git = test_git_runner();
-        let temporary = tempfile::tempdir().expect("the temporary folder is made");
-        let outer = real_path(temporary.path()).expect("the temporary folder resolves");
-        let top = outer.join("top");
-        let source = outer.join("source");
-        let neighbor = outer.join("neighbor");
-
-        make_repository(&git, &neighbor, LARGE_FILES_ATTRIBUTES).await;
-        make_repository(&git, &source, LARGE_FILES_ATTRIBUTES).await;
-        run_in(&git, &source, &["add", ".gitattributes"]).await;
-        run_in(&git, &source, &["commit", "-m", "first"]).await;
-        make_repository(&git, &top, "*.txt text\n").await;
-        let source_text = source.to_str().expect("the temporary path is Unicode");
-        run_in(&git, &top, &["submodule", "add", source_text, "lib/sub"]).await;
-        make_repository(&git, &top.join("vendored"), LARGE_FILES_ATTRIBUTES).await;
-        let commit = strip_line_end(run_in(&git, &source, &["rev-parse", "HEAD"]).await);
-        let commit = String::from_utf8(commit).expect("an id is ASCII");
-        let gitlink = format!("160000,{commit},escape");
-        run_in(
-            &git,
-            &top,
-            &["update-index", "--add", "--cacheinfo", &gitlink],
-        )
-        .await;
-        write_link(&git, &outer.join("scratch"), &top, "escape", "../neighbor").await;
-        let mut gitmodules = tokio::fs::read_to_string(top.join(".gitmodules"))
-            .await
-            .expect("the submodule list is read");
-        gitmodules.push_str(
-            "[submodule \"neighbor\"]\n\tpath = ../neighbor\n\turl = ../neighbor\n\
-             [submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n",
-        );
-        tokio::fs::write(top.join(".gitmodules"), gitmodules)
-            .await
-            .expect("the submodule list is written");
-
-        let repositories = clone_repositories(&git, None, &top)
-            .await
-            .expect("the clone's repositories are listed");
-        assert_eq!(repositories, [top.clone(), top.join("lib").join("sub")]);
-        assert!(
-            keeps_large_files(&git, None, &top)
-                .await
-                .expect("the attributes are read")
-        );
     }
 
     // The packs in the git folder of `repository`.

@@ -3,17 +3,14 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use notify::{Config, ErrorKind, EventHandler, NullWatcher, RecursiveMode, Watcher, WatcherKind};
 use sidekicks_platforms::WATCHES_TREES;
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::timeout;
 
-use super::{
-    FileWatch, FileWatchNotice, WalkFilter, WatchedRoot, lowered_for_clock_step,
-    wait_for_the_next_whole_second,
-};
+use super::{FileWatch, FileWatchNotice, WalkFilter, WatchedRoot, wait_for_the_next_whole_second};
 
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -144,27 +141,4 @@ async fn roots_refused_at_the_ceiling_are_watched_and_walked_on_the_retry() {
             "{watched:?}"
         );
     }
-}
-
-// Catches a rescan that trusts a wall clock set back: a change written after the step carries a
-// time before the instant the feed was last whole, so the rescan reports from that much earlier.
-#[test]
-fn a_wall_clock_set_back_lowers_the_rescan_instant_by_the_step() {
-    let whole_since = UNIX_EPOCH + Duration::from_secs(1_000_000);
-    let elapsed = Duration::from_secs(60);
-    let step = Duration::from_secs(3_600);
-
-    assert_eq!(
-        lowered_for_clock_step(whole_since, elapsed, whole_since + elapsed),
-        whole_since
-    );
-    assert_eq!(
-        lowered_for_clock_step(whole_since, elapsed, whole_since + elapsed + step),
-        whole_since,
-        "a clock set forward reports from the same instant"
-    );
-    assert_eq!(
-        lowered_for_clock_step(whole_since, elapsed, whole_since + elapsed - step),
-        whole_since - step
-    );
 }

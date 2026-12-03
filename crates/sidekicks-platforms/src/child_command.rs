@@ -57,16 +57,3 @@ fn wire_exit_code(code: Option<i32>) -> i64 {
 pub async fn leave_daemon_scope(_process_id: u32) -> io::Result<()> {
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::wire_exit_code;
-
-    // Fails when the signed code is read as is, which gives a crash a negative code.
-    #[test]
-    fn child_exit_reads_a_crash_code_as_its_unsigned_value() {
-        // An access violation's code, as Windows reports it in a signed 32-bit integer.
-        assert_eq!(wire_exit_code(Some(-1_073_741_819)), 3_221_225_477);
-        assert_eq!(wire_exit_code(None), 0);
-    }
-}

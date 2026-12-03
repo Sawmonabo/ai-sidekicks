@@ -667,12 +667,6 @@ extern "system" fn ignore_console_control(_control_type: u32) -> BOOL {
     TRUE
 }
 
-/// A shell that prints `text` on a line of its own and exits with code 0.
-#[cfg(any(test, feature = "test-support"))]
-pub fn echo_program(text: &str) -> TestProgram {
-    shell_script(&format!("echo {text}"))
-}
-
 /// A shell that prints `ready`, waits for one input line, then prints the numbers from 0 below
 /// `line_count`, one a line, and exits with code 0.
 #[cfg(any(test, feature = "test-support"))]
@@ -737,26 +731,6 @@ pub fn input_recorder(path: &Path, byte_count: usize) -> TestProgram {
                  {byte_count}; $read = 0; while ($read -lt {byte_count}) {{ $count = \
                  $in.Read($bytes, $read, {byte_count} - $read); if ($count -le 0) {{ break }}; \
                  $read += $count }}; [IO.File]::WriteAllBytes({path}, $bytes); 'done'"
-            ),
-        ],
-    }
-}
-
-/// A shell that asks its terminal for its device attributes `question_count` times, prints
-/// `asked`, and a second later reads every key waiting on its console, printing
-/// `read <keys> key <count>`, where the count is of `Z` keys among them.
-#[cfg(any(test, feature = "test-support"))]
-pub fn device_attribute_asker(question_count: usize) -> TestProgram {
-    TestProgram {
-        program: "powershell.exe".to_owned(),
-        arguments: vec![
-            "-NoProfile".to_owned(),
-            "-Command".to_owned(),
-            format!(
-                "[Console]::Out.Write(([char]27 + '[c') * {question_count}); 'asked'; \
-                 Start-Sleep 1; $n = 0; $z = 0; while ([Console]::KeyAvailable) {{ \
-                 $k = [Console]::ReadKey($true); $n++; if ($k.KeyChar -eq 'Z') {{ $z++ }} }}; \
-                 \"read $n key $z\""
             ),
         ],
     }

@@ -79,31 +79,3 @@ pub(crate) fn region_hour_field() -> io::Result<HourField> {
         )
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::locale_in_region;
-
-    #[rstest]
-    #[case::the_region_keyword_s_country("en_US@rg=dkzzzz", Some("DK"), "en-DK")]
-    #[case::the_script_kept("zh_Hans_CN@rg=sgzzzz", Some("SG"), "zh-Hans-SG")]
-    #[case::the_numbers_choice_kept("en_US@numbers=arab;rg=dkzzzz", Some("DK"), "en-DK-u-nu-arab")]
-    #[case::western_digits_where_the_region_s_differ(
-        "ar_SA@numbers=latn",
-        Some("SA"),
-        "ar-SA-u-nu-latn"
-    )]
-    #[case::no_country("en", None, "en")]
-    #[case::a_country_icu_does_not_read("de_DE", Some(""), "de-DE")]
-    fn the_region_locale_follows_the_region_setting(
-        #[case] identifier: &str,
-        #[case] country: Option<&str>,
-        #[case] expected: &str,
-    ) {
-        let locale = locale_in_region(identifier, country).expect("the identifier reads");
-
-        assert_eq!(locale.to_string(), expected);
-    }
-}

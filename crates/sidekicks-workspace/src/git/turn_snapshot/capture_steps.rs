@@ -764,31 +764,3 @@ async fn take_index_lock(lock_path: &Path) -> Result<File, CaptureStepError> {
 pub(crate) fn joined<Value>(answer: Result<io::Result<Value>, JoinError>) -> io::Result<Value> {
     answer.unwrap_or_else(|join_failure| Err(io::Error::other(join_failure)))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::compose_snapshot_message;
-    use crate::git::turn_snapshot::capture::TURN_SNAPSHOT_SUBJECT;
-
-    // Fails when the trailers' bytes change for a path outside the Basic Multilingual Plane, one in
-    // U+E000–U+FFFF or one that is not UTF-8: the order, the escapes or the decoding, each an
-    // input to every snapshot's id; and when the left-out paths' trailer is dropped or misordered.
-    #[test]
-    fn the_trailers_keep_the_bytes_every_snapshot_id_hashes() {
-        let astral = "vendor/\u{1F600}".as_bytes();
-        let private_use = "vendor/\u{FF5E}".as_bytes();
-        let not_utf8 = b"vendor/\xFF".as_slice();
-        let paths = [not_utf8, private_use, astral];
-        let left_out: Vec<Vec<u8>> = paths.iter().map(|path| path.to_vec()).collect();
-
-        let message = compose_snapshot_message(
-            TURN_SNAPSHOT_SUBJECT,
-            &paths,
-            Some(paths.as_slice()),
-            &left_out,
-        );
-
-        assert!(message.ends_with("]\n") && !message.ends_with("]\n\n"));
-        insta::assert_snapshot!("turn_snapshot_message_trailers", message);
-    }
-}

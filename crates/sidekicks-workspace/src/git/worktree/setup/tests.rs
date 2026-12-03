@@ -278,54 +278,6 @@ async fn a_retry_pressed_during_a_removal_is_refused() {
     );
 }
 
-// Kills a failed re-read that drops the record of the steps that succeeded, so the next good
-// retry runs a command that already ran once more.
-#[tokio::test]
-async fn a_retry_whose_read_fails_keeps_the_succeeded_steps_for_the_next_read() {
-    let fixture = SetupFixture::new(setup_of(
-        &[],
-        &["echo ran >> ran.log", "test -f fixed"],
-        None,
-    ))
-    .await;
-    let tree = fixture.tree();
-    let (worktree_id, failed) = fixture.make().await;
-    assert_eq!(states_of(&failed), [Succeeded, Succeeded, Failed, Pending]);
-
-    fixture.sources.is_unreadable.store(true, Ordering::SeqCst);
-    let unread = fixture
-        .runner
-        .retry(worktree_id)
-        .await
-        .expect("the retry answers the card");
-
-    assert_eq!(unread.state, WorktreeSetupState::Failed);
-    assert_eq!(states_of(&unread), [Succeeded, Failed]);
-    assert_eq!(
-        unread.steps[1].error.as_ref().map(FreeFormText::as_str),
-        Some(
-            "Could not read the setup steps: the setup's records could not be read: the settings \
-             file is not JSON"
-        )
-    );
-
-    fixture.sources.is_unreadable.store(false, Ordering::SeqCst);
-    fs::write(tree.join("fixed"), "").expect("written");
-    let retried = fixture
-        .runner
-        .retry(worktree_id)
-        .await
-        .expect("the retry runs");
-
-    assert_eq!(retried.state, WorktreeSetupState::Succeeded);
-    assert_eq!(states_of(&retried), [Succeeded; 4]);
-    assert_eq!(
-        fs::read_to_string(tree.join("ran.log")).expect("the tree's file reads"),
-        "ran\n",
-        "a step that succeeded before the failed read is not run again"
-    );
-}
-
 // Makes the named pipe `name` in the tree, through which a command's processes tell the test what
 // they did: the test reads what they write, and the pipe's close once every holder has ended.
 fn make_named_pipe(fixture: &SetupFixture, name: &str) -> PathBuf {

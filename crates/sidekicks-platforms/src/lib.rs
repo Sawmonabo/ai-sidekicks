@@ -463,8 +463,8 @@ pub use posix::system_locale::{system_hour_field, system_locale};
 pub use posix::terminal::DOES_TERMINAL_OUTLIVE_ITS_LEADER;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use posix::terminal::test_programs::{
-    abnormal_exit, device_attribute_asker, echo_program, echoing_line_reader, input_recorder,
-    interruptible_sleeper, key_stopped_printer, launch_printer, waiting_printer,
+    abnormal_exit, echoing_line_reader, input_recorder, interruptible_sleeper, key_stopped_printer,
+    launch_printer, waiting_printer,
 };
 #[cfg(unix)]
 pub use posix::terminal::{
@@ -733,8 +733,8 @@ pub use windows::terminal::{
 };
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
 pub use windows::terminal::{
-    abnormal_exit, device_attribute_asker, echo_program, echoing_line_reader, input_recorder,
-    interruptible_sleeper, key_stopped_printer, launch_printer, waiting_printer,
+    abnormal_exit, echoing_line_reader, input_recorder, interruptible_sleeper, key_stopped_printer,
+    launch_printer, waiting_printer,
 };
 #[cfg(target_os = "windows")]
 pub use windows::thread_cpu_time::thread_cpu_time;
