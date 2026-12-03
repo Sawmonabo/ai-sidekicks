@@ -247,6 +247,7 @@ mod tests {
     use sidekicks_ipc::domain_error::DomainError;
     use sidekicks_platforms::CredentialStore as PlatformCredentialStore;
     use sidekicks_std::keyed_lock::KeyedLock;
+    use sidekicks_store::credential_store::SecretKeychain as _;
     use sidekicks_store::credential_store::seed_item::item_seed;
     use sidekicks_store::credential_store::service::KeychainService;
     use sidekicks_store::credential_store::test_keychain::{CountingKeychain, test_keychain};

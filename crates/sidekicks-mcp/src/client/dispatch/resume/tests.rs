@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
-use tokio::time::{Duration, Instant, timeout};
+use tokio::time::{Duration, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::connection::standing::McpStandingConnection;
@@ -16,9 +16,9 @@ use crate::client::dispatch::{McpCallCompletionError, McpToolDispatchError};
 use crate::client::tasks::McpTaskContact::{NotConfigured, Reached, Reconfigured};
 use crate::client::tasks::{McpServerEndpoint, McpToolCallEnd};
 use crate::client::test_server::{
-    Reply, Responder, board_accepted, board_answer, board_form, completed, contact, input_required,
-    method_not_found, text_result, track_call, tracked_end, tracker_digest, v1_status_reply,
-    v2_task_server, wait_for_contact,
+    Reply, Responder, board_answer, completed, contact, input_required, method_not_found,
+    text_result, track_call, tracked_end, tracker_digest, v1_status_reply, v2_task_server,
+    wait_for_contact,
 };
 use crate::sign_in::address_digest::{ServerAddressDigest, ServerAddressKey};
 
