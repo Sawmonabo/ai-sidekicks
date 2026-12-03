@@ -221,24 +221,6 @@ impl Harness {
             },
         }));
     }
-
-    // Arms a hold for each of `count` opens, once its run is read and before its cursor
-    // opens; waits until all are held, has the cursors hear the session close, and lets them
-    // go on.
-    async fn close_while_held(&self, count: usize) {
-        let holds: Vec<_> = (0..count)
-            .map(|_| self.cursors.held_run_read_pause.arm())
-            .collect();
-        let mut releases = Vec::new();
-        for hold in holds {
-            hold.reached.await.expect("the open reaches its hold");
-            releases.push(hold.release);
-        }
-        self.hear_close();
-        for release in releases {
-            release.send(()).expect("the open waits at its hold");
-        }
-    }
 }
 
 fn binding_of(run_id: RunId) -> CreateRuntimeBindingInput {
@@ -269,6 +251,19 @@ async fn a_session_closed_while_its_opens_read_opens_no_cursor() {
     );
     let session_id = harness.session_id;
 
+    // An open's read can finish on its first poll. Arm every hold before polling any open.
+    let mut holds: [_; 3] = std::array::from_fn(|_| harness.cursors.held_run_read_pause.arm());
+    let close_while_held = async {
+        for hold in &mut holds {
+            (&mut hold.reached)
+                .await
+                .expect("the open reaches its hold");
+        }
+        harness.hear_close();
+        for hold in holds {
+            hold.release.send(()).expect("the open waits at its hold");
+        }
+    };
     let (opened_answer, relaunch_answer, driver_relaunch_answer, ()) = tokio::join!(
         harness.cursors.open_binding(
             session_id,
@@ -283,7 +278,7 @@ async fn a_session_closed_while_its_opens_read_opens_no_cursor() {
         harness
             .cursors
             .open_driver_relaunch(session_id, relaunched.clone()),
-        harness.close_while_held(3),
+        close_while_held,
     );
 
     for answer in [opened_answer, relaunch_answer, driver_relaunch_answer] {
