@@ -1,6 +1,11 @@
 //! What a process started with, which Windows does not read here: the daemon's job ends every
 //! process it started when the daemon ends, so no search for them reads their start.
 
+pub(crate) mod attributes;
+pub(crate) mod environment;
+pub(crate) mod handles;
+pub(crate) mod launch;
+
 use std::io::{self, ErrorKind};
 
 use crate::process_start::ProcessStart;
