@@ -627,25 +627,6 @@ impl CodexServiceEvents for ExitsHeard {
     fn executor_ended(&self, _service: &Arc<CodexService>) {}
 }
 
-/// Waits until `service` is no longer up, which it leaves only once its connection is gone.
-#[cfg(test)]
-pub(crate) async fn wait_until_disconnected(service: &CodexService) {
-    service
-        .wait_for(|availability| !matches!(availability, CodexServiceAvailability::Up))
-        .await;
-}
-
-/// Drops `service`'s connection as its reader does when the socket closes under it, its process
-/// left running.
-#[cfg(test)]
-pub(crate) fn drop_service_connection(service: &Arc<CodexService>) {
-    let dial = service.routed_dial.load(Ordering::Acquire);
-    service
-        .connection_handlers(dial)
-        .events
-        .dropped("the test dropped the connection");
-}
-
 /// Writes in `folder` a Codex command that prints nothing and exits 1 at every call, which the
 /// search path finds as `codex`, and answers its path. Panics where it cannot be written.
 #[cfg(test)]
@@ -694,19 +675,6 @@ pub(crate) async fn keep_former_service(
         is_draining,
     )
     .await
-}
-
-/// Starts a stand-in Codex process in `folder` and keeps it as [`keep_former_service`] does, in a
-/// record of `service`'s home of its own, named for `record_socket`, as a second service started
-/// beside the home's is kept; not draining. Panics where the start or the record fails.
-#[cfg(test)]
-pub(crate) async fn keep_former_service_beside(
-    service: &CodexService,
-    folder: &Path,
-    record_socket: &Path,
-    physical_socket: &Path,
-) -> LastingCodexService {
-    keep_service_in_record(service, folder, record_socket, physical_socket, false).await
 }
 
 // Starts a stand-in Codex process in `folder` and keeps it in the record of `service`'s home named

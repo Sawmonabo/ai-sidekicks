@@ -26,8 +26,6 @@ enum Acted {
     Served,
     /// Refuses with the sign-in's passing failure.
     Refused,
-    /// Fails with a fault inside the daemon.
-    Faulted,
 }
 
 impl Acted {
@@ -41,9 +39,6 @@ impl Acted {
                 "the server could not be reached",
                 RefusalCode::McpServerSignInFailed,
             ))),
-            Self::Faulted => Err(HandlerError::Internal(
-                "the sign-in's folder was not made".into(),
-            )),
         }
     }
 }

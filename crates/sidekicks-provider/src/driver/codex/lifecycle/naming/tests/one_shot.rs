@@ -6,13 +6,12 @@ use std::sync::Arc;
 use rstest::rstest;
 use serde_json::json;
 use sidekicks_platforms::{
-    StandInAnswer, StandInHold, StandInProgram, read_recorded_arguments, write_stand_in_program,
+    StandInAnswer, StandInProgram, read_recorded_arguments, write_stand_in_program,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{filing_over, locked_down_config};
-use crate::bounded_poll::poll_until;
 use crate::driver::child_records::UnrecordedChildren;
 use crate::driver::codex::lifecycle::naming::CODEX_NAMING_DEADLINE;
 use crate::driver::codex::lifecycle::naming::lockdown::read_exec_overrides;
@@ -26,30 +25,22 @@ use crate::driver::codex::transport::connection::scripted_service::ScriptedServi
 use crate::driver::ports::DriverPorts;
 
 // A stand-in for Codex's program in `folder`, and where its exec writes what it ran with: the
-// exec's record holds its arguments, then its export's tag and headers, a line each; a held exec
-// marks `waiting` once it wrote them and waits for `release`.
+// exec's record holds its arguments, then its export's tag and headers, a line each.
 struct StandIn {
     program: PathBuf,
     record: PathBuf,
-    waiting: PathBuf,
-    release: PathBuf,
 }
 
 impl StandIn {
     // A stand-in in `folder` whose `mcp list --json`, wherever the home's switches put it, prints
-    // `listing` and exits with `list_exit`; any other call records what it ran with, waits for
-    // its release where `is_held`, prints `exec_printed` and exits with `exec_exit`.
+    // `listing` and exits with `list_exit`; any other call records what it ran with, prints
+    // `exec_printed` and exits with `exec_exit`.
     fn write(
         folder: &Path,
         (listing, list_exit): (&str, u8),
         (exec_printed, exec_exit): (&str, u8),
-        is_held: bool,
     ) -> Self {
-        let (record, waiting, release) = (
-            folder.join("record"),
-            folder.join("waiting"),
-            folder.join("release"),
-        );
+        let record = folder.join("record");
         let program = write_stand_in_program(
             folder,
             "codex",
@@ -70,21 +61,13 @@ impl StandIn {
                         "OTEL_RESOURCE_ATTRIBUTES".to_owned(),
                         "OTEL_EXPORTER_OTLP_LOGS_HEADERS".to_owned(),
                     ],
-                    hold: is_held.then(|| StandInHold {
-                        waiting: waiting.clone(),
-                        release: release.clone(),
-                    }),
+                    hold: None,
                 },
                 first_call_wait: None,
             },
         )
         .expect("the stand-in is written");
-        Self {
-            program,
-            record,
-            waiting,
-            release,
-        }
+        Self { program, record }
     }
 
     // What the exec ran with: its arguments, then its export's tag and headers, each empty where
@@ -94,16 +77,6 @@ impl StandIn {
         let headers = lines.pop().expect("the record ends with the headers");
         let tag = lines.pop().expect("the headers follow the tag");
         (lines, tag, headers)
-    }
-
-    // Once a held exec wrote what it ran with, what that was.
-    async fn ran_with(&self) -> (Vec<String>, String, String) {
-        poll_until(|| self.waiting.exists(), |is_waiting| *is_waiting).await;
-        self.recorded()
-    }
-
-    fn release(&self) {
-        std::fs::write(&self.release, "").expect("the exec is released");
     }
 }
 
@@ -153,7 +126,7 @@ async fn a_one_shot_pass_disables_every_listed_server_or_runs_no_exec(
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let listing =
         r#"[{"name": "docs", "enabled": true}, {"name": "team.search", "enabled": true}]"#;
-    let stand_in = StandIn::write(folder.path(), (listing, list_exit), ("", 1), false);
+    let stand_in = StandIn::write(folder.path(), (listing, list_exit), ("", 1));
     let (service, mut script) = service_running(
         folder.path(),
         stand_in.program.clone(),

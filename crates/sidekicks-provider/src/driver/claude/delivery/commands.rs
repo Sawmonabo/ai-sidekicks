@@ -726,12 +726,6 @@ pub(crate) struct ClaudeCommandChannel {
 }
 
 impl ClaudeCommandChannel {
-    /// The channel the process's parties write to, which a test writes a party's records on.
-    #[cfg(test)]
-    pub(crate) fn command_channel(&self) -> &CommandChannel {
-        &self.channel
-    }
-
     /// The variables the process's commands carry so they run under the wrapper, which reaches
     /// the channel, and their git and ssh ask through the askpass; the process's settings document
     /// sets them.

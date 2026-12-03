@@ -6,10 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::Request;
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode, Uri};
-use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
 use futures::FutureExt as _;
@@ -180,8 +178,6 @@ pub(crate) type TokenForm = Vec<(String, String)>;
 pub(crate) struct FakeAuthorizationServer {
     /// The server's address, which is also its issuer.
     pub(crate) base: String,
-    /// Every request it got.
-    pub(crate) requests: Arc<AtomicUsize>,
     /// The token requests it got.
     pub(crate) token_requests: Arc<AtomicUsize>,
     /// The form of each token request, in order.
@@ -192,8 +188,6 @@ pub(crate) struct FakeAuthorizationServer {
     pub(crate) revocation_authorizations: Arc<Mutex<Vec<Option<String>>>>,
     /// The `DPoP` proof each revocation request carried, in order.
     pub(crate) revocation_proofs: Arc<Mutex<Vec<Option<String>>>>,
-    /// The path of every request it got, in order.
-    pub(crate) paths: Arc<Mutex<Vec<String>>>,
 }
 
 /// The path the fake serves its metadata at besides its well-known one, which a test entry names
@@ -297,7 +291,6 @@ pub(crate) async fn serve_authorization_server(
         metadata["pushed_authorization_request_endpoint"] = json!(format!("{base}/par"));
     }
     let metadata = metadata.to_string();
-    let requests = Arc::new(AtomicUsize::new(0));
     let token_requests = Arc::new(AtomicUsize::new(0));
     let token_forms = Arc::new(Mutex::new(Vec::new()));
     let received_forms = Arc::clone(&token_forms);
@@ -307,9 +300,6 @@ pub(crate) async fn serve_authorization_server(
     let received_authorizations = Arc::clone(&revocation_authorizations);
     let revocation_proofs = Arc::new(Mutex::new(Vec::new()));
     let received_proofs = Arc::clone(&revocation_proofs);
-    let paths = Arc::new(Mutex::new(Vec::new()));
-    let received_paths = Arc::clone(&paths);
-    let counted = Arc::clone(&requests);
     let counted_tokens = Arc::clone(&token_requests);
     let named_metadata = metadata.clone();
     let router = Router::new()
@@ -402,25 +392,15 @@ pub(crate) async fn serve_authorization_server(
             } else {
                 answer(404, "{}".to_owned())
             }
-        })
-        .layer(middleware::from_fn(move |request: Request, next: Next| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            received_paths
-                .lock()
-                .expect("never poisoned")
-                .push(request.uri().path().to_owned());
-            next.run(request)
-        }));
+        });
     tokio::spawn(async move { axum::serve(listener, router).await });
     FakeAuthorizationServer {
         base,
-        requests,
         token_requests,
         token_forms,
         revocation_forms,
         revocation_authorizations,
         revocation_proofs,
-        paths,
     }
 }
 

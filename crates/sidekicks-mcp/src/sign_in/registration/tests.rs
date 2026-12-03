@@ -64,8 +64,6 @@ enum Pkce {
     S256,
     /// `plain` alone.
     PlainOnly,
-    /// The metadata names no method.
-    Unlisted,
 }
 
 /// One row of the registration table: the server, this computer and the sign-in asked for.
@@ -191,7 +189,6 @@ async fn serve(row: &Row) -> (String, Arc<Mutex<FakeServer>>) {
         match row.pkce {
             Pkce::S256 => metadata["code_challenge_methods_supported"] = json!(["S256"]),
             Pkce::PlainOnly => metadata["code_challenge_methods_supported"] = json!(["plain"]),
-            Pkce::Unlisted => {}
         }
         metadata
     });

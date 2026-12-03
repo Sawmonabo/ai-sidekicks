@@ -25,8 +25,6 @@ use crate::driver::claude::session::transport::channel::ClaudeProcessChannel;
 use crate::driver::session_control::SubagentPolicy;
 #[cfg(test)]
 use crate::driver::test_registry::fixed_session_id;
-#[cfg(test)]
-use crate::thread_frame_router::ChildThreadAnnouncement;
 use crate::thread_frame_router::{SubagentLifecycleEmission, SubagentLifecycleEventType};
 
 /// One of a session's processes whose helpers count against the session's limit.
@@ -289,15 +287,6 @@ impl ClaudeHelperLimit {
         helpers.admit_held_starts()
     }
 
-    /// How many admitted calls on the session's own process have yet to start a helper.
-    #[cfg(test)]
-    pub(crate) fn admitted_start_count(&self, session_id: &SessionId) -> usize {
-        self.sessions
-            .get(session_id)
-            .and_then(|helpers| helpers.processes.get(&ClaudeCountedProcess::Session))
-            .map_or(0, |counted| counted.admitted_starts.len())
-    }
-
     /// At the end of the lead's turn on the session's own process, an admitted start there that
     /// never announced a helper never will: it is let go, and the held starts it frees are
     /// answered.
@@ -358,9 +347,6 @@ impl ClaudeHelperLimit {
 pub(in crate::driver::claude::hooks) struct OneHelperAtOnce {
     /// The limit, holding only this session.
     pub(in crate::driver::claude::hooks) limit: Mutex<ClaudeHelperLimit>,
-    band: Arc<Mutex<ClaudeSessionRoutingBand>>,
-    // The session's own process, which its held starts are answered on.
-    channel: Arc<ScriptedChannel>,
 }
 
 /// A counted process over `band`, answered on `channel`, on a test account.
@@ -390,68 +376,12 @@ impl OneHelperAtOnce {
         let admitted = limit.limit_session(
             &fixed_session_id(),
             NonZeroUsize::MIN,
-            test_process(Arc::clone(&band), Arc::clone(&channel)),
+            test_process(band, channel),
         );
         assert!(admitted.is_empty(), "a new session holds no start");
         Self {
             limit: Mutex::new(limit),
-            band,
-            channel,
         }
-    }
-
-    /// Announces the helper `helper_id`, started by the call `call_id`, as running, and returns
-    /// the held requests that frees.
-    pub(in crate::driver::claude::hooks) fn start_helper(
-        &self,
-        helper_id: &str,
-        call_id: &str,
-    ) -> Vec<String> {
-        drop(
-            lock(&self.band)
-                .router
-                .register_child_thread(ChildThreadAnnouncement {
-                    child_thread_id: helper_id.to_owned(),
-                    declared_parent_thread_id: Some("session".to_owned()),
-                    subagent_id: Some(helper_id.to_owned()),
-                    waiting_call_id: None,
-                }),
-        );
-        request_ids(self.observe(SubagentLifecycleEventType::Started, helper_id, call_id))
-    }
-
-    /// Ends the running helper `helper_id`, started by the call `call_id`, and returns the held
-    /// requests released, oldest first.
-    pub(in crate::driver::claude::hooks) fn end_helper(
-        &self,
-        helper_id: &str,
-        call_id: &str,
-    ) -> Vec<String> {
-        request_ids(self.end_helper_admitting(helper_id, call_id))
-    }
-
-    // Ends the running helper `helper_id` and returns the held starts released, to be answered.
-    fn end_helper_admitting(&self, helper_id: &str, call_id: &str) -> Vec<ClaudeAdmittedStart> {
-        assert!(lock(&self.band).router.complete_child_thread(helper_id));
-        self.observe(SubagentLifecycleEventType::Completed, helper_id, call_id)
-    }
-
-    fn observe(
-        &self,
-        event_type: SubagentLifecycleEventType,
-        helper_id: &str,
-        call_id: &str,
-    ) -> Vec<ClaudeAdmittedStart> {
-        lock(&self.limit).observe_lifecycle(
-            &fixed_session_id(),
-            ClaudeCountedProcess::Session,
-            &[SubagentLifecycleEmission {
-                event_type,
-                subagent_id: helper_id.to_owned(),
-                parent_tool_call_id: Some(call_id.to_owned()),
-            }],
-            &[],
-        )
     }
 }
 

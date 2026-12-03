@@ -61,10 +61,6 @@ impl Steps {
     fn read(&self) -> Vec<(String, Vec<EngineCall>)> {
         lock(&self.heard).clone()
     }
-
-    fn holders_at_gone(&self) -> Vec<Option<CodexSessionSlotState>> {
-        lock(&self.holders_at_gone).clone()
-    }
 }
 
 struct HeardGone(Arc<Steps>);

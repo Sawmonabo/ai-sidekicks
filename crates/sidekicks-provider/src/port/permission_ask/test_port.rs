@@ -37,16 +37,6 @@ impl RecordedAsks {
     pub(crate) async fn changed(&self) {
         self.changed.notified().await;
     }
-
-    /// The first ask taken, once one is.
-    pub(crate) async fn first(&self) -> ProviderPermissionAsk {
-        loop {
-            if let Some(first) = lock(&self.taken).first().cloned() {
-                return first;
-            }
-            self.changed().await;
-        }
-    }
 }
 
 impl PermissionAskPort for RecordedAsks {

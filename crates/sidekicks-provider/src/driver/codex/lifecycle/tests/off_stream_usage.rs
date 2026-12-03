@@ -5,7 +5,6 @@
 //! or handed to a session as it closes charged to its account once, its file's line passed over,
 //! and written before the daemon's stop ends.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +19,6 @@ use super::export_usage::{ExportingSession, counts, stamped_record};
 use super::{TEST_TURN, answer_stopping_request};
 use crate::bounded_poll::poll_until;
 use crate::driver::codex::run::turn_end_waiters::CodexRecordExit;
-use crate::driver::codex::service::supervisor::test_service::ScriptedCodexService;
 use crate::driver::codex::session::inbound::CodexSessionInbound;
 use crate::driver::codex::session::lifecycle_call::CodexLifecycleCall;
 use crate::driver::codex::session::test_fixture::TEST_THREAD;
@@ -32,14 +30,9 @@ use crate::driver::codex::telemetry::exports::tests::refused;
 use crate::driver::daemon_stop::{DaemonStopIntent, daemon_stop_deadline};
 use crate::driver::diagnostics::RecordedEvents;
 use crate::runtime_binding::test_store::test_provider_account_id;
-use crate::usage_delta_accountant::UsageAxisCounts;
 
 /// The thread of a memory consolidation worker, which Codex holds neither loaded nor stored.
 const WORKER_THREAD: &str = "worker-1";
-
-/// The thread of a fork no listing names at first, which a later listing places below the
-/// session's thread.
-const LATE_LISTED_THREAD: &str = "fork-3";
 
 impl ExportingSession {
     // Registers the session's usage record as its service's repricing intake.
@@ -124,43 +117,6 @@ async fn a_response_no_session_will_ever_hold_is_charged_to_its_account_once() {
     );
     assert!(lock(&session.usage.metered).is_empty());
     assert_eq!(refused(&recorded), 0);
-}
-
-// Answers the next two requests, the recorder's region read and the placed thread's lookup, which
-// run on separate tasks, in whichever order they come: the lookup names `path`.
-async fn answer_region_read_and_lookup(scripted: &mut ScriptedCodexService, path: &Path) {
-    for _ in 0..2 {
-        let request = scripted.script.next_sent().await;
-        let result = match request["method"].as_str() {
-            Some("config/read") => json!({"config": {}, "origins": {}}),
-            Some("thread/read") => json!({"thread": {"id": LATE_LISTED_THREAD, "path": path}}),
-            _ => panic!("an unasked request: {request}"),
-        };
-        scripted.script.answer(&request, &result);
-    }
-}
-
-impl ExportingSession {
-    // Exports one response of `counts` on the late-listed fork at `observed_at_ms`, answers its
-    // walk with a listing that names it below the session's thread, then the recorder's region
-    // read and the lookup of its file at `path`, which the placement's read of the file makes.
-    async fn export_listed(&mut self, counts: &UsageAxisCounts, observed_at_ms: u64, path: &Path) {
-        self.export_records(vec![stamped_record(
-            LATE_LISTED_THREAD,
-            counts,
-            observed_at_ms,
-        )])
-        .await;
-        let list = self.live.scripted.next_request("thread/list").await;
-        self.live.scripted.script.answer(
-            &list,
-            &json!({
-                "data": [{"id": LATE_LISTED_THREAD, "parentThreadId": TEST_THREAD}],
-                "nextCursor": null,
-            }),
-        );
-        answer_region_read_and_lookup(&mut self.live.scripted, path).await;
-    }
 }
 
 // A response on the session's turn that no stream states, of 300 input and 20 output tokens at

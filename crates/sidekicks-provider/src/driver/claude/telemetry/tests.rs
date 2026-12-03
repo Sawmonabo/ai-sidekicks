@@ -54,7 +54,6 @@ const IDENTITY: [(&str, &str); 4] = [
 // One driver's register over a recorded usage sink, its scheduler, its routes and the account its
 // processes run on.
 struct Register {
-    scheduler: Arc<Scheduler>,
     usage: Arc<RecordingUsage>,
     exports: Arc<ClaudeExports>,
     routes: Arc<ClaudeRunRoutes>,
@@ -80,12 +79,11 @@ impl Register {
             &ports,
         ));
         let exports = Arc::new(ClaudeExports::new(
-            Arc::clone(&scheduler),
+            scheduler,
             Arc::clone(&ports.usage),
             pricing,
         ));
         Self {
-            scheduler,
             usage,
             exports,
             routes: Arc::new(ClaudeRunRoutes::default()),
@@ -127,15 +125,6 @@ impl Register {
                 (key.as_str().to_owned(), metered.binding_id, metered.owner)
             })
             .collect()
-    }
-
-    // How many export checks the scheduler holds.
-    fn export_checks(&self) -> usize {
-        self.scheduler
-            .waiting_job_names()
-            .into_iter()
-            .filter(|name| *name == "telemetry export check")
-            .count()
     }
 }
 

@@ -102,7 +102,7 @@ fn launch_a_account() -> ProviderAccountId {
 struct TwoLaunches {
     scheduler: Arc<Scheduler>,
     exports: Arc<CodexExports>,
-    a: ScriptedCodexService,
+    _a: ScriptedCodexService,
     tag_a: CodexExportTag,
     tag_b: CodexExportTag,
     b_session: TestCodexSession,
@@ -139,7 +139,7 @@ impl TwoLaunches {
         Self {
             scheduler,
             exports,
-            a,
+            _a: a,
             tag_a,
             tag_b,
             b_session,

@@ -480,16 +480,12 @@ impl ClaudeRunPauses {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::Duration;
 
     use super::{ClaudeHookAnswer, ClaudeReleasedCallback, ClaudeResumedHelper, ClaudeRunPauses};
     use crate::driver::claude::hooks::callbacks::ClaudeToolCapture;
     use crate::driver::test_registry::fixed_session_id;
     use crate::port::edit_checkpoint::EditCheckpointRequest;
-    use futures::FutureExt;
     use sidekicks_contracts::provider::tool_call::ToolCallId;
-    use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_std::scheduler::{JobCondition, Scheduler};
 
     // An edit to `path` by the call `tool_call_id` in the fixed session.
     fn edit_of(path: &str, tool_call_id: &str) -> EditCheckpointRequest {
@@ -528,25 +524,5 @@ mod tests {
                 had_lost_hold: true,
             }
         );
-    }
-
-    // Arms a renewal for the helper `agent_id` on `scheduler`, answering its id.
-    fn arm(
-        scheduler: &Scheduler,
-        pauses: &mut ClaudeRunPauses,
-        session_id: SessionId,
-        agent_id: &str,
-    ) -> u64 {
-        let id = pauses.mint_renewal_id();
-        let job = scheduler
-            .schedule(
-                "renewal",
-                JobCondition::Always,
-                Duration::from_hours(1),
-                |_| async { Ok(()) }.boxed(),
-            )
-            .expect("the scheduler runs");
-        pauses.keep_renewal(session_id, agent_id.to_owned(), id, job);
-        id
     }
 }

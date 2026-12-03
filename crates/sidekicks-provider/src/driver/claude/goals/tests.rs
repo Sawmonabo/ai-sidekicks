@@ -80,16 +80,6 @@ fn command_lifecycle(command_uuid: &str, state: &str) -> Value {
     })
 }
 
-fn result(text: &str) -> Value {
-    json!({
-        "type": "result",
-        "subtype": "success",
-        "is_error": false,
-        "result": text,
-        "session_id": SCRIPTED_PROVIDER_SESSION_ID,
-    })
-}
-
 fn local_command_output(content: &str) -> Value {
     json!({
         "type": "system",
