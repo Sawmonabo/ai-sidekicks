@@ -616,9 +616,12 @@ mod tests {
         };
         let receiver = Arc::new(receiver);
         let other_provider = mint("claude");
+        let revoked = mint("codex");
+        let revoked_token = token_of(&revoked);
+        drop(revoked);
         for token in [
             "not-the-token".to_owned(),
-            token_of(&mint("codex")),
+            revoked_token,
             token_of(&other_provider),
         ] {
             let is_polled = Arc::new(AtomicBool::new(false));
