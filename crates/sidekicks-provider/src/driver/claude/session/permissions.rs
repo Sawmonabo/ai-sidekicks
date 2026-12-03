@@ -128,8 +128,7 @@ pub(crate) async fn resend_claude_permissions(
         live,
         posture
             .as_ref()
-            .map(ExecutionPosture::writable_roots)
-            .unwrap_or_default(),
+            .map_or_default(ExecutionPosture::writable_roots),
         posture.as_ref().map(ExecutionPosture::permission_level),
         session_rules,
         path_rules,

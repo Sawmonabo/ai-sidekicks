@@ -104,8 +104,7 @@ where
         ClaudeEditTarget::ProjectServersFile { path } => (path, None),
     };
     let mut keys: Vec<String> = project_key
-        .map(|project_key| vec![PROJECTS_MEMBER.to_owned(), project_key.to_owned()])
-        .unwrap_or_default();
+        .map_or_default(|project_key| vec![PROJECTS_MEMBER.to_owned(), project_key.to_owned()]);
     keys.extend([
         MCP_SERVERS_MEMBER.to_owned(),
         server_name.as_str().to_owned(),

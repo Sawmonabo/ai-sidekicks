@@ -16,7 +16,7 @@ default-members = ["crates/*", "packages/search-index", "packages/sidecar-rust-p
 version = "0.0.0"
 edition = "2024"
 # The release `rust-toolchain.toml` pins.
-rust-version = "1.99"
+rust-version = "1.100"
 license = "Apache-2.0"
 publish = false
 
@@ -26,7 +26,6 @@ publish = false
 sidekicks-agent = { path = "crates/sidekicks-agent" }
 sidekicks-approval = { path = "crates/sidekicks-approval" }
 sidekicks-artifact = { path = "crates/sidekicks-artifact" }
-sidekicks-browser = { path = "crates/sidekicks-browser" }
 sidekicks-client = { path = "crates/sidekicks-client" }
 sidekicks-contracts = { path = "crates/sidekicks-contracts" }
 sidekicks-ipc = { path = "crates/sidekicks-ipc" }
@@ -402,13 +401,6 @@ unused_lifetimes = "warn"
 # Turbo's name for the Cargo workspace in its task graph.
 [workspace.metadata]
 name = "sidekicks-crates"
-
-[workspace.metadata.cargo-shear]
-ignored = [
-  # The daemon's preview handlers and its registration of the browser tools will name the browser
-  # runtime.
-  "sidekicks-browser",
-]
 
 [patch.crates-io]
 # The expression engine is its 2.2.13 release with three fixes on the user's fork, each offered

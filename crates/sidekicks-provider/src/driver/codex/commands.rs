@@ -252,13 +252,12 @@ impl CodexProviderCommandCache {
         let listeners: Vec<ProviderCommandsListener> = lock(&self.state)
             .listeners
             .get(&session_id)
-            .map(|listeners| {
+            .map_or_default(|listeners| {
                 listeners
                     .iter()
                     .map(|kept| Arc::clone(&kept.listener))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         for listener in listeners {
             self.send_list(session_id, listener);
         }

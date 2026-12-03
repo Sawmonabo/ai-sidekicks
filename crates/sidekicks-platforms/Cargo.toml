@@ -56,6 +56,11 @@ libmimalloc-sys.workspace = true
 mimalloc.workspace = true
 tree-sitter.workspace = true
 
+# Resolve the dependencies for the Unix browser pipe and the Windows agent-memory link.
+[target."cfg(false)".dependencies]
+command-fds.workspace = true
+junction.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 notify.workspace = true
 tokio-util.workspace = true
@@ -77,7 +82,6 @@ subtle.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 async-io.workspace = true
-junction.workspace = true
 tokio-util = { workspace = true, features = ["compat"] }
 uds_windows.workspace = true
 walkdir.workspace = true
@@ -115,7 +119,6 @@ windows-sys.features = [
 ]
 
 [target."cfg(unix)".dependencies]
-command-fds.workspace = true
 libc.workspace = true
 nix.workspace = true
 rustix-openpty.workspace = true

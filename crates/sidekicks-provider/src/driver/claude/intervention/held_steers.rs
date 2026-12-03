@@ -83,8 +83,7 @@ impl ClaudeHeldSteers {
     pub(crate) fn take_all(&mut self, session_id: SessionId) -> Vec<ClaudeSteer> {
         self.by_session
             .remove(&session_id)
-            .map(|held| held.rows.into())
-            .unwrap_or_default()
+            .map_or_default(|held| held.rows.into())
     }
 
     /// Withdraws one held row, which was never written; answers whether it was held.

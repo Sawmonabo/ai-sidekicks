@@ -145,7 +145,7 @@ impl CodexSessionEstablishment {
             command_environment,
             subagent_policy: request.subagent_policy.cloned(),
             helper_roles,
-            tool_servers: request.tool_servers.map(<[_]>::to_vec).unwrap_or_default(),
+            tool_servers: request.tool_servers.map_or_default(<[_]>::to_vec),
             // The daemon's spawn context carries no instructions for a conversation.
             base_instructions: None,
             auto_memory: context.auto_memory,

@@ -526,8 +526,7 @@ impl McpInventoryService {
             probe,
             emulated_local_bindings: stored
                 .as_ref()
-                .map(|stored| stored.local_bindings.clone())
-                .unwrap_or_default(),
+                .map_or_default(|stored| stored.local_bindings.clone()),
         };
         let stamp = self.sources.attribution.stamp_read();
         let reading =

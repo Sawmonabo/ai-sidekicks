@@ -349,15 +349,14 @@ impl ClaudeStreamFrameRead {
         let answered_call_ids = (frame_kind == "user")
             .then(|| self.message.as_ref()?.content.as_ref())
             .flatten()
-            .map(|content| {
+            .map_or_default(|content| {
                 content
                     .0
                     .iter()
                     .filter(|block| block.block_type.as_deref() == Some("tool_result"))
                     .filter_map(|block| filter_non_empty(block.tool_use_id.clone()))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let message_call_ids =
             self.tool_call_ids(&frame_kind, |name| name == CLAUDE_MESSAGE_TOOL_NAME);
         let daemon_tool_call_ids = self.tool_call_ids(&frame_kind, |name| {
@@ -405,7 +404,7 @@ impl ClaudeStreamFrameRead {
         (frame_kind == "assistant")
             .then(|| self.message.as_ref()?.content.as_ref())
             .flatten()
-            .map(|content| {
+            .map_or_default(|content| {
                 content
                     .0
                     .iter()
@@ -416,7 +415,6 @@ impl ClaudeStreamFrameRead {
                     .filter_map(|block| filter_non_empty(block.id.clone()))
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     fn read_handshake(&self) -> ClaudeHandshakeDeclaration {
@@ -529,5 +527,5 @@ fn read_count(member: Option<&RawValue>) -> Option<u64> {
 }
 
 fn list_of(list: Option<&LenientList<String>>) -> Vec<String> {
-    list.map(|list| list.0.clone()).unwrap_or_default()
+    list.map_or_default(|list| list.0.clone())
 }

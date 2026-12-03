@@ -237,8 +237,7 @@ impl CodexPeerDelivery {
         self.dependencies.sent.forget_session(session_id);
         let held = lock(&self.held)
             .remove(&session_id)
-            .map(|session| session.messages)
-            .unwrap_or_default();
+            .map_or_default(|session| session.messages);
         for message in held {
             self.publish(SessionMessageReading::NotDelivered {
                 message_id: message.message_id.to_string(),

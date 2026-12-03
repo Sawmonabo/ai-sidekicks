@@ -230,8 +230,7 @@ fn read_control(control: ControlFrame) -> Option<ClaudeInboxReceipt> {
             reason: control.reason,
             dropped_msg_ids: control
                 .dropped_msg_ids
-                .map(|LenientList(ids)| ids)
-                .unwrap_or_default(),
+                .map_or_default(|LenientList(ids)| ids),
         }),
         IDLE_NOTICE_ACTION => Some(ClaudeInboxReceipt::IdleNotice {
             orig_msg_id,

@@ -124,8 +124,7 @@ pub(crate) fn run_codex_run_control_call(
             let dropped = record
                 .unechoed_steers_by_turn_id
                 .remove(&turn_id)
-                .map(|unechoed| unechoed.message_ids())
-                .unwrap_or_default();
+                .map_or_default(|unechoed| unechoed.message_ids());
             let _unheard = reply.send(dropped);
         }
         CodexRunControlCall::MarkPause { run_id, reply } => {

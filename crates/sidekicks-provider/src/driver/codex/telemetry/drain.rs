@@ -202,8 +202,7 @@ impl CodexExportDrain {
             let others = others.get_or_insert_with(|| {
                 self.register
                     .upgrade()
-                    .map(|register| live_services(&register))
-                    .unwrap_or_default()
+                    .map_or_default(|register| live_services(&register))
             });
             if others
                 .iter()

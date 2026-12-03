@@ -203,7 +203,7 @@ impl RunEngine {
                     )
                 },
                 RunWriteCompanions {
-                    statements: running_statements.map(|build| build()).unwrap_or_default(),
+                    statements: running_statements.map_or_default(|build| build()),
                     ..RunWriteCompanions::default()
                 },
                 None,

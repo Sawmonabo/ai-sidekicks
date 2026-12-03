@@ -250,8 +250,7 @@ fn read_spend(spend: &WindowTurnSpend) -> ReadSpend {
         spend
             .model_id
             .as_ref()
-            .map(FreeFormText::as_str)
-            .unwrap_or_default()
+            .map_or_default(FreeFormText::as_str)
             .to_owned(),
         spend
             .speed

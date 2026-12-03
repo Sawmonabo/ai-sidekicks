@@ -98,6 +98,10 @@
         "search-index",
         "--exclude",
         "sidecar-rust-pty",
+        "--exclude",
+        "sidekicks-client-addon",
+        "--exclude",
+        "sidekicks-compression",
         "--doc",
         "--all-features",
         "--locked"

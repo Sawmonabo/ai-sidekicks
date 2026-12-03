@@ -477,8 +477,7 @@ impl ClaudeInterventions {
         let mut prompts = lock(&self.writer.start.prompts);
         receipt
             .cancelled
-            .map(|canceled| canceled.0)
-            .unwrap_or_default()
+            .map_or_default(|canceled| canceled.0)
             .into_iter()
             .filter_map(|uuid| {
                 let item_id = QueueItemId::new(&uuid).ok()?;

@@ -2,17 +2,9 @@
 //! stays, and a typed word that splits into several tokens matches only where they sit next to
 //! each other in order.
 
+use super::support::{FIRST_RANKED_SESSIONS, ScratchFolder, batch, event, open_engine, query};
 use crate::find::mark_matches;
 use crate::view::SearchView;
-
-use super::support::{FIRST_RANKED_SESSIONS, ScratchFolder, batch, event, open_engine, query};
-
-fn marks(text: &str, words: &[&str], last_word_is_prefix: bool) -> Vec<(u32, u32)> {
-    mark_matches(text, &query(words, last_word_is_prefix))
-        .into_iter()
-        .map(|range| (range.start, range.end))
-        .collect()
-}
 
 #[test]
 fn folded_words_match_and_split_words_need_adjacent_tokens() {
@@ -62,4 +54,11 @@ fn folded_words_match_and_split_words_need_adjacent_tokens() {
         vec![(0, 3), (4, 7), (12, 15), (16, 19)],
     );
     assert_eq!(marks("foo baz bar", &["foo-bar"], false), vec![]);
+}
+
+fn marks(text: &str, words: &[&str], last_word_is_prefix: bool) -> Vec<(u32, u32)> {
+    mark_matches(text, &query(words, last_word_is_prefix))
+        .into_iter()
+        .map(|range| (range.start, range.end))
+        .collect()
 }

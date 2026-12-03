@@ -16,29 +16,6 @@ use crate::merge_policy::{CappedMergePolicy, MERGE_WIDTH};
 
 const ROW_CAP: u32 = 10_000;
 
-fn segment(index: &Index, rows: u32, deleted: u32) -> SegmentMeta {
-    let meta = index.new_segment_meta(SegmentId::generate_random(), rows);
-    if deleted == 0 {
-        meta
-    } else {
-        meta.with_delete_meta(deleted, 0)
-    }
-}
-
-fn index() -> Index {
-    let mut schema = Schema::builder();
-    schema.add_u64_field("key", INDEXED);
-    Index::create_in_ram(schema.build())
-}
-
-fn live_rows(segments: &[SegmentMeta], candidate: &MergeCandidate) -> u32 {
-    segments
-        .iter()
-        .filter(|segment| candidate.0.contains(&segment.id()))
-        .map(SegmentMeta::num_docs)
-        .sum()
-}
-
 #[test]
 fn merges_a_build_down_without_writing_a_segment_over_the_cap_or_the_width() {
     let index = index();
@@ -148,4 +125,27 @@ fn an_idle_pass_merges_away_small_segments_deleted_and_purged_rows() {
     // Two merges of ten and of the rest, where rewriting each small segment alone first takes
     // fourteen steps more.
     assert_eq!(steps, 2);
+}
+
+fn segment(index: &Index, rows: u32, deleted: u32) -> SegmentMeta {
+    let meta = index.new_segment_meta(SegmentId::generate_random(), rows);
+    if deleted == 0 {
+        meta
+    } else {
+        meta.with_delete_meta(deleted, 0)
+    }
+}
+
+fn index() -> Index {
+    let mut schema = Schema::builder();
+    schema.add_u64_field("key", INDEXED);
+    Index::create_in_ram(schema.build())
+}
+
+fn live_rows(segments: &[SegmentMeta], candidate: &MergeCandidate) -> u32 {
+    segments
+        .iter()
+        .filter(|segment| candidate.0.contains(&segment.id()))
+        .map(SegmentMeta::num_docs)
+        .sum()
 }

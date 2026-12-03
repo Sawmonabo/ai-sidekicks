@@ -380,8 +380,7 @@ fn address_host(stripped_url: &str) -> String {
     Url::parse(stripped_url)
         .ok()
         .filter(Url::has_host)
-        .map(|url| url[Position::BeforeHost..Position::AfterPort].to_owned())
-        .unwrap_or_default()
+        .map_or_default(|url| url[Position::BeforeHost..Position::AfterPort].to_owned())
 }
 
 // A row's address, copied so the server built from it owns it.

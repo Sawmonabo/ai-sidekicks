@@ -14,7 +14,7 @@ use tantivy::index::SegmentId;
 use tantivy::merge_policy::{MergeCandidate, MergePolicy};
 
 /// The most live rows a merge writes into one segment, the build's merges included.
-pub const SEGMENT_ROW_CAP: u32 = 250_000;
+pub(crate) const SEGMENT_ROW_CAP: u32 = 250_000;
 
 // A segment with more than this share of its rows deleted is rewritten to expunge them.
 const DELETED_SHARE_BEFORE_REWRITE: f32 = 0.01;
@@ -28,7 +28,7 @@ pub(crate) const MERGE_WIDTH: usize = 10;
 /// Proposes merges whose merged segment holds at most `row_cap` live rows, and a rewrite of each
 /// segment that held a purged session's or a deleted group's rows when no merge takes it.
 #[derive(Debug, Clone)]
-pub struct CappedMergePolicy {
+pub(crate) struct CappedMergePolicy {
     row_cap: u32,
     segments_to_expunge: HashSet<SegmentId>,
 }
@@ -36,20 +36,52 @@ pub struct CappedMergePolicy {
 impl CappedMergePolicy {
     /// A policy that writes no segment of more than `row_cap` live rows, and merges or rewrites
     /// each of `segments_to_expunge` whatever share of its rows is deleted.
-    pub fn new(row_cap: u32, segments_to_expunge: HashSet<SegmentId>) -> CappedMergePolicy {
+    pub(crate) fn new(row_cap: u32, segments_to_expunge: HashSet<SegmentId>) -> CappedMergePolicy {
         CappedMergePolicy {
             row_cap,
             segments_to_expunge,
         }
     }
+}
 
+impl MergePolicy for CappedMergePolicy {
+    fn compute_merge_candidates(&self, segments: &[SegmentMeta]) -> Vec<MergeCandidate> {
+        let open: Vec<&SegmentMeta> = segments
+            .iter()
+            .filter(|segment| !self.is_full(segment))
+            .collect();
+        let levels = Self::levels(&open);
+        // A level of two or more open segments always holds a fitting merge, each being at most
+        // half the cap, and a merge drops its segments' deleted rows, so a small segment's deleted
+        // rows leave with its level's merges and only a full segment or one alone at its size is
+        // rewritten alone.
+        let merging: HashSet<SegmentId> = levels
+            .iter()
+            .filter(|level| level.len() >= 2)
+            .flatten()
+            .map(|segment| segment.id())
+            .collect();
+        let rewrites = segments
+            .iter()
+            .filter(|segment| {
+                !merging.contains(&segment.id())
+                    && (self.segments_to_expunge.contains(&segment.id())
+                        || deleted_share(segment) > DELETED_SHARE_BEFORE_REWRITE)
+            })
+            .map(|segment| MergeCandidate(vec![segment.id()]));
+        let merges = levels.iter().filter_map(|level| self.fitting_merge(level));
+        rewrites.chain(merges).collect()
+    }
+}
+
+impl CappedMergePolicy {
     // A segment over half the cap is full: merged with any other, it could pass the cap.
     fn is_full(&self, segment: &SegmentMeta) -> bool {
         segment.num_docs() > self.row_cap / 2
     }
 
     // Each level of similar sizes, largest first, as `LogMergePolicy` groups them.
-    fn levels<'a>(&self, segments: &[&'a SegmentMeta]) -> Vec<Vec<&'a SegmentMeta>> {
+    fn levels<'a>(segments: &[&'a SegmentMeta]) -> Vec<Vec<&'a SegmentMeta>> {
         let mut by_size = segments.to_vec();
         by_size.sort_by_key(|segment| std::cmp::Reverse(segment.num_docs()));
         let mut levels: Vec<Vec<&SegmentMeta>> = Vec::new();
@@ -85,36 +117,10 @@ impl CappedMergePolicy {
     }
 }
 
-impl MergePolicy for CappedMergePolicy {
-    fn compute_merge_candidates(&self, segments: &[SegmentMeta]) -> Vec<MergeCandidate> {
-        let open: Vec<&SegmentMeta> = segments
-            .iter()
-            .filter(|segment| !self.is_full(segment))
-            .collect();
-        let levels = self.levels(&open);
-        // A level of two or more open segments always holds a fitting merge, each being at most
-        // half the cap, and a merge drops its segments' deleted rows, so a small segment's deleted
-        // rows leave with its level's merges and only a full segment or one alone at its size is
-        // rewritten alone.
-        let merging: HashSet<SegmentId> = levels
-            .iter()
-            .filter(|level| level.len() >= 2)
-            .flatten()
-            .map(|segment| segment.id())
-            .collect();
-        let rewrites = segments
-            .iter()
-            .filter(|segment| {
-                !merging.contains(&segment.id())
-                    && (self.segments_to_expunge.contains(&segment.id())
-                        || deleted_share(segment) > DELETED_SHARE_BEFORE_REWRITE)
-            })
-            .map(|segment| MergeCandidate(vec![segment.id()]));
-        let merges = levels.iter().filter_map(|level| self.fitting_merge(level));
-        rewrites.chain(merges).collect()
-    }
-}
-
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the merge threshold uses an f32 row share"
+)]
 fn deleted_share(segment: &SegmentMeta) -> f32 {
     if segment.max_doc() == 0 {
         return 0.0;

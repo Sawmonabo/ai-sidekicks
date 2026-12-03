@@ -21,7 +21,7 @@ use crate::tokenizer::{TextToken, prefix_of, tokenize};
 
 /// The longest prefix with a field of its own; a longer prefix merges the whole-word terms it
 /// begins.
-pub const PREFIX_FIELD_COUNT: usize = 4;
+pub(crate) const PREFIX_FIELD_COUNT: usize = 4;
 
 /// A token no typed word can produce. It stands for a word shorter than a prefix field's length and
 /// closes every row in every text field, so each field's token count is the row's length: its token
@@ -44,11 +44,11 @@ const TAG_PATHS_TOKENIZER: &str = "tag-paths";
 const TAG_LEVEL_SEPARATOR: char = '/';
 
 /// The kind code an `event` row carries in the kind column.
-pub const EVENT_KIND: u64 = 0;
+pub(crate) const EVENT_KIND: u64 = 0;
 
 /// The index's fields. The index stores no text: every field is indexed or a column.
 #[derive(Clone, Copy, Debug)]
-pub struct IndexFields {
+pub(crate) struct IndexFields {
     /// Each row's folded tokens with frequencies and positions, then the filler.
     pub text: Field,
     /// `prefixes[n - 1]` holds each token's first n characters, or the filler for a shorter token.
@@ -61,6 +61,7 @@ pub struct IndexFields {
     pub key: Field,
     /// The row's owner as `owner_value` encodes it, indexed so an owner's rows are found by term.
     pub owner: Field,
+    /// The row's kind as a numeric code.
     pub kind: Field,
     /// The row's length: its token count plus one.
     pub length: Field,
@@ -71,8 +72,16 @@ pub struct IndexFields {
     pub activity: Field,
 }
 
+/// Whose rows a row is: a session's own, or a group's name row, which counts toward its members.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Owner {
+    /// A session's own row.
+    Session(u64),
+    /// A group name's row, counted toward the group's members.
+    Group(u64),
+}
 /// The index's schema and its fields.
-pub fn index_schema() -> (Schema, IndexFields) {
+pub(crate) fn index_schema() -> (Schema, IndexFields) {
     let mut builder = Schema::builder();
     let text_indexing = text_options(IndexRecordOption::WithFreqsAndPositions, TOKENS_TOKENIZER);
     let text = builder.add_text_field("text", text_indexing);
@@ -121,26 +130,9 @@ pub fn index_schema() -> (Schema, IndexFields) {
     )
 }
 
-fn text_options(record: IndexRecordOption, tokenizer: &str) -> TextOptions {
-    TextOptions::default().set_indexing_options(
-        TextFieldIndexing::default()
-            .set_tokenizer(tokenizer)
-            .set_index_option(record),
-    )
-}
-
-// The tokenizer the text, a prefix or the pair field is indexed with.
-fn tokenizer_name(cut: TokenCut) -> String {
-    match cut {
-        TokenCut::Whole => TOKENS_TOKENIZER.to_string(),
-        TokenCut::Prefix(length) => format!("joined-prefixes-{length}"),
-        TokenCut::Pair => "joined-pairs".to_string(),
-    }
-}
-
 /// Registers the tokenizers the schema's text fields name, which an index needs before its writer
 /// indexes a row.
-pub fn register_tokenizers(index: &Index) {
+pub(crate) fn register_tokenizers(index: &Index) {
     let tokenizers = index.tokenizers();
     let mut cuts = vec![TokenCut::Whole, TokenCut::Pair];
     cuts.extend((1..=PREFIX_FIELD_COUNT).map(TokenCut::Prefix));
@@ -150,16 +142,9 @@ pub fn register_tokenizers(index: &Index) {
     tokenizers.register(TAG_PATHS_TOKENIZER, TagPaths);
 }
 
-/// Whose rows a row is: a session's own, or a group's name row, which counts toward its members.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Owner {
-    Session(u64),
-    Group(u64),
-}
-
 /// The number the owner field holds: session and group keys share one number space, so a session
 /// key is stored doubled and a group key doubled plus one.
-pub fn owner_value(owner: Owner) -> u64 {
+pub(crate) fn owner_value(owner: Owner) -> u64 {
     match owner {
         Owner::Session(key) => key * 2,
         Owner::Group(key) => key * 2 + 1,
@@ -167,7 +152,7 @@ pub fn owner_value(owner: Owner) -> u64 {
 }
 
 /// The owner an owner field value names.
-pub fn owner_of(value: u64) -> Owner {
+pub(crate) fn owner_of(value: u64) -> Owner {
     if value.is_multiple_of(2) {
         Owner::Session(value / 2)
     } else {
@@ -175,47 +160,33 @@ pub fn owner_of(value: u64) -> Owner {
     }
 }
 
-fn kind_code(kind: &IndexRowKind) -> u64 {
-    match kind {
-        IndexRowKind::Event => EVENT_KIND,
-        IndexRowKind::Title => 1,
-        IndexRowKind::Group => 2,
-        IndexRowKind::Tag => 3,
-    }
-}
-
 /// The term a row key is deleted by.
-pub fn key_term(fields: &IndexFields, key: u64) -> Term {
+pub(crate) fn key_term(fields: &IndexFields, key: u64) -> Term {
     Term::from_field_u64(fields.key, key)
 }
 
 /// The term every row of an owner carries.
-pub fn owner_term(fields: &IndexFields, owner: Owner) -> Term {
+pub(crate) fn owner_term(fields: &IndexFields, owner: Owner) -> Term {
     Term::from_field_u64(fields.owner, owner_value(owner))
 }
 
 /// The pair field's text for `token` followed by `next`, each cut to its first four characters.
-pub fn pair_text(token: &str, next: &str) -> String {
+pub(crate) fn pair_text(token: &str, next: &str) -> String {
     format!("{}{PAIR_SEPARATOR}{}", pair_start(token), pair_start(next))
 }
 
-// A token's start as the pair field holds it.
-fn pair_start(token: &str) -> &str {
-    prefix_of(token, PREFIX_FIELD_COUNT).unwrap_or(token)
-}
-
 /// The term a tag field holds for every tag row whose tag is `fold` or nested under it.
-pub fn tag_term(fields: &IndexFields, fold: &str) -> Term {
+pub(crate) fn tag_term(fields: &IndexFields, fold: &str) -> Term {
     Term::from_field_text(fields.tag, fold)
 }
 
 /// One row as a document: its folded tokens in the text field, their prefixes and pairs in the
 /// prefix and pair fields, and its key, owner, kind and length as columns; a tag row's fold and its
 /// session's last activity besides.
-pub fn row_document(
+pub(crate) fn row_document(
     fields: &IndexFields,
     key: u64,
-    kind: &IndexRowKind,
+    kind: IndexRowKind,
     owner: Owner,
     text: &str,
     tag: Option<(&str, u64)>,
@@ -236,21 +207,6 @@ pub fn row_document(
         document.add_u64(fields.activity, activity);
     }
     document
-}
-
-// The folded tokens in place order, joined by the separator, a dropped token's place left empty
-// between them: the n-th piece is the token at place n.
-fn joined_tokens(tokens: &[TextToken]) -> String {
-    let mut joined = String::new();
-    let mut place = 0;
-    for token in tokens {
-        while place < token.position {
-            joined.push(TOKEN_SEPARATOR);
-            place += 1;
-        }
-        joined.push_str(&token.folded);
-    }
-    joined
 }
 
 /// Splits a text field's joined tokens back into tokens at their places, each cut as its field
@@ -299,17 +255,6 @@ struct JoinedTokenStream<'a> {
     token: Token,
 }
 
-impl JoinedTokenStream<'_> {
-    fn emit(&mut self, pieces: &[&str], position: usize) {
-        self.token.text.clear();
-        for piece in pieces {
-            self.token.text.push_str(piece);
-        }
-        self.token.position = position;
-        self.token.position_length = 1;
-    }
-}
-
 impl TokenStream for JoinedTokenStream<'_> {
     fn advance(&mut self) -> bool {
         while let Some(piece) = self.pieces.next() {
@@ -353,6 +298,17 @@ impl TokenStream for JoinedTokenStream<'_> {
     }
 }
 
+impl JoinedTokenStream<'_> {
+    fn emit(&mut self, pieces: &[&str], position: usize) {
+        self.token.text.clear();
+        for piece in pieces {
+            self.token.text.push_str(piece);
+        }
+        self.token.position = position;
+        self.token.position_length = 1;
+    }
+}
+
 /// Splits a tag's fold into the fold of each level from the first: `billing/stripe` gives
 /// `billing`, then `billing/stripe`.
 #[derive(Clone)]
@@ -384,15 +340,12 @@ impl TokenStream for TagPathStream<'_> {
         let Some(from) = self.next_end else {
             return false;
         };
-        let end = match self.fold[from..].find(TAG_LEVEL_SEPARATOR) {
-            Some(offset) => {
-                self.next_end = Some(from + offset + 1);
-                from + offset
-            }
-            None => {
-                self.next_end = None;
-                self.fold.len()
-            }
+        let end = if let Some(offset) = self.fold[from..].find(TAG_LEVEL_SEPARATOR) {
+            self.next_end = Some(from + offset + 1);
+            from + offset
+        } else {
+            self.next_end = None;
+            self.fold.len()
         };
         self.token.text.clear();
         self.token.text.push_str(&self.fold[..end]);
@@ -410,5 +363,51 @@ impl TokenStream for TagPathStream<'_> {
 
     fn token_mut(&mut self) -> &mut Token {
         &mut self.token
+    }
+}
+
+// The folded tokens in place order, joined by the separator, a dropped token's place left empty
+// between them: the n-th piece is the token at place n.
+fn joined_tokens(tokens: &[TextToken]) -> String {
+    let mut joined = String::new();
+    let mut place = 0;
+    for token in tokens {
+        while place < token.position {
+            joined.push(TOKEN_SEPARATOR);
+            place += 1;
+        }
+        joined.push_str(&token.folded);
+    }
+    joined
+}
+
+// A token's start as the pair field holds it.
+fn pair_start(token: &str) -> &str {
+    prefix_of(token, PREFIX_FIELD_COUNT).unwrap_or(token)
+}
+
+fn kind_code(kind: IndexRowKind) -> u64 {
+    match kind {
+        IndexRowKind::Event => EVENT_KIND,
+        IndexRowKind::Title => 1,
+        IndexRowKind::Group => 2,
+        IndexRowKind::Tag => 3,
+    }
+}
+
+fn text_options(record: IndexRecordOption, tokenizer: &str) -> TextOptions {
+    TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer(tokenizer)
+            .set_index_option(record),
+    )
+}
+
+// The tokenizer the text, a prefix or the pair field is indexed with.
+fn tokenizer_name(cut: TokenCut) -> String {
+    match cut {
+        TokenCut::Whole => TOKENS_TOKENIZER.to_string(),
+        TokenCut::Prefix(length) => format!("joined-prefixes-{length}"),
+        TokenCut::Pair => "joined-pairs".to_string(),
     }
 }

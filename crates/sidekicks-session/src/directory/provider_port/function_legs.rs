@@ -67,9 +67,7 @@ impl SessionDirectoryProviderPort {
             .binding_cursors
             .open_driver_relaunch(session_id, binding_id.clone())
             .await?;
-        Ok(function_legs_for
-            .map(|function_legs_for| function_legs_for(&binding_id))
-            .unwrap_or_default())
+        Ok(function_legs_for.map_or_default(|function_legs_for| function_legs_for(&binding_id)))
     }
 
     /// Answers the function legs of `binding_id`, the process a relaunch that keeps the session's
@@ -84,8 +82,7 @@ impl SessionDirectoryProviderPort {
         Ok(self
             .compose_session_function_legs(session_id)
             .await?
-            .map(|function_legs_for| function_legs_for(&binding_id))
-            .unwrap_or_default())
+            .map_or_default(|function_legs_for| function_legs_for(&binding_id)))
     }
 
     // The function legs of `session_id`'s bindings, composed for the provider of its leg at its

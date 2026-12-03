@@ -28,7 +28,6 @@ reflink-copy.workspace = true
 reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-serde-saphyr.workspace = true
 sha2.workspace = true
 sidekicks-contracts.workspace = true
 sidekicks-platforms.workspace = true
@@ -38,7 +37,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
 vte.workspace = true
-yaml-edit.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
@@ -48,6 +46,11 @@ sidekicks-platforms = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 # The paused clock the scheduler's and the bounded read's tests drive.
 tokio = { workspace = true, features = ["test-util"] }
+
+# Resolve the YAML dependencies until the skills and workflow readers use them.
+[target."cfg(false)".dependencies]
+serde-saphyr.workspace = true
+yaml-edit.workspace = true
 
 [features]
 # The outbound HTTP client's shared settings, for the crates that call out over HTTP.

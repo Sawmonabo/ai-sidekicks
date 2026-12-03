@@ -35,7 +35,8 @@ ignored-paths = [
 [lib]
 doctest = false
 
-[dependencies]
+# Resolve the DevTools and site-data dependencies until browser features use them.
+[target."cfg(false)".dependencies]
 chromiumoxide_cdp.workspace = true
 psl.workspace = true
 

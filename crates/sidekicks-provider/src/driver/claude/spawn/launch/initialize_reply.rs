@@ -104,7 +104,7 @@ pub(crate) fn read_claude_initialize_declaration(
     let reply = read_reply(reply);
     let mut models = Vec::new();
     let mut auto_mode_models = HashSet::new();
-    for row in reply.models.map(|models| models.0).unwrap_or_default() {
+    for row in reply.models.map_or_default(|models| models.0) {
         let Some(value) = filter_non_empty(row.value) else {
             continue;
         };
@@ -129,8 +129,7 @@ pub(crate) fn read_claude_initialize_declaration(
         auto_mode_models,
         output_styles: reply
             .available_output_styles
-            .map(|styles| styles.0)
-            .unwrap_or_default(),
+            .map_or_default(|styles| styles.0),
         output_style: filter_non_empty(reply.output_style),
         commands: listed_command_rows(reply.commands)
             .into_iter()
@@ -159,8 +158,7 @@ fn read_reply(reply: Option<&RawValue>) -> InitializeReply {
 // empty description read as none.
 fn read_listed_agents(agents: Option<LenientList<AgentRow>>) -> Vec<ProviderAgent> {
     agents
-        .map(|agents| agents.0)
-        .unwrap_or_default()
+        .map_or_default(|agents| agents.0)
         .into_iter()
         .filter_map(|agent| {
             Some(ProviderAgent {
@@ -181,8 +179,7 @@ pub(crate) fn read_claude_listed_command_rows(
 // The commands a reply's `commands` member lists, in its order, a row naming no command skipped.
 fn listed_command_rows(commands: Option<LenientList<CommandRow>>) -> Vec<ClaudeListedCommand> {
     commands
-        .map(|commands| commands.0)
-        .unwrap_or_default()
+        .map_or_default(|commands| commands.0)
         .into_iter()
         .filter_map(|command| {
             Some(ClaudeListedCommand {

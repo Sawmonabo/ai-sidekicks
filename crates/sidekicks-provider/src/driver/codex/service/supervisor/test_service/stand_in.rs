@@ -348,7 +348,10 @@ pub async fn serve_as_codex_service_stand_in() {
 
 // Waits for the hang-up and then `grace`, where one is given on a system with hang-ups; never
 // ends otherwise. Panics where the hang-up cannot be watched.
-async fn end_after_hang_up(grace: Option<Duration>) {
+async fn end_after_hang_up(
+    #[cfg(unix)] grace: Option<Duration>,
+    #[cfg(not(unix))] _: Option<Duration>,
+) {
     #[cfg(unix)]
     if let Some(grace) = grace {
         let mut hang_up = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
@@ -357,8 +360,6 @@ async fn end_after_hang_up(grace: Option<Duration>) {
         tokio::time::sleep(grace).await;
         return;
     }
-    #[cfg(not(unix))]
-    let _no_hang_up = grace;
     std::future::pending::<()>().await;
 }
 

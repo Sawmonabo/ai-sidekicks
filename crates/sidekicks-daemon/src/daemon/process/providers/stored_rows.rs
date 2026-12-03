@@ -54,18 +54,14 @@ async fn apply_row_values(registry: &ProviderRegistry, stored: &ProviderSettingV
         let stored_rows = stored
             .as_map()
             .get(provider)
-            .map(|rows| rows.as_map().clone())
-            .unwrap_or_default();
+            .map_or_default(|rows| rows.as_map().clone());
         let mut defaults = driver.row_defaults().into_map();
         let row_ids: BTreeSet<ProviderDeclarationId> =
             defaults.keys().chain(stored_rows.keys()).cloned().collect();
         for row_id in row_ids {
-            let mut values = defaults
-                .remove(&row_id)
-                .map(placed_values)
-                .unwrap_or_default();
+            let mut values = defaults.remove(&row_id).map_or_default(placed_values);
             let stored_row = stored_rows.get(&row_id).cloned();
-            for (place, value) in stored_row.map(placed_values).unwrap_or_default() {
+            for (place, value) in stored_row.map_or_default(placed_values) {
                 match values.iter_mut().find(|(placed, _)| *placed == place) {
                     Some(placed) => placed.1 = value,
                     None => values.push((place, value)),

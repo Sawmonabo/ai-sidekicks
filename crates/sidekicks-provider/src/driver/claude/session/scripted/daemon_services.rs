@@ -419,8 +419,7 @@ impl AttachmentResolver for ScriptedAttachments {
                         path: path.clone(),
                         file_name: path
                             .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
+                            .map_or_default(|name| name.to_string_lossy().into_owned()),
                         media_type: "image/png".to_owned(),
                     }),
                     None => ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {

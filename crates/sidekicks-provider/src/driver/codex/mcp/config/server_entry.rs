@@ -275,10 +275,7 @@ pub(crate) fn read_codex_server_entry(entry: &Value) -> Option<CodexServerDeclar
             .filter_map(|(name, tool)| Some((McpToolName::new(name).ok()?, tool.approval_mode?)))
             .collect(),
         enabled_tools: entry.enabled_tools.map(read_tool_names),
-        disabled_tools: entry
-            .disabled_tools
-            .map(read_tool_names)
-            .unwrap_or_default(),
+        disabled_tools: entry.disabled_tools.map_or_default(read_tool_names),
     };
     let config = if let Some(command) = entry.command {
         let env_var_names = CodexStdioVariables {

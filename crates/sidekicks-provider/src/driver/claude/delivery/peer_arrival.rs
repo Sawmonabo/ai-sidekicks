@@ -94,8 +94,7 @@ pub(crate) fn read_peer_arrival(
         hop_chain: origin
             .hop_chain
             .as_ref()
-            .map(|LenientList(hops)| hops.clone())
-            .unwrap_or_default(),
+            .map_or_default(|LenientList(hops)| hops.clone()),
         sender_process_id: origin
             .verified_peer_pid
             .as_ref()

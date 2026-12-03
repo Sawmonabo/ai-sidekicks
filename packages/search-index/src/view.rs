@@ -14,7 +14,7 @@ use crate::tags::TaggedSessions;
 use crate::version::IndexVersion;
 
 /// One search over one version of the index; every page of it reads that version.
-pub struct SearchView {
+pub(crate) struct SearchView {
     version: Arc<IndexVersion>,
     search: Search,
     read_cache: Arc<ReadCache>,
@@ -54,7 +54,7 @@ impl SearchView {
     /// sessions read now. With `tag_folds`, only the sessions carrying each tag or one nested under
     /// it count: ranked by `query` when it is given, most recently active first when it is not. A
     /// ranking first holds `first_ranked` sessions, so a page that reads no further ranks once.
-    pub fn open(
+    pub(crate) fn open(
         engine: &IndexEngine,
         query: Option<&SearchQuery>,
         tag_folds: Vec<String>,
@@ -101,7 +101,7 @@ impl SearchView {
     }
 
     /// The sessions ranked `from` to `from + count - 1`, best first; fewer past the end.
-    pub fn sessions_at(&mut self, from: usize, count: usize) -> tantivy::Result<Vec<u64>> {
+    pub(crate) fn sessions_at(&mut self, from: usize, count: usize) -> tantivy::Result<Vec<u64>> {
         let end = from.saturating_add(count);
         let (query, within, first_ranked, order) = match &mut self.search {
             Search::Empty => return Ok(Vec::new()),
@@ -130,7 +130,7 @@ impl SearchView {
 
     /// Each named session's matching row keys, best first, in the order the sessions are named; a
     /// search by tags alone gives each session's matching tag rows by key.
-    pub fn hits_of(&self, sessions: &[u64]) -> tantivy::Result<Vec<Vec<u64>>> {
+    pub(crate) fn hits_of(&self, sessions: &[u64]) -> tantivy::Result<Vec<Vec<u64>>> {
         let _reading = ReadCache::enter(&self.read_cache);
         match &self.search {
             Search::Empty => Ok(vec![Vec::new(); sessions.len()]),
@@ -152,17 +152,6 @@ impl SearchView {
     pub(crate) fn read_cache_bytes(&self) -> (usize, usize) {
         self.read_cache.held_and_refused_bytes()
     }
-}
-
-fn hits_in_order(scored: &ScoredSessions, sessions: &[u64]) -> Vec<Vec<u64>> {
-    sessions
-        .iter()
-        .map(|session| scored.hits.get(session).cloned().unwrap_or_default())
-        .collect()
-}
-
-fn page_of(order: &[u64], from: usize, end: usize) -> Vec<u64> {
-    order[from.min(order.len())..end.min(order.len())].to_vec()
 }
 
 // A narrow query, and one within sessions whose own rows are few, score every matching row once
@@ -193,4 +182,15 @@ fn rank(
         k,
         sessions: top_sessions(version, query, k, within)?,
     })
+}
+
+fn hits_in_order(scored: &ScoredSessions, sessions: &[u64]) -> Vec<Vec<u64>> {
+    sessions
+        .iter()
+        .map(|session| scored.hits.get(session).cloned().unwrap_or_default())
+        .collect()
+}
+
+fn page_of(order: &[u64], from: usize, end: usize) -> Vec<u64> {
+    order[from.min(order.len())..end.min(order.len())].to_vec()
 }

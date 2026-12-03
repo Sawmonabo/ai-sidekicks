@@ -73,8 +73,7 @@ impl ClaudeInspectorReads {
             let mut sessions = lock(&self.sessions);
             let (files, stores) = sessions
                 .get(&live.session_id)
-                .map(|kept| (kept.memory.files.clone(), kept.memory.stores.clone()))
-                .unwrap_or_default();
+                .map_or_default(|kept| (kept.memory.files.clone(), kept.memory.stores.clone()));
             // The replaced entry's sender drops here, which ends a read waiting on its listing.
             sessions.insert(
                 live.session_id,

@@ -8,8 +8,6 @@
 //!
 //! The mapping is pure, so it lives in one place and its tests need no Win32 mock.
 
-#![cfg(target_os = "windows")]
-
 use crate::protocol::PtySignal;
 
 /// How to deliver a translated signal on Windows: as a console control event, or straight to
@@ -33,18 +31,10 @@ pub enum WindowsKillAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ConsoleCtrlEvent {
+    /// The console interrupt event.
     CtrlC = 0,
+    /// The console break event.
     CtrlBreak = 1,
-}
-
-impl ConsoleCtrlEvent {
-    /// Numeric code for `GenerateConsoleCtrlEvent`'s `dwCtrlEvent` argument; saves `as u32` casts
-    /// at FFI sites.
-    #[inline]
-    #[must_use]
-    pub fn as_u32(self) -> u32 {
-        self as u32
-    }
 }
 
 /// Translates a POSIX [`PtySignal`] to its Windows kill action; pure and total over the enum. The
@@ -54,13 +44,18 @@ pub fn translate(signal: PtySignal) -> WindowsKillAction {
     match signal {
         PtySignal::Sigint => WindowsKillAction::ConsoleCtrlEvent(ConsoleCtrlEvent::CtrlC),
         PtySignal::Sigterm => WindowsKillAction::ConsoleCtrlEvent(ConsoleCtrlEvent::CtrlBreak),
-        // Immediate hard stop: skip the console event.
-        PtySignal::Sigkill => WindowsKillAction::TreeKill,
-        // SIGHUP has no fixed Windows mapping. The daemon's `pty/host/node-pty.ts` sends it down
-        // the SIGTERM path (CTRL_BREAK, then taskkill after 2 s). The sidecar goes straight to
-        // tree kill, which is where a child that ignores CTRL_BREAK ends up anyway, and needs no
-        // sidecar-side timer. To match the host, change this arm and its row in the tests.
-        PtySignal::Sighup => WindowsKillAction::TreeKill,
+        // A forced stop or hangup terminates the whole tree immediately.
+        PtySignal::Sigkill | PtySignal::Sighup => WindowsKillAction::TreeKill,
+    }
+}
+
+impl ConsoleCtrlEvent {
+    /// Numeric code for `GenerateConsoleCtrlEvent`'s `dwCtrlEvent` argument; saves `as u32` casts
+    /// at FFI sites.
+    #[inline]
+    #[must_use]
+    pub fn as_u32(self) -> u32 {
+        self as u32
     }
 }
 

@@ -8782,6 +8782,7 @@ dependencies = [
  "rquickjs",
  "rstest",
  "rusqlite",
+ "rustls",
  "rustls-platform-verifier",
  "secrecy",
  "serde",

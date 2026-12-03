@@ -7,15 +7,14 @@ use std::collections::BTreeMap;
 
 use tantivy::TERMINATED;
 
+use super::seeded_set::{SeededSetSize, generate};
+use super::support::{ScratchFolder, batch, event, open_engine, query};
 use crate::cursor::{CursorPurpose, RowsAsked, open_phrase_cursor};
 use crate::find::{find_in_session, mark_matches};
 use crate::phrase::{Phrase, query_phrases};
 use crate::schema::PREFIX_FIELD_COUNT;
 use crate::tokenizer::tokenize;
 use crate::{IndexRow, IndexRowKind, SearchQuery};
-
-use super::seeded_set::{SeededSetSize, generate};
-use super::support::{ScratchFolder, batch, event, open_engine, query};
 
 const SIZE: SeededSetSize = SeededSetSize {
     sessions: 20,
@@ -27,18 +26,6 @@ const SIZE: SeededSetSize = SeededSetSize {
 const LARGEST_SESSION: u64 = 2;
 // A prefix longer than every prefix field that no seeded word begins.
 const RARE_PREFIX: &str = "qqqqq";
-
-// Whether every phrase of `searched` occurs in `text` on its own.
-fn every_phrase_occurs(text: &str, searched: &SearchQuery) -> bool {
-    let last = searched.words.len() - 1;
-    searched.words.iter().enumerate().all(|(index, word)| {
-        let alone = query(
-            &[word.as_str()],
-            searched.last_word_is_prefix && index == last,
-        );
-        !mark_matches(text, &alone).is_empty()
-    })
-}
 
 #[test]
 fn find_counts_equal_the_marks_on_every_row() {
@@ -67,8 +54,10 @@ fn find_counts_equal_the_marks_on_every_row() {
     ));
     let mut session_rows: Vec<(u64, String)> = rows
         .iter()
-        .filter(|row| row.kind == IndexRowKind::Event && row.owner_key as u64 == LARGEST_SESSION)
-        .map(|row| (row.key as u64, row.text.clone()))
+        .filter(|row| {
+            row.kind == IndexRowKind::Event && row.owner_key.cast_unsigned() == LARGEST_SESSION
+        })
+        .map(|row| (row.key.cast_unsigned(), row.text.clone()))
         .collect();
     session_rows.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(*key));
     let tokens: Vec<String> = tokenize(&session_rows[3].1)
@@ -172,7 +161,11 @@ fn find_counts_equal_the_marks_on_every_row() {
         let expected: Vec<(u64, u32)> = session_rows
             .iter()
             .filter(|(_, text)| every_phrase_occurs(text, query))
-            .map(|(key, text)| (*key, mark_matches(text, query).len() as u32))
+            .map(|(key, text)| {
+                let count = u32::try_from(mark_matches(text, query).len())
+                    .expect("a fixture's match count fits u32");
+                (*key, count)
+            })
             .collect();
         assert!(
             !expected.is_empty(),
@@ -180,6 +173,11 @@ fn find_counts_equal_the_marks_on_every_row() {
             query.words
         );
         let found = find_in_session(&version, LARGEST_SESSION, query).expect("finds");
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the add-on returns nonnegative integer row keys as JavaScript numbers"
+        )]
         let counted: Vec<(u64, u32)> = found
             .row_keys
             .iter()
@@ -188,20 +186,6 @@ fn find_counts_equal_the_marks_on_every_row() {
             .collect();
         assert_eq!(counted, expected, "{:?}", query.words);
     }
-}
-
-// How many times `phrase`'s tokens sit in order in `text`, by the index's own tokens.
-fn occurrences(text: &str, phrase: &Phrase) -> u32 {
-    let tokens = tokenize(text);
-    let occurs_at = |start: usize| {
-        (0..phrase.parts.len()).all(|offset| {
-            tokens.get(start + offset).is_some_and(|token| {
-                token.position == tokens[start].position + offset as u32
-                    && phrase.part_matches(offset, &token.folded)
-            })
-        })
-    };
-    (0..tokens.len()).filter(|start| occurs_at(*start)).count() as u32
 }
 
 #[test]
@@ -270,7 +254,7 @@ fn a_ranked_typed_word_counts_each_place_its_tokens_sit_in_order() {
         let phrase = query_phrases(&query(&[word.as_str()], *is_prefix)).remove(0);
         let expected: BTreeMap<u64, u32> = rows
             .iter()
-            .map(|row| (row.key as u64, occurrences(&row.text, &phrase)))
+            .map(|row| (row.key.cast_unsigned(), occurrences(&row.text, &phrase)))
             .filter(|(_, count)| *count > 0)
             .collect();
         assert!(!expected.is_empty(), "{word:?} occurs in a row");
@@ -299,4 +283,34 @@ fn a_ranked_typed_word_counts_each_place_its_tokens_sit_in_order() {
             assert_eq!(counted, expected, "{word:?} asked {asked:?}");
         }
     }
+}
+
+// How many times `phrase`'s tokens sit in order in `text`, by the index's own tokens.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the fixture's phrase counts fit in u32"
+)]
+fn occurrences(text: &str, phrase: &Phrase) -> u32 {
+    let tokens = tokenize(text);
+    let occurs_at = |start: usize| {
+        (0..phrase.parts.len()).all(|offset| {
+            tokens.get(start + offset).is_some_and(|token| {
+                token.position == tokens[start].position + offset as u32
+                    && phrase.part_matches(offset, &token.folded)
+            })
+        })
+    };
+    (0..tokens.len()).filter(|start| occurs_at(*start)).count() as u32
+}
+
+// Whether every phrase of `searched` occurs in `text` on its own.
+fn every_phrase_occurs(text: &str, searched: &SearchQuery) -> bool {
+    let last = searched.words.len() - 1;
+    searched.words.iter().enumerate().all(|(index, word)| {
+        let alone = query(
+            &[word.as_str()],
+            searched.last_word_is_prefix && index == last,
+        );
+        !mark_matches(text, &alone).is_empty()
+    })
 }

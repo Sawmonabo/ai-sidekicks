@@ -177,8 +177,7 @@ impl ProviderSessions {
     pub(super) fn take_handed_continue(&self, session_id: SessionId) -> Vec<ClaimedMark> {
         lock(&self.handed_continues)
             .remove(&session_id)
-            .map(|handed| handed.claims)
-            .unwrap_or_default()
+            .map_or_default(|handed| handed.claims)
     }
 
     /// Gives back each mark of the continue handed `session_id`'s lead `lead_run_id`, which its
@@ -194,8 +193,7 @@ impl ProviderSessions {
             match handed.get(&session_id) {
                 Some(continue_handed) if continue_handed.lead_run_id == lead_run_id => handed
                     .remove(&session_id)
-                    .map(|handed| handed.claims)
-                    .unwrap_or_default(),
+                    .map_or_default(|handed| handed.claims),
                 Some(_) | None => return Ok(()),
             }
         };

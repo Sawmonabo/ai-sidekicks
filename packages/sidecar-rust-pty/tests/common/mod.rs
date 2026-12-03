@@ -12,9 +12,9 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Collects envelopes from `rx` until an `ExitCodeNotification` arrives or `EXIT_TIMEOUT` elapses,
 /// so tests can assert ordering without busy-waiting.
-pub async fn drain_until_exit(rx: &mut UnboundedReceiver<Envelope>) -> Vec<Envelope> {
+pub(super) async fn drain_until_exit(rx: &mut UnboundedReceiver<Envelope>) -> Vec<Envelope> {
     let mut envelopes = Vec::new();
-    let _ = timeout(EXIT_TIMEOUT, async {
+    let _deadline = timeout(EXIT_TIMEOUT, async {
         while let Some(envelope) = rx.recv().await {
             let is_exit = matches!(envelope, Envelope::ExitCodeNotification(_));
             envelopes.push(envelope);
@@ -28,7 +28,7 @@ pub async fn drain_until_exit(rx: &mut UnboundedReceiver<Envelope>) -> Vec<Envel
 }
 
 /// An empty environment; the spawns under test need none.
-pub fn empty_env() -> Vec<(String, String)> {
+pub(super) fn empty_env() -> Vec<(String, String)> {
     Vec::new()
 }
 
@@ -36,19 +36,23 @@ pub fn empty_env() -> Vec<(String, String)> {
 /// session whose bytes contain `hello`, then exactly one `ExitCodeNotification`, last, with exit
 /// code 0 and no signal code.
 #[track_caller]
-pub fn assert_hello_then_clean_exit(envelopes: &[Envelope], session_id: &str) {
+pub(super) fn assert_hello_then_clean_exit(envelopes: &[Envelope], session_id: &str) {
     let data_frames: Vec<_> = envelopes
         .iter()
-        .filter_map(|e| match e {
-            Envelope::DataFrame(df) => Some(df),
-            _ => None,
+        .filter_map(|envelope| {
+            let Envelope::DataFrame(frame) = envelope else {
+                return None;
+            };
+            Some(frame)
         })
         .collect();
     let exit_notifications: Vec<_> = envelopes
         .iter()
-        .filter_map(|e| match e {
-            Envelope::ExitCodeNotification(n) => Some(n),
-            _ => None,
+        .filter_map(|envelope| {
+            let Envelope::ExitCodeNotification(notification) = envelope else {
+                return None;
+            };
+            Some(notification)
         })
         .collect();
 

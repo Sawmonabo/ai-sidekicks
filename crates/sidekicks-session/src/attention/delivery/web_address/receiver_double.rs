@@ -55,10 +55,7 @@ pub(crate) async fn serve_answers(answers: Vec<Answer>) -> (u16, Arc<ReceivedReq
             let answer = {
                 let mut requests = kept.requests.lock().expect("the double's record");
                 requests.push(Received {
-                    path_and_query: uri
-                        .path_and_query()
-                        .map(ToString::to_string)
-                        .unwrap_or_default(),
+                    path_and_query: uri.path_and_query().map_or_default(ToString::to_string),
                     headers,
                     body,
                 });

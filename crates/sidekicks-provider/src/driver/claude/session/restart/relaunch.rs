@@ -177,8 +177,7 @@ pub(super) fn compose_claude_relaunch(live: &LiveClaudeSession) -> Option<Resume
         larger_window: None,
         // The home its process wrote the conversation into, whichever account it runs on now.
         runtime_metadata: claude_config_folder(&legs.spawn_environment, PathRules::NATIVE)
-            .map(|home| claude_conversation_home_metadata(&home))
-            .unwrap_or_default(),
+            .map_or_default(|home| claude_conversation_home_metadata(&home)),
         mode: settings.session_mode,
         execution_posture: settings.execution_posture,
         output_speed: settings

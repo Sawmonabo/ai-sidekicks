@@ -127,8 +127,7 @@ fn fit_one_message(selections: Vec<PageCandidate>, next: Option<SearchPagePositi
         .collect();
     let first_hit_keys: Vec<u64> = selections
         .first()
-        .map(|first| first.hits.iter().map(|shown| shown.key).collect())
-        .unwrap_or_default();
+        .map_or_default(|first| first.hits.iter().map(|shown| shown.key).collect());
     let mut groups: Vec<SessionSearchGroup> = selections.into_iter().map(group_of).collect();
     if groups.is_empty() {
         return SearchPage::Terminal { groups };

@@ -35,8 +35,7 @@ enum CodexPatchChangeKind {
 pub(crate) fn read_codex_patch_files(item: &Map<String, Value>) -> Vec<WholePatchFile> {
     item.get("changes")
         .and_then(Value::as_array)
-        .map(|changes| changes.iter().filter_map(read_codex_patch_file).collect())
-        .unwrap_or_default()
+        .map_or_default(|changes| changes.iter().filter_map(read_codex_patch_file).collect())
 }
 
 /// One `FileUpdateChange` as a patch with its counts; `Absent` when it carries no `diff`, and

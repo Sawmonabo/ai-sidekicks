@@ -535,7 +535,7 @@ impl RunWriter {
                     };
                     let rolled_back = RunRead {
                         version: read.version + 1,
-                        ..read.clone()
+                        ..read
                     };
                     let rollback = rolled_back_event(cut.run_id, &rolled_back, cut.target_position);
                     prelude.push(no_open_turn_statement(&cut.run_id));

@@ -5,8 +5,6 @@
 //! and its tests assert byte-for-byte identity, so a change that adds translation here fails a
 //! test. Only its tests call it.
 
-#![cfg(target_os = "windows")]
-
 /// Returns `path` unchanged, byte for byte. It returns an owned `String` so the caller need not
 /// carry a lifetime through the owned `SpawnRequest`.
 #[must_use]

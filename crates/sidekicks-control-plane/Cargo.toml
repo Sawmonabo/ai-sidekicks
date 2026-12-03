@@ -41,13 +41,16 @@ thiserror.workspace = true
 time.workspace = true
 url.workspace = true
 
+# Resolve dependencies for the relay's planned push sign-in, certificate DNS and TLS routing.
+[target."cfg(false)".dependencies]
+gcp_auth.workspace = true
+hickory-server.workspace = true
+rustls.workspace = true
+
 # The Compose relay's native program.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
-gcp_auth.workspace = true
-hickory-server.workspace = true
 rusqlite.workspace = true
-rustls.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

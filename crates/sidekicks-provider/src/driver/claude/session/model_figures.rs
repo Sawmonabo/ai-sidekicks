@@ -164,8 +164,7 @@ impl ClaudeModelFigures {
     ) -> HashSet<String> {
         lock(&self.context_reads)
             .get(&ClaudeEndpoint::of(spawn_environment, self.rules))
-            .map(|reads| reads.read_models.clone())
-            .unwrap_or_default()
+            .map_or_default(|reads| reads.read_models.clone())
     }
 
     /// Records the context reads one process started in `spawn_environment` made; a refused or

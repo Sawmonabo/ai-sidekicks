@@ -8,7 +8,7 @@ use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCa
 
 /// One token of a text: its folded form as the index holds it and where it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TextToken {
+pub(crate) struct TextToken {
     /// The token after canonical decomposition, diacritics removed and full case folding.
     pub folded: String,
     /// The token's place among the text's tokens; a token too long to index leaves its place empty.
@@ -23,7 +23,7 @@ pub struct TextToken {
 /// through letters, digits and combining marks, so a decomposed accent stays inside its word. A
 /// token whose folded form is longer than Tantivy indexes is dropped, as Tantivy would drop it,
 /// keeping its place.
-pub fn tokenize(text: &str) -> Vec<TextToken> {
+pub(crate) fn tokenize(text: &str) -> Vec<TextToken> {
     let mut tokens = Vec::new();
     let mut position = 0u32;
     let mut offset = 0u32;
@@ -48,12 +48,20 @@ pub fn tokenize(text: &str) -> Vec<TextToken> {
                 }
             }
         }
-        offset += character.len_utf16() as u32;
+        offset += 1 + u32::from(character.len_utf16() == 2);
     }
     if let Some((folded, start)) = open {
         close_token(&mut tokens, &mut position, folded, start, offset);
     }
     tokens
+}
+
+/// The first `length` characters of `token`, or `None` when it is shorter.
+pub(crate) fn prefix_of(token: &str, length: usize) -> Option<&str> {
+    match token.char_indices().nth(length) {
+        Some((end, _)) => Some(&token[..end]),
+        None => (token.chars().count() == length).then_some(token),
+    }
 }
 
 fn close_token(
@@ -108,12 +116,4 @@ fn is_dropped_mark(character: char) -> bool {
                 '\u{34F}' | '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{FE00}'..='\u{FE0F}'
                     | '\u{E0100}'..='\u{E01EF}'
             ))
-}
-
-/// The first `length` characters of `token`, or `None` when it is shorter.
-pub fn prefix_of(token: &str, length: usize) -> Option<&str> {
-    match token.char_indices().nth(length) {
-        Some((end, _)) => Some(&token[..end]),
-        None => (token.chars().count() == length).then_some(token),
-    }
 }

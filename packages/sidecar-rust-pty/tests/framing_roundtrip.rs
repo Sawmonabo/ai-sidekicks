@@ -6,31 +6,6 @@ use std::io::ErrorKind;
 use sidecar_rust_pty::framing::{FrameReadOutcome, MAX_FRAME_BODY_BYTES, read_frame, write_frame};
 use tokio::io::BufReader;
 
-/// Unwraps a [`FrameReadOutcome::Frame`], panicking on `CleanEof`.
-fn expect_frame(outcome: FrameReadOutcome) -> Vec<u8> {
-    match outcome {
-        FrameReadOutcome::Frame(body) => body,
-        FrameReadOutcome::CleanEof => {
-            panic!("expected FrameReadOutcome::Frame, got CleanEof")
-        }
-    }
-}
-
-/// Writes `body` with `write_frame`, reads it back with `read_frame`, and returns the recovered
-/// body.
-async fn round_trip(body: &[u8]) -> Vec<u8> {
-    let mut buf: Vec<u8> = Vec::new();
-    write_frame(&mut buf, body)
-        .await
-        .expect("write_frame should succeed");
-
-    let mut reader = BufReader::new(&buf[..]);
-    let outcome = read_frame(&mut reader)
-        .await
-        .expect("read_frame should succeed");
-    expect_frame(outcome)
-}
-
 #[tokio::test]
 async fn round_trip_json_payload_with_embedded_newlines() {
     // Content-Length framing must survive newlines and CRLF inside the payload, which
@@ -246,4 +221,28 @@ async fn read_frame_returns_err_on_mid_body_truncation() {
         msg.contains("10"),
         "error message should include the declared body length (10), got: {msg}"
     );
+}
+
+/// Writes `body` with `write_frame`, reads it back with `read_frame`, and returns the recovered
+/// body.
+async fn round_trip(body: &[u8]) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    write_frame(&mut buf, body)
+        .await
+        .expect("write_frame should succeed");
+
+    let mut reader = BufReader::new(&buf[..]);
+    let outcome = read_frame(&mut reader)
+        .await
+        .expect("read_frame should succeed");
+    expect_frame(outcome)
+}
+
+/// Unwraps a [`FrameReadOutcome::Frame`], panicking on `CleanEof`.
+fn expect_frame(outcome: FrameReadOutcome) -> Vec<u8> {
+    let frame = match outcome {
+        FrameReadOutcome::Frame(body) => Some(body),
+        FrameReadOutcome::CleanEof => None,
+    };
+    frame.expect("expected FrameReadOutcome::Frame, got CleanEof")
 }

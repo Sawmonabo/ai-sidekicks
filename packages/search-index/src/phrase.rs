@@ -9,21 +9,25 @@ use crate::tokenizer::tokenize;
 /// Where the pair field holds the rows of two neighboring tokens: one term, or every term a text
 /// begins when the second token is a prefix shorter than the field cuts tokens to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PairRows {
+pub(crate) enum PairRows {
+    /// One exact term in the pair field.
     Term(Term),
+    /// Every term beginning with this prefix.
     Prefix(String),
 }
 
 /// One typed word as the index matches it: its folded tokens, which must sit next to each other in
 /// a row, the last one matched as a prefix while the word is still being typed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Phrase {
+pub(crate) struct Phrase {
+    /// The folded tokens that must sit consecutively.
     pub parts: Vec<String>,
+    /// Whether the final token matches as a prefix.
     pub ends_in_prefix: bool,
 }
 
 /// The query's phrases in typed order; a word with no letter or digit in it is no phrase.
-pub fn query_phrases(query: &SearchQuery) -> Vec<Phrase> {
+pub(crate) fn query_phrases(query: &SearchQuery) -> Vec<Phrase> {
     let last = query.words.len().saturating_sub(1);
     query
         .words
@@ -45,12 +49,12 @@ pub fn query_phrases(query: &SearchQuery) -> Vec<Phrase> {
 
 impl Phrase {
     /// Whether part `index` matches as a prefix.
-    pub fn is_prefix_part(&self, index: usize) -> bool {
+    pub(crate) fn is_prefix_part(&self, index: usize) -> bool {
         self.ends_in_prefix && index + 1 == self.parts.len()
     }
 
     /// Whether `token` matches part `index`.
-    pub fn part_matches(&self, index: usize, token: &str) -> bool {
+    pub(crate) fn part_matches(&self, index: usize, token: &str) -> bool {
         if self.is_prefix_part(index) {
             token.starts_with(&self.parts[index])
         } else {
@@ -62,7 +66,7 @@ impl Phrase {
     /// text term, a prefix field's term for a prefix of up to four characters, or the pair term of
     /// a token the pair field holds whole followed by a four-character prefix or a whole token the
     /// field holds whole.
-    pub fn single_term(&self, fields: &IndexFields) -> Option<Term> {
+    pub(crate) fn single_term(&self, fields: &IndexFields) -> Option<Term> {
         match self.parts.as_slice() {
             [part] if !self.ends_in_prefix => Some(Term::from_field_text(fields.text, part)),
             [part] => {
@@ -82,7 +86,7 @@ impl Phrase {
     /// first token shorter than the field's cut, the second a prefix of at most that many
     /// characters or a whole token shorter than it, so every term matched is one place where the
     /// two sit in order.
-    pub fn exact_pair_rows(&self, fields: &IndexFields) -> Option<PairRows> {
+    pub(crate) fn exact_pair_rows(&self, fields: &IndexFields) -> Option<PairRows> {
         let [token, next] = self.parts.as_slice() else {
             return None;
         };
@@ -98,7 +102,7 @@ impl Phrase {
 
     /// For a one-token prefix longer than every prefix field, the longest prefix field's term for
     /// its first characters: it holds every row the prefix matches, at least as many times.
-    pub fn long_prefix_field_term(&self, fields: &IndexFields) -> Option<Term> {
+    pub(crate) fn long_prefix_field_term(&self, fields: &IndexFields) -> Option<Term> {
         let [part] = self.parts.as_slice() else {
             return None;
         };
@@ -109,7 +113,7 @@ impl Phrase {
     /// Terms that each hold every row the phrase matches, at least as many times: its own term, the
     /// longest prefix field's term for a longer prefix, or for several tokens each whole one's, a
     /// prefix field's term for the last when it is a prefix, and each pair of neighbors' term.
-    pub fn covering_terms(&self, fields: &IndexFields) -> Vec<Term> {
+    pub(crate) fn covering_terms(&self, fields: &IndexFields) -> Vec<Term> {
         if let Some(term) = self
             .single_term(fields)
             .or_else(|| self.long_prefix_field_term(fields))
@@ -139,7 +143,7 @@ impl Phrase {
 
     /// For each two neighboring tokens, where the pair field holds every row the two sit in order
     /// in, at least as many times.
-    pub fn pair_rows(&self, fields: &IndexFields) -> Vec<PairRows> {
+    pub(crate) fn pair_rows(&self, fields: &IndexFields) -> Vec<PairRows> {
         (1..self.parts.len())
             .map(|index| {
                 let (token, next) = (&self.parts[index - 1], &self.parts[index]);
@@ -150,7 +154,7 @@ impl Phrase {
 
     /// Whether one token can match both this one-token phrase and `other`, so it could be marked
     /// twice.
-    pub fn can_share_a_token_with(&self, other: &Phrase) -> bool {
+    pub(crate) fn can_share_a_token_with(&self, other: &Phrase) -> bool {
         let (Some(mine), Some(theirs)) = (self.parts.first(), other.parts.first()) else {
             return false;
         };

@@ -7,8 +7,6 @@
 
 #![cfg(unix)]
 
-mod common;
-
 use std::time::Duration;
 
 use sidecar_rust_pty::protocol::{Envelope, KillRequest, PtySignal, SpawnRequest, WriteRequest};
@@ -16,6 +14,8 @@ use sidecar_rust_pty::session::PtySessionRegistry;
 use tokio::time::timeout;
 
 use common::{assert_hello_then_clean_exit, drain_until_exit, empty_env};
+
+mod common;
 
 #[tokio::test]
 async fn spawn_echo_emits_data_frame_then_exit() {
@@ -63,9 +63,11 @@ async fn data_frame_seq_is_monotonic_per_session() {
     let envelopes = drain_until_exit(&mut rx).await;
     let data_frames: Vec<_> = envelopes
         .iter()
-        .filter_map(|e| match e {
-            Envelope::DataFrame(df) => Some(df),
-            _ => None,
+        .filter_map(|envelope| {
+            let Envelope::DataFrame(frame) = envelope else {
+                return None;
+            };
+            Some(frame)
         })
         .collect();
 
@@ -159,9 +161,11 @@ async fn kill_sigterm_terminates_long_running_child() {
     let envelopes = drain_until_exit(&mut rx).await;
     let exit = envelopes
         .iter()
-        .find_map(|e| match e {
-            Envelope::ExitCodeNotification(n) => Some(n),
-            _ => None,
+        .find_map(|envelope| {
+            let Envelope::ExitCodeNotification(notification) = envelope else {
+                return None;
+            };
+            Some(notification)
         })
         .unwrap_or_else(|| {
             panic!("expected ExitCodeNotification after kill, got envelopes: {envelopes:?}")
@@ -219,7 +223,7 @@ async fn write_round_trips_through_cat() {
             }
         }
     });
-    let _ = collect_fut.await;
+    let _deadline = collect_fut.await;
 
     let s = String::from_utf8_lossy(&combined);
     assert!(
@@ -228,12 +232,14 @@ async fn write_round_trips_through_cat() {
     );
 
     // Clean up: kill `cat`.
-    let _ = registry
-        .kill(KillRequest {
-            session_id: response.session_id,
-            signal: PtySignal::Sigkill,
-        })
-        .await;
+    drop(
+        registry
+            .kill(KillRequest {
+                session_id: response.session_id,
+                signal: PtySignal::Sigkill,
+            })
+            .await,
+    );
 }
 
 /// Dropping the registry with an idle session must terminate its child and close the outbound
@@ -274,15 +280,7 @@ async fn registry_drop_terminates_idle_session_and_closes_outbound_channel() {
     // Drain until `recv()` returns `None`, which is what lets `main`'s writer task exit, or the 1 s
     // budget elapses.
     let close_result = timeout(Duration::from_secs(1), async {
-        loop {
-            match rx.recv().await {
-                Some(_envelope) => {
-                    // The waiter may send a final ExitCodeNotification first; keep draining.
-                    continue;
-                }
-                None => return,
-            }
-        }
+        while rx.recv().await.is_some() {}
     })
     .await;
 
@@ -331,12 +329,7 @@ async fn registry_drop_escalates_to_sigkill_for_sighup_ignoring_child() {
 
     // Twice `DROP_KILL_ESCALATION_DEADLINE` (2000 ms); see the doc comment for the timing.
     let close_result = timeout(Duration::from_millis(2000), async {
-        loop {
-            match rx.recv().await {
-                Some(_envelope) => continue,
-                None => return,
-            }
-        }
+        while rx.recv().await.is_some() {}
     })
     .await;
 

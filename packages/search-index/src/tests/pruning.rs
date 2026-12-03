@@ -7,13 +7,24 @@
 
 use tantivy::tokenizer::MAX_TOKEN_LEN;
 
+use super::support::{ScratchFolder, batch, event, open_engine, query};
 use crate::collector::{PreparedQuery, SessionSet, score_every_session, top_sessions};
 use crate::phrase::query_phrases;
 use crate::scorer::{phrase_idf, row_score};
 use crate::{IndexBatch, IndexRow, RemovedOwner, SearchQuery};
 
-use super::support::{ScratchFolder, batch, event, open_engine, query};
-
+// Segment one's postings for the searched word run in blocks of 128 rows. Block 0 opens with four
+// sessions whose rows score just under the long row's once the average has moved; block 1 holds a
+// short row that wins the block's stored bound under segment one's own short average, and the long
+// row, which only wins under the moved one; a tail block follows so block 1 is full.
+const CUTOFF_SESSIONS: [u64; 4] = [1, 2, 3, 4];
+const SHORT_SESSION: u64 = 5;
+const LONG_SESSION: u64 = 6;
+// Two long rows of one session, ranked far down, whose order turns on each row's summed count: the
+// row with two matches outranks the one with one only when a prefix's words' counts are summed.
+const TWO_ROW_SESSION: u64 = 7;
+const BLOCK: usize = 128;
+const TAIL_ROWS: usize = 44;
 #[test]
 fn every_driving_field_holds_each_row_as_long_as_its_text() {
     let folder = ScratchFolder::new("field-lengths");
@@ -59,7 +70,10 @@ fn a_phrase_walked_itself_ranks_as_a_full_pass() {
         let text = match index % 80 {
             0 => "q wa x q wb".to_string(),
             1 => "x q wa".to_string(),
-            2 => format!("q wa {}", "x ".repeat(index as usize % 7)),
+            2 => format!(
+                "q wa {}",
+                "x ".repeat(usize::try_from(index % 7).expect("below seven"))
+            ),
             _ if index % 2 == 0 => "q x".to_string(),
             _ => "wa x".to_string(),
         };
@@ -80,28 +94,11 @@ fn a_phrase_walked_itself_ranks_as_a_full_pass() {
     }
 }
 
-// Segment one's postings for the searched word run in blocks of 128 rows. Block 0 opens with four
-// sessions whose rows score just under the long row's once the average has moved; block 1 holds a
-// short row that wins the block's stored bound under segment one's own short average, and the long
-// row, which only wins under the moved one; a tail block follows so block 1 is full.
-const CUTOFF_SESSIONS: [u64; 4] = [1, 2, 3, 4];
-const SHORT_SESSION: u64 = 5;
-const LONG_SESSION: u64 = 6;
-// Two long rows of one session, ranked far down, whose order turns on each row's summed count: the
-// row with two matches outranks the one with one only when a prefix's words' counts are summed.
-const TWO_ROW_SESSION: u64 = 7;
-const BLOCK: usize = 128;
-const TAIL_ROWS: usize = 44;
-
-fn repeated(word: &str, count: usize) -> String {
-    vec![word; count].join(" ")
-}
-
 #[test]
 fn pruned_rankings_equal_full_rankings_after_the_average_length_moves() {
-    assert_pruned_rankings_equal_full_rankings(query(&["w"], false), |count| repeated("w", count));
+    assert_pruned_rankings_equal_full_rankings(&query(&["w"], false), |count| repeated("w", count));
     // Two words the prefix begins, alternating, so a row's count is the two words' counts summed.
-    assert_pruned_rankings_equal_full_rankings(query(&["wwwwww"], true), |count| {
+    assert_pruned_rankings_equal_full_rankings(&query(&["wwwwww"], true), |count| {
         let words: Vec<&str> = (0..count)
             .map(|index| if index % 2 == 0 { "wwwwwwa" } else { "wwwwwwb" })
             .collect();
@@ -111,8 +108,9 @@ fn pruned_rankings_equal_full_rankings_after_the_average_length_moves() {
 
 // Builds the segments for `search`, `matches(n)` writing n words it matches, and checks the pruned
 // rankings against the full ones.
+#[expect(clippy::cast_precision_loss, reason = "mirrors Tantivy's f32 average")]
 fn assert_pruned_rankings_equal_full_rankings(
-    search: SearchQuery,
+    search: &SearchQuery,
     matches: impl Fn(usize) -> String,
 ) {
     let folder = ScratchFolder::new("pruning");
@@ -168,7 +166,7 @@ fn assert_pruned_rankings_equal_full_rankings(
         removed_owners: tail_sessions
             .iter()
             .map(|session| RemovedOwner {
-                owner_key: *session as i64,
+                owner_key: session.cast_signed(),
                 is_group: false,
             })
             .collect(),
@@ -177,7 +175,7 @@ fn assert_pruned_rankings_equal_full_rankings(
     engine.apply(&purge).expect("the purge applies");
 
     let version = engine.current_version();
-    let phrases = query_phrases(&search);
+    let phrases = query_phrases(search);
     let average = version.average_length();
     let written_average = f64::from(segment_one_tokens as f32 / segment_one_rows as f32);
     let idf = phrase_idf(
@@ -232,4 +230,8 @@ fn assert_pruned_rankings_equal_full_rankings(
             "the best {k} sessions of the set"
         );
     }
+}
+
+fn repeated(word: &str, count: usize) -> String {
+    vec![word; count].join(" ")
 }

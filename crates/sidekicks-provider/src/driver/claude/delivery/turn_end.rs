@@ -158,8 +158,7 @@ pub(crate) fn is_claude_task_notification_result(text: &str) -> bool {
 pub(crate) fn read_claude_result_message_uuids(text: &str) -> Vec<String> {
     read_result_naming(text)
         .and_then(|naming| naming.user_message_uuids)
-        .map(|uuids| uuids.0)
-        .unwrap_or_default()
+        .map_or_default(|uuids| uuids.0)
 }
 
 /// Composes the end one settling `result` frame of `run_id`, read as `kind`, asks for under

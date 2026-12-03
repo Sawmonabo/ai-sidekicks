@@ -338,8 +338,7 @@ impl QueueMessageBody {
     pub fn attachment_ids(&self) -> Vec<ArtifactId> {
         self.attachments
             .as_ref()
-            .map(|attachments| attachments.0.clone())
-            .unwrap_or_default()
+            .map_or_default(|attachments| attachments.0.clone())
     }
 }
 

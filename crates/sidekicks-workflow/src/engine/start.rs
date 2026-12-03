@@ -656,8 +656,7 @@ impl WorkflowRunStarter {
                 pin_data_ref,
                 reused_steps: replayed
                     .as_ref()
-                    .map(StartedNodeRun::started_reused_steps)
-                    .unwrap_or_default(),
+                    .map_or_default(StartedNodeRun::started_reused_steps),
                 input_ref: trigger_input.clone(),
             }),
         )?;

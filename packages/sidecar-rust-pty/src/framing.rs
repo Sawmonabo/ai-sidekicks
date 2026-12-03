@@ -12,14 +12,6 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 /// Far above the 8 KiB output chunk, so control envelopes always fit.
 pub const MAX_FRAME_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum bytes per header line, including the trailing `\r\n`.
-///
-/// Stops a peer from exhausting memory with one unterminated header line. The daemon-side framer
-/// caps the whole header section at the same 1 KiB instead.
-const MAX_HEADER_LINE_BYTES: usize = 1024;
-
-const CONTENT_LENGTH_HEADER: &str = "content-length";
-
 /// Result of one [`read_frame`] call.
 ///
 /// A clean EOF is how the daemon's normal shutdown looks. Any mid-frame EOF is an `Err`, so a
@@ -31,6 +23,14 @@ pub enum FrameReadOutcome {
     /// The stream closed at a frame boundary, before any byte of the next frame.
     CleanEof,
 }
+
+/// Maximum bytes per header line, including the trailing `\r\n`.
+///
+/// Stops a peer from exhausting memory with one unterminated header line. The daemon-side framer
+/// caps the whole header section at the same 1 KiB instead.
+const MAX_HEADER_LINE_BYTES: usize = 1024;
+
+const CONTENT_LENGTH_HEADER: &str = "content-length";
 
 /// Reads one Content-Length frame from `reader`.
 ///
@@ -110,10 +110,10 @@ where
                     "duplicate Content-Length header (request-smuggling shape)",
                 ));
             }
-            let parsed: usize = value.trim().parse().map_err(|_| {
+            let parsed: usize = value.trim().parse().map_err(|error| {
                 Error::new(
                     ErrorKind::InvalidData,
-                    "Content-Length value is not a valid usize",
+                    format!("Content-Length value is not a valid usize: {error}"),
                 )
             })?;
             content_length = Some(parsed);

@@ -15,6 +15,9 @@ use sidekicks_platforms::{
 };
 use tempfile::TempDir;
 
+/// The built CLI executable Cargo provides to integration tests.
+pub(crate) const CLI_PROGRAM: &str = env!("CARGO_BIN_EXE_sidekicks");
+
 /// How long a process the test ends has between the stop and the kill.
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(5);
 
@@ -55,7 +58,7 @@ impl PrivateFolders {
 
     /// Runs the built `sidekicks` with `arguments` on these folders, and answers how it ended.
     pub(crate) fn run_sidekicks(&self, arguments: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_sidekicks"))
+        Command::new(CLI_PROGRAM)
             .args(arguments)
             .env(
                 PathRules::NATIVE.home_environment_name(),
@@ -129,15 +132,10 @@ pub(crate) fn read_process_identity(folders: &PrivateFolders) -> Option<ProcessI
         .map(|status| status.process_identity)
 }
 
-/// The built daemon program, found beside this test program as the build lays them out. Panics
-/// with the build to run when it is missing, since running this crate's tests does not build it.
+/// The built daemon executable beside the built CLI. Panics when it is missing, since running
+/// this crate's tests by itself does not build the daemon.
 pub(crate) fn built_daemon_program() -> PathBuf {
-    let test_program = std::env::current_exe().expect("the test program names itself");
-    let program = test_program
-        .parent()
-        .and_then(Path::parent)
-        .expect("the test program sits in the build's deps folder")
-        .join(format!("sidekicks-daemon{EXE_SUFFIX}"));
+    let program = Path::new(CLI_PROGRAM).with_file_name(format!("sidekicks-daemon{EXE_SUFFIX}"));
     assert!(
         program.is_file(),
         "{} is missing: run `cargo build -p sidekicks-daemon` first",

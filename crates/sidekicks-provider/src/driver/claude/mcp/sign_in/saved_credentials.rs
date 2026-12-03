@@ -155,8 +155,7 @@ pub(super) fn read_claude_saved_sign_in(
                 .map(|milliseconds| UNIX_EPOCH + Duration::from_secs_f64(milliseconds / 1000.0)),
             scopes: sign_in
                 .scope
-                .map(|scope| scope.split_whitespace().map(str::to_owned).collect())
-                .unwrap_or_default(),
+                .map_or_default(|scope| scope.split_whitespace().map(str::to_owned).collect()),
             token_type: BEARER_TOKEN_TYPE.to_owned(),
             client_id: sign_in.client_id.unwrap_or_default(),
             client_secret: sign_in.client_secret.filter(is_held),

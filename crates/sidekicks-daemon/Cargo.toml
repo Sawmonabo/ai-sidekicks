@@ -37,6 +37,8 @@ ignored = [
   "rquickjs",
   # The passkey relying party's and the relay channel's tokens.
   "pasetors",
+  # Selects the default provider and hybrid key exchange for the outbound TLS clients.
+  "rustls",
   # The relay channel: its Noise sessions and the relay's certificate check.
   "rustls-platform-verifier",
   "snow",
@@ -62,15 +64,11 @@ getrandom.workspace = true
 h2.workspace = true
 hkdf.workspace = true
 hyper-util.workspace = true
-instant-acme.workspace = true
 interprocess.workspace = true
 jiff.workspace = true
 jwt-simple.workspace = true
-lettre.workspace = true
 # Its version is the one `rusqlite` bundles, whose SQLite the vendored shell is checked against.
 libsqlite3-sys.workspace = true
-llrt_buffer.workspace = true
-llrt_crypto.workspace = true
 lru.workspace = true
 memchr.workspace = true
 minidump.workspace = true
@@ -78,12 +76,11 @@ minidump-processor.workspace = true
 minidump-unwind.workspace = true
 minidumper.workspace = true
 p256.workspace = true
-pasetors.workspace = true
 quick_cache.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-rquickjs.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
 rustls-platform-verifier.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
@@ -107,7 +104,6 @@ sidekicks-store.workspace = true
 sidekicks-terminal.workspace = true
 sidekicks-workflow.workspace = true
 sidekicks-workspace.workspace = true
-snow.workspace = true
 strum.workspace = true
 sysinfo.workspace = true
 tempfile.workspace = true
@@ -120,7 +116,6 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
-web-push-native.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
@@ -171,6 +166,17 @@ base16ct.workspace = true
 cc.workspace = true
 flate2.workspace = true
 sha3.workspace = true
+
+# Resolve the planned certificate, notification, passkey and relay dependencies until used.
+[target."cfg(false)".dependencies]
+instant-acme.workspace = true
+lettre.workspace = true
+llrt_buffer.workspace = true
+llrt_crypto.workspace = true
+pasetors.workspace = true
+rquickjs.workspace = true
+snow.workspace = true
+web-push-native.workspace = true
 
 [lints]
 workspace = true

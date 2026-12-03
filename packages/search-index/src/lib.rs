@@ -1,22 +1,5 @@
 //! The daemon's session search index: Tantivy behind a Node-API addon only the daemon loads.
 
-mod collector;
-mod cursor;
-mod directory;
-mod engine;
-mod find;
-mod membership;
-mod merge_policy;
-mod phrase;
-mod schema;
-mod scorer;
-mod tags;
-#[cfg(test)]
-mod tests;
-mod tokenizer;
-mod version;
-mod view;
-
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
@@ -33,16 +16,36 @@ use crate::engine::{
 };
 use crate::view::SearchView;
 
-// One indexing thread, so a rebuild or a batch leaves the machine's other cores free.
+mod collector;
+mod cursor;
+mod directory;
+mod engine;
+mod find;
+mod membership;
+mod merge_policy;
+mod phrase;
+mod schema;
+mod scorer;
+mod tags;
+mod tokenizer;
+mod version;
+mod view;
+
+/// One indexing thread, so a rebuild or a batch leaves the machine's other cores free.
 const INDEXING_THREADS: usize = 1;
 
 /// What an index row holds; the daemon's index key scheme gives each its own slot.
 #[napi(string_enum = "lowercase")]
-#[cfg_attr(test, derive(Clone, Copy, Debug, PartialEq, Eq))]
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub enum IndexRowKind {
+    /// An event in the session log.
     Event,
+    /// A session's title.
     Title,
+    /// A session group's name.
     Group,
+    /// A session's tag.
     Tag,
 }
 
@@ -145,34 +148,11 @@ pub struct SessionFind {
     pub match_counts: Uint32Array,
 }
 
-fn failure(error: TantivyError) -> Error {
-    let status = match error {
-        TantivyError::InvalidArgument(_) => Status::InvalidArg,
-        _ => Status::GenericFailure,
-    };
-    Error::new(status, error.to_string())
-}
-
-fn closed() -> Error {
-    Error::new(Status::GenericFailure, CLOSED_MESSAGE)
-}
-
-// A task's work with a panic turned into its error, as `#[napi(catch_unwind)]` turns a synchronous
-// method's: a panic unwinding out of the thread pool's callback aborts the daemon. A panic under
-// the writer's lock poisons it, so later writes fail rather than read what the panic interrupted.
-fn catch_panic<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
-    catch_unwind(AssertUnwindSafe(work))
-        .map_err(panic_to_error)
-        .and_then(|result| result)
-}
-
-fn to_js_keys(keys: Vec<u64>) -> Vec<i64> {
-    keys.into_iter().map(|key| key as i64).collect()
-}
-
 /// `SearchIndex.apply`'s work on the libuv thread pool: index one batch and commit it durably.
 pub struct ApplyBatch {
+    /// The engine to write to, absent after the index closes.
     engine: Option<Arc<IndexEngine>>,
+    /// The rows and related changes that commit together.
     batch: IndexBatch,
 }
 
@@ -195,6 +175,7 @@ impl Task for ApplyBatch {
 
 /// `SearchIndex.mergeSegments`'s work on the libuv thread pool: one merge step.
 pub struct MergeSegments {
+    /// The engine to merge, absent after the index closes.
     engine: Option<Arc<IndexEngine>>,
 }
 
@@ -217,6 +198,7 @@ impl Task for MergeSegments {
 
 /// `SearchIndex.close`'s work on the libuv thread pool: finish writes, then release the index.
 pub struct CloseIndex {
+    /// The engine taken from the index, absent on a repeated close.
     engine: Option<Arc<IndexEngine>>,
 }
 
@@ -240,16 +222,15 @@ impl Task for CloseIndex {
 /// The daemon's session search index in one folder. One instance per folder.
 #[napi]
 pub struct SearchIndex {
+    /// The engine, held until the index closes.
     engine: Option<Arc<IndexEngine>>,
 }
 
-impl SearchIndex {
-    fn engine(&self) -> Result<&Arc<IndexEngine>> {
-        self.engine.as_ref().ok_or_else(closed)
-    }
-}
-
 #[napi]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Node-API deserializes these arguments into owned Rust values"
+)]
 impl SearchIndex {
     /// Opens the index in `folderPath`, creating an empty one when the folder holds none. Throws an
     /// error whose `code` is `"SEARCH_INDEX_UNREADABLE"` when the folder's files cannot be read as
@@ -257,7 +238,7 @@ impl SearchIndex {
     #[napi(factory, catch_unwind)]
     pub fn open(folder_path: String, options: SearchIndexOptions) -> Result<Self, &'static str> {
         let writer_memory_bytes = usize::try_from(options.writer_memory_bytes)
-            .map_err(|_| Error::new("InvalidArg", "writerMemoryBytes must not be negative"))?;
+            .map_err(|_range| Error::new("InvalidArg", "writerMemoryBytes must not be negative"))?;
         let folder = Path::new(&folder_path);
         match IndexEngine::open(
             folder,
@@ -278,7 +259,11 @@ impl SearchIndex {
     /// The outbox id the newest durable commit records; 0 for a new index.
     #[napi]
     pub fn last_applied_outbox_id(&self) -> Result<i64> {
-        Ok(self.engine()?.current_version().last_applied_outbox_id as i64)
+        Ok(self
+            .engine()?
+            .current_version()
+            .last_applied_outbox_id
+            .cast_signed())
     }
 
     /// Indexes a batch and commits it durably, off the calling thread; resolves once the commit is
@@ -356,14 +341,15 @@ impl SearchIndex {
 /// A search's point-in-time view: every page of it reads the index as it was when it opened.
 #[napi]
 pub struct HeldSearch {
+    /// The point-in-time view held until the caller releases it.
     view: Option<SearchView>,
 }
 
-fn released() -> Error {
-    Error::new(Status::GenericFailure, "the search was released")
-}
-
 #[napi]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Node-API supplies the owned array of session keys"
+)]
 impl HeldSearch {
     /// The sessions ranked `from` to `from + count - 1`, best first; fewer past the end.
     #[napi(catch_unwind)]
@@ -391,3 +377,49 @@ impl HeldSearch {
         self.view = None;
     }
 }
+/// Reports a call on a search whose view was released.
+fn released() -> Error {
+    Error::new(Status::GenericFailure, "the search was released")
+}
+
+impl SearchIndex {
+    /// Borrows the engine or reports that it was closed.
+    fn engine(&self) -> Result<&Arc<IndexEngine>> {
+        self.engine.as_ref().ok_or_else(closed)
+    }
+}
+
+/// Converts an owned error from a search operation into its Node-API status and message.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "maps the owned error from each Result"
+)]
+fn failure(error: TantivyError) -> Error {
+    let status = if matches!(error, TantivyError::InvalidArgument(_)) {
+        Status::InvalidArg
+    } else {
+        Status::GenericFailure
+    };
+    Error::new(status, error.to_string())
+}
+
+/// Reports a call on an index whose engine has been released.
+fn closed() -> Error {
+    Error::new(Status::GenericFailure, CLOSED_MESSAGE)
+}
+
+/// Converts a task panic to a Node-API error so it cannot unwind across the thread pool callback.
+/// A panic under the writer's lock poisons it, so later writes fail.
+fn catch_panic<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(work))
+        .map_err(panic_to_error)
+        .and_then(|result| result)
+}
+
+/// Converts index keys to Node-API integers. Every index key is below 2^53.
+fn to_js_keys(keys: Vec<u64>) -> Vec<i64> {
+    keys.into_iter().map(u64::cast_signed).collect()
+}
+
+#[cfg(test)]
+mod tests;

@@ -30,8 +30,7 @@ pub(crate) async fn add_claude_switch_offs(
         let switched_off = projects
             .get(project_key)
             .and_then(Tolerated::read)
-            .map(|entry| read_names(&entry.disabled_mcp_servers))
-            .unwrap_or_default();
+            .map_or_default(|entry| read_names(&entry.disabled_mcp_servers));
         for name in switched_off {
             if !root.switched_off_server_names.contains(&name) {
                 root.switched_off_server_names.push(name);

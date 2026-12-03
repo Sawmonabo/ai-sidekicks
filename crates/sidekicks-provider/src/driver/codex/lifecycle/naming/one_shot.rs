@@ -89,10 +89,7 @@ pub(super) async fn name_in_one_shot(
     };
     // A clean exit flushed every record that reached the daemon, so with none collected the
     // printed counts are the only source and count nothing twice.
-    let exported = export
-        .as_ref()
-        .map(CodexExecExport::take)
-        .unwrap_or_default();
+    let exported = export.as_ref().map_or_default(CodexExecExport::take);
     if !exported.is_empty() {
         for response in exported {
             filing.file(response.meter(), service, folder.path()).await;

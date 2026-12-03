@@ -637,8 +637,7 @@ impl SecretKeychain for FileSecretKeychain {
             let items = self.items_file.read_items(self.form()).await?;
             Ok(items
                 .get(&self.service)
-                .map(|entries| entries.keys().cloned().collect())
-                .unwrap_or_default())
+                .map_or_default(|entries| entries.keys().cloned().collect()))
         })
     }
 }

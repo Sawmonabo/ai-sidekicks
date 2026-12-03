@@ -107,10 +107,7 @@ async fn start_codex_window(
     launch.working_folder = folder.path().to_owned();
     let export = telemetry.launched(&mut launch.environment);
     let ran = run_codex_command(&dependencies.spawner, launch, CODEX_WINDOW_TURN_DEADLINE).await;
-    let exported = export
-        .as_ref()
-        .map(CodexExecExport::take)
-        .unwrap_or_default();
+    let exported = export.as_ref().map_or_default(CodexExecExport::take);
     if !exported.is_empty() {
         return exported
             .iter()

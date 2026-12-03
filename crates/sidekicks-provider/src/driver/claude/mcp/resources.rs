@@ -89,6 +89,9 @@ impl ClaudeDriver {
                 return Err(unreachable("is declared in a form the daemon cannot reach"));
             }
         };
-        Ok(McpResourceSource::Reach { binding, reach })
+        Ok(McpResourceSource::Reach {
+            binding,
+            reach: Box::new(reach),
+        })
     }
 }

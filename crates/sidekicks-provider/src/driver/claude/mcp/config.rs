@@ -471,13 +471,11 @@ pub(crate) async fn read_claude_mcp_config(
         roots.push(ClaudeMcpRootConfig {
             root: root.root.clone(),
             local_servers: project_entry
-                .map(|entry| read_servers(&entry.mcp_servers, rooted(true)))
-                .unwrap_or_default(),
+                .map_or_default(|entry| read_servers(&entry.mcp_servers, rooted(true))),
             project_servers: read_servers(&project_file.mcp_servers, rooted(false)),
             kept_out_server_names,
             switched_off_server_names: project_entry
-                .map(|entry| read_names(&entry.disabled_mcp_servers))
-                .unwrap_or_default(),
+                .map_or_default(|entry| read_names(&entry.disabled_mcp_servers)),
             project_key,
         });
     }
@@ -768,8 +766,7 @@ async fn read_plugin_servers(
             plugin
                 .root
                 .file_name()
-                .map(|folder| folder.to_string_lossy().into_owned())
-                .unwrap_or_default()
+                .map_or_default(|folder| folder.to_string_lossy().into_owned())
         };
         roots.push(ClaudePluginRoot {
             name: plugin.name,

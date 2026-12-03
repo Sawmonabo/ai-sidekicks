@@ -169,15 +169,12 @@ pub fn compose_elicitation_content(
 /// the order it asks them, so a field's name gives its question's page; a property that is no
 /// object or is asked by nothing is not among them.
 pub fn read_elicitation_field_names(params: &Value) -> Vec<&str> {
-    params
-        .as_object()
-        .map(|payload| {
-            read_elicitation_fields(payload)
-                .into_iter()
-                .map(|field| field.name)
-                .collect()
-        })
-        .unwrap_or_default()
+    params.as_object().map_or_default(|payload| {
+        read_elicitation_fields(payload)
+            .into_iter()
+            .map(|field| field.name)
+            .collect()
+    })
 }
 
 // The fields of a `form` elicitation, in the order its schema lists its properties; none for

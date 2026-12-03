@@ -150,8 +150,7 @@ impl CodexSessionViews {
     pub(crate) fn open_turn_ids(&self, session_id: SessionId) -> Vec<String> {
         self.lock()
             .get(&session_id)
-            .map(|view| view.open_turn_ids.clone())
-            .unwrap_or_default()
+            .map_or_default(|view| view.open_turn_ids.clone())
     }
 
     /// The tier `session_id`'s conversation last declared, `None` with no live record or no

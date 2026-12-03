@@ -4,15 +4,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::schema::PREFIX_FIELD_COUNT;
-use crate::tokenizer::tokenize;
-use crate::version::IndexVersion;
-use crate::{IndexBatch, IndexRow, IndexRowKind, RemovedOwner, SearchQuery};
-
 use super::seeded_set::{SeededSetSize, generate};
 use super::support::{
     ScratchFolder, batch, key_of, live_counts, members, open_engine, queries_over, rank_all,
 };
+use crate::schema::PREFIX_FIELD_COUNT;
+use crate::tokenizer::tokenize;
+use crate::version::IndexVersion;
+use crate::{IndexBatch, IndexRow, IndexRowKind, RemovedOwner, SearchQuery};
 
 const SIZE: SeededSetSize = SeededSetSize {
     sessions: 40,
@@ -22,34 +21,6 @@ const SIZE: SeededSetSize = SeededSetSize {
 };
 // The set's largest session, which every fiftieth message goes to, and another.
 const PURGED_SESSIONS: [u64; 2] = [2, 5];
-
-fn assert_same_counts(
-    deleted: &IndexVersion,
-    rebuilt: &IndexVersion,
-    queries: &[SearchQuery],
-    when: &str,
-) {
-    for query in queries {
-        let counts = live_counts(rebuilt, query);
-        assert!(
-            counts.2.iter().all(|rows| *rows > 0),
-            "{when}: {:?} matches",
-            query.words
-        );
-        assert_eq!(
-            live_counts(deleted, query),
-            counts,
-            "{when}: counts of {:?}",
-            query.words
-        );
-        assert_eq!(
-            rank_all(deleted, query),
-            rank_all(rebuilt, query),
-            "{when}: {:?}",
-            query.words
-        );
-    }
-}
 
 #[test]
 fn live_counts_after_deletes_equal_an_index_built_without_the_deleted_rows() {
@@ -70,7 +41,7 @@ fn live_counts_after_deletes_equal_an_index_built_without_the_deleted_rows() {
         .iter()
         .skip(4)
         .step_by(9)
-        .filter(|row| !PURGED_SESSIONS.contains(&(row.owner_key as u64)))
+        .filter(|row| !PURGED_SESSIONS.contains(&row.owner_key.cast_unsigned()))
         .take(30)
         .map(|row| {
             let replaced = IndexRow {
@@ -81,9 +52,10 @@ fn live_counts_after_deletes_equal_an_index_built_without_the_deleted_rows() {
         })
         .collect();
     let is_removed = |row: &IndexRow| match row.kind {
-        IndexRowKind::Group => row.owner_key as u64 == removed_group,
-        _ => {
-            PURGED_SESSIONS.contains(&(row.owner_key as u64)) || removed_keys.contains(&key_of(row))
+        IndexRowKind::Group => row.owner_key.cast_unsigned() == removed_group,
+        IndexRowKind::Event | IndexRowKind::Title | IndexRowKind::Tag => {
+            PURGED_SESSIONS.contains(&row.owner_key.cast_unsigned())
+                || removed_keys.contains(&key_of(row))
         }
     };
     let mut surviving: Vec<IndexRow> = rows
@@ -149,16 +121,16 @@ fn live_counts_after_deletes_equal_an_index_built_without_the_deleted_rows() {
     let mut removed_owners: Vec<RemovedOwner> = PURGED_SESSIONS
         .iter()
         .map(|session| RemovedOwner {
-            owner_key: *session as i64,
+            owner_key: session.cast_signed(),
             is_group: false,
         })
         .collect();
     removed_owners.push(RemovedOwner {
-        owner_key: removed_group as i64,
+        owner_key: removed_group.cast_signed(),
         is_group: true,
     });
     let removals = IndexBatch {
-        removed_keys: removed_keys.iter().map(|key| *key as i64).collect(),
+        removed_keys: removed_keys.iter().copied().map(u64::cast_signed).collect(),
         removed_owners,
         group_members: members(&[(removed_group, Vec::new())]),
         ..batch(3, replacements.into_values().collect())
@@ -190,4 +162,32 @@ fn live_counts_after_deletes_equal_an_index_built_without_the_deleted_rows() {
     assert_eq!(merged_version.searcher.segment_readers().len(), 1);
     assert_eq!(merged_version.live_tokens, rebuilt_version.live_tokens);
     assert_same_counts(&merged_version, &rebuilt_version, &queries, "after merging");
+}
+
+fn assert_same_counts(
+    deleted: &IndexVersion,
+    rebuilt: &IndexVersion,
+    queries: &[SearchQuery],
+    when: &str,
+) {
+    for query in queries {
+        let counts = live_counts(rebuilt, query);
+        assert!(
+            counts.2.iter().all(|rows| *rows > 0),
+            "{when}: {:?} matches",
+            query.words
+        );
+        assert_eq!(
+            live_counts(deleted, query),
+            counts,
+            "{when}: counts of {:?}",
+            query.words
+        );
+        assert_eq!(
+            rank_all(deleted, query),
+            rank_all(rebuilt, query),
+            "{when}: {:?}",
+            query.words
+        );
+    }
 }

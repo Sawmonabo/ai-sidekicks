@@ -21,29 +21,15 @@ const PHRASE_ROWS_CAPACITY: usize = 1024;
 #[derive(Default)]
 struct PhraseCounts(Mutex<HashMap<Phrase, u64>>);
 
-impl PhraseCounts {
-    fn get(&self, phrase: &Phrase) -> Option<u64> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(phrase)
-            .copied()
-    }
-
-    fn insert(&self, phrase: &Phrase, count: u64) {
-        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if counts.len() >= PHRASE_ROWS_CAPACITY {
-            counts.clear();
-        }
-        counts.insert(phrase.clone(), count);
-    }
-}
-
 /// A segment's columns, read once and carried to every later version that keeps the segment.
-pub struct SegmentColumns {
+pub(crate) struct SegmentColumns {
+    /// Each row's unique index key.
     pub key: Arc<dyn ColumnValues<u64>>,
+    /// Each row's encoded owner.
     pub owner: Arc<dyn ColumnValues<u64>>,
+    /// Each row's numeric kind.
     pub kind: Arc<dyn ColumnValues<u64>>,
+    /// Each row's token count plus one.
     pub length: Arc<dyn ColumnValues<u64>>,
     /// A tag row's session's last activity; 0 on every other row.
     pub activity: Arc<dyn ColumnValues<u64>>,
@@ -52,24 +38,8 @@ pub struct SegmentColumns {
     total_length: u64,
 }
 
-impl SegmentColumns {
-    fn load(segment: &SegmentReader) -> tantivy::Result<SegmentColumns> {
-        let columns = segment.fast_fields();
-        let length = columns.u64("length")?.first_or_default_col(0);
-        let total_length = (0..segment.max_doc()).map(|doc| length.get_val(doc)).sum();
-        Ok(SegmentColumns {
-            key: columns.u64("key")?.first_or_default_col(0),
-            owner: columns.u64("owner")?.first_or_default_col(0),
-            kind: columns.u64("kind")?.first_or_default_col(0),
-            length,
-            activity: columns.u64("activity")?.first_or_default_col(0),
-            total_length,
-        })
-    }
-}
-
 /// A segment's deleted rows as of one delete generation.
-pub struct SegmentDeletions {
+pub(crate) struct SegmentDeletions {
     delete_opstamp: Option<Opstamp>,
     /// The deleted rows, ascending.
     docs: Vec<DocId>,
@@ -77,27 +47,11 @@ pub struct SegmentDeletions {
     length: u64,
 }
 
-impl SegmentDeletions {
-    fn load(segment: &SegmentReader, columns: &SegmentColumns) -> SegmentDeletions {
-        let docs: Vec<DocId> = match segment.alive_bitset() {
-            Some(alive) => (0..segment.max_doc())
-                .filter(|doc| alive.is_deleted(*doc))
-                .collect(),
-            None => Vec::new(),
-        };
-        let length = docs.iter().map(|doc| columns.length.get_val(*doc)).sum();
-        SegmentDeletions {
-            delete_opstamp: segment.delete_opstamp(),
-            docs,
-            length,
-        }
-    }
-}
-
 /// What a version knows of one of its searcher's segments, in the searcher's segment order.
 #[derive(Clone)]
-pub struct SegmentFacts {
+pub(crate) struct SegmentFacts {
     segment_id: SegmentId,
+    /// The segment's columns, shared with every version that keeps it.
     pub columns: Arc<SegmentColumns>,
     deletions: Arc<SegmentDeletions>,
     /// How many rows each phrase of several terms matches, deleted rows included: fixed while the
@@ -106,24 +60,40 @@ pub struct SegmentFacts {
 }
 
 /// One published view of the index, shared by every search opened on it.
-pub struct IndexVersion {
+pub(crate) struct IndexVersion {
+    /// Tantivy's searcher over this commit.
     pub searcher: Searcher,
+    /// The index's fields.
     pub fields: IndexFields,
+    /// Each segment's columns and counts in the searcher's order.
     pub segments: Vec<SegmentFacts>,
     /// N: the rows not deleted.
     pub live_rows: u64,
     /// The live rows' lengths summed; the average length is this over `live_rows`.
     pub live_tokens: u64,
+    /// The group membership from the same commit.
     pub membership: Arc<GroupMembership>,
     /// The outbox id the commit under this view records.
     pub last_applied_outbox_id: u64,
     phrase_rows: PhraseCounts,
 }
 
+// A phrase's rows in one segment, deleted rows included, and those of them alive.
+struct WalkedMatches {
+    matches: u64,
+    live_rows: u64,
+}
+
+// A phrase's rows in one segment: counted, or walked just now with the live rows among them.
+enum SegmentMatches {
+    Counted(u64),
+    Walked(WalkedMatches),
+}
+
 impl IndexVersion {
     /// The view `searcher` reads, reusing the columns and deletions `previous` already read for
     /// the segments it shares.
-    pub fn build(
+    pub(crate) fn build(
         searcher: Searcher,
         fields: IndexFields,
         previous: Option<&IndexVersion>,
@@ -151,9 +121,7 @@ impl IndexVersion {
                 segment_id: segment.segment_id(),
                 columns,
                 deletions,
-                matches: carried
-                    .map(|facts| facts.matches.clone())
-                    .unwrap_or_default(),
+                matches: carried.map_or_default(|facts| facts.matches.clone()),
             });
         }
         Ok(IndexVersion {
@@ -169,7 +137,7 @@ impl IndexVersion {
     }
 
     /// This view with other group members, for members loaded outside a commit.
-    pub fn with_membership(&self, membership: Arc<GroupMembership>) -> IndexVersion {
+    pub(crate) fn with_membership(&self, membership: Arc<GroupMembership>) -> IndexVersion {
         IndexVersion {
             searcher: self.searcher.clone(),
             fields: self.fields,
@@ -182,19 +150,17 @@ impl IndexVersion {
         }
     }
 
-    fn facts_of(&self, segment_id: SegmentId) -> Option<&SegmentFacts> {
-        self.segments
-            .iter()
-            .find(|facts| facts.segment_id == segment_id)
-    }
-
     /// The live rows' average length.
-    pub fn average_length(&self) -> f64 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the ranking formula uses f64 row totals"
+    )]
+    pub(crate) fn average_length(&self) -> f64 {
         self.live_tokens as f64 / self.live_rows as f64
     }
 
     /// n: how many live rows `phrase` matches, counted once per view.
-    pub fn phrase_rows(&self, phrase: &Phrase) -> tantivy::Result<u64> {
+    pub(crate) fn phrase_rows(&self, phrase: &Phrase) -> tantivy::Result<u64> {
         if let Some(rows) = self.phrase_rows.get(phrase) {
             return Ok(rows);
         }
@@ -208,7 +174,11 @@ impl IndexVersion {
 
     /// How many rows of segment `ordinal` `phrase` matches, deleted rows included: Tantivy's count
     /// for a one-term phrase, and any other phrase's walked once and kept with the segment.
-    pub fn phrase_matches_in(&self, ordinal: usize, phrase: &Phrase) -> tantivy::Result<u64> {
+    pub(crate) fn phrase_matches_in(
+        &self,
+        ordinal: usize,
+        phrase: &Phrase,
+    ) -> tantivy::Result<u64> {
         let segment = &self.searcher.segment_readers()[ordinal];
         Ok(
             match self.segment_matches(segment, &self.segments[ordinal], phrase)? {
@@ -216,6 +186,12 @@ impl IndexVersion {
                 SegmentMatches::Walked(walked) => walked.matches,
             },
         )
+    }
+
+    fn facts_of(&self, segment_id: SegmentId) -> Option<&SegmentFacts> {
+        self.segments
+            .iter()
+            .find(|facts| facts.segment_id == segment_id)
     }
 
     // The rows the phrase matches, deleted rows included, less the deleted rows it matches, found
@@ -302,14 +278,53 @@ impl IndexVersion {
     }
 }
 
-// A phrase's rows in one segment, deleted rows included, and those of them alive.
-struct WalkedMatches {
-    matches: u64,
-    live_rows: u64,
+impl SegmentDeletions {
+    fn load(segment: &SegmentReader, columns: &SegmentColumns) -> SegmentDeletions {
+        let docs: Vec<DocId> = match segment.alive_bitset() {
+            Some(alive) => (0..segment.max_doc())
+                .filter(|doc| alive.is_deleted(*doc))
+                .collect(),
+            None => Vec::new(),
+        };
+        let length = docs.iter().map(|doc| columns.length.get_val(*doc)).sum();
+        SegmentDeletions {
+            delete_opstamp: segment.delete_opstamp(),
+            docs,
+            length,
+        }
+    }
 }
 
-// A phrase's rows in one segment: counted, or walked just now with the live rows among them.
-enum SegmentMatches {
-    Counted(u64),
-    Walked(WalkedMatches),
+impl SegmentColumns {
+    fn load(segment: &SegmentReader) -> tantivy::Result<SegmentColumns> {
+        let columns = segment.fast_fields();
+        let length = columns.u64("length")?.first_or_default_col(0);
+        let total_length = (0..segment.max_doc()).map(|doc| length.get_val(doc)).sum();
+        Ok(SegmentColumns {
+            key: columns.u64("key")?.first_or_default_col(0),
+            owner: columns.u64("owner")?.first_or_default_col(0),
+            kind: columns.u64("kind")?.first_or_default_col(0),
+            length,
+            activity: columns.u64("activity")?.first_or_default_col(0),
+            total_length,
+        })
+    }
+}
+
+impl PhraseCounts {
+    fn get(&self, phrase: &Phrase) -> Option<u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(phrase)
+            .copied()
+    }
+
+    fn insert(&self, phrase: &Phrase, count: u64) {
+        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if counts.len() >= PHRASE_ROWS_CAPACITY {
+            counts.clear();
+        }
+        counts.insert(phrase.clone(), count);
+    }
 }

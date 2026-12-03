@@ -34,15 +34,15 @@ pub(crate) struct PromptWatchers {
 impl PromptWatchers {
     /// Tells every listener of `session_id` that a server's prompts changed.
     pub(super) fn notify(&self, session_id: SessionId) {
-        let listeners: Vec<PromptListener> = lock(&self.listeners)
-            .get(&session_id)
-            .map(|listeners| {
-                listeners
-                    .iter()
-                    .map(|(_, listener)| Arc::clone(listener))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let listeners: Vec<PromptListener> =
+            lock(&self.listeners)
+                .get(&session_id)
+                .map_or_default(|listeners| {
+                    listeners
+                        .iter()
+                        .map(|(_, listener)| Arc::clone(listener))
+                        .collect()
+                });
         for listener in listeners {
             listener();
         }

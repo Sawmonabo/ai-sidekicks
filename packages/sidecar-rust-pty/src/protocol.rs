@@ -1,7 +1,7 @@
 //! Wire types for the daemon-to-sidecar JSON envelope.
 //!
 //! Every message that crosses the framing layer is one [`Envelope`] variant, internally tagged on
-//! `kind` with the snake_case variant name.
+//! `kind` with the `snake_case` variant name.
 //!
 //! ## Field shapes
 //!
@@ -27,12 +27,16 @@ use serde_with::{base64::Base64, serde_as};
 /// `kill_translation` holds the Windows mapping.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PtySignal {
+    /// Interrupts the process.
     #[serde(rename = "SIGINT")]
     Sigint,
+    /// Requests that the process terminate.
     #[serde(rename = "SIGTERM")]
     Sigterm,
+    /// Forcibly terminates the process.
     #[serde(rename = "SIGKILL")]
     Sigkill,
+    /// Signals that the terminal has hung up.
     #[serde(rename = "SIGHUP")]
     Sighup,
 }
@@ -41,7 +45,9 @@ pub enum PtySignal {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DataStream {
+    /// The child's standard output, merged with standard error by the PTY.
     Stdout,
+    /// The child's standard error when reported separately.
     Stderr,
 }
 
@@ -51,12 +57,17 @@ pub enum DataStream {
 /// to `portable-pty`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct SpawnRequest {
+    /// The executable to run.
     pub command: String,
+    /// Arguments passed to the executable in order.
     pub args: Vec<String>,
     /// Ordered key/value pairs; see the module docs.
     pub env: Vec<(String, String)>,
+    /// The child's working directory.
     pub cwd: String,
+    /// The initial PTY height in rows.
     pub rows: u16,
+    /// The initial PTY width in columns.
     pub cols: u16,
     /// The terminal type the child's `TERM` names, over any in `env`; absent, `env` alone decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,6 +80,7 @@ pub struct SpawnRequest {
 /// On failure `session_id` is empty.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct SpawnResponse {
+    /// The id of the new session, empty when the spawn fails.
     pub session_id: String,
     /// Failure message; absent on the success path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,8 +90,11 @@ pub struct SpawnResponse {
 /// Adjust the PTY window dimensions for an existing session.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ResizeRequest {
+    /// The session to resize.
     pub session_id: String,
+    /// The new PTY height in rows.
     pub rows: u16,
+    /// The new PTY width in columns.
     pub cols: u16,
 }
 
@@ -90,6 +105,7 @@ pub struct ResizeRequest {
 /// request and its dispatch.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ResizeResponse {
+    /// The session named by the request.
     pub session_id: String,
     /// Failure message; absent on the success path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,7 +116,9 @@ pub struct ResizeResponse {
 #[serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct WriteRequest {
+    /// The session that receives the input.
     pub session_id: String,
+    /// The bytes to write to the PTY.
     #[serde_as(as = "Base64")]
     pub bytes: Vec<u8>,
 }
@@ -112,6 +130,7 @@ pub struct WriteRequest {
 /// was already taken).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct WriteResponse {
+    /// The session named by the request.
     pub session_id: String,
     /// Failure message; absent on the success path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,7 +140,9 @@ pub struct WriteResponse {
 /// Signals a session's child process.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct KillRequest {
+    /// The session whose process receives the signal.
     pub session_id: String,
+    /// The signal to deliver.
     pub signal: PtySignal,
 }
 
@@ -134,6 +155,7 @@ pub struct KillRequest {
 /// flight to the daemon.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct KillResponse {
+    /// The session named by the request.
     pub session_id: String,
     /// Failure message; absent on the success path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,7 +165,9 @@ pub struct KillResponse {
 /// Emitted once per session when the child exits. After it, the session id is no longer valid.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ExitCodeNotification {
+    /// The session whose process exited.
     pub session_id: String,
+    /// The platform's numeric exit status.
     pub exit_code: i32,
     /// Always `None`: `portable-pty` does not expose the signal number.
     pub signal_code: Option<i32>,
@@ -164,9 +188,13 @@ pub struct PingResponse {}
 #[serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct DataFrame {
+    /// The session that produced the output.
     pub session_id: String,
+    /// The output stream that produced the bytes.
     pub stream: DataStream,
+    /// The zero-based chunk position within this stream.
     pub seq: u64,
+    /// The bytes read from the stream.
     #[serde_as(as = "Base64")]
     pub bytes: Vec<u8>,
 }
@@ -175,16 +203,28 @@ pub struct DataFrame {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Envelope {
+    /// Asks the sidecar to start a PTY session.
     SpawnRequest(SpawnRequest),
+    /// Reports the outcome of a spawn request.
     SpawnResponse(SpawnResponse),
+    /// Asks the sidecar to resize a PTY.
     ResizeRequest(ResizeRequest),
+    /// Reports the outcome of a resize request.
     ResizeResponse(ResizeResponse),
+    /// Passes input to a PTY.
     WriteRequest(WriteRequest),
+    /// Reports the outcome of a write request.
     WriteResponse(WriteResponse),
+    /// Asks the sidecar to signal a PTY child.
     KillRequest(KillRequest),
+    /// Reports the outcome of a signal request.
     KillResponse(KillResponse),
+    /// Reports a PTY child's exit.
     ExitCodeNotification(ExitCodeNotification),
+    /// Checks whether the sidecar is responsive.
     PingRequest(PingRequest),
+    /// Answers a liveness probe.
     PingResponse(PingResponse),
+    /// Carries a chunk of PTY output.
     DataFrame(DataFrame),
 }

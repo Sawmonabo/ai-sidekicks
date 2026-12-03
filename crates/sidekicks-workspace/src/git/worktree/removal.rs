@@ -774,8 +774,7 @@ impl RemovalShared {
         Ok(occupancy
             .standing_by_folder
             .get(&folder)
-            .map(|standing| standing.iter().map(|session| session.session_id).collect())
-            .unwrap_or_default())
+            .map_or_default(|standing| standing.iter().map(|session| session.session_id).collect()))
     }
 
     // Sweeps the tree's sessions, then answers a failure removing its record, with a failed

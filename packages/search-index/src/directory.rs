@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lru::LruCache;
-
 #[cfg(target_os = "macos")]
 use tantivy::directory::MmapDirectory;
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
@@ -21,9 +20,24 @@ use tantivy::directory::{
 };
 use tantivy::{Directory, HasLen};
 
+// The file Tantivy records each commit in; Tantivy does not export its name.
+const COMMIT_FILE: &str = "meta.json";
+
+// Tells apart the files a read cache keys by; a file handle lives for one searcher's segment.
+static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
+// The most bytes one search's read cache holds; a range read past it is read again when asked.
+const SEARCH_READ_CACHE_BYTES_MAX: usize = 16 * 1024 * 1024;
+// The most bytes the read caches of every held search hold together.
+const READ_CACHES_BYTES_MAX: usize = 32 * 1024 * 1024;
+
+thread_local! {
+    static CURRENT_READ_CACHE: RefCell<Option<Arc<ReadCache>>> = const { RefCell::new(None) };
+}
+
 /// How the index reads its files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReadMode {
+pub(crate) enum ReadMode {
     /// Each read copies its byte range out of the file with a positioned read, so concurrent reads
     /// share one handle.
     #[cfg_attr(
@@ -43,15 +57,15 @@ impl ReadMode {
     /// The mode an index opens in: the memory map on macOS, where it holds the smaller footprint,
     /// and positioned reads everywhere else.
     #[cfg(target_os = "macos")]
-    pub const DEFAULT: ReadMode = ReadMode::MemoryMap;
+    pub(crate) const DEFAULT: ReadMode = ReadMode::MemoryMap;
     /// The mode an index opens in: positioned reads, never a memory map.
     #[cfg(not(target_os = "macos"))]
-    pub const DEFAULT: ReadMode = ReadMode::Positioned;
+    pub(crate) const DEFAULT: ReadMode = ReadMode::Positioned;
 }
 
 /// The index's folder as Tantivy's `Directory`.
 #[derive(Clone, Debug)]
-pub struct FolderDirectory {
+pub(crate) struct FolderDirectory {
     root: PathBuf,
     #[cfg(target_os = "macos")]
     memory_map: Option<MmapDirectory>,
@@ -59,7 +73,14 @@ pub struct FolderDirectory {
 
 impl FolderDirectory {
     /// The existing folder `root`, its files read in `read_mode`.
-    pub fn open(root: &Path, read_mode: ReadMode) -> io::Result<FolderDirectory> {
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "opening a memory map can fail on macOS"
+        )
+    )]
+    pub(crate) fn open(root: &Path, read_mode: ReadMode) -> io::Result<FolderDirectory> {
         // Off macOS positioned reads are the only mode, so the mode chooses nothing.
         #[cfg(not(target_os = "macos"))]
         let ReadMode::Positioned = read_mode;
@@ -73,12 +94,6 @@ impl FolderDirectory {
         })
     }
 }
-
-// The file Tantivy records each commit in; Tantivy does not export its name.
-const COMMIT_FILE: &str = "meta.json";
-
-// Tells apart the files a read cache keys by; a file handle lives for one searcher's segment.
-static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 impl Directory for FolderDirectory {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
@@ -96,7 +111,10 @@ impl Directory for FolderDirectory {
         let length = file
             .metadata()
             .map_err(|error| OpenReadError::wrap_io_error(error, path.to_path_buf()))?
-            .len() as usize;
+            .len();
+        let length = usize::try_from(length).map_err(|error| {
+            OpenReadError::wrap_io_error(io::Error::other(error), path.to_path_buf())
+        })?;
         let id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(PositionedFile { id, file, length }))
     }
@@ -274,18 +292,13 @@ fn read_exactly_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::R
 
 type RangeKey = (u64, usize, usize);
 
-// The most bytes one search's read cache holds; a range read past it is read again when asked.
-const SEARCH_READ_CACHE_BYTES_MAX: usize = 16 * 1024 * 1024;
-// The most bytes the read caches of every held search hold together.
-const READ_CACHES_BYTES_MAX: usize = 32 * 1024 * 1024;
-
 /// The read caches of one index's held searches: the byte ranges each search has read with
 /// positioned reads, so a posting list it reads again (counting, ranking, then a page's hits) is
 /// copied out of its file once. A search's cache holds at most 16 MiB and every search's together
 /// 32 MiB; past that, the cache of the search paged least recently is emptied first, and it fills
 /// again as that search pages.
 #[derive(Debug, Default)]
-pub struct ReadCaches {
+pub(crate) struct ReadCaches {
     held: Mutex<HeldRanges>,
 }
 
@@ -296,17 +309,6 @@ struct HeldRanges {
     bytes: usize,
     next_search: u64,
 }
-
-impl Default for HeldRanges {
-    fn default() -> HeldRanges {
-        HeldRanges {
-            by_search: LruCache::unbounded(),
-            bytes: 0,
-            next_search: 0,
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 struct CachedRanges {
     by_key: HashMap<RangeKey, OwnedBytes>,
@@ -321,13 +323,19 @@ struct CachedRanges {
 
 impl ReadCaches {
     /// A new search's read cache, empty; its ranges leave the caches when it drops.
-    pub fn open_cache(caches: &Arc<ReadCaches>) -> ReadCache {
+    pub(crate) fn open_cache(caches: &Arc<ReadCaches>) -> ReadCache {
         let mut held = caches.held.lock().unwrap_or_else(PoisonError::into_inner);
         held.next_search += 1;
         ReadCache {
             search: held.next_search,
             caches: caches.clone(),
         }
+    }
+
+    /// The bytes every search's read cache holds.
+    #[cfg(all(test, feature = "measurements"))]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.lock().bytes
     }
 
     fn lock(&self) -> MutexGuard<'_, HeldRanges> {
@@ -372,29 +380,33 @@ impl ReadCaches {
         held.bytes += bytes.len();
         emptied
     }
+}
 
-    /// The bytes every search's read cache holds.
-    #[cfg(all(test, feature = "measurements"))]
-    pub(crate) fn held_bytes(&self) -> usize {
-        self.lock().bytes
+impl Default for HeldRanges {
+    fn default() -> HeldRanges {
+        HeldRanges {
+            by_search: LruCache::unbounded(),
+            bytes: 0,
+            next_search: 0,
+        }
     }
 }
 
 /// One search's read cache in its index's `ReadCaches`, emptied when the search drops it.
 #[derive(Debug)]
-pub struct ReadCache {
+pub(crate) struct ReadCache {
     search: u64,
     caches: Arc<ReadCaches>,
 }
-
-thread_local! {
-    static CURRENT_READ_CACHE: RefCell<Option<Arc<ReadCache>>> = const { RefCell::new(None) };
+/// Puts back the read cache that was current before `ReadCache::enter`.
+pub(crate) struct ReadCacheGuard {
+    previous: Option<Arc<ReadCache>>,
 }
 
 impl ReadCache {
     /// Routes this thread's positioned reads through `cache` until the returned guard drops, the
     /// search's cache now the one paged most recently.
-    pub fn enter(cache: &Arc<ReadCache>) -> ReadCacheGuard {
+    pub(crate) fn enter(cache: &Arc<ReadCache>) -> ReadCacheGuard {
         cache
             .caches
             .lock()
@@ -402,6 +414,16 @@ impl ReadCache {
             .get_or_insert_mut(cache.search, CachedRanges::default);
         let previous = CURRENT_READ_CACHE.with(|current| current.replace(Some(cache.clone())));
         ReadCacheGuard { previous }
+    }
+
+    /// The bytes this search's cache holds, and the bytes of the ranges its cap kept out.
+    #[cfg(all(test, feature = "measurements"))]
+    pub(crate) fn held_and_refused_bytes(&self) -> (usize, usize) {
+        self.caches
+            .lock()
+            .by_search
+            .peek(&self.search)
+            .map_or((0, 0), |ranges| (ranges.bytes, ranges.refused_bytes))
     }
 
     fn lookup(key: RangeKey) -> Option<OwnedBytes> {
@@ -426,16 +448,6 @@ impl ReadCache {
         });
         drop(emptied);
     }
-
-    /// The bytes this search's cache holds, and the bytes of the ranges its cap kept out.
-    #[cfg(all(test, feature = "measurements"))]
-    pub(crate) fn held_and_refused_bytes(&self) -> (usize, usize) {
-        self.caches
-            .lock()
-            .by_search
-            .peek(&self.search)
-            .map_or((0, 0), |ranges| (ranges.bytes, ranges.refused_bytes))
-    }
 }
 
 impl Drop for ReadCache {
@@ -451,12 +463,6 @@ impl Drop for ReadCache {
         drop(emptied);
     }
 }
-
-/// Puts back the read cache that was current before `ReadCache::enter`.
-pub struct ReadCacheGuard {
-    previous: Option<Arc<ReadCache>>,
-}
-
 impl Drop for ReadCacheGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();

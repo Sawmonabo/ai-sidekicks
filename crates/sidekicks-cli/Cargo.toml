@@ -30,13 +30,11 @@ anstream.workspace = true
 anstyle-query.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-fast_qr.workspace = true
 futures.workspace = true
 garde.workspace = true
 icu_decimal.workspace = true
 icu_locale_core.workspace = true
 jiff.workspace = true
-rpassword.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -54,6 +52,11 @@ rstest.workspace = true
 # The stand-in for the daemon's program the offline mode tests run.
 sidekicks-platforms = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+
+# Resolve the terminal QR code and hidden-input dependencies until those commands use them.
+[target."cfg(false)".dependencies]
+fast_qr.workspace = true
+rpassword.workspace = true
 
 [lints]
 workspace = true
