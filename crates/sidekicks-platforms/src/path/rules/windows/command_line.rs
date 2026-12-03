@@ -13,13 +13,26 @@ pub(crate) fn compose_command_line(
     program: impl IntoIterator<Item = u16>,
     arguments: &[impl AsRef<str>],
 ) -> Vec<u16> {
+    compose_wide_command_line(
+        program,
+        arguments
+            .iter()
+            .map(|argument| argument.as_ref().encode_utf16()),
+    )
+}
+
+/// The NUL-ended command line over native words, preserving every UTF-16 unit.
+pub(crate) fn compose_wide_command_line(
+    program: impl IntoIterator<Item = u16>,
+    arguments: impl IntoIterator<Item = impl Iterator<Item = u16> + Clone>,
+) -> Vec<u16> {
     let quote = u16::from(b'"');
     let mut line = vec![quote];
     line.extend(program);
     line.push(quote);
     for argument in arguments {
         line.push(u16::from(b' '));
-        append_argument(&mut line, argument.as_ref());
+        append_argument(&mut line, argument);
     }
     line.push(0);
     line
@@ -27,15 +40,18 @@ pub(crate) fn compose_command_line(
 
 // Appends `argument`, quoted when it is empty or holds a space or a tab, its backslashes doubled
 // where a quote follows them.
-fn append_argument(line: &mut Vec<u16>, argument: &str) {
+fn append_argument(line: &mut Vec<u16>, argument: impl Iterator<Item = u16> + Clone) {
     let quote = u16::from(b'"');
     let backslash = u16::from(b'\\');
-    let is_quoted = argument.is_empty() || argument.contains([' ', '\t']);
+    let is_quoted = argument.clone().next().is_none()
+        || argument
+            .clone()
+            .any(|unit| unit == u16::from(b' ') || unit == u16::from(b'\t'));
     if is_quoted {
         line.push(quote);
     }
     let mut backslashes = 0_usize;
-    for unit in argument.encode_utf16() {
+    for unit in argument {
         if unit == backslash {
             backslashes += 1;
         } else {
