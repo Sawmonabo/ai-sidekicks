@@ -657,7 +657,10 @@ pub use windows::file_system::{
     open_regular_file, remove_tree, rename_replacing,
 };
 #[cfg(target_os = "windows")]
-pub use windows::input_wait::{may_wait_for_input, read_input_wait};
+pub use windows::input_wait::{
+    ConsoleInputMode, may_wait_for_input, read_console_input_mode, read_console_input_wait,
+    read_input_wait,
+};
 #[cfg(target_os = "windows")]
 pub use windows::lasting_child::spawn_lasting_child;
 #[cfg(target_os = "windows")]
