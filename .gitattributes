@@ -1,4 +1,4 @@
-# Third-party files kept byte for byte from upstream (SQLite's shell, Codex's protocol bundle,
-# LiteLLM's price list); each crate's `build.rs` checks their hashes.
+# Third-party files kept byte for byte from upstream. Their builds verify the recorded hashes.
+crates/sidekicks-daemon/js/vendor/** -text linguist-vendored
 crates/sidekicks-daemon/vendor/** -text linguist-vendored
 crates/sidekicks-provider/vendor/** -text linguist-vendored
