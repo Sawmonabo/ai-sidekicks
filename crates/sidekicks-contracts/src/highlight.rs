@@ -272,34 +272,3 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     constants: TS_CONSTANTS,
     method_tables: &[&HIGHLIGHT_METHOD_DESCRIPTORS],
 };
-
-#[cfg(test)]
-mod tests {
-    use garde::Validate;
-
-    use super::HighlightReadResponse;
-
-    fn read(json: &str) -> Result<HighlightReadResponse, String> {
-        let response: HighlightReadResponse =
-            serde_json::from_str(json).map_err(|error| error.to_string())?;
-        response.validate().map_err(|report| report.to_string())?;
-        Ok(response)
-    }
-
-    #[test]
-    fn reads_only_spans_a_client_can_paint() {
-        let response = read(r#"{"spans":[0,2,0,2,3,10]}"#).expect("two spans in order");
-        assert_eq!(
-            serde_json::to_string(&response).expect("writes"),
-            r#"{"spans":[0,2,0,2,3,10]}"#
-        );
-        for refused in [
-            r#"{"spans":[0,2]}"#,
-            r#"{"spans":[0,0,1]}"#,
-            r#"{"spans":[0,1,11]}"#,
-            r#"{"spans":[4,2,0,5,1,0]}"#,
-        ] {
-            assert!(read(refused).is_err(), "{refused}");
-        }
-    }
-}

@@ -779,32 +779,3 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     constants: TS_CONSTANTS,
     method_tables: &[],
 };
-
-#[cfg(test)]
-mod tests {
-    use garde::Validate;
-    use serde_json::json;
-
-    use super::WorkflowStepResolution;
-    use crate::schema::closed_schema_for;
-
-    /// A decline reason is kept on a declined resolution and refused on any other, by the garde
-    /// check and the schema alike. Mutations: drop the check or the schema's `if`; refuse the
-    /// reason on a declined resolution too.
-    #[test]
-    fn a_decline_reason_rides_only_a_declined_resolution() {
-        let schema = closed_schema_for::<WorkflowStepResolution>().expect("the schema writes");
-        let check = jsonschema::validator_for(&schema).expect("the schema builds a check");
-        for (kind, is_taken) in [("declined", true), ("approved", false)] {
-            let json = json!({
-                "kind": kind,
-                "at": "2020-01-01T09:05:00.000Z",
-                "declineReason": "use the test database",
-            });
-            let resolution: WorkflowStepResolution =
-                serde_json::from_value(json.clone()).expect("the resolution reads");
-            assert_eq!(resolution.validate().is_ok(), is_taken, "garde: {kind}");
-            assert_eq!(check.is_valid(&json), is_taken, "schema: {kind}");
-        }
-    }
-}

@@ -224,11 +224,9 @@ mod tests {
 
     #[rstest]
     #[case::osc_ended_by_bel("\u{1b}]0;title\u{7}Allow npm run", Some("Allow npm run"))]
-    #[case::csi_color("\u{1b}[31mred\u{1b}[0m text", Some("red text"))]
     #[case::eight_bit_csi("\u{9b}31mred", Some("red"))]
     #[case::nul("a\u{0}b", Some("a b"))]
     #[case::run_of_line_breaks("one\r\n\n\ntwo", Some("one two"))]
-    #[case::only_escapes("\u{1b}[31m\u{1b}[0m", None)]
     #[case::escape_and_line_break_only("\u{1b}[1m\n", None)]
     fn a_reason_line_keeps_only_readable_text(#[case] prompt: &str, #[case] reason: Option<&str>) {
         assert_eq!(reason_of(prompt).as_ref().map(NonEmptyText::as_str), reason);

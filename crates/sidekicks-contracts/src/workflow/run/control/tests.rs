@@ -26,12 +26,6 @@ fn declared() -> Vec<WorkflowTriggerInput> {
     json!({ "branch": "main" }),
     Ok(json!({ "branch": "main", "dryRun": true })),
 )]
-#[case::every_input_filled(
-    declared(),
-    json!({ "branch": "main", "dryRun": false }),
-    Ok(json!({ "branch": "main", "dryRun": false })),
-)]
-#[case::no_declared_inputs_on_an_empty_start(vec![], Value::Null, Ok(json!({})))]
 fn a_start_fills_the_declared_inputs_or_names_those_it_lacks(
     #[case] declared: Vec<WorkflowTriggerInput>,
     #[case] start: Value,

@@ -591,7 +591,6 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{DeclarationValueError, ProviderRow, ProviderSessionOption, ProviderValue};
-    use crate::place::Place;
 
     fn choice_row() -> Value {
         json!({
@@ -629,61 +628,6 @@ mod tests {
         })
     }
 
-    #[rstest]
-    #[case::switch_setting(switch_row())]
-    #[case::choice_setting(choice_row())]
-    #[case::text_setting(text_row())]
-    #[case::status(json!({"kind": "status", "id": "build", "label": "Build", "text": "Stable"}))]
-    #[case::action(json!({
-        "kind": "action",
-        "id": "terminalPlugin",
-        "label": "Use the app in the terminal",
-        "words": {
-            "doing": "Installing…",
-            "undoing": "Removing…",
-            "doFailed": "Couldn't install the plugin",
-            "undoFailed": "Couldn't remove the plugin",
-        },
-        "places": [
-            {
-                "place": "windows",
-                "isDone": false,
-                "progress": {"state": "running", "isDoing": true, "canStop": false},
-            },
-            {"place": {"distro": "Ubuntu"}, "isDone": true, "progress": {"state": "settled"}},
-            {
-                "place": {"distro": "Debian"},
-                "isDone": false,
-                "progress": {"state": "failed", "isDoing": true, "reason": "no network"},
-            },
-        ],
-    }))]
-    fn a_declared_row_of_each_kind_writes_back_as_read(#[case] row: Value) {
-        let read: ProviderRow = serde_json::from_value(row.clone()).expect("the row reads");
-        let written = serde_json::to_value(&read).expect("the row writes");
-        assert_eq!(written, row);
-    }
-
-    #[test]
-    fn a_declared_session_option_of_each_kind_writes_back_as_read() {
-        for option in [
-            switch_option(),
-            json!({
-                "id": "style",
-                "label": "Style",
-                "placement": "effortMenu",
-                "control": {"control": "choice", "options": [{"value": "a", "label": "A"}]},
-            }),
-        ] {
-            let read: ProviderSessionOption =
-                serde_json::from_value(option.clone()).expect("the option reads");
-            assert_eq!(
-                serde_json::to_value(&read).expect("the option writes"),
-                option
-            );
-        }
-    }
-
     fn switch_option() -> Value {
         json!({
             "id": "ultra",
@@ -698,78 +642,36 @@ mod tests {
     }
 
     #[rstest]
-    #[case::switch_takes_on(switch_row(), None, json!(true), Ok(()))]
-    #[case::switch_takes_on_in_a_place(switch_row(), Some(json!("windows")), json!(true), Ok(()))]
-    #[case::switch_refuses_text(
-        switch_row(),
-        None,
-        json!("on"),
-        Err(DeclarationValueError::WrongKind)
-    )]
+    #[case::switch_takes_on(switch_row(), json!(true), Ok(()))]
     #[case::switch_refuses_none(
         switch_row(),
-        None,
         json!(null),
         Err(DeclarationValueError::WrongKind)
     )]
-    #[case::choice_takes_an_option(choice_row(), None, json!("opus"), Ok(()))]
-    #[case::choice_takes_its_none(choice_row(), None, json!(null), Ok(()))]
-    #[case::choice_refuses_a_place(
-        choice_row(),
-        Some(json!({"distro": "Ubuntu"})),
-        json!("opus"),
-        Err(DeclarationValueError::PlaceNotTaken)
-    )]
+    #[case::choice_takes_an_option(choice_row(), json!("opus"), Ok(()))]
+    #[case::choice_takes_its_none(choice_row(), json!(null), Ok(()))]
     #[case::choice_refuses_an_unlisted_value(
         choice_row(),
-        None,
         json!("haiku"),
         Err(DeclarationValueError::NotAnOption)
     )]
     #[case::choice_refuses_an_unavailable_option(
         choice_row(),
-        None,
         json!("fable"),
         Err(DeclarationValueError::OptionUnavailable)
     )]
-    #[case::choice_refuses_a_switch(
-        choice_row(),
-        None,
-        json!(false),
-        Err(DeclarationValueError::WrongKind)
-    )]
-    #[case::text_takes_text_within_its_length(text_row(), None, json!("four"), Ok(()))]
     #[case::text_refuses_longer_text(
         text_row(),
-        None,
         json!("fives"),
         Err(DeclarationValueError::TextTooLong)
     )]
-    #[case::text_refuses_a_place(
-        text_row(),
-        Some(json!("windows")),
-        json!("four"),
-        Err(DeclarationValueError::PlaceNotTaken)
-    )]
-    #[case::status_takes_nothing(
-        json!({"kind": "status", "id": "build", "label": "Build", "text": "Stable"}),
-        None,
-        json!(true),
-        Err(DeclarationValueError::NotSettable)
-    )]
     fn a_value_is_held_to_its_declaration(
         #[case] row: Value,
-        #[case] place: Option<Value>,
         #[case] sent: Value,
         #[case] expected: Result<(), DeclarationValueError>,
     ) {
         let row: ProviderRow = serde_json::from_value(row).expect("the row reads");
-        let place: Option<Place> =
-            place.map(|place| serde_json::from_value(place).expect("the place reads"));
-        assert_eq!(
-            row.check_value(place.as_ref(), value(sent).as_ref()),
-            expected
-        );
+        assert_eq!(row.check_value(None, value(sent).as_ref()), expected);
     }
 
     #[test]

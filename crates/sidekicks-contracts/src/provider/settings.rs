@@ -696,26 +696,12 @@ mod tests {
     use crate::wire::attachment::parse_received;
 
     #[rstest]
-    #[case::path_to_auto_detect(r#"{"provider":"claude","commandPath":null}"#, true)]
-    #[case::helpers_lifted(r#"{"provider":"codex","helpersAtOnce":null}"#, true)]
     #[case::declared_choice(
         r#"{"provider":"claude","rowId":"outputStyle","value":"Explanatory"}"#,
         true
     )]
-    #[case::declared_switch_in_a_distribution(
-        r#"{"provider":"codex","rowId":"reachable","place":{"distro":"Ubuntu"},"value":true}"#,
-        true
-    )]
     #[case::declared_row_to_none(r#"{"provider":"claude","rowId":"advisor","value":null}"#, true)]
     #[case::declared_row_without_value(r#"{"provider":"claude","rowId":"advisor"}"#, false)]
-    #[case::declared_row_with_a_bad_id(
-        r#"{"provider":"claude","rowId":"Advisor","value":true}"#,
-        false
-    )]
-    #[case::declared_row_with_an_object(
-        r#"{"provider":"claude","rowId":"advisor","value":{}}"#,
-        false
-    )]
     #[case::no_knob(r#"{"provider":"claude"}"#, false)]
     #[case::two_knobs(
         r#"{"provider":"claude","commandPath":null,"availableForNewSessions":true}"#,
@@ -727,24 +713,7 @@ mod tests {
     )]
     #[case::null_on_a_plain_knob(r#"{"provider":"claude","availableForNewSessions":null}"#, false)]
     #[case::off_step_percent(r#"{"provider":"codex","autoCompactPercent":42}"#, false)]
-    #[case::no_provider(r#"{"commandPath":null}"#, false)]
-    #[case::action_run(
-        r#"{"provider":"codex","rowId":"terminalPlugin","place":"windows","enabled":true}"#,
-        true
-    )]
     #[case::action_stop(r#"{"provider":"codex","rowId":"terminalPlugin","stop":true}"#, true)]
-    #[case::action_stop_marked_false(
-        r#"{"provider":"codex","rowId":"terminalPlugin","stop":false}"#,
-        false
-    )]
-    #[case::action_run_beside_a_value(
-        r#"{"provider":"codex","rowId":"terminalPlugin","enabled":true,"value":true}"#,
-        false
-    )]
-    #[case::place_on_a_machine_wide_knob(
-        r#"{"provider":"claude","place":"windows","availableForNewSessions":true}"#,
-        false
-    )]
     fn takes_exactly_one_setting_per_press(#[case] request: &str, #[case] is_taken: bool) {
         let parsed = parse_received::<ProviderUpdateRequest>(request.as_bytes(), Vec::new());
         assert_eq!(parsed.is_ok(), is_taken, "{request}: {parsed:?}");

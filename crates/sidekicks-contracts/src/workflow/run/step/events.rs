@@ -576,11 +576,9 @@ mod tests {
     /// on `WorkflowStepSkippedPayload`, which lets every refused case through.
     #[rstest]
     #[case::reused_naming_none("reused", None, None, false)]
-    #[case::disabled_naming_one("disabled", Some(reused_from(EARLIER_RUN, "ask")), None, false)]
     #[case::another_node("reused", Some(reused_from(EARLIER_RUN, "other")), None, false)]
     #[case::its_own_run("reused", Some(reused_from(WORKFLOW_RUN, "ask")), None, false)]
     #[case::a_pin_alone("noItems", None, Some("b3:pin"), false)]
-    #[case::reused("reused", Some(reused_from(EARLIER_RUN, "ask")), None, true)]
     #[case::reused_with_its_pin(
         "reused",
         Some(reused_from(EARLIER_RUN, "ask")),

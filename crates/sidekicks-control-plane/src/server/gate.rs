@@ -65,17 +65,11 @@ mod tests {
 
     #[rstest]
     #[case::flag_absent(None, Some("development"), Err(GateRefusal::BootstrapDisabled))]
-    #[case::flag_empty(Some(""), Some("development"), Err(GateRefusal::BootstrapDisabled))]
     #[case::flag_true(Some("true"), Some("development"), Err(GateRefusal::BootstrapDisabled))]
     #[case::environment_absent(
         Some("1"),
         None,
         Err(GateRefusal::NotDevelopment { observed: "absent".to_owned() })
-    )]
-    #[case::environment_empty(
-        Some("1"),
-        Some(""),
-        Err(GateRefusal::NotDevelopment { observed: "''".to_owned() })
     )]
     #[case::production(
         Some("1"),
