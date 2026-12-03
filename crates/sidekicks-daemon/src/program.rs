@@ -52,19 +52,19 @@ pub type SqliteShell = fn(&[CString]) -> c_int;
 pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
     let mut arguments = std::env::args_os();
     let program_name = arguments.next().unwrap_or_default();
-    let arguments: Vec<OsString> = arguments.collect();
-    if let Some(exit) = run_command_console_helper(&arguments) {
-        return exit;
-    }
     let program_stem = Path::new(&program_name).file_stem();
     if program_stem.is_some_and(|stem| stem == GIT_ASKPASS_PROGRAM_NAME) {
         return run_git_askpass();
     }
-    if program_stem.is_some_and(|stem| stem == COMMAND_WRAPPER_PROGRAM_NAME) {
-        return run_command_wrapper();
-    }
     if program_stem.is_some_and(|stem| stem == COMMAND_ASKPASS_PROGRAM_NAME) {
         return run_command_askpass();
+    }
+    let arguments: Vec<OsString> = arguments.collect();
+    if let Some(exit) = run_command_console_helper(&arguments) {
+        return exit;
+    }
+    if program_stem.is_some_and(|stem| stem == COMMAND_WRAPPER_PROGRAM_NAME) {
+        return run_command_wrapper();
     }
     let words: Vec<String> = arguments
         .iter()

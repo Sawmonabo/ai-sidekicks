@@ -31,17 +31,13 @@ pub(super) struct OwnedCommand {
 
 impl OwnedCommand {
     pub(super) fn open(pid: u32) -> io::Result<Self> {
-        let anchor = pin(pid)?;
         let helper = pin(std::process::id())?;
+        if pid == helper.id() {
+            return Err(scope_error());
+        }
         let ParentProcess::Pinned(wrapper) = read_parent_process(&helper)? else {
             return Err(scope_error());
         };
-        let ParentProcess::Pinned(anchor_parent) = read_parent_process(&anchor)? else {
-            return Err(scope_error());
-        };
-        if pid == helper.id() || wrapper.id() != anchor_parent.id() {
-            return Err(scope_error());
-        }
         let user = ProcessUser::of_this_process()?;
         let integrity = read_integrity_level(current_process())?;
         let wrapper_path = read_program_path(&wrapper)?.ok_or_else(scope_error)?;
@@ -53,6 +49,14 @@ impl OwnedCommand {
         {
             return Err(scope_error());
         }
+        let anchor = pin(pid)?;
+        let wrapper_record = wrapper.record()?.ok_or_else(scope_error)?;
+        let anchor_record = anchor.record()?.ok_or_else(scope_error)?;
+        if read_parent_id(&anchor)? != Some(wrapper.id())
+            || wrapper_record.start >= anchor_record.start
+        {
+            return Err(scope_error());
+        }
         let command = Self {
             anchor,
             wrapper,
@@ -61,6 +65,19 @@ impl OwnedCommand {
         };
         command.check_access(&command.anchor)?;
         Ok(command)
+    }
+
+    pub(super) fn id(&self) -> u32 {
+        self.anchor.id()
+    }
+
+    pub(super) fn check_liveness(&self) -> io::Result<()> {
+        if self.wrapper.wait_for_exit(Duration::ZERO)?
+            || self.anchor.wait_for_exit(Duration::ZERO)?
+        {
+            return Err(scope_error());
+        }
+        Ok(())
     }
 
     pub(super) fn pin_members(&self, process_ids: Vec<u32>) -> io::Result<Vec<PinnedProcess>> {
@@ -93,7 +110,7 @@ impl OwnedCommand {
         members: &[PinnedProcess],
         process_ids: &[u32],
     ) -> io::Result<()> {
-        if self.wrapper.wait_for_exit(Duration::ZERO)? || members.len() != process_ids.len() {
+        if members.len() != process_ids.len() {
             return Err(scope_error());
         }
         for member in members {

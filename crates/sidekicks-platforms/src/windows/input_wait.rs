@@ -12,56 +12,67 @@ use std::io::{self, ErrorKind};
 use crate::input_wait::{InputTerminal, InputWaitReading};
 use crate::spawner::Spawner;
 use crate::terminal::ConsoleReading;
-use crate::windows::pinned_process::PinnedProcess;
 use crate::windows::terminal::{ConsoleAttachment, console_process_ids, is_console_echo_off};
 
 /// How an owned Windows command's console takes input, independently of any blocked read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConsoleInputMode {
+pub(crate) struct ConsoleInputMode {
     /// Whether the command still has an attached input console.
-    pub accepts_input: bool,
+    pub(crate) accepts_input: bool,
     /// Whether the console's input echo is off.
-    pub is_echo_off: bool,
+    pub(crate) is_echo_off: bool,
+}
+
+/// The input mode and wait evidence sampled on the same owned command console.
+#[derive(Debug)]
+pub(crate) struct ConsoleInputObservation {
+    /// The input mode, available even when the wait cannot be determined.
+    pub(crate) mode: ConsoleInputMode,
+    /// Whether a thread was waiting on console input, or why the wait could not be determined.
+    pub(crate) wait: io::Result<bool>,
 }
 
 /// Reads the input mode of a command started by this helper's own wrapper. Only call in a
 /// dedicated helper process which the wrapper can stop if a native console call blocks.
-pub fn read_console_input_mode(pid: u32) -> io::Result<ConsoleInputMode> {
-    read_owned_console(pid, |_, _| {
-        Ok(ConsoleInputMode {
-            accepts_input: true,
-            is_echo_off: is_console_echo_off()?,
-        })
-    })
+pub(crate) fn read_console_input_mode(pid: u32) -> io::Result<ConsoleInputMode> {
+    read_owned_console(pid, |_| read_mode())
 }
 
 /// Reads a command's input mode and pending reads on its own Windows console. Only call in a
 /// dedicated helper process which the wrapper can stop if a native console call blocks.
-pub fn read_console_input_wait(pid: u32) -> io::Result<InputWaitReading> {
-    read_owned_console(pid, |command, members| {
-        Ok(InputWaitReading {
-            is_waiting: thread::has_pending_console_read(command, members)?,
-            is_waiting_in_select: false,
-            accepts_input: true,
-            is_echo_off: is_console_echo_off()?,
-        })
+pub(crate) fn read_console_input_wait(pid: u32) -> io::Result<ConsoleInputObservation> {
+    read_owned_console(pid, |command| {
+        let mode = read_mode()?;
+        let wait = (|| {
+            let members = command.pin_members(console_process_ids(None)?)?;
+            let waiting = thread::has_pending_console_read(command, &members)?;
+            command.check_members(&members, &console_process_ids(None)?)?;
+            Ok(waiting)
+        })();
+        Ok(ConsoleInputObservation { mode, wait })
     })
 }
 
 fn read_owned_console<T>(
     pid: u32,
-    read: impl FnOnce(&command::OwnedCommand, &[PinnedProcess]) -> io::Result<T>,
+    read: impl FnOnce(&command::OwnedCommand) -> io::Result<T>,
 ) -> io::Result<T> {
     let command = command::OwnedCommand::open(pid)?;
-    let attachment = ConsoleAttachment::attach(pid)?;
+    let attachment = ConsoleAttachment::attach(command.id())?;
     let reading = (|| {
-        let members = command.pin_members(console_process_ids(None)?)?;
-        let reading = read(&command, &members)?;
-        command.check_members(&members, &console_process_ids(None)?)?;
+        let reading = read(&command)?;
+        command.check_liveness()?;
         Ok(reading)
     })();
     attachment.leave()?;
     reading
+}
+
+fn read_mode() -> io::Result<ConsoleInputMode> {
+    Ok(ConsoleInputMode {
+        accepts_input: true,
+        is_echo_off: is_console_echo_off()?,
+    })
 }
 
 impl From<&ConsoleReading> for InputWaitReading {

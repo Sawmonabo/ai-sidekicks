@@ -586,8 +586,16 @@ pub(crate) struct ConsoleAttachment {
 impl ConsoleAttachment {
     /// Attaches this dedicated process to the console of `pid`, or returns the system's error.
     pub(crate) fn attach(pid: u32) -> io::Result<Self> {
-        attach_to_console(pid)?;
-        Ok(Self { is_attached: true })
+        // SAFETY: the dedicated observer starts without a console, and `pid` names its command.
+        if unsafe { AttachConsole(pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let attachment = Self { is_attached: true };
+        // SAFETY: the handler is a static function and reads no state.
+        if unsafe { SetConsoleCtrlHandler(Some(ignore_console_control), TRUE) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(attachment)
     }
 
     /// Detaches the observer so it cannot keep the command's console alive while the command ends.
@@ -597,21 +605,21 @@ impl ConsoleAttachment {
     }
 
     fn detach(&mut self) -> io::Result<()> {
+        if !std::mem::take(&mut self.is_attached) {
+            return Ok(());
+        }
         // SAFETY: the guard owns this process's temporary console attachment, with no other
         // attachments in use by this process.
         if unsafe { FreeConsole() } == 0 {
             return Err(io::Error::last_os_error());
         }
-        self.is_attached = false;
         Ok(())
     }
 }
 
 impl Drop for ConsoleAttachment {
     fn drop(&mut self) {
-        if self.is_attached
-            && let Err(error) = self.detach()
-        {
+        if let Err(error) = self.detach() {
             tracing::warn!(
                 error = &error as &(dyn Error + 'static),
                 "the console observer could not detach"

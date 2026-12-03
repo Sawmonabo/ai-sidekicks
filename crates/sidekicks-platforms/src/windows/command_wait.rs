@@ -9,13 +9,13 @@ use std::path::Path;
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, WaitForSingleObject};
 
 use crate::input_wait::{
-    CommandConsoleInput, FIRST_FULL_INPUT_WAIT_GAP, FULL_INPUT_WAIT_WINDOW,
+    CHEAP_INPUT_WAIT_GAP, CommandConsoleInput, FIRST_FULL_INPUT_WAIT_GAP, FULL_INPUT_WAIT_WINDOW,
     FULL_INPUT_WAITS_PER_WINDOW, cheap_input_check_delay,
 };
 use crate::relayed_terminal::{
@@ -28,7 +28,6 @@ use crate::windows::input_wait::{read_console_input_mode, read_console_input_wai
 use crate::windows::pinned_process::PinnedProcess;
 
 const COMMAND_CONSOLE_WAIT_ARGUMENT: &str = "--console-wait";
-const MAX_MODE_READ_GAP: Duration = Duration::from_millis(500);
 const READ_MODE: u8 = 0;
 const READ_WAIT: u8 = 1;
 const IS_WAITING: u8 = 1;
@@ -153,15 +152,14 @@ pub fn run_relayed_terminal(
     command: RelayedTerminalCommand<'_>,
     observer: Arc<dyn RelayedTerminalObserver>,
 ) -> io::Result<Option<ExitStatus>> {
-    let observed = observer
-        .observes_input()
-        .then(|| Arc::new(Observation::new()));
-    if observed.is_some() {
+    let observes_input = observer.observes_input();
+    if observes_input {
         observer.input_read(RelayedTerminalReading::InputWait(UNKNOWN_INPUT));
     }
     if !observer.can_start() {
         return Ok(None);
     }
+    let observed = observes_input.then(|| Arc::new(Observation::new()));
     let mut observing = None;
     let output = observed.clone();
     let status = run_command_console(
@@ -170,6 +168,7 @@ pub fn run_relayed_terminal(
         |process_id| {
             observer.started();
             if let Some(observed) = &observed {
+                observed.printed();
                 let pinned = pin_process_for_inspection(process_id).and_then(|pinned| {
                     pinned.ok_or_else(|| {
                         io::Error::new(ErrorKind::NotFound, "the console child exited")
@@ -222,11 +221,14 @@ fn observe(
     observed: &Arc<Observation>,
     observer: &dyn RelayedTerminalObserver,
 ) -> io::Result<()> {
-    let program = std::env::current_exe()?;
     let mut helper = None;
-    let result = inspect_console(&program, process.id(), observed, observer, &mut helper);
-    let cleanup = helper.map_or(Ok(()), ConsoleObserver::stop);
-    result.and(cleanup)
+    let result = std::env::current_exe().and_then(|program| {
+        inspect_console(&program, process.id(), observed, observer, &mut helper)
+    });
+    if let Err(error) = result {
+        observed.warn(observer, &error);
+    }
+    helper.map_or(Ok(()), ConsoleObserver::stop)
 }
 
 fn inspect_console(
@@ -240,7 +242,7 @@ fn inspect_console(
     let mut now = Instant::now();
     let mut gap = FIRST_FULL_INPUT_WAIT_GAP;
     let mut next_full = now + gap;
-    let mut next_mode_limit = now + MAX_MODE_READ_GAP;
+    let mut next_mode_limit = now + CHEAP_INPUT_WAIT_GAP;
     let mut checks = 0_usize;
     let mut last_output = now;
     let mut last_reading = UNKNOWN_INPUT;
@@ -303,7 +305,7 @@ fn inspect_console(
         } else {
             checks = checks.saturating_add(1);
         }
-        next_mode_limit = now + MAX_MODE_READ_GAP;
+        next_mode_limit = now + CHEAP_INPUT_WAIT_GAP;
         if helper.is_none() {
             *helper = Some(ConsoleObserver::start(program, process_id, observed)?);
         }
@@ -504,16 +506,14 @@ fn write_readings(process_id: u32) -> io::Result<()> {
                 Err(error) => (0, Some(error)),
             },
             READ_WAIT => match read_console_input_wait(process_id) {
-                Ok(reading) => (
-                    mode_flags(reading.accepts_input, reading.is_echo_off)
-                        | (u8::from(reading.is_waiting) * IS_WAITING),
-                    None,
-                ),
-                Err(error) => {
-                    let mode = read_console_input_mode(process_id)
-                        .map_or(0, |mode| mode_flags(mode.accepts_input, mode.is_echo_off));
-                    (mode, Some(error))
+                Ok(reading) => {
+                    let mode = mode_flags(reading.mode.accepts_input, reading.mode.is_echo_off);
+                    match reading.wait {
+                        Ok(is_waiting) => (mode | (u8::from(is_waiting) * IS_WAITING), None),
+                        Err(error) => (mode, Some(error)),
+                    }
                 }
+                Err(error) => (0, Some(error)),
             },
             _ => {
                 return Err(io::Error::new(
