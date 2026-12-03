@@ -10,9 +10,7 @@ use sidekicks_contracts::workflow::run::gate_resolution::WorkflowGateKind;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use tokio::time::timeout;
 
-use crate::engine::tick::turns::tests::harness::{
-    Harness, QUIET, WAIT, edge, item, node, step_column,
-};
+use crate::engine::tick::turns::tests::harness::{Harness, WAIT, edge, item, node, step_column};
 use crate::engine::waits::answers::EngineAnswers;
 use crate::engine::waits::{PersonWaitAnswer, PersonWaitRefusal};
 use crate::runs::gate_resolution::tests::{gate_answer, with_card_answer};

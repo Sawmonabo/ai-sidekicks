@@ -22,7 +22,7 @@ use crate::execution_root::test_fixture::{
 };
 use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::project::test_doubles::NoSessions;
-use crate::run_setup_gates::{ParentRun, RunSetupContext, RunSetupGateError};
+use crate::run_setup_gates::{ParentRun, RunSetupContext, RunSetupGate, RunSetupGateError};
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
 const OTHER_WORKSPACE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4ea0";

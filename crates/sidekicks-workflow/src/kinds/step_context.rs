@@ -529,16 +529,13 @@ pub(crate) fn test_step_context(
 mod tests {
     use std::sync::Arc;
 
+    use secrecy::SecretString;
+    use sidekicks_contracts::wire::record::JsonRecord;
+    use sidekicks_ipc::redaction::CREDENTIAL_REDACTION;
+
     use super::test_step_context;
     use crate::secrets::redaction::RunRedaction;
     use crate::secrets::resolution::ResolvedStepSecret;
-    use secrecy::SecretString;
-    use serde_json::Value;
-    use sidekicks_contracts::wire::record::JsonRecord;
-
-    fn params(value: Value) -> JsonRecord {
-        serde_json::from_value(value).expect("the test's params read")
-    }
 
     /// A context built with a resolved secret over a redaction that does not hold it stores a log
     /// line holding the secret with the secret masked. Mutations: store the line unscrubbed; build

@@ -36,8 +36,6 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_workspace::project::records::session_project_sql;
 
 use self::dirty::read_dirty_nodes;
-#[cfg(test)]
-use self::dirty::{SourceVersion, dirty_nodes};
 use crate::definitions::stored_document::StoredDocumentError;
 use crate::definitions::versions::history::{VersionRow, WorkflowVersionsError};
 use crate::engine::tick::{RunGraph, RunPin};

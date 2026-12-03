@@ -1,15 +1,9 @@
 use rstest::rstest;
-use rusqlite::params;
-use serde_json::{Map, Value, json};
-use sidekicks_contracts::artifacts::id::ArtifactId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
+use serde_json::{Value, json};
 use sidekicks_contracts::workflow::run::status::WorkflowStepStatus;
-use sidekicks_contracts::workflow::run::trigger::WorkflowRunMode;
 use tokio::time::timeout;
 
-use crate::engine::ports::AgentStepOutcome;
-use crate::kinds::uncoded_step_error;
-use crate::test_rows::{TestStep, assert_rebuild_rewrites_session_rows, insert_step};
+use crate::test_rows::{TestStep, insert_step};
 
 pub(super) mod harness;
 mod node_run;
