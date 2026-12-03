@@ -23,9 +23,6 @@
 //     never shows: a run that has produced nothing yet.
 //
 // Every beat is a registered event with its registered payload.
-// `tests/helpers/scenario/contract-check/all-axes.ts` holds each beat to its category and to the
-// generated check of its whole event, because a fixture that plays a type no daemon
-// emits produces passing results about a wire that does not exist.
 //
 // The approval pair and the run-state pair are two records, not one: `approval_flow` records
 // what was asked, by whom and who granted it, and `runLifecycle` records what the run did

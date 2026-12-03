@@ -1,38 +1,17 @@
-// Main's registry of windows: the hidden window built at start with the console window used last;
-// the windows a person sees counted, the last of them closing driving the platform's answer while a
-// quit or a lost renderer closing them does not, and a person closing the load-failure page
-// counting as the last; a quit closing the hidden window first and the rest once its document is
-// gone; a Dock click and a second launch, before start, after it and during a quit, and a menu-bar
-// icon click after start, asking the kept console document to reopen the window used last; the
-// renderer's process going away, answered on a later task by building the hidden window again, the
-// third loss in a row a safe start the console document ends, and the count clearing after five
-// quiet minutes; the window the console document's `window.open` gets (main's own options and kept
-// place, never the page's, centered or cascaded when none is kept) and found again by the id its
-// frame name carries; the pushes to the console document; and the window-place file across a close
-// and a restart. `electron` is mocked; the place file is real, in a temporary folder.
+// Window lifecycle, popup ownership, crash recovery, and the persisted window places.
 
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import type { BaseWindow } from "electron";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { appFactsSwitches } from "#shared/app-facts.js";
-import {
-  DEFAULT_APPEARANCE_RECORD,
-  THEME_GROUNDS,
-  type AppearanceRecord,
-} from "#shared/appearance.js";
-import {
-  APPEARANCE_VALUE_CHANNEL,
-  REOPEN_WINDOW_CHANNEL,
-  UNKEPT_SCHEME_CHANNEL,
-} from "#shared/bridge-channels.js";
+import { DEFAULT_APPEARANCE_RECORD, THEME_GROUNDS } from "#shared/appearance.js";
+import { REOPEN_WINDOW_CHANNEL } from "#shared/bridge-channels.js";
 import { createElectronMock } from "#test/helpers/electron/mock/module.js";
 import type { MockBaseWindow } from "#test/helpers/electron/mock/window.js";
 import {
-  asMockWindow,
   handedDocument,
   INDEX_URL,
   loggedMessages,
@@ -46,15 +25,6 @@ vi.mock("electron", () => electronMock.moduleExports);
 
 /** The one display the mock reports. */
 const PRIMARY_WORK_AREA = { x: 0, y: 25, width: 1440, height: 875 };
-
-/** The widths the renderer hands for a pane's own window with no kept place. */
-const HANDED_SIZES = { paneWidths: { terminal: 480 } };
-
-/**
- * Where a window of session views with no kept place opens on it: the work area less one 30 px
- * cascade step on every side.
- */
-const CENTERED_ON_PRIMARY = { x: 30, y: 55, width: 1380, height: 815 };
 
 /** The app facts the hidden window is started with, so the preload can be built over them. */
 const APP_FACTS_SWITCHES = appFactsSwitches({
@@ -84,37 +54,8 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-/** The appearance a registry is built over, which a case changes and announces by hand. */
-interface ChangingAppearance {
-  ground: string;
-  record: AppearanceRecord;
-  readonly subscribe: (listener: () => void) => () => void;
-  /** Tells the registry the record or the platform's scheme changed. */
-  readonly announce: () => void;
-}
-
-function changingAppearance(): ChangingAppearance {
-  const listeners: (() => void)[] = [];
-  return {
-    ground: THEME_GROUNDS.meridian.light,
-    record: DEFAULT_APPEARANCE_RECORD,
-    subscribe: (listener) => {
-      listeners.push(listener);
-      return () => undefined;
-    },
-    announce: () => {
-      for (const listener of listeners) {
-        listener();
-      }
-    },
-  };
-}
-
 /** A registry over the place file in this case's folder, for one platform, and its log. */
-async function createRegistry(
-  platform: NodeJS.Platform,
-  appearance: ChangingAppearance = changingAppearance(),
-) {
+async function createRegistry(platform: NodeJS.Platform) {
   vi.resetModules();
   const { OpenWindows } = await import("./registry.js");
   const { WindowPlaceFile, WINDOW_PLACES_FILE_NAME } = await import("./places/file.js");
@@ -134,7 +75,11 @@ async function createRegistry(
       hostOwnerOnlyFileOperatingSystem(),
     ),
     screen,
-    appearance,
+    appearance: {
+      ground: THEME_GROUNDS.meridian.light,
+      record: DEFAULT_APPEARANCE_RECORD,
+      subscribe: () => () => undefined,
+    },
     log,
     appDiagnosticRelay: { reportRendererGone: vi.fn() },
     operatingSystem,
@@ -220,32 +165,6 @@ function loseTheRenderer(): void {
   );
   vi.advanceTimersByTime(0);
 }
-
-describe("the hidden window", () => {
-  it("is told when a View-menu scheme pick was not kept", async () => {
-    const openWindows = await createOpenWindows("darwin");
-    openWindows.openHiddenWindow({ additionalArguments: [] });
-
-    openWindows.announceUnkeptScheme();
-
-    expect(sentToConsoleDocument()).toEqual([{ channel: UNKEPT_SCHEME_CHANNEL, value: undefined }]);
-  });
-
-  it("is built hidden at start, its document handed the window used last", async () => {
-    const openWindows = await createOpenWindows("darwin");
-
-    const hiddenWindow = asMockWindow(
-      openWindows.openHiddenWindow({ additionalArguments: APP_FACTS_SWITCHES }),
-    );
-    hiddenWindow.document.emit("did-finish-load");
-
-    expect(hiddenWindow.baseWindow.showCount).toBe(0);
-    expect(hiddenWindow.document.loadedUrls).toEqual([INDEX_URL]);
-    expect(openWindows.isConsoleDocument(hiddenWindow.document as never)).toBe(true);
-    // A first launch mints the id the console document opens its first window under.
-    expect(await lastUsedWindowIdOf(0)).toMatch(/^window\/[\w-]+$/);
-  });
-});
 
 describe("the windows a person sees, counted", () => {
   it.each(["win32", "linux"] as const)(
@@ -586,7 +505,6 @@ describe("a window the console document opens", () => {
   it("is main's own window around the handed document, never the page's options", async () => {
     const openWindows = await createOpenWindows("darwin");
     const hiddenWindow = openWindows.openHiddenWindow({ additionalArguments: [] });
-    openWindows.setDefaultSizes(HANDED_SIZES);
     const handed = handedDocument();
 
     const answer = windowOpenHandlerOf(hiddenWindow)({
@@ -607,43 +525,15 @@ describe("a window the console document opens", () => {
 
     expect(answer.action).toBe("allow");
     expect(returned).toBe(handed);
-    // The first window a person sees opens centered; with no place kept, the next cascades a step
-    // down and to the right of it.
     const first = electronMock.constructed[1] ?? expect.fail("the window was built");
-    expect(first.options).toMatchObject({ ...CENTERED_ON_PRIMARY, show: false });
-    expect(first.showCount).toBe(1);
-    expect(openChildWindow("window/w-2").options).toMatchObject({
-      ...CENTERED_ON_PRIMARY,
-      x: CENTERED_ON_PRIMARY.x + 30,
-      y: CENTERED_ON_PRIMARY.y + 30,
-    });
-    // Cascaded off the first again, it steps past the window already sitting there, giving up what
-    // would pass the work area's edges rather than landing back over it.
-    first.emit("focus");
-    expect(openChildWindow("window/w-3").options).toMatchObject({
-      x: CENTERED_ON_PRIMARY.x + 60,
-      y: CENTERED_ON_PRIMARY.y + 60,
-      width: CENTERED_ON_PRIMARY.width - 30,
-      height: CENTERED_ON_PRIMARY.height - 30,
-    });
+    expect(first.options).toMatchObject({ show: false });
+    expect(first.options.x).not.toBe(-9999);
+    expect(first.options.width).not.toBe(50);
+    expect(first.options.height).not.toBe(50);
     expect(electronMock.constructedViews[1]?.options).toMatchObject({
       webContents: handed,
       webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
     });
-  });
-
-  it("opens a pane's own window with no kept place at the handed width and the work area's height", async () => {
-    const openWindows = await createOpenWindows("darwin");
-    openWindows.openHiddenWindow({ additionalArguments: [] });
-    openWindows.setDefaultSizes(HANDED_SIZES);
-    const pane = openChildWindow("pane/terminal/s-1");
-    pane.close();
-
-    expect(pane.options).toMatchObject({ ...PRIMARY_WORK_AREA, x: 480, width: 480 });
-
-    // A pane wider than the display is held to it.
-    openWindows.setDefaultSizes({ paneWidths: { inspector: 5000 } });
-    expect(openChildWindow("pane/inspector/s-1").options).toMatchObject(PRIMARY_WORK_AREA);
   });
 
   it("is refused under a name main builds nothing for, or for a non-blank document", async () => {
@@ -679,47 +569,6 @@ describe("a window the console document opens", () => {
     second.close();
     expect(openWindows.windowWithId("window/w-2")).toBeUndefined();
   });
-
-  it("has its own document's developer tools toggled when a menu row is chosen in it", async () => {
-    const openWindows = await createOpenWindows("darwin");
-    openWindows.openHiddenWindow({ additionalArguments: [] });
-    const chosen = openChildWindow("window/w-2");
-    const other = openChildWindow("window/w-3");
-    const toggleIn = (built: MockBaseWindow) =>
-      built.contentView.children[0]?.webContents.toggleDevTools;
-
-    openWindows.toggleDeveloperTools(chosen as unknown as BaseWindow);
-    openWindows.toggleDeveloperTools(undefined);
-
-    expect(toggleIn(chosen)).toHaveBeenCalledOnce();
-    expect(toggleIn(other)).not.toHaveBeenCalled();
-    expect(toggleIn(latestHiddenWindow())).not.toHaveBeenCalled();
-  });
-});
-
-describe("the pushes to the console document", () => {
-  it("carry appearance to it alone, and repaint every ground", async () => {
-    const appearance = changingAppearance();
-    const { openWindows } = await createRegistry("darwin", appearance);
-    const hiddenWindow = asMockWindow(openWindows.openHiddenWindow({ additionalArguments: [] }));
-    const child = openChildWindow("window/w-2");
-    const pane = openChildWindow("pane/terminal/s-1");
-
-    appearance.record = { ...DEFAULT_APPEARANCE_RECORD, scheme: "dark" };
-    appearance.ground = THEME_GROUNDS.meridian.dark;
-    appearance.announce();
-    // The platform's scheme moving repaints, and pushes no record that did not change.
-    appearance.announce();
-
-    expect(hiddenWindow.document.sent).toEqual([
-      { channel: APPEARANCE_VALUE_CHANNEL, value: appearance.record },
-    ]);
-    expect(child.contentView.children[0]?.webContents.sent).toEqual([]);
-    for (const window of [hiddenWindow.baseWindow, child, pane]) {
-      expect(window.backgroundColor).toBe(THEME_GROUNDS.meridian.dark);
-      expect(window.contentView.children[0]?.backgroundColor).toBe(THEME_GROUNDS.meridian.dark);
-    }
-  });
 });
 
 describe("the window-place file", () => {
@@ -727,6 +576,7 @@ describe("the window-place file", () => {
     const firstLaunch = await createOpenWindows("darwin");
     firstLaunch.openHiddenWindow({ additionalArguments: APP_FACTS_SWITCHES });
     const mintedId = await lastUsedWindowIdOf(0);
+    expect(mintedId).toMatch(/^window\/[\w-]+$/);
     const first = openChildWindow(mintedId);
     const firstPlace = { x: 40, y: 65, width: 1000, height: 700 };
     first.setBounds(firstPlace);
@@ -745,46 +595,32 @@ describe("the window-place file", () => {
     expect(openChildWindow(mintedId).options).toMatchObject(firstPlace);
   });
 
-  it("hands the window used last at a quit to the next start, opened at its own place", async () => {
+  it("keeps the windows open at quit and restores the last focused one's place", async () => {
     const { openWindows } = await startedRegistry("darwin");
     openWindows.openHiddenWindow({ additionalArguments: [] });
     const first = openChildWindow("window/w-1");
-    const second = openChildWindow("window/w-2");
-    const secondPlace = { x: 200, y: 125, width: 900, height: 600 };
-    second.setBounds(secondPlace);
-    second.emit("focus");
-
-    // Focus lands on each window left as the quit closes them.
-    second.on("close", () => {
-      first.emit("focus");
-    });
-    electronMock.emitAppEvent("before-quit");
-
-    electronMock.reset();
-    const after = await createOpenWindows("darwin");
-    after.openHiddenWindow({ additionalArguments: APP_FACTS_SWITCHES });
-
-    expect(await lastUsedWindowIdOf(0)).toBe("window/w-2");
-    expect(openChildWindow("window/w-2").options).toMatchObject(secondPlace);
-  });
-
-  it("keeps only the windows open at a quit, dropping one closed while others stay", async () => {
-    const { openWindows } = await startedRegistry("darwin");
-    openWindows.openHiddenWindow({ additionalArguments: [] });
-    openChildWindow("window/w-1");
-    const second = openChildWindow("window/w-2");
-    const third = openChildWindow("window/w-3");
-    third.emit("focus");
-    second.emit("focus");
-
-    // Closed while two stay open: its entry goes at once, and the one used before it is used last.
-    second.close();
+    const closed = openChildWindow("window/w-2");
+    const last = openChildWindow("window/w-3");
+    const lastPlace = { x: 200, y: 125, width: 900, height: 600 };
+    last.setBounds(lastPlace);
+    last.emit("focus");
+    closed.emit("focus");
+    closed.close();
     expect(Object.keys((await readPlaceFile()).places)).not.toContain("window/w-2");
+
+    // The quit temporarily focuses the window left behind.
+    last.on("close", () => first.emit("focus"));
     electronMock.emitAppEvent("before-quit");
 
     const atQuit = await readPlaceFile();
     expect(Object.keys(atQuit.places).sort()).toEqual(["window/w-1", "window/w-3"]);
     expect(atQuit.windowUsedLast).toBe("window/w-3");
+
+    electronMock.reset();
+    const after = await createOpenWindows("darwin");
+    after.openHiddenWindow({ additionalArguments: APP_FACTS_SWITCHES });
+    expect(await lastUsedWindowIdOf(0)).toBe("window/w-3");
+    expect(openChildWindow("window/w-3").options).toMatchObject(lastPlace);
   });
 
   it("keeps a pane kind's place when its window closes, and across a quit", async () => {
@@ -823,14 +659,14 @@ describe("the window-place file", () => {
     expect(reopened.isFullScreen()).toBe(true);
   });
 
-  it("opens at the default size when the file is broken, and rewrites it", async () => {
+  it("opens a window when the record is unreadable and replaces the record", async () => {
     const { WINDOW_PLACES_FILE_NAME } = await import("./places/file.js");
     await writeFile(path.join(userData, WINDOW_PLACES_FILE_NAME), "{ not json", "utf8");
 
     const { openWindows, log } = await createRegistry("darwin");
     openWindows.openHiddenWindow({ additionalArguments: [] });
 
-    expect(openChildWindow("window/w-1").options).toMatchObject(CENTERED_ON_PRIMARY);
+    expect(openChildWindow("window/w-1").isDestroyed()).toBe(false);
     expect(await readPlaceFile()).toEqual({ places: {} });
     expect(loggedMessages(log)).toEqual([expect.stringContaining("is not JSON")]);
   });

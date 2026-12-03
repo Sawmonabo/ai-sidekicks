@@ -7,9 +7,7 @@
 // with nothing the daemon sends, so this is the one place the first becomes the second.
 //
 // Composing is not judging: the result is a candidate that carries only what the beat states, so a
-// kind outside the census composes with no `category`, which `validateEventEnvelope` refuses. The
-// judges are the generated checks, run by `tests/helpers/scenario/contract-check/all-axes.ts` on
-// every beat before a scenario ships.
+// kind outside the census composes with no `category`, which `validateEventEnvelope` refuses.
 
 import { SESSION_EVENT_CATEGORY_BY_TYPE } from "@ai-sidekicks/contracts/event/category-by-type";
 import { STREAM_FRAME_MAX_CHANGES } from "@ai-sidekicks/contracts/jsonrpc/streaming";
@@ -21,8 +19,7 @@ import type { ProjectedSessionEvent } from "#renderer/store/session/entities/voc
 
 /**
  * The envelope version every composed beat carries, as `"MAJOR.MINOR"`. No beat states it and no
- * view reads it, so the composer supplies it; the contract check and the delivery both compose
- * through here and so agree.
+ * view reads it, so the composer supplies it.
  */
 export const SCENARIO_ENVELOPE_VERSION: string = "1.0";
 

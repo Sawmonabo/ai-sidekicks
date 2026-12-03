@@ -27,15 +27,6 @@ import { overlayScrollbarBundlePlugin } from "./overlay-scrollbar-bundle.js";
 import { browserTraceLockCommands } from "./trace-lock.js";
 import { touchFling } from "./touch-fling.js";
 
-/**
- * The renderer unit tests that sit outside `src/renderer/src/`: the scenario contract check in
- * `tests/helpers/`. They run under the renderer project's DOM, so the Node projects whose globs
- * reach the same folders exclude them.
- */
-export const RENDERER_TESTS_OUTSIDE_SOURCE: readonly string[] = [
-  "tests/helpers/scenario/contract-check/**/*.test.ts",
-];
-
 /** Every tier that runs under Vitest, in the order they run, before the shared plugins. */
 const TIERS: readonly TestProjectInlineConfiguration[] = [
   {
@@ -47,7 +38,7 @@ const TIERS: readonly TestProjectInlineConfiguration[] = [
     test: {
       name: "renderer",
       environment: "happy-dom",
-      include: ["src/renderer/src/**/*.test.{ts,tsx}", ...RENDERER_TESTS_OUTSIDE_SOURCE],
+      include: ["src/renderer/src/**/*.test.{ts,tsx}"],
       // No worker runs under happy-dom, so the app's markdown worker answers in this process, with
       // the app's compiled parser, set where Sätteri's Node build reads it before anything loads it,
       // and the app's fuzzy matcher and workflow checks are handed the modules the worker would

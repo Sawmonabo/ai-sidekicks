@@ -14,10 +14,7 @@
 // A single-lane script cannot show several of these true at once in different hues. The
 // empty session is the one composition no script reaches, and it lives in `empty-session.ts`.
 //
-// Every beat is a registered event with its registered payload.
-// `tests/helpers/scenario/contract-check/all-axes.ts` holds each beat to its category and to the
-// generated check of its whole event, and `fixtures/data/script-entries.ts` carries
-// the payload builders so a member cannot drift between two beats of one kind.
+// `fixtures/data/script-entries.ts` carries the shared payload builders.
 //
 // Deliberately not scripted:
 //
