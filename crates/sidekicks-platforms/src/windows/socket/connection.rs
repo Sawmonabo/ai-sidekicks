@@ -57,9 +57,8 @@ fn is_local_pipe_path(path: &Path) -> bool {
     let Some(Component::Prefix(prefix)) = components.next() else {
         return false;
     };
-    let namespace = match prefix.kind() {
-        Prefix::DeviceNS(namespace) | Prefix::Verbatim(namespace) => namespace,
-        _ => return false,
+    let (Prefix::DeviceNS(namespace) | Prefix::Verbatim(namespace)) = prefix.kind() else {
+        return false;
     };
     namespace.eq_ignore_ascii_case(OsStr::new("pipe"))
         && matches!(components.next(), Some(Component::RootDir))
