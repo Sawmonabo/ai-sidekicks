@@ -91,9 +91,7 @@ async fn a_secret_reaches_the_child_on_its_inherited_pipe_alone() {
 #[test]
 #[ignore = "the child the secret pipe's test starts, run only by it"]
 fn secret_reading_stand_in() {
-    let descriptor =
-        std::env::var_os(SECRET_VARIABLE).expect("the secret pipe's test names the descriptor");
-    let secret = take_inherited_secret(&descriptor).expect("the secret reads to its end");
+    let secret = take_inherited_secret(SECRET_VARIABLE).expect("the secret reads to its end");
     let mut printed = std::io::stdout().lock();
     writeln!(printed, "hash={}", secret_hash(&secret)).expect("the hash prints");
     for (name, value) in std::env::vars_os() {

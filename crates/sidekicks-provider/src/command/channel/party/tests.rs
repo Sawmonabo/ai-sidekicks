@@ -5,6 +5,7 @@ use hpke::Kem as _;
 use sidekicks_platforms::FolderArrivalWait;
 
 use super::{PartyRequests, RequestError};
+use crate::command::channel::files::SEALED_RECORD_BYTES;
 use crate::command::channel::{
     ChannelKem, DaemonRequest, Direction, REQUESTS_FOLDER, record_context, record_name, seal,
     write_record,
@@ -30,6 +31,7 @@ fn every_request_of_a_listing_comes_in_order_and_a_gone_one_is_passed_over() {
             .expect("the request is written");
     };
     let mut requests = PartyRequests {
+        folder: requests_folder.clone(),
         party,
         private_key: party_keys.0.clone(),
         daemon_key: daemon.1.clone(),
@@ -81,4 +83,12 @@ fn every_request_of_a_listing_comes_in_order_and_a_gone_one_is_passed_over() {
     };
     assert!(unreadable_said, "the unreadable request is said");
     assert_eq!(stop, DaemonRequest::Stop {});
+    std::fs::File::create(requests_folder.join(record_name(party, 8)))
+        .expect("create the oversized request")
+        .set_len(SEALED_RECORD_BYTES as u64 + 1)
+        .expect("size the oversized request");
+    assert!(matches!(
+        requests.next_request(Some(Instant::now() + Duration::from_secs(5))),
+        Err(RequestError::Unreadable(error)) if error.kind() == std::io::ErrorKind::InvalidData
+    ));
 }

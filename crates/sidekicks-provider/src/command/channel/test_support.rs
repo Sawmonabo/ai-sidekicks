@@ -34,7 +34,17 @@ pub(crate) fn new_party_keys() -> KeyPair {
 /// This test binary started as a party holding `keys`, its own party under it holding `nested`
 /// where given.
 pub(crate) fn party_command(keys: &KeyPair, nested: Option<&KeyPair>) -> Command {
-    let mut command = Command::new(std::env::current_exe().expect("the test program"));
+    let program = std::env::current_exe().expect("the test program");
+    named_party_command(&program, keys, nested)
+}
+
+/// Starts a test party through `program`, which may be a link to this test binary.
+pub(crate) fn named_party_command(
+    program: &Path,
+    keys: &KeyPair,
+    nested: Option<&KeyPair>,
+) -> Command {
+    let mut command = Command::new(program);
     command
         .arg(format!(
             "{PARTY_KEY_ARGUMENT_PREFIX}{}",

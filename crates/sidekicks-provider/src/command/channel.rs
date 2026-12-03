@@ -6,7 +6,7 @@
 //! provider's process; the daemon's public key reaches it through its environment.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -18,18 +18,24 @@ use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, Serializable};
 use serde::{Deserialize, Serialize};
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_platforms::{
-    EntryIdentity, FolderArrivalWatch, LeftoverSweep, ParentProcess, PinnedProcess, TerminalDevice,
-    TerminalMasterReading, command_party_monitor, create_file_atomically, create_private_folder,
-    open_file_identity, pin_process_for_inspection, read_verified_helper_arguments,
+    EntryIdentity, FolderArrivalWatch, ParentProcess, PinnedProcess, TerminalDevice,
+    TerminalMasterReading, command_party_monitor, create_private_folder, open_file_identity,
+    pin_process_for_inspection, read_verified_helper_arguments,
 };
+use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::mutex_lock::lock;
 use zeroize::Zeroizing;
 
+mod files;
 pub(crate) mod party;
 pub(crate) mod records;
 pub mod stop;
 #[cfg(test)]
 pub(crate) mod test_support;
+
+use files::{parse_record_name, read_record, write_record};
+
+pub(crate) use files::record_name;
 
 /// The variable naming a conversation's channel folder to the parties its commands start.
 const COMMAND_CHANNEL_VARIABLE: &str = "SIDEKICKS_COMMAND_CHANNEL";
@@ -55,9 +61,6 @@ const SEALING_INFO: &[u8] = b"sidekicks command channel";
 
 /// The bytes the encapsulated key takes at the head of a sealed record.
 const ENCAPSULATED_KEY_BYTES: usize = 32;
-
-/// The mode a record is written with: the account's own processes alone read it.
-const RECORD_MODE: u32 = 0o600;
 
 type ChannelKem = X25519HkdfSha256;
 type ChannelPrivateKey = <ChannelKem as hpke::Kem>::PrivateKey;
@@ -215,29 +218,6 @@ fn open(
     .map(Zeroizing::new)
 }
 
-/// A record file's name: its party and its sequence number, zero-padded so names sort in order.
-pub(crate) fn record_name(party: PartyId, sequence: u64) -> String {
-    format!("{party}-{sequence:020}")
-}
-
-/// The party and sequence number a record file's name holds; `None` for any other name.
-fn parse_record_name(path: &Path) -> Option<(PartyId, u64)> {
-    let (party, sequence) = path.file_name()?.to_str()?.split_once('-')?;
-    Some((party.parse().ok()?, sequence.parse().ok()?))
-}
-
-/// Writes `sealed` to `folder` under `name` through a temporary name renamed into place, so a
-/// watcher never reads half a record. Blocks.
-fn write_record(folder: &Path, name: &str, sealed: &[u8]) -> io::Result<()> {
-    create_file_atomically(
-        &folder.join(name),
-        sealed,
-        RECORD_MODE,
-        LeftoverSweep::Unswept,
-    )
-    .map_err(io::Error::other)
-}
-
 fn public_key_hex(key: &ChannelPublicKey) -> String {
     base16ct::lower::encode_string(&key.to_bytes())
 }
@@ -329,6 +309,23 @@ impl AdmittedParty {
         }
         Some(record)
     }
+
+    fn receive_record(
+        &mut self,
+        daemon: &ChannelPrivateKey,
+        party: PartyId,
+        sequence: u64,
+        sealed: &[u8],
+    ) -> Option<ReceivedRecord> {
+        let record = self.open_record(daemon, party, sequence, sealed)?;
+        Some(ReceivedRecord {
+            party,
+            is_nested: self.is_nested,
+            wrapper: self.wrapper,
+            record,
+            first_argument: self.first_argument.clone(),
+        })
+    }
 }
 
 /// What a party's first record makes of it: admitted, or refused with the key its arguments hold
@@ -361,8 +358,8 @@ pub(crate) struct CommandChannel {
     folder: PathBuf,
     keys: (ChannelPrivateKey, ChannelPublicKey),
     monitor: Option<OsString>,
-    wrapper_program: EntryIdentity,
-    askpass_program: EntryIdentity,
+    wrapper_program: PartyProgram,
+    askpass_program: PartyProgram,
     /// The provider's process, bound once its spawn returns; `None` before, when no party is
     /// admitted.
     provider: Mutex<Option<PinnedProcess>>,
@@ -382,8 +379,8 @@ impl CommandChannel {
         wrapper_program: &Path,
         askpass_program: &Path,
     ) -> io::Result<Self> {
-        let wrapper_program = program_identity(wrapper_program)?;
-        let askpass_program = program_identity(askpass_program)?;
+        let wrapper_program = PartyProgram::open(wrapper_program)?;
+        let askpass_program = PartyProgram::open(askpass_program)?;
         let monitor = command_party_monitor()?;
         create_private_folder(&folder.join(REQUESTS_FOLDER))?;
         Ok(Self {
@@ -467,7 +464,15 @@ impl CommandChannel {
     pub(crate) async fn take_records(&self, arrivals: Vec<PathBuf>) -> Vec<ReceivedRecord> {
         let mut received = Vec::new();
         for path in arrivals {
-            let read = tokio::fs::read(&path).await;
+            let Some((party, sequence)) = parse_record_name(&path) else {
+                continue;
+            };
+            if path.parent() != Some(self.folder.as_path()) {
+                continue;
+            }
+            let record = path.clone();
+            let read =
+                read_within_ceiling(&self.folder, move |folder| read_record(folder, &record)).await;
             if let Err(error) = tokio::fs::remove_file(&path).await
                 && error.kind() != ErrorKind::NotFound
             {
@@ -476,12 +481,9 @@ impl CommandChannel {
                     "a command channel's record could not be removed"
                 );
             }
-            let Some((party, sequence)) = parse_record_name(&path) else {
-                continue;
-            };
             let sealed = match read {
-                Ok(sealed) => sealed,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Ok(Some(sealed)) => sealed,
+                Ok(None) => continue,
                 Err(error) => {
                     tracing::warn!(
                         party,
@@ -581,9 +583,11 @@ impl CommandChannel {
         sealed: &[u8],
     ) -> io::Result<Option<ReceivedRecord>> {
         let is_admitted = lock(&self.parties).contains_key(&party);
-        if !is_admitted {
-            let admitted = match self.admit(party).await? {
-                Admission::Admitted(admitted) => admitted,
+        let new_party = if is_admitted {
+            None
+        } else {
+            match self.admit(party).await? {
+                Admission::Admitted(admitted) => Some(admitted),
                 Admission::Refused(key) => {
                     tracing::debug!(
                         party,
@@ -595,25 +599,27 @@ impl CommandChannel {
                     }
                     return Ok(None);
                 }
-            };
-            lock(&self.parties).entry(party).or_insert(admitted);
-        }
+            }
+        };
         let mut parties = lock(&self.parties);
-        // A party forgotten meanwhile has ended, so its record is dropped.
-        let Some(admitted) = parties.get_mut(&party) else {
+        if let Some(admitted) = parties.get_mut(&party) {
+            return Ok(admitted.receive_record(&self.keys.0, party, sequence, sealed));
+        }
+        let Some(mut admitted) = new_party else {
             return Ok(None);
         };
-        let (is_nested, wrapper) = (admitted.is_nested, admitted.wrapper);
-        let first_argument = admitted.first_argument.clone();
-        Ok(admitted
-            .open_record(&self.keys.0, party, sequence, sealed)
-            .map(|record| ReceivedRecord {
-                party,
-                is_nested,
-                wrapper,
-                record,
-                first_argument,
-            }))
+        let first = admitted
+            .receive_record(&self.keys.0, party, sequence, sealed)
+            .filter(|received| {
+                matches!(
+                    received.record,
+                    PartyRecord::Starting { .. } | PartyRecord::Asking {}
+                )
+            });
+        if first.is_some() {
+            parties.insert(party, admitted);
+        }
+        Ok(first)
     }
 
     /// Answers a refused party's `asking`, which it sealed under `sequence` with `key`, with the
@@ -651,23 +657,26 @@ impl CommandChannel {
     /// it does not, holds no key, has ended or no provider's process is bound yet. Fails when the
     /// system refuses a read.
     async fn admit(&self, party: PartyId) -> io::Result<Admission> {
-        let expected_images = [self.wrapper_program, self.askpass_program];
-        let Some((pinned, executable, key_argument, first_argument)) =
-            tokio::task::spawn_blocking(move || inspect_party(party, &expected_images))
-                .await
-                .map_err(io::Error::other)??
+        let programs = [self.wrapper_program.clone(), self.askpass_program.clone()];
+        let first_programs = programs.clone();
+        let Some((pinned, inspected)) = tokio::task::spawn_blocking(move || {
+            let Some(process) = pin_process_for_inspection(party)? else {
+                return Ok(None);
+            };
+            inspect_party(&process, &first_programs)
+                .map(|inspected| inspected.map(|inspected| (process, inspected)))
+        })
+        .await
+        .map_err(io::Error::other)??
         else {
             return Ok(Admission::Refused(None));
         };
-        let Some(public_key) = key_argument
-            .as_deref()
-            .and_then(party_key_of)
-            .and_then(parse_public_key)
-        else {
-            return Ok(Admission::Refused(None));
-        };
-        let can_wrap_command = executable == self.wrapper_program;
-        let can_ask = executable == self.askpass_program;
+        let InspectedParty {
+            public_key,
+            can_wrap_command,
+            can_ask,
+            first_argument,
+        } = inspected;
         let refusal_key = can_ask.then(|| public_key.clone());
         let Some(provider) = lock(&self.provider).clone() else {
             return Ok(Admission::Refused(refusal_key));
@@ -718,7 +727,14 @@ impl CommandChannel {
                 }
                 // An ancestor whose first record is not taken yet is a party all the same.
                 Some(_) | None => {
-                    is_nested |= holds_party_key(parent.clone(), expected_images).await?;
+                    let inspected_parent = parent.clone();
+                    let parent_programs = programs.clone();
+                    is_nested |= tokio::task::spawn_blocking(move || {
+                        inspect_party(&inspected_parent, &parent_programs)
+                    })
+                    .await
+                    .map_err(io::Error::other)??
+                    .is_some();
                 }
             }
             process = parent;
@@ -726,23 +742,72 @@ impl CommandChannel {
     }
 }
 
-// The identity of the file the helper path opens, following installed links.
-fn program_identity(path: &Path) -> io::Result<EntryIdentity> {
-    open_file_identity(&std::fs::File::open(path)?)
+#[derive(Clone)]
+struct PartyProgram {
+    image: EntryIdentity,
+    name: OsString,
 }
 
-type InspectedParty = (PinnedProcess, EntryIdentity, Option<String>, Option<String>);
+impl PartyProgram {
+    fn open(path: &Path) -> io::Result<Self> {
+        let name = path.file_stem().ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                "the command helper has no program name",
+            )
+        })?;
+        let image = open_file_identity(&std::fs::File::open(path)?)?;
+        Ok(Self {
+            image,
+            name: name.to_owned(),
+        })
+    }
 
-// Reads the program and arguments through the same pinned identity.
+    fn matches(&self, image: EntryIdentity, path: &Path, name: &OsStr) -> bool {
+        // Unix reports the resolved executable, which can be the target of a symbolic link.
+        let invoked_as = !cfg!(windows)
+            || path
+                .file_stem()
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(&self.name));
+        self.image == image && self.name == name && invoked_as
+    }
+}
+
+struct InspectedParty {
+    public_key: ChannelPublicKey,
+    can_wrap_command: bool,
+    can_ask: bool,
+    first_argument: Option<String>,
+}
+
+// The image is shared by its links. The verified program's invocation name selects its mode.
 fn inspect_party(
-    id: PartyId,
-    expected_images: &[EntryIdentity],
+    process: &PinnedProcess,
+    programs: &[PartyProgram; 2],
 ) -> io::Result<Option<InspectedParty>> {
-    let Some(process) = pin_process_for_inspection(id)? else {
+    let images = programs.each_ref().map(|program| program.image);
+    let Some((path, image, [Some(name), Some(key), first_argument])) =
+        read_verified_helper_arguments(process, &images)?
+    else {
         return Ok(None);
     };
-    Ok(read_verified_helper_arguments(&process, expected_images)?
-        .map(|(image, [key, first_argument])| (process, image, key, first_argument)))
+    let Some(name) = Path::new(&name).file_stem() else {
+        return Ok(None);
+    };
+    let [can_wrap_command, can_ask] = programs
+        .each_ref()
+        .map(|program| program.matches(image, &path, name));
+    if !can_wrap_command && !can_ask {
+        return Ok(None);
+    }
+    Ok(party_key_of(&key)
+        .and_then(parse_public_key)
+        .map(|public_key| InspectedParty {
+            public_key,
+            can_wrap_command,
+            can_ask,
+            first_argument,
+        }))
 }
 
 fn is_same_running_process(left: &PinnedProcess, right: &PinnedProcess) -> io::Result<bool> {
@@ -753,28 +818,6 @@ fn is_same_running_process(left: &PinnedProcess, right: &PinnedProcess) -> io::R
         return Ok(false);
     };
     Ok(left.id() == right.id() && left.start() == right.start())
-}
-
-// Whether the process holds a party's key as its first own argument, as every party does from
-// its restart on. Fails when the system refuses the read.
-async fn holds_party_key(
-    process: PinnedProcess,
-    expected_images: [EntryIdentity; 2],
-) -> io::Result<bool> {
-    tokio::task::spawn_blocking(move || {
-        Ok(
-            read_verified_helper_arguments(&process, &expected_images)?.is_some_and(
-                |(_, [key, _])| {
-                    key.as_deref()
-                        .and_then(party_key_of)
-                        .and_then(parse_public_key)
-                        .is_some()
-                },
-            ),
-        )
-    })
-    .await
-    .map_err(io::Error::other)?
 }
 
 // Removes the requests in `requests` addressed to `party`. Blocks; fails with the listing's or a

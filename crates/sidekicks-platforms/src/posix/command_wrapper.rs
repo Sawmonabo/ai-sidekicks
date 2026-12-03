@@ -94,10 +94,11 @@ pub fn restart_with_secret(
 }
 
 /// Reads to its end and closes the descriptor a start through [`restart_with_secret`] or
-/// [`SecretPipe::spawn_with_secret`](crate::SecretPipe::spawn_with_secret) left open, named by
-/// `descriptor` as its variable holds it. Fails with `InvalidInput` for a value that names no
-/// descriptor, else with the read's error.
-pub fn take_inherited_secret(descriptor: &OsStr) -> io::Result<SecretBox<[u8]>> {
+/// [`SecretPipe::spawn_with_secret`](crate::SecretPipe::spawn_with_secret) left open and
+/// `variable` names. Fails with `InvalidInput` for a missing descriptor, else with the read's error.
+pub fn take_inherited_secret(variable: &str) -> io::Result<SecretBox<[u8]>> {
+    let descriptor = std::env::var_os(variable)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party secret named"))?;
     let number: i32 = descriptor
         .to_str()
         .and_then(|text| text.parse().ok())
