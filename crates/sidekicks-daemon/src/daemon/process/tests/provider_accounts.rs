@@ -9,12 +9,18 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::account::credential_home::ACCOUNT_SIGN_OUT_BOUND;
 use sidekicks_provider::account::credential_home::test_legs::RecordedSignOuts;
 use sidekicks_provider::account::observer::AccountTurnObserver;
-use sidekicks_provider::account::registry::open_test_registry;
+use sidekicks_provider::account::registry::{
+    PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY, open_test_registry,
+};
+use sidekicks_provider::account::sign_in::ProviderAccountNotificationPublisher;
 use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_envelope};
 use sidekicks_store::events::session::followers::CommittedEvent;
 use tokio::runtime::Handle;
@@ -22,9 +28,7 @@ use tokio::runtime::Handle;
 use crate::daemon::process::provider_accounts::{follow_usage_event, start_minted_home_sweep};
 use crate::daemon::process::stop::{DaemonStopFailure, end_start_tasks};
 use crate::daemon::schema::schema_parts;
-
-// The stored account's id.
-const ACCOUNT_ID: &str = "0123456789abcdef0123456789abcdef";
+use crate::ipc::handlers::provider_account::notifications::ProviderAccountNotifications;
 
 // The longest a test waits on the start's sweep of new accounts' homes, well within one sign-out's
 // bound.
@@ -117,7 +121,7 @@ async fn a_run_end_hands_the_observer_a_closed_run() {
         PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY,
     ));
     let publisher: Arc<dyn ProviderAccountNotificationPublisher> =
-        Arc::new(RecordedNotifications::default());
+        Arc::new(ProviderAccountNotifications::new());
 
     follow_usage_event(
         &observer,
