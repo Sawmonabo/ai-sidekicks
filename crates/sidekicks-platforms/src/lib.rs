@@ -195,7 +195,7 @@ pub use credential_store::{
 pub use entry_identity::{EntryIdentity, IdentifiedEntry, NotAnEntryIdentity};
 pub use environment_value_limits::EnvironmentValueLimits;
 pub use executable_search::{find_executables, is_path_command, user_programs_folder};
-pub use file_facts::{FILE_CHANGE_TIME_CAN_BE_COARSE, FileFacts};
+pub use file_facts::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts};
 pub use file_watch::{DOES_WATCH_OUTLIVE_TREE_MOVE, WATCHES_TREES, inotify_watch_ceiling};
 #[cfg(any(test, feature = "test-support"))]
 pub use footprint::ProcessFootprint;

@@ -7,11 +7,11 @@ use rstest::rstest;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    EntryIdentity, FILE_CHANGE_TIME_CAN_BE_COARSE, FileFacts, VolumeId, file_facts,
+    EntryIdentity, FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts, VolumeId, file_facts,
 };
 use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
 
-use super::{ShadowComparison, ShadowPlaces, compare_shadow};
+use super::{ShadowComparison, ShadowPlaces, compare_shadow, compare_shadow_prefix};
 use crate::checkpoints::schema::NotKeptReason;
 use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId, VolumeFolder};
 
@@ -42,6 +42,11 @@ fn settled(facts: FileFacts) -> FileFacts {
 
 /// Half a second before the capture: within the one-second precision the cases take.
 const RACY: i128 = TAKEN_AT_NANOSECONDS - 500_000_000;
+const RACY_COMPARISON: ShadowComparison = if FILE_CHANGE_TIMES_MAY_MISS_WRITES {
+    ShadowComparison::Unverified
+} else {
+    ShadowComparison::Changed
+};
 
 // Kills a fact dropped from the compare, the racy rule removed for either time, a shadow with no
 // facts read as unchanged and a gone file read as unchanged.
@@ -77,12 +82,12 @@ const RACY: i128 = TAKEN_AT_NANOSECONDS - 500_000_000;
 #[case::racy_by_modified(
     |facts| Some(FileFacts { modified: RACY, ..facts }),
     |facts, _| Some(FileFacts { modified: RACY, ..facts }),
-    ShadowComparison::Changed
+    RACY_COMPARISON
 )]
 #[case::racy_by_changed(
     |facts| Some(FileFacts { changed: RACY, ..facts }),
     |facts, _| Some(FileFacts { changed: RACY, ..facts }),
-    ShadowComparison::Changed
+    RACY_COMPARISON
 )]
 fn a_shadow_is_unchanged_only_when_every_fact_holds_and_none_is_racy(
     #[case] then: fn(FileFacts) -> Option<FileFacts>,
@@ -113,43 +118,55 @@ fn a_shadow_is_unchanged_only_when_every_fact_holds_and_none_is_racy(
 }
 
 #[test]
-fn coarse_inode_times_cannot_hide_a_write_during_capture_or_invalidate_an_older_shadow() {
-    if !FILE_CHANGE_TIME_CAN_BE_COARSE {
+fn a_coarse_timestamp_collision_requires_byte_evidence_before_saving_a_version() {
+    if !FILE_CHANGE_TIMES_MAY_MISS_WRITES {
         return;
     }
     let scratch = tempfile::tempdir().expect("a scratch folder");
     let path = scratch.path().join("large");
+    let clone = scratch.path().join("clone");
+    fs::write(&clone, b"before").expect("the capture keeps the original bytes");
     fs::write(&path, b"before").expect("the original bytes are written");
     let before = file_facts(&path).expect("the original facts read");
-    let taken_at = jiff::Timestamp::from_nanosecond(TAKEN_AT_NANOSECONDS).expect("an instant");
-    let same_tick = |facts| FileFacts {
-        modified: RACY,
-        changed: RACY,
-        ..facts
+    fs::write(&path, b"latest").expect("different bytes of the same size are written");
+    let after = file_facts(&path).expect("the current facts read");
+    // Model a filesystem whose second write lies in the same inode timestamp tick.
+    let before = FileFacts {
+        modified: after.modified,
+        changed: after.changed,
+        ..before
     };
+    assert_eq!(before, after, "the modeled inode times collided");
+    let taken_at = jiff::Timestamp::from_nanosecond(after.changed + 500_000_000)
+        .expect("an instant near the file's write");
     let mut shadow = Shadow {
         shadow_id: ShadowId::mint(),
         session_id: session_id(),
         path: recorded(&path),
         content: ShadowContent::Cloned {
-            clone_path: recorded(scratch.path().join("clone")),
+            clone_path: recorded(&clone),
             volume_id: None,
         },
-        facts: Some(same_tick(before)),
+        facts: Some(before),
         taken_at,
         time_precision: Duration::from_nanos(1),
     };
 
-    fs::write(&path, b"latest").expect("different bytes of the same size are written");
-    let after = same_tick(file_facts(&path).expect("the current facts read"));
-    assert_eq!(
-        shadow.facts,
-        Some(after),
-        "the modeled inode times collided"
-    );
     assert_eq!(
         compare_shadow(&shadow, Some(after)),
-        ShadowComparison::Changed
+        ShadowComparison::Unverified
+    );
+    let mut remaining = 16;
+    assert_eq!(
+        compare_shadow_prefix(&shadow, scratch.path(), &mut remaining).expect("the bytes read"),
+        ShadowComparison::Changed,
+    );
+    assert_eq!(remaining, 4, "both sides spend the window's read budget");
+    let mut empty_budget = 0;
+    assert_eq!(
+        compare_shadow_prefix(&shadow, scratch.path(), &mut empty_budget)
+            .expect("no bytes are read"),
+        ShadowComparison::Unverified,
     );
 
     let stable = settled(after);
