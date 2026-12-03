@@ -7,6 +7,9 @@ import { spawn } from "node:child_process";
 
 import type { ServiceProgram } from "./program.js";
 
+/** Launch environment switch for a service whose automatic lifecycle belongs to the caller. */
+export const EXTERNALLY_MANAGED_SERVICE_ENV = "SIDEKICKS_SERVICE_EXTERNALLY_MANAGED";
+
 /**
  * How a started service process ended: its exit code or the signal that ended it, as the system
  * reports the exit of main's own child.

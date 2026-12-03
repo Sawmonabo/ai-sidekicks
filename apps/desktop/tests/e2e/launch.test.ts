@@ -1,13 +1,9 @@
-// The app launched as a person launches it: no scenario, so main's supervisor runs against a
-// background service of the test's own. Main builds the hidden console document as a `BaseWindow`
-// showing the renderer bundle in one `WebContentsView` over the app's own scheme, never shown, and
-// the console document opens the window a person sees with `window.open`: main's own `BaseWindow`
-// around a document that has no bridge, since only the console document holds one. Nothing may
-// build a `BrowserWindow`. The console document's own facts (the bridge present, `require` absent)
-// are the smoke tier's probe.
+// Main hosts the hidden console document in a `WebContentsView` on the app's own scheme. The
+// console opens the visible window with `window.open`. Only the console document gets the bridge.
 
 import { describe, expect, it } from "vitest";
 
+import { FIRST_RUN_SCENARIO } from "#fixtures/scenarios/first-run.js";
 import { withLaunchedApp } from "../helpers/electron/harness.js";
 import { fixtureBundleExists } from "../helpers/fixture/bundle.js";
 import { IN_WINDOW_STEP_TIMEOUT_MS } from "../helpers/launch/body.js";
@@ -29,7 +25,7 @@ describe.skipIf(!bundleIsBuilt)("end-to-end — launch", () => {
   // list that a client attaching to the app blocks on; every document in a view of a `BaseWindow`
   // leaves no such target.
   it("paints the app, leaves no orphan debugger target and gives opened documents no bridge", async () => {
-    await withLaunchedApp({}, async (appUnderTest) => {
+    await withLaunchedApp({ scenarioId: FIRST_RUN_SCENARIO.id }, async (appUnderTest) => {
       const reading: MainWindowReading = await appUnderTest.application.evaluate(
         ({ BaseWindow, BrowserWindow, WebContentsView, webContents }) => {
           const windows = BaseWindow.getAllWindows().map((baseWindow) => baseWindow.contentView);

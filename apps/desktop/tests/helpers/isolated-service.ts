@@ -8,6 +8,7 @@ import { DAEMON_READY_LINE } from "@ai-sidekicks/contracts/daemon/lifecycle";
 import { onTestFinished } from "vitest";
 
 import { resolveDevelopmentServiceProgram } from "#main/services/daemon/service/program.js";
+import { EXTERNALLY_MANAGED_SERVICE_ENV } from "#main/services/daemon/service/start.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { spawnManagedChild } from "./electron/child/spawner.js";
 import { MAIN_ENTRY_PATH } from "./fixture/bundle.js";
@@ -135,13 +136,12 @@ export async function startIsolatedService(readyWithinMs: number): Promise<Isola
       throw new Error(`The isolated service exited while the test was running (${exitAfterReady})`);
     }
   });
-  return { environment };
+  return { environment: { ...environment, [EXTERNALLY_MANAGED_SERVICE_ENV]: "1" } };
 }
 
 /**
- * Starts the service a spawn harness's launch finds: the launch plays no scenario, so main's
- * supervisor looks for one, finds this one and starts none of its own on the person's account. A
- * failed start is answered as its message, which the harness reports as its own result.
+ * Starts the service for a spawn harness's launch and gives Electron its private endpoint. The
+ * harness reports a failed start as its own result.
  */
 export async function startSpawnHarnessService(): Promise<SpawnHarnessService> {
   try {
