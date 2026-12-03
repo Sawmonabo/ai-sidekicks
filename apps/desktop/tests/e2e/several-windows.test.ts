@@ -17,6 +17,7 @@ import {
 import { KEPT_WINDOWS_KEY } from "#renderer/store/window/layout/kept.js";
 import { SCHEME_ATTRIBUTE } from "#shared/appearance.js";
 import { consoleWindowId } from "#shared/window/frame-name.js";
+import { electronTestEnvironment } from "../helpers/display/launch.js";
 import { withLaunchedApp, type AppUnderTest } from "../helpers/electron/harness.js";
 import { fixtureBundleExists } from "../helpers/fixture/bundle.js";
 import { IN_WINDOW_STEP_TIMEOUT_MS } from "../helpers/launch/body.js";
@@ -120,6 +121,16 @@ async function stepWindowInMain(
 describe.skipIf(!bundleIsBuilt)("end-to-end — several windows", () => {
   it("keeps drawing the windows left open after one closes and one minimizes", async () => {
     await withLaunchedApp({}, async (appUnderTest) => {
+      if (process.platform === "linux") {
+        const placement = await appUnderTest.application.evaluate(({ BaseWindow }) => ({
+          display: process.env["DISPLAY"],
+          hasVisibleWindow: BaseWindow.getAllWindows().some((window) => window.isVisible()),
+        }));
+        expect(placement).toEqual({
+          display: electronTestEnvironment()["DISPLAY"],
+          hasVisibleWindow: true,
+        });
+      }
       const stepTimeout = (): number =>
         appUnderTest.bodyAllowance.boundedMs(IN_WINDOW_STEP_TIMEOUT_MS);
       const firstWindowId = await appUnderTest.window.evaluate(() => window.name);
@@ -136,7 +147,7 @@ describe.skipIf(!bundleIsBuilt)("end-to-end — several windows", () => {
       }
 
       // Close the first window, then minimize the second. On Linux a window minimizes only under
-      // a window manager, which CI starts beside its X server.
+      // a window manager, which the project starts beside its private X server.
       expect(await stepWindowInMain(appUnderTest, firstWindowId, "close")).toStrictEqual({
         isOpen: false,
         isMinimized: false,

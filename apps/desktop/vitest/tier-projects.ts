@@ -113,6 +113,7 @@ const TIERS: readonly TestProjectInlineConfiguration[] = [
     },
     test: {
       name: "bundle",
+      globalSetup: "./vitest/electron-display.ts",
       environment: "node",
       include: ["tests/budget/**/*.test.ts"],
     },
@@ -138,6 +139,7 @@ const TIERS: readonly TestProjectInlineConfiguration[] = [
     },
     test: {
       name: "e2e",
+      globalSetup: "./vitest/electron-display.ts",
       environment: "node",
       include: ["tests/e2e/**/*.test.ts"],
       // Derived from the registered bounds, never written down: the launch budget, this tier's
@@ -164,6 +166,7 @@ const TIERS: readonly TestProjectInlineConfiguration[] = [
     },
     test: {
       name: "endurance",
+      globalSetup: "./vitest/electron-display.ts",
       environment: "node",
       include: ["tests/endurance/**/*.test.ts"],
       // Derived from this tier's own body allowance: hundreds of driven churn cycles with settling

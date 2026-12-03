@@ -263,7 +263,7 @@ mod tests {
     use interprocess::local_socket::tokio::Stream;
     use interprocess::os::unix::uds_local_socket::tokio::Stream as UnixSocketStream;
 
-    use super::{DesktopClientRequirement, compile};
+    use super::DesktopClientRequirement;
     use crate::code_signature::{CodeSignatureError, SignatureCheck};
     use crate::macos::caller_process::read_peer_process;
     use crate::macos::pinned_process::pin_running_process;

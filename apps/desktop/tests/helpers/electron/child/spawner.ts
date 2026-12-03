@@ -37,7 +37,7 @@ export const TEST_TIMEOUT_SLACK_MS = 3_000;
 
 /** What the spawner needs to start one child process. */
 export interface ChildSpawnOptions {
-  /** The executable to run: the Electron launcher, `xvfb-run` wrapping it, or Node. */
+  /** The executable to run: the Electron launcher or Node. */
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd: string;

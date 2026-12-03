@@ -19,20 +19,13 @@
 //   3. Electron starts with `--js-flags=--expose-gc`. Without it `globalThis.gc()` is unwired and
 //      the reading carries `globalGcAvailable` false for the suite to gate on.
 //
-// On Linux CI one Xvfb serves the whole job with `$DISPLAY` exported (see
-// `.github/actions/setup-electron-display/action.yml`), so `needsXvfb()` is false and the binary
-// is spawned directly. The `xvfb-run -a` arm is the fallback for a contributor with no display
-// server.
-
-import process from "node:process";
-
 import type { GcProbeReading } from "#main/probes/gc.js";
 import { UNOBTRUSIVE_WINDOWS_ENV } from "#main/windows/reveal.js";
 import { GC_PROBE_TAG } from "#shared/probe-tags.js";
 import { spawnChildCleanedUpAtSettleTime } from "./helpers/electron/child/cleanup.js";
 import { TEST_TIMEOUT_SLACK_MS } from "./helpers/electron/child/spawner.js";
 import { ELECTRON_BIN, MAIN_ENTRY_PATH, PACKAGE_ROOT } from "./helpers/fixture/bundle.js";
-import { needsXvfb } from "./helpers/display-readiness.js";
+import { electronTestDisplayArgs, electronTestEnvironment } from "./helpers/display/launch.js";
 import { createLaunchProfile } from "./helpers/launch/profile.js";
 import {
   ISOLATED_SERVICE_START_CEILING_MS,
@@ -96,37 +89,34 @@ export async function spawnElectronGcProbe(): Promise<GcProbeSpawnResult> {
 
   // A private profile keeps this Electron off the default profile's `SingletonLock`: a second
   // instance sees `gotTheLock === false` and exits 0 before the probe runs.
+  const environment = electronTestEnvironment(
+    {
+      SIDEKICKS_SMOKE_PROBE: undefined,
+      SIDEKICKS_GC_PROBE: "1",
+      [UNOBTRUSIVE_WINDOWS_ENV]: "1",
+    },
+    { serviceEnvironment: service.environment },
+  );
   const profile = createLaunchProfile("sidekicks-gc-test-");
 
   // `--js-flags=--expose-gc` must precede the entry script so Electron forwards it to V8; the
   // suite asserts `globalGcAvailable` to fail loudly without it.
   const electronArgs = [
     "--js-flags=--expose-gc",
+    ...electronTestDisplayArgs(),
     `--user-data-dir=${profile.directory}`,
     MAIN_ENTRY_PATH,
   ];
-  const spawnCommand = needsXvfb() ? "xvfb-run" : ELECTRON_BIN;
-  const spawnArguments = needsXvfb() ? ["-a", ELECTRON_BIN, ...electronArgs] : electronArgs;
-
-  // Strip SIDEKICKS_SMOKE_PROBE so the smoke branch, checked first in the main entrypoint,
-  // cannot fire ahead of the GC probe.
-  const { SIDEKICKS_SMOKE_PROBE: _smokeProbeSwitch, ...envWithoutSmoke } = process.env;
 
   return new Promise<GcProbeSpawnResult>((resolve) => {
     // The shared owner kills the whole process group at the end of the test, whatever its
     // outcome, then removes the profile.
     const managed = spawnChildCleanedUpAtSettleTime(
       {
-        command: spawnCommand,
-        args: spawnArguments,
+        command: ELECTRON_BIN,
+        args: electronArgs,
         cwd: PACKAGE_ROOT,
-        env: {
-          ...envWithoutSmoke,
-          ...service.environment,
-          SIDEKICKS_GC_PROBE: "1",
-          // No focus steal on the person's machine; see `src/main/windows/reveal.ts`.
-          [UNOBTRUSIVE_WINDOWS_ENV]: "1",
-        },
+        env: environment,
       },
       profile.remove,
     );

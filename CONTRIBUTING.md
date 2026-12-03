@@ -6,6 +6,12 @@ How work lands (branches, squash-merge, what CI and review mean on `develop`, th
 
 Install rustup, which installs the toolchain `rust-toolchain.toml` pins, and a C compiler for the crates `cc` builds (the bundled SQLite and the daemon's SQLite shell among them): Xcode's Command Line Tools on macOS, `gcc` on Linux, and Visual Studio's C++ build tools on Windows. Then run `pnpm install`.
 
+## Desktop tests
+
+On Linux or WSL, install `xvfb`, `xauth`, `openbox`, and `util-linux` to run the Electron tiers in the background. From the repository root, `pnpm turbo run test:e2e --filter=@ai-sidekicks/desktop` builds the fixtures and runs the tests. With the fixtures already built, `pnpm --dir apps/desktop exec vitest run --project=e2e` uses the same private display. Smoke, including the GC probe, bundle, and endurance also use a private display.
+
+On macOS and Windows, the main-unit, renderer, and headless browser tiers run locally. Native window tests run in the dedicated GitHub-hosted macOS job.
+
 ## Commits
 
 Conventional Commits: `type(scope): subject`. Types: `feat fix build chore ci docs perf refactor revert test`. The subject starts lowercase and the header is at most 72 characters. Scopes are package and crate nouns (`contracts`, `client-sdk`, `search`, `search-ranking`, `compression`, `markdown-parser`, `daemon`, `control-plane`, `desktop`, `cli`, `terminal`, `platforms`, `std`, `store`, `ipc`, `workspace`, `policy`, `workflow`, `provider`, `mcp`, `shell`, `agent`, `session`, `approval`, `queue`, `artifact`, `browser`, `recovery`) or `repo`, `crates` (a change across several of the Rust crates), `deps`, `ci`, `format`, `release`; the hook warns on anything else and does not block. Footers: `Refs: Plan-NNN` when the change belongs to a plan; `Co-Authored-By:` for AI-authored commits.

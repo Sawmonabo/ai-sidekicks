@@ -18,11 +18,6 @@
 // a timeout with no error. So every launch gets its own `--user-data-dir` under the system
 // temporary directory (`tests/helpers/launch/profile.ts`), removed as part of the close.
 //
-// Headless Linux needs an X server. `_electron.launch` takes an executable path, not a shell
-// command, so a per-spawn `xvfb-run` wrapper is not available; the CI job stands one Xvfb up for
-// the whole run and exports `$DISPLAY`, which every launch inherits through `process.env`. A hosted
-// runner has no GPU, so the software graphics switches are in `launch/args.ts`.
-
 import process from "node:process";
 
 import { _electron as electron } from "playwright";
@@ -38,6 +33,7 @@ import {
   withCleanupOutcome,
   withProfileRemoval,
 } from "../cleanup/disposition.js";
+import { electronTestEnvironment } from "../display/launch.js";
 import { MAIN_ENTRY_PATH } from "../fixture/bundle.js";
 import { startIsolatedService } from "../isolated-service.js";
 import { composeLaunchArgs } from "../launch/args.js";
@@ -163,16 +159,13 @@ async function launchApp(options: LaunchAppOptions): Promise<LaunchedApp> {
         ...(options.scenarioId === undefined ? {} : { fixtureScenarioId: options.scenarioId }),
         ...(options.appLink === undefined ? {} : { appLink: options.appLink }),
       }),
-      env: {
-        ...process.env,
-        ...options.env,
-        ...serviceEnvironment,
-        // An automated launch asks for an unobtrusive window: an ordinary macOS reveal activates
-        // the application, steals focus and switches Space. A fixture build honors this; a
-        // release build cannot (`src/main/windows/reveal.ts`). A launch whose test presses the
-        // window with the system's pointer needs it on screen and forward, so it asks for none.
-        [UNOBTRUSIVE_WINDOWS_ENV]: options.isWindowOnScreen === true ? "0" : "1",
-      } as Record<string, string>,
+      env: electronTestEnvironment(
+        {
+          ...options.env,
+          [UNOBTRUSIVE_WINDOWS_ENV]: options.isWindowOnScreen === true ? "0" : "1",
+        },
+        { serviceEnvironment, wantsShownWindow: options.isWindowOnScreen },
+      ),
       timeout: deadline.remainingMs(POST_READINESS_RESERVE_MS),
     });
   } catch (error: unknown) {

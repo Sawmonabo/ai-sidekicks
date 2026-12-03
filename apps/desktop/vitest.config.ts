@@ -31,6 +31,7 @@ const config: ViteUserConfig = defineConfig({
       {
         test: {
           name: "smoke",
+          globalSetup: "./vitest/electron-display.ts",
           environment: "node",
           // The files directly under `tests/`, and only those: the Electron-spawning probes.
           // `tests/**/*.test.ts` would pull every tier under `tests/<tier>/**` into this node
