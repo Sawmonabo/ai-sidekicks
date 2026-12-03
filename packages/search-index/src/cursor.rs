@@ -1,7 +1,5 @@
 //! Cursors over the rows a phrase matches in one segment, with how often it matches each row.
 
-pub mod token;
-
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, SegmentReader, TERMINATED};
 
@@ -12,24 +10,91 @@ use token::{
     word_union,
 };
 
+pub(crate) mod token;
+
 /// What a cursor is opened for: scoring needs each phrase's count per row; marking needs where in
 /// the row each phrase sits, so every phrase reads positions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CursorPurpose {
+pub(crate) enum CursorPurpose {
+    /// Reads how many times a phrase matches for ranking.
     Score,
+    /// Reads where a phrase matches for highlighting.
     Mark,
 }
 
 /// How many rows a cursor will be asked for: every row it holds, walked, or at most this many,
 /// each sought.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowsAsked {
+pub(crate) enum RowsAsked {
+    /// Walks every row the cursor holds.
     Every,
+    /// Seeks at most this many rows.
     AtMost(u64),
 }
 
+/// A phrase's rows: one token's, or a typed word of several tokens, whose rows hold its tokens next
+/// to each other in order.
+pub(crate) enum PhraseCursor {
+    /// A phrase of one token.
+    Token(TokenCursor),
+    /// A phrase of several consecutive tokens.
+    Sequence(SequenceCursor),
+}
+
+/// A typed word of several tokens: the rows where every token sits right after the one before,
+/// walked from its rarest token or pair of neighbors. A row's positions are read only where every
+/// token and pair term is, and only once a row is asked: a check of one row reads them there alone,
+/// never at rows a cursor passes on the way.
+pub(crate) struct SequenceCursor {
+    /// The cursors that give places, then each pair term that filters.
+    cursors: Vec<TokenCursor>,
+    /// How many of `cursors` give places.
+    positioned: usize,
+    /// For each token in order, the cursor holding its places and how many places before the token
+    /// that cursor holds them: one for a token read as its pair's second, zero for the rest.
+    parts: Vec<(usize, u32)>,
+    leader: usize,
+    /// The row the cursor is on; `None` until a row is first asked of it.
+    doc: Option<DocId>,
+    starts: Vec<u32>,
+    /// Each positioned cursor's places in the current row.
+    places: Vec<Vec<u32>>,
+}
+
+/// A segment's phrase cursors for rows asked in increasing order, opened only at the first row
+/// that can match: a long prefix's cursor reads every word it begins, so a row the four-character
+/// prefix field's term lacks is turned away first, and a segment where no row asked can match
+/// reads none of the words.
+pub(crate) struct GatedCursors<'a> {
+    segment: &'a SegmentReader,
+    fields: &'a IndexFields,
+    phrases: &'a [Phrase],
+    purpose: CursorPurpose,
+    asked: RowsAsked,
+    // The four-character field's postings of each phrase that is a longer prefix: they hold every
+    // row the prefix's words hold.
+    filters: Vec<TokenCursor>,
+    cursors: GatedState,
+}
+
+enum GatedState {
+    Closed,
+    Open(Vec<PhraseCursor>),
+    NoRowMatches,
+}
+
+/// How a row asked of `GatedCursors` stands.
+pub(crate) enum RowMatch<'c> {
+    /// Every phrase matches the row; the cursors sit on it.
+    Matches(&'c mut [PhraseCursor]),
+    /// The row misses a phrase.
+    Misses,
+    /// No row of the segment matches every phrase.
+    NoRowMatches,
+}
+
 /// Opens `phrase`'s cursor in `segment`, or `None` when no row of the segment can match it.
-pub fn open_phrase_cursor(
+pub(crate) fn open_phrase_cursor(
     segment: &SegmentReader,
     fields: &IndexFields,
     phrase: &Phrase,
@@ -148,7 +213,7 @@ pub fn open_phrase_cursor(
 
 /// Every phrase's cursor in `segment`, in phrase order, or `None` when no row of the segment can
 /// match one of them.
-pub fn open_cursors(
+pub(crate) fn open_cursors(
     segment: &SegmentReader,
     fields: &IndexFields,
     phrases: &[Phrase],
@@ -166,45 +231,13 @@ pub fn open_cursors(
 }
 
 /// Whether every phrase matches row `doc`, each cursor moved there or past it.
-pub fn all_on(cursors: &mut [PhraseCursor], doc: DocId) -> bool {
+pub(crate) fn all_on(cursors: &mut [PhraseCursor], doc: DocId) -> bool {
     cursors.iter_mut().all(|cursor| cursor.matches_at(doc))
-}
-
-/// A segment's phrase cursors for rows asked in increasing order, opened only at the first row
-/// that can match: a long prefix's cursor reads every word it begins, so a row the four-character
-/// prefix field's term lacks is turned away first, and a segment where no row asked can match
-/// reads none of the words.
-pub struct GatedCursors<'a> {
-    segment: &'a SegmentReader,
-    fields: &'a IndexFields,
-    phrases: &'a [Phrase],
-    purpose: CursorPurpose,
-    asked: RowsAsked,
-    // The four-character field's postings of each phrase that is a longer prefix: they hold every
-    // row the prefix's words hold.
-    filters: Vec<TokenCursor>,
-    cursors: GatedState,
-}
-
-enum GatedState {
-    Closed,
-    Open(Vec<PhraseCursor>),
-    NoRowMatches,
-}
-
-/// How a row asked of `GatedCursors` stands.
-pub enum RowMatch<'c> {
-    /// Every phrase matches the row; the cursors sit on it.
-    Matches(&'c mut [PhraseCursor]),
-    /// The row misses a phrase.
-    Misses,
-    /// No row of the segment matches every phrase.
-    NoRowMatches,
 }
 
 impl<'a> GatedCursors<'a> {
     /// The gate of `phrases` in `segment`, its cursors not yet opened, for at most `asked` rows.
-    pub fn new(
+    pub(crate) fn new(
         segment: &'a SegmentReader,
         fields: &'a IndexFields,
         phrases: &'a [Phrase],
@@ -217,12 +250,11 @@ impl<'a> GatedCursors<'a> {
             let Some(term) = phrase.long_prefix_field_term(fields) else {
                 continue;
             };
-            match term_cursor(segment, &term, IndexRecordOption::Basic)? {
-                Some(filter) => filters.push(filter),
-                None => {
-                    cursors = GatedState::NoRowMatches;
-                    break;
-                }
+            if let Some(filter) = term_cursor(segment, &term, IndexRecordOption::Basic)? {
+                filters.push(filter);
+            } else {
+                cursors = GatedState::NoRowMatches;
+                break;
             }
         }
         Ok(GatedCursors {
@@ -238,7 +270,7 @@ impl<'a> GatedCursors<'a> {
 
     /// Whether row `doc` matches every phrase, opening the cursors at the first row the filters
     /// admit.
-    pub fn at(&mut self, doc: DocId) -> tantivy::Result<RowMatch<'_>> {
+    pub(crate) fn at(&mut self, doc: DocId) -> tantivy::Result<RowMatch<'_>> {
         if matches!(self.cursors, GatedState::NoRowMatches) {
             return Ok(RowMatch::NoRowMatches);
         }
@@ -269,22 +301,15 @@ impl<'a> GatedCursors<'a> {
                     RowMatch::Misses
                 }
             }
-            _ => RowMatch::NoRowMatches,
+            GatedState::Closed | GatedState::NoRowMatches => RowMatch::NoRowMatches,
         })
     }
-}
-
-/// A phrase's rows: one token's, or a typed word of several tokens, whose rows hold its tokens next
-/// to each other in order.
-pub enum PhraseCursor {
-    Token(TokenCursor),
-    Sequence(SequenceCursor),
 }
 
 impl PhraseCursor {
     /// The row the cursor is on, `TERMINATED` past the last; a typed word finds its first row the
     /// first time a row is asked of it.
-    pub fn doc(&mut self) -> DocId {
+    pub(crate) fn doc(&mut self) -> DocId {
         match self {
             PhraseCursor::Token(token) => token.doc(),
             PhraseCursor::Sequence(sequence) => sequence.doc(),
@@ -292,7 +317,7 @@ impl PhraseCursor {
     }
 
     /// Moves to the next row the phrase matches.
-    pub fn advance(&mut self) -> DocId {
+    pub(crate) fn advance(&mut self) -> DocId {
         match self {
             PhraseCursor::Token(token) => token.advance(),
             PhraseCursor::Sequence(sequence) => sequence.advance(),
@@ -301,7 +326,7 @@ impl PhraseCursor {
 
     /// Moves to the first row at or after `target` the phrase matches; a cursor already there
     /// stays.
-    pub fn seek(&mut self, target: DocId) -> DocId {
+    pub(crate) fn seek(&mut self, target: DocId) -> DocId {
         match self {
             PhraseCursor::Token(token) => token.seek(target),
             PhraseCursor::Sequence(sequence) => sequence.seek(target),
@@ -310,7 +335,7 @@ impl PhraseCursor {
 
     /// Whether the phrase matches row `target`, at or after the cursor's row, a typed word's
     /// positions read only there. After a miss, only `matches_at` and `seek` go on from `target`.
-    pub fn matches_at(&mut self, target: DocId) -> bool {
+    pub(crate) fn matches_at(&mut self, target: DocId) -> bool {
         match self {
             PhraseCursor::Token(token) => token.seek(target) == target,
             PhraseCursor::Sequence(sequence) => sequence.matches_at(target),
@@ -318,7 +343,11 @@ impl PhraseCursor {
     }
 
     /// How many times the phrase occurs in the current row.
-    pub fn frequency(&mut self) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "token positions are limited to u32"
+    )]
+    pub(crate) fn frequency(&mut self) -> u32 {
         match self {
             PhraseCursor::Token(token) => token.frequency(),
             PhraseCursor::Sequence(sequence) => sequence.starts.len() as u32,
@@ -327,7 +356,11 @@ impl PhraseCursor {
 
     /// The positions of every token the phrase covers in the current row, ascending, into `marked`.
     /// The cursor must be opened for `CursorPurpose::Mark`.
-    pub fn marked_positions(&mut self, marked: &mut Vec<u32>) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "phrase widths fit in u32 token positions"
+    )]
+    pub(crate) fn marked_positions(&mut self, marked: &mut Vec<u32>) {
         match self {
             PhraseCursor::Token(token) => token.positions(marked),
             PhraseCursor::Sequence(sequence) => {
@@ -343,32 +376,12 @@ impl PhraseCursor {
     }
 
     /// The rows the cursor can visit at most, counted with deleted rows.
-    pub fn cost(&self) -> u64 {
+    pub(crate) fn cost(&self) -> u64 {
         match self {
             PhraseCursor::Token(token) => token.cost(),
             PhraseCursor::Sequence(sequence) => sequence.cursors[sequence.leader].cost(),
         }
     }
-}
-
-/// A typed word of several tokens: the rows where every token sits right after the one before,
-/// walked from its rarest token or pair of neighbors. A row's positions are read only where every
-/// token and pair term is, and only once a row is asked: a check of one row reads them there alone,
-/// never at rows a cursor passes on the way.
-pub struct SequenceCursor {
-    /// The cursors that give places, then each pair term that filters.
-    cursors: Vec<TokenCursor>,
-    /// How many of `cursors` give places.
-    positioned: usize,
-    /// For each token in order, the cursor holding its places and how many places before the token
-    /// that cursor holds them: one for a token read as its pair's second, zero for the rest.
-    parts: Vec<(usize, u32)>,
-    leader: usize,
-    /// The row the cursor is on; `None` until a row is first asked of it.
-    doc: Option<DocId>,
-    starts: Vec<u32>,
-    /// Each positioned cursor's places in the current row.
-    places: Vec<Vec<u32>>,
 }
 
 impl SequenceCursor {
@@ -458,6 +471,10 @@ impl SequenceCursor {
 
     // The places where the first part starts a full run of the parts in the current row, each
     // positioned cursor's places read once.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "phrase widths fit in u32 token positions"
+    )]
     fn collect_starts(&mut self) -> bool {
         for (cursor, places) in self.cursors.iter_mut().zip(self.places.iter_mut()) {
             cursor.positions(places);

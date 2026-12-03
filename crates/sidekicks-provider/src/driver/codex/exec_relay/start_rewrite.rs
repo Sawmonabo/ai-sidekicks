@@ -105,16 +105,16 @@ pub(super) fn wrap_start(params: &mut Map<String, Value>, wrapped: &WrappedStart
     // The executor restores its own snapshot only for a login shell's words, which the wrapper's
     // now stand ahead of.
     params.remove("shellSnapshot");
-    let mut words: Vec<String> = params
-        .get("argv")
-        .and_then(Value::as_array)
-        .map(|words| {
-            words
-                .iter()
-                .filter_map(|word| word.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut words: Vec<String> =
+        params
+            .get("argv")
+            .and_then(Value::as_array)
+            .map_or_default(|words| {
+                words
+                    .iter()
+                    .filter_map(|word| word.as_str().map(str::to_owned))
+                    .collect()
+            });
     if WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN {
         run_login_line_without_login(&mut words);
     }

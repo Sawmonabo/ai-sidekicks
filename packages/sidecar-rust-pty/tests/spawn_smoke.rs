@@ -8,12 +8,12 @@
 
 #![cfg(windows)]
 
-mod common;
-
 use sidecar_rust_pty::protocol::SpawnRequest;
 use sidecar_rust_pty::session::PtySessionRegistry;
 
 use common::{assert_hello_then_clean_exit, drain_until_exit, empty_env};
+
+mod common;
 
 /// `cmd.exe /c` returns the command's exit code, so `echo hello` exits 0 with `signal_code` `None`.
 /// `kill` is not exercised.
@@ -27,7 +27,7 @@ async fn spawn_smoke_cmd_exe_echo_hello_exits_zero() {
             command: r"C:\Windows\System32\cmd.exe".to_string(),
             args: vec!["/c".to_string(), "echo hello".to_string()],
             env: empty_env(),
-            cwd: r#"C:\"#.to_string(),
+            cwd: r"C:\".to_string(),
             rows: 24,
             cols: 80,
             terminal_name: None,

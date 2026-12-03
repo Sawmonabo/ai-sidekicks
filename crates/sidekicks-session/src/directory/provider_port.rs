@@ -323,8 +323,7 @@ impl SessionDirectoryProviderPort {
             output_speed: binding.output_speed,
             options: binding
                 .options
-                .map(|options| options.as_slice().to_vec())
-                .unwrap_or_default(),
+                .map_or_default(|options| options.as_slice().to_vec()),
             row_values,
             // No saved agent definition reaches a spawn yet.
             subagent_policy: Some(SubagentPolicy::from_helper_limit(

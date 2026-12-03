@@ -4,54 +4,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::{IndexRow, IndexRowKind, IndexRowTag};
-
 use super::support::row;
-
-/// How many of each thing the set holds.
-#[derive(Clone, Copy, Debug)]
-pub struct SeededSetSize {
-    pub sessions: usize,
-    pub messages: usize,
-    pub groups: usize,
-    pub tags: usize,
-}
-
-#[cfg(feature = "measurements")]
-impl SeededSetSize {
-    /// The endurance tier's sizes at `scale`: scale 1 is 10,000 sessions and 1M messages, and
-    /// every count grows with it.
-    pub fn at_scale(scale: usize) -> SeededSetSize {
-        SeededSetSize {
-            sessions: 10_000 * scale,
-            messages: 1_000_000 * scale,
-            groups: 1_000 * scale,
-            tags: 30_000 * scale,
-        }
-    }
-}
-
-/// What the set says besides its rows: each group's members in session id order.
-pub struct SeededDirectory {
-    pub group_members: Vec<(u64, Vec<u64>)>,
-}
-
-// mulberry32: integer arithmetic only, so a seed always draws the same sequence.
-struct Mulberry(u32);
-
-impl Mulberry {
-    fn next(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x6d2b79f5);
-        let seed = self.0;
-        let mut mixed = (seed ^ (seed >> 15)).wrapping_mul(1 | seed);
-        mixed = (mixed.wrapping_add((mixed ^ (mixed >> 7)).wrapping_mul(61 | mixed))) ^ mixed;
-        f64::from(mixed ^ (mixed >> 14)) / 4_294_967_296.0
-    }
-
-    fn pick(&mut self, count: usize) -> usize {
-        (self.next() * count as f64).floor() as usize
-    }
-}
+use crate::{IndexRow, IndexRowKind, IndexRowTag};
 
 const SYLLABLES: [&str; 14] = [
     "ka", "lo", "mi", "ne", "ru", "ta", "vo", "zi", "pe", "sa", "do", "fu", "gri", "ble",
@@ -62,9 +16,39 @@ const TAG_ROOTS: [&str; 10] = [
 const VOCABULARY: usize = 20_000;
 // Every session's last activity: 2026-10-06T12:00:00.000Z.
 const SEEDED_AT_MS: i64 = 1_791_288_000_000;
+/// How many of each thing the set holds.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SeededSetSize {
+    pub sessions: usize,
+    pub messages: usize,
+    pub groups: usize,
+    pub tags: usize,
+}
+
+/// What the set says besides its rows: each group's members in session id order.
+pub(super) struct SeededDirectory {
+    pub group_members: Vec<(u64, Vec<u64>)>,
+}
+
+// mulberry32: integer arithmetic only, so a seed always draws the same sequence.
+struct Mulberry(u32);
+
+#[cfg(feature = "measurements")]
+impl SeededSetSize {
+    /// The endurance tier's sizes at `scale`: scale 1 is 10,000 sessions and 1M messages, and
+    /// every count grows with it.
+    pub(super) fn at_scale(scale: usize) -> SeededSetSize {
+        SeededSetSize {
+            sessions: 10_000 * scale,
+            messages: 1_000_000 * scale,
+            groups: 1_000 * scale,
+            tags: 30_000 * scale,
+        }
+    }
+}
 
 /// The set's word at `index` of its 20,000; low indexes are the common words.
-pub fn word_at(index: usize) -> String {
+pub(super) fn word_at(index: usize) -> String {
     let mut remaining = index + 1;
     let mut word = String::new();
     while remaining > 0 {
@@ -78,7 +62,13 @@ pub fn word_at(index: usize) -> String {
 /// the groups' members. Keys follow the daemon's scheme: a message's key is
 /// its rowid times four, a title's its session's rowid times four plus one, a group's name its
 /// rowid times four plus two, a tag's its rowid times four plus three.
-pub fn generate(size: SeededSetSize, mut emit: impl FnMut(IndexRow)) -> SeededDirectory {
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "the seeded word distribution yields small nonnegative vocabulary indices"
+)]
+pub(super) fn generate(size: SeededSetSize, mut emit: impl FnMut(IndexRow)) -> SeededDirectory {
     let mut random = Mulberry(7);
     let words: Vec<String> = (0..VOCABULARY).map(word_at).collect();
     let zipf = |random: &mut Mulberry| -> usize {
@@ -153,5 +143,25 @@ pub fn generate(size: SeededSetSize, mut emit: impl FnMut(IndexRow)) -> SeededDi
     }
     SeededDirectory {
         group_members: members.into_iter().collect(),
+    }
+}
+
+impl Mulberry {
+    fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x6d2b_79f5);
+        let seed = self.0;
+        let mut mixed = (seed ^ (seed >> 15)).wrapping_mul(1 | seed);
+        mixed = (mixed.wrapping_add((mixed ^ (mixed >> 7)).wrapping_mul(0x3d | mixed))) ^ mixed;
+        f64::from(mixed ^ (mixed >> 14)) / 4_294_967_296.0
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        reason = "maps the seeded unit interval onto a nonnegative fixture index"
+    )]
+    fn pick(&mut self, count: usize) -> usize {
+        (self.next() * count as f64).floor() as usize
     }
 }

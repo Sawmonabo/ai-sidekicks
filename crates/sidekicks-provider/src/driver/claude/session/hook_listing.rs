@@ -141,8 +141,7 @@ pub(crate) async fn read_claude_hook_listing(
     let mut listed: Vec<ListedHook> = reply.hooks?.0.into_iter().filter_map(read_hook).collect();
     let errors = reply
         .errors
-        .map(|errors| errors.0)
-        .unwrap_or_default()
+        .map_or_default(|errors| errors.0)
         .into_iter()
         .filter_map(read_settings_error)
         .collect();

@@ -459,8 +459,7 @@ impl ClaudeSessionControls {
                 .lock()
                 .followers
                 .get(&session_id)
-                .map(|followers| followers.values().cloned().collect())
-                .unwrap_or_default();
+                .map_or_default(|followers| followers.values().cloned().collect());
             // Read only for a session someone follows, since each read checks every entry again.
             if !listeners.is_empty()
                 && let Some(current) = (self.read_commands)(session_id)

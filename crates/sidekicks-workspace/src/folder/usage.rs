@@ -289,8 +289,7 @@ impl RepoFolderUsage {
 /// sessions read orders them, a holder not yet bound last, then the first by id.
 pub fn earliest_live_holder_sql(mount_id: &str, excluded_session_id: Option<&str>) -> String {
     let excluded = excluded_session_id
-        .map(|session_id| format!(" AND hold.session_id <> {session_id}"))
-        .unwrap_or_default();
+        .map_or_default(|session_id| format!(" AND hold.session_id <> {session_id}"));
     format!(
         "(SELECT hold.session_id
           FROM managed_folder_holds AS hold

@@ -15,7 +15,11 @@ use crate::{MatchRange, SearchQuery, SessionFind};
 
 /// The session's live `event` rows matching every phrase, newest first, each with the number of
 /// tokens `mark_matches` marks in it.
-pub fn find_in_session(
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "index keys are exact in f64 below 2^53"
+)]
+pub(crate) fn find_in_session(
     version: &IndexVersion,
     session_key: u64,
     query: &SearchQuery,
@@ -67,36 +71,13 @@ pub fn find_in_session(
     })
 }
 
-fn counts_need_positions(phrases: &[Phrase]) -> bool {
-    phrases.iter().any(|phrase| phrase.parts.len() > 1)
-        || phrases.iter().enumerate().any(|(index, phrase)| {
-            phrases[index + 1..]
-                .iter()
-                .any(|other| phrase.can_share_a_token_with(other))
-        })
-}
-
-fn row_match_count(
-    cursors: &mut [PhraseCursor],
-    purpose: CursorPurpose,
-    marked: &mut Vec<u32>,
-) -> u32 {
-    if purpose == CursorPurpose::Score {
-        return cursors.iter_mut().map(PhraseCursor::frequency).sum();
-    }
-    let mut every_marked: Vec<u32> = Vec::new();
-    for cursor in cursors.iter_mut() {
-        cursor.marked_positions(marked);
-        every_marked.extend_from_slice(marked);
-    }
-    every_marked.sort_unstable();
-    every_marked.dedup();
-    every_marked.len() as u32
-}
-
 /// Where the query's phrases match in `text`, in order: each token a phrase occurrence covers, in
 /// UTF-16 code units, once however many phrases cover it.
-pub fn mark_matches(text: &str, query: &SearchQuery) -> Vec<MatchRange> {
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "phrase widths fit in u32 token positions"
+)]
+pub(crate) fn mark_matches(text: &str, query: &SearchQuery) -> Vec<MatchRange> {
     let phrases = query_phrases(query);
     let tokens = tokenize(text);
     let mut marked = vec![false; tokens.len()];
@@ -124,4 +105,34 @@ pub fn mark_matches(text: &str, query: &SearchQuery) -> Vec<MatchRange> {
             end: token.end,
         })
         .collect()
+}
+fn counts_need_positions(phrases: &[Phrase]) -> bool {
+    phrases.iter().any(|phrase| phrase.parts.len() > 1)
+        || phrases.iter().enumerate().any(|(index, phrase)| {
+            phrases[index + 1..]
+                .iter()
+                .any(|other| phrase.can_share_a_token_with(other))
+        })
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "matches are distinct u32 token positions"
+)]
+fn row_match_count(
+    cursors: &mut [PhraseCursor],
+    purpose: CursorPurpose,
+    marked: &mut Vec<u32>,
+) -> u32 {
+    if purpose == CursorPurpose::Score {
+        return cursors.iter_mut().map(PhraseCursor::frequency).sum();
+    }
+    let mut every_marked: Vec<u32> = Vec::new();
+    for cursor in cursors.iter_mut() {
+        cursor.marked_positions(marked);
+        every_marked.extend_from_slice(marked);
+    }
+    every_marked.sort_unstable();
+    every_marked.dedup();
+    every_marked.len() as u32
 }

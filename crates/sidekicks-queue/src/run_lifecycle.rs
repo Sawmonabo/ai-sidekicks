@@ -270,8 +270,7 @@ impl QueueRunLifecycle {
             .lock()
             .ends_awaiting_interrupt
             .get(hold.key())
-            .map(|run_ids| run_ids.iter().copied().collect())
-            .unwrap_or_default();
+            .map_or_default(|run_ids| run_ids.iter().copied().collect());
         awaiting
             .into_iter()
             .filter(|run_id| !self.deps.delivery.is_held_for_interrupt(*run_id))

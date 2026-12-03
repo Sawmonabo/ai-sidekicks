@@ -315,7 +315,5 @@ async fn take_in_turn(
 
 // The words a take's error adds when the withdrawal after it failed too.
 fn describe_withdrawal_failure(withdrawal: Option<&(dyn Error + Send + Sync + 'static)>) -> String {
-    withdrawal
-        .map(|error| format!(", nor withdrawn: {}", describe_error(error)))
-        .unwrap_or_default()
+    withdrawal.map_or_default(|error| format!(", nor withdrawn: {}", describe_error(error)))
 }

@@ -30,7 +30,7 @@ pub enum McpResourceSource {
         /// The binding the session serves the server from.
         binding: McpServerBindingRef,
         /// How the server is reached.
-        reach: McpServerReach,
+        reach: Box<McpServerReach>,
     },
     /// The provider holds the server's sign-in or makes its credentials itself, which the daemon
     /// never reads, so the daemon cannot reach it.

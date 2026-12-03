@@ -13,8 +13,57 @@ use tantivy_common::BitSet;
 use super::RowsAsked;
 use crate::schema::{IndexFields, PREFIX_FIELD_COUNT};
 
+/// One token's rows: a single term's postings, the postings of every term a prefix begins merged,
+/// or, where only counts are read at many rows, the terms a longer prefix begins summed per row.
+pub(crate) enum TokenCursor {
+    /// A single term's postings, boxed to keep its decoded block out of the cursor.
+    Term(Box<SegmentPostings>),
+    /// A prefix's matching terms merged in row order.
+    Union(UnionCursor),
+    /// A prefix's matching terms counted per row.
+    Summed(Box<SummedRows>),
+}
+
+/// Every row a prefix's words hold in one segment, deleted rows included, with the words' counts
+/// summed per row.
+pub(crate) enum SummedRows {
+    /// The rows as a bit set, and a count for every row of the segment, zero where no word is.
+    Dense {
+        /// The rows with at least one posting.
+        rows: BitSetDocSet,
+        /// Each row's count, indexed by row id.
+        counts: Vec<u32>,
+    },
+    /// The rows ascending, each row's count, and the place of the current row.
+    Listed {
+        /// The matching row ids in order.
+        rows: Vec<DocId>,
+        /// Each matching row's count in the same order.
+        counts: Vec<u32>,
+        /// The position in `rows` of the current row.
+        place: usize,
+    },
+}
+
+/// Several terms' postings merged into one ascending walk: the postings on the current row, and the
+/// rest in a heap by the row each is on.
+pub(crate) struct UnionCursor {
+    postings: Vec<SegmentPostings>,
+    waiting: BinaryHeap<Reverse<(DocId, usize)>>,
+    current: Vec<usize>,
+    doc: DocId,
+}
+
+// A long prefix's words in a segment's text: `Pinned` where its first four characters, the cut a
+// prefix field or pair term holds, begin no word it does not, so a term holding the cut holds
+// exactly the prefix's places; otherwise every word it begins, in term order.
+pub(super) enum PrefixWords {
+    Pinned,
+    Listed(Vec<TermInfo>),
+}
+
 /// The postings of one term in `segment`, or `None` when the segment lacks the term.
-pub fn term_cursor(
+pub(crate) fn term_cursor(
     segment: &SegmentReader,
     term: &Term,
     record: IndexRecordOption,
@@ -71,7 +120,8 @@ pub(super) fn prefix_cursor(
         return word_union(segment, field, term_infos, IndexRecordOption::WithFreqs);
     }
     let summed = if postings * SPARSE_POSTINGS_PER_ROW < u64::from(segment.max_doc()) {
-        let mut entries = Vec::with_capacity(postings as usize);
+        let mut entries =
+            Vec::with_capacity(usize::try_from(postings).expect("sparse postings fit in memory"));
         for_each_posting(&inverted, term_infos, |doc, frequency| {
             entries.push((doc, frequency));
         })?;
@@ -114,39 +164,97 @@ pub(super) fn word_union(
     })
 }
 
-// Hands `visit` each word's rows with its count there, a term at a time, through one block reader
-// reset to each term in turn.
-fn for_each_posting(
-    inverted: &InvertedIndexReader,
-    term_infos: &[TermInfo],
-    mut visit: impl FnMut(DocId, u32),
-) -> tantivy::Result<()> {
-    let Some((first, rest)) = term_infos.split_first() else {
-        return Ok(());
-    };
-    let mut block =
-        inverted.read_block_postings_from_terminfo(first, IndexRecordOption::WithFreqs)?;
-    let mut terms = rest.iter();
-    loop {
-        while !block.docs().is_empty() {
-            for (doc, frequency) in block.docs().iter().zip(block.freqs()) {
-                visit(*doc, *frequency);
-            }
-            block.advance();
-        }
-        let Some(term_info) = terms.next() else {
-            return Ok(());
-        };
-        inverted.reset_block_postings_from_terminfo(term_info, &mut block)?;
+// Where every term of `field` that `prefix` begins sits in `segment`'s term dictionary, in term
+// order.
+pub(super) fn prefix_term_infos(
+    segment: &SegmentReader,
+    field: Field,
+    prefix: &str,
+) -> tantivy::Result<Vec<TermInfo>> {
+    let inverted = segment.inverted_index(field)?;
+    let mut stream = inverted
+        .terms()
+        .range()
+        .ge(prefix.as_bytes())
+        .into_stream()?;
+    let mut term_infos = Vec::new();
+    while stream.advance() && stream.key().starts_with(prefix.as_bytes()) {
+        term_infos.push(stream.value().clone());
     }
+    Ok(term_infos)
 }
 
-// A long prefix's words in a segment's text: `Pinned` where its first four characters, the cut a
-// prefix field or pair term holds, begin no word it does not, so a term holding the cut holds
-// exactly the prefix's places; otherwise every word it begins, in term order.
-pub(super) enum PrefixWords {
-    Pinned,
-    Listed(Vec<TermInfo>),
+impl TokenCursor {
+    /// The row the cursor is on, `TERMINATED` past the last.
+    pub(crate) fn doc(&self) -> DocId {
+        match self {
+            TokenCursor::Term(postings) => postings.doc(),
+            TokenCursor::Union(union) => union.doc,
+            TokenCursor::Summed(summed) => summed.doc(),
+        }
+    }
+
+    /// Moves to the next row.
+    pub(crate) fn advance(&mut self) -> DocId {
+        match self {
+            TokenCursor::Term(postings) => postings.advance(),
+            TokenCursor::Union(union) => union.advance(),
+            TokenCursor::Summed(summed) => summed.advance(),
+        }
+    }
+
+    /// Moves to the first row at or after `target`; a cursor already there stays.
+    pub(crate) fn seek(&mut self, target: DocId) -> DocId {
+        match self {
+            TokenCursor::Term(postings) if postings.doc() >= target => postings.doc(),
+            TokenCursor::Term(postings) => postings.seek(target),
+            TokenCursor::Union(union) => union.seek(target),
+            TokenCursor::Summed(summed) => summed.seek(target),
+        }
+    }
+
+    /// How many times the token occurs in the current row.
+    pub(crate) fn frequency(&mut self) -> u32 {
+        match self {
+            TokenCursor::Term(postings) => postings.term_freq(),
+            TokenCursor::Union(union) => union
+                .current
+                .iter()
+                .map(|index| union.postings[*index].term_freq())
+                .sum(),
+            TokenCursor::Summed(summed) => summed.frequency(),
+        }
+    }
+
+    /// The token's positions in the current row, ascending, into `positions`.
+    pub(crate) fn positions(&mut self, positions: &mut Vec<u32>) {
+        positions.clear();
+        match self {
+            TokenCursor::Term(postings) => postings.append_positions_with_offset(0, positions),
+            TokenCursor::Union(union) => {
+                for index in &union.current {
+                    union.postings[*index].append_positions_with_offset(0, positions);
+                }
+                positions.sort_unstable();
+            }
+            TokenCursor::Summed(_) => {
+                unreachable!("a summed prefix is opened only where no positions are read")
+            }
+        }
+    }
+
+    /// The rows the cursor can visit, counted with deleted rows.
+    pub(crate) fn cost(&self) -> u64 {
+        match self {
+            TokenCursor::Term(postings) => u64::from(postings.doc_freq()),
+            TokenCursor::Union(union) => union
+                .postings
+                .iter()
+                .map(|postings| u64::from(postings.doc_freq()))
+                .sum(),
+            TokenCursor::Summed(summed) => summed.rows(),
+        }
+    }
 }
 
 impl PrefixWords {
@@ -181,51 +289,6 @@ impl PrefixWords {
             PrefixWords::Pinned
         })
     }
-}
-
-// Where every term of `field` that `prefix` begins sits in `segment`'s term dictionary, in term
-// order.
-pub(super) fn prefix_term_infos(
-    segment: &SegmentReader,
-    field: Field,
-    prefix: &str,
-) -> tantivy::Result<Vec<TermInfo>> {
-    let inverted = segment.inverted_index(field)?;
-    let mut stream = inverted
-        .terms()
-        .range()
-        .ge(prefix.as_bytes())
-        .into_stream()?;
-    let mut term_infos = Vec::new();
-    while stream.advance() && stream.key().starts_with(prefix.as_bytes()) {
-        term_infos.push(stream.value().clone());
-    }
-    Ok(term_infos)
-}
-
-/// One token's rows: a single term's postings, the postings of every term a prefix begins merged,
-/// or, where only counts are read at many rows, the terms a longer prefix begins summed per row.
-pub enum TokenCursor {
-    // Boxed: a term's postings hold a decoded block inline, many times a union's size.
-    Term(Box<SegmentPostings>),
-    Union(UnionCursor),
-    Summed(Box<SummedRows>),
-}
-
-/// Every row a prefix's words hold in one segment, deleted rows included, with the words' counts
-/// summed per row.
-pub enum SummedRows {
-    /// The rows as a bit set, and a count for every row of the segment, zero where no word is.
-    Dense {
-        rows: BitSetDocSet,
-        counts: Vec<u32>,
-    },
-    /// The rows ascending, each row's count, and the place of the current row.
-    Listed {
-        rows: Vec<DocId>,
-        counts: Vec<u32>,
-        place: usize,
-    },
 }
 
 impl SummedRows {
@@ -291,88 +354,6 @@ impl SummedRows {
             SummedRows::Listed { rows, .. } => rows.len() as u64,
         }
     }
-}
-
-impl TokenCursor {
-    /// The row the cursor is on, `TERMINATED` past the last.
-    pub fn doc(&self) -> DocId {
-        match self {
-            TokenCursor::Term(postings) => postings.doc(),
-            TokenCursor::Union(union) => union.doc,
-            TokenCursor::Summed(summed) => summed.doc(),
-        }
-    }
-
-    /// Moves to the next row.
-    pub fn advance(&mut self) -> DocId {
-        match self {
-            TokenCursor::Term(postings) => postings.advance(),
-            TokenCursor::Union(union) => union.advance(),
-            TokenCursor::Summed(summed) => summed.advance(),
-        }
-    }
-
-    /// Moves to the first row at or after `target`; a cursor already there stays.
-    pub fn seek(&mut self, target: DocId) -> DocId {
-        match self {
-            TokenCursor::Term(postings) if postings.doc() >= target => postings.doc(),
-            TokenCursor::Term(postings) => postings.seek(target),
-            TokenCursor::Union(union) => union.seek(target),
-            TokenCursor::Summed(summed) => summed.seek(target),
-        }
-    }
-
-    /// How many times the token occurs in the current row.
-    pub fn frequency(&mut self) -> u32 {
-        match self {
-            TokenCursor::Term(postings) => postings.term_freq(),
-            TokenCursor::Union(union) => union
-                .current
-                .iter()
-                .map(|index| union.postings[*index].term_freq())
-                .sum(),
-            TokenCursor::Summed(summed) => summed.frequency(),
-        }
-    }
-
-    /// The token's positions in the current row, ascending, into `positions`.
-    pub fn positions(&mut self, positions: &mut Vec<u32>) {
-        positions.clear();
-        match self {
-            TokenCursor::Term(postings) => postings.append_positions_with_offset(0, positions),
-            TokenCursor::Union(union) => {
-                for index in &union.current {
-                    union.postings[*index].append_positions_with_offset(0, positions);
-                }
-                positions.sort_unstable();
-            }
-            TokenCursor::Summed(_) => {
-                unreachable!("a summed prefix is opened only where no positions are read")
-            }
-        }
-    }
-
-    /// The rows the cursor can visit, counted with deleted rows.
-    pub fn cost(&self) -> u64 {
-        match self {
-            TokenCursor::Term(postings) => u64::from(postings.doc_freq()),
-            TokenCursor::Union(union) => union
-                .postings
-                .iter()
-                .map(|postings| u64::from(postings.doc_freq()))
-                .sum(),
-            TokenCursor::Summed(summed) => summed.rows(),
-        }
-    }
-}
-
-/// Several terms' postings merged into one ascending walk: the postings on the current row, and the
-/// rest in a heap by the row each is on.
-pub struct UnionCursor {
-    postings: Vec<SegmentPostings>,
-    waiting: BinaryHeap<Reverse<(DocId, usize)>>,
-    current: Vec<usize>,
-    doc: DocId,
 }
 
 impl UnionCursor {
@@ -442,5 +423,32 @@ impl UnionCursor {
         }
         self.settle();
         self.doc
+    }
+}
+
+// Hands `visit` each word's rows with its count there, a term at a time, through one block reader
+// reset to each term in turn.
+fn for_each_posting(
+    inverted: &InvertedIndexReader,
+    term_infos: &[TermInfo],
+    mut visit: impl FnMut(DocId, u32),
+) -> tantivy::Result<()> {
+    let Some((first, rest)) = term_infos.split_first() else {
+        return Ok(());
+    };
+    let mut block =
+        inverted.read_block_postings_from_terminfo(first, IndexRecordOption::WithFreqs)?;
+    let mut terms = rest.iter();
+    loop {
+        while !block.docs().is_empty() {
+            for (doc, frequency) in block.docs().iter().zip(block.freqs()) {
+                visit(*doc, *frequency);
+            }
+            block.advance();
+        }
+        let Some(term_info) = terms.next() else {
+            return Ok(());
+        };
+        inverted.reset_block_postings_from_terminfo(term_info, &mut block)?;
     }
 }

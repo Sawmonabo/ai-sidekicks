@@ -98,8 +98,7 @@ pub(super) fn read_config_server_names(config: &Map<String, Value>) -> Vec<Strin
     config
         .get(MCP_SERVERS_KEY)
         .and_then(Value::as_object)
-        .map(|servers| servers.keys().cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|servers| servers.keys().cloned().collect())
 }
 
 /// The config the `-c` arguments before `exec` in `arguments` set, each value read back as TOML.

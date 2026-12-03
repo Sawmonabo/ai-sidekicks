@@ -869,7 +869,7 @@ fn read_tool_result_text(content: Option<&RawValue>) -> String {
     ))
     .ok()
     .flatten()
-    .map(|blocks| {
+    .map_or_default(|blocks| {
         blocks
             .0
             .into_iter()
@@ -877,5 +877,4 @@ fn read_tool_result_text(content: Option<&RawValue>) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     })
-    .unwrap_or_default()
 }

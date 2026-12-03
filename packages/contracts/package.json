@@ -138,7 +138,7 @@
     "!src/**/__tests__"
   ],
   "scripts": {
-    "build": "cargo rustc -p sidekicks-contracts --lib --crate-type cdylib --profile wasm-release --target wasm32-unknown-unknown --features workflow-check-wasm --message-format=json-render-diagnostics | node --experimental-strip-types write-dist.ts && tsc -b --force",
+    "build": "cargo rustc -p sidekicks-contracts --lib --crate-type cdylib --profile wasm-release --target wasm32-unknown-unknown --features workflow-check-wasm --message-format=json-render-diagnostics -- -C link-arg=-zstack-size=65536 | node --experimental-strip-types write-dist.ts && tsc -b --force",
     "generate": "node --experimental-strip-types generator/generate.ts",
     "typecheck": "tsc -b && tsc -p tsconfig.test.json && tsc -p generator/tsconfig.json && tsc -p tsconfig.write-dist.json",
     "lint": "eslint src generator write-dist.ts",

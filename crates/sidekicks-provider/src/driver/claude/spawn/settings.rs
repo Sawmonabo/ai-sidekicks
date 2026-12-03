@@ -249,9 +249,7 @@ pub(crate) fn compose_claude_spawn_settings(
     can_ask_for_credentials: bool,
     pre_approvals: ClaudePreApprovals<'_>,
 ) -> Result<ClaudeSpawnSettings, ClaudeRulesError> {
-    let writable_roots = posture
-        .map(ExecutionPosture::writable_roots)
-        .unwrap_or_default();
+    let writable_roots = posture.map_or_default(ExecutionPosture::writable_roots);
     let level = posture.map(ExecutionPosture::permission_level);
     let mut env = compose_app_variables();
     env.extend(compose_command_variables(

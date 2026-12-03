@@ -380,15 +380,12 @@ fn loop_body(
     header: usize,
 ) -> FixedBitSet {
     let mut body = FixedBitSet::with_capacity(nodes.len());
-    let mut pending: Vec<usize> = nodes[header]
-        .loop_output
-        .map(|output| {
-            nodes[header].outputs[output]
-                .iter()
-                .map(|target| target.node)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut pending: Vec<usize> = nodes[header].loop_output.map_or_default(|output| {
+        nodes[header].outputs[output]
+            .iter()
+            .map(|target| target.node)
+            .collect()
+    });
     while let Some(place) = pending.pop() {
         if place != header && is_inside(place) && !body.put(place) {
             pending.extend(

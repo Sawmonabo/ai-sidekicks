@@ -253,8 +253,7 @@ pub(crate) async fn read_claude_mcp_servers(
 pub(crate) async fn reread_claude_live_mcp_statuses(driver: &ClaudeDriver) {
     let live_sessions = driver
         .composed_parts()
-        .map(|parts| parts.slots().live_sessions())
-        .unwrap_or_default();
+        .map_or_default(|parts| parts.slots().live_sessions());
     join_all(live_sessions.iter().map(|live| live.read_mcp_status())).await;
 }
 impl From<ClaudeShortProcess> for ClaudeMcpProcess {

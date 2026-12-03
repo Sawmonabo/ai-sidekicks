@@ -395,8 +395,7 @@ pub(crate) fn route_claude_request(
             tool_use_id: call_id,
             call: input
                 .and_then(|input| input.tool_input)
-                .map(ClaudeShellCall::of)
-                .unwrap_or_default(),
+                .map_or_default(ClaudeShellCall::of),
             request_id: request.request_id,
             agent_id,
         },

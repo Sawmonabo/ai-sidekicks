@@ -15,21 +15,21 @@ use crate::version::IndexVersion;
 use crate::{GroupMembers, IndexBatch, IndexRow, IndexRowKind, SearchQuery};
 
 /// An arena just above Tantivy's 15 MB floor.
-pub const TEST_ARENA_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const TEST_ARENA_BYTES: usize = 16 * 1024 * 1024;
 
 /// How many sessions a test search first ranks; a ranking orders sessions the same at any size.
-pub const FIRST_RANKED_SESSIONS: usize = 16;
+pub(super) const FIRST_RANKED_SESSIONS: usize = 16;
 
 static NEXT_FOLDER: AtomicU64 = AtomicU64::new(0);
 
 /// A fresh folder under the system's temporary folder, removed when dropped.
-pub struct ScratchFolder {
+pub(super) struct ScratchFolder {
     path: PathBuf,
 }
 
 impl ScratchFolder {
     /// A folder named for `name`, this process and a counter; the index creates it.
-    pub fn new(name: &str) -> ScratchFolder {
+    pub(super) fn new(name: &str) -> ScratchFolder {
         let unique = NEXT_FOLDER.fetch_add(1, Ordering::Relaxed);
         let folder = format!("search-index-{name}-{}-{unique}", std::process::id());
         ScratchFolder {
@@ -38,23 +38,13 @@ impl ScratchFolder {
     }
 
     /// Where the folder is.
-    pub fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.path
     }
 }
 
-impl Drop for ScratchFolder {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.path)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            eprintln!("left {} behind: {error}", self.path.display());
-        }
-    }
-}
-
 /// The index in `folder`, read by positioned reads as on every platform but macOS.
-pub fn open_engine(folder: &Path) -> IndexEngine {
+pub(super) fn open_engine(folder: &Path) -> IndexEngine {
     match IndexEngine::open(folder, TEST_ARENA_BYTES, 1, ReadMode::Positioned) {
         Ok(engine) => engine,
         Err(failure) => panic!(
@@ -65,23 +55,23 @@ pub fn open_engine(folder: &Path) -> IndexEngine {
 }
 
 /// A row of `kind` with `key`, owned by `owner_key`.
-pub fn row(key: u64, kind: IndexRowKind, owner_key: u64, text: &str) -> IndexRow {
+pub(super) fn row(key: u64, kind: IndexRowKind, owner_key: u64, text: &str) -> IndexRow {
     IndexRow {
-        key: key as i64,
+        key: key.cast_signed(),
         kind,
-        owner_key: owner_key as i64,
+        owner_key: owner_key.cast_signed(),
         text: text.to_string(),
         tag: None,
     }
 }
 
 /// An `event` row of `session`.
-pub fn event(key: u64, session: u64, text: &str) -> IndexRow {
+pub(super) fn event(key: u64, session: u64, text: &str) -> IndexRow {
     row(key, IndexRowKind::Event, session, text)
 }
 
 /// A batch of `rows` with nothing removed.
-pub fn batch(last_outbox_id: i64, rows: Vec<IndexRow>) -> IndexBatch {
+pub(super) fn batch(last_outbox_id: i64, rows: Vec<IndexRow>) -> IndexBatch {
     IndexBatch {
         last_outbox_id,
         rows,
@@ -92,15 +82,18 @@ pub fn batch(last_outbox_id: i64, rows: Vec<IndexRow>) -> IndexBatch {
 }
 
 /// A query of `words`.
-pub fn query(words: &[&str], last_word_is_prefix: bool) -> SearchQuery {
+pub(super) fn query(words: &[&str], last_word_is_prefix: bool) -> SearchQuery {
     SearchQuery {
-        words: words.iter().map(|word| word.to_string()).collect(),
+        words: words.iter().map(std::string::ToString::to_string).collect(),
         last_word_is_prefix,
     }
 }
 
 /// Every session `query` matches in rank order, and each one's hits best first.
-pub fn rank_all(version: &IndexVersion, query: &SearchQuery) -> (Vec<u64>, HashMap<u64, Vec<u64>>) {
+pub(super) fn rank_all(
+    version: &IndexVersion,
+    query: &SearchQuery,
+) -> (Vec<u64>, HashMap<u64, Vec<u64>>) {
     match PreparedQuery::prepare(version, query_phrases(query)).expect("the query prepares") {
         Some(prepared) => {
             let scored = score_every_session(version, &prepared, None).expect("the query ranks");
@@ -111,7 +104,7 @@ pub fn rank_all(version: &IndexVersion, query: &SearchQuery) -> (Vec<u64>, HashM
 }
 
 /// N, the live tokens and each phrase's live row count, the figures every score is built from.
-pub fn live_counts(version: &IndexVersion, query: &SearchQuery) -> (u64, u64, Vec<u64>) {
+pub(super) fn live_counts(version: &IndexVersion, query: &SearchQuery) -> (u64, u64, Vec<u64>) {
     let phrase_rows = query_phrases(query)
         .iter()
         .map(|phrase| version.phrase_rows(phrase).expect("the phrase counts"))
@@ -120,24 +113,24 @@ pub fn live_counts(version: &IndexVersion, query: &SearchQuery) -> (u64, u64, Ve
 }
 
 /// Groups as a batch carries them.
-pub fn members(groups: &[(u64, Vec<u64>)]) -> Vec<GroupMembers> {
+pub(super) fn members(groups: &[(u64, Vec<u64>)]) -> Vec<GroupMembers> {
     groups
         .iter()
         .map(|(group, sessions)| GroupMembers {
-            group_key: *group as i64,
-            session_keys: sessions.iter().map(|session| *session as i64).collect(),
+            group_key: group.cast_signed(),
+            session_keys: sessions.iter().copied().map(u64::cast_signed).collect(),
         })
         .collect()
 }
 
 /// The row's key as the index holds it.
-pub fn key_of(row: &IndexRow) -> u64 {
-    row.key as u64
+pub(super) fn key_of(row: &IndexRow) -> u64 {
+    row.key.cast_unsigned()
 }
 
 /// Words, prefixes of each length the index serves differently, and split words, all drawn from
 /// the event rows of `rows`.
-pub fn queries_over(rows: &[IndexRow]) -> Vec<SearchQuery> {
+pub(super) fn queries_over(rows: &[IndexRow]) -> Vec<SearchQuery> {
     let events: Vec<Vec<String>> = rows
         .iter()
         .filter(|row| row.kind == IndexRowKind::Event)
@@ -198,4 +191,14 @@ pub fn queries_over(rows: &[IndexRow]) -> Vec<SearchQuery> {
             true,
         ),
     ]
+}
+
+impl Drop for ScratchFolder {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("left {} behind: {error}", self.path.display());
+        }
+    }
 }

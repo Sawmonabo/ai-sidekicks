@@ -265,8 +265,7 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
                 };
                 let retracted_uuids = payload
                     .retracted_message_uuids
-                    .map(|uuids| uuids.0)
-                    .unwrap_or_default()
+                    .map_or_default(|uuids| uuids.0)
                     .into_iter()
                     .filter(|uuid| !uuid.is_empty())
                     .collect();

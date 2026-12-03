@@ -42,8 +42,7 @@ pub fn run_git_askpass() -> ExitCode {
     };
     let prompt = env::args_os()
         .nth(1)
-        .map(|prompt| prompt.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|prompt| prompt.to_string_lossy().into_owned());
     ask_broker(
         Path::new(&socket_path),
         &owner,

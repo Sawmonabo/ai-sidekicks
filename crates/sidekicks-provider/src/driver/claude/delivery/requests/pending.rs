@@ -252,8 +252,7 @@ impl RequestTables {
         let pending = self
             .by_session
             .remove(&session_id)
-            .map(|requests| requests.pending)
-            .unwrap_or_default();
+            .map_or_default(|requests| requests.pending);
         for request in pending.values() {
             request.let_go.cancel();
         }

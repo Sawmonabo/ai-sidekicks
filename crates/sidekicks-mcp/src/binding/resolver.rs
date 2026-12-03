@@ -152,19 +152,17 @@ pub(crate) fn resolve_declared_rows(
     declarations: Vec<&McpServerDeclaration>,
     stored: Option<&McpStoredBindings>,
 ) -> Vec<McpBindingRow> {
-    let emulated_locals: Vec<&McpServerBindingRef> = stored
-        .map(|stored| {
-            stored
-                .local_bindings
-                .iter()
-                .filter(|local| {
-                    !declarations
-                        .iter()
-                        .any(|declaration| &declaration.binding == *local)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let emulated_locals: Vec<&McpServerBindingRef> = stored.map_or_default(|stored| {
+        stored
+            .local_bindings
+            .iter()
+            .filter(|local| {
+                !declarations
+                    .iter()
+                    .any(|declaration| &declaration.binding == *local)
+            })
+            .collect()
+    });
     let stored_binding = |binding: &McpServerBindingRef| {
         stored.map(|stored| {
             stored

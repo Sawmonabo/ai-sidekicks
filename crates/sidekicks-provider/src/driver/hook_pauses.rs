@@ -155,8 +155,7 @@ impl<Conversation: Eq + Hash, Detail, Held> HookPauses<Conversation, Detail, Hel
     pub(crate) fn take_held(&mut self, conversation: &Conversation) -> Vec<Held> {
         self.pauses
             .get_mut(conversation)
-            .map(|pause| std::mem::take(&mut pause.held))
-            .unwrap_or_default()
+            .map_or_default(|pause| std::mem::take(&mut pause.held))
     }
 
     /// Ends `conversation`'s pause, handing back what it held for the driver to answer; `None`

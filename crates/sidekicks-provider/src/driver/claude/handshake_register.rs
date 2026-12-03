@@ -368,8 +368,9 @@ impl ClaudeHandshakeRegister {
         };
         let entries = self
             .held_handshake_for(session_id, &live.provider_session_id)
-            .map(|held| compose_provider_command_entries(session_id, &held.declaration, &binding))
-            .unwrap_or_default();
+            .map_or_default(|held| {
+                compose_provider_command_entries(session_id, &held.declaration, &binding)
+            });
         Ok(ProviderCommandBindingGroup {
             run_id,
             binding,

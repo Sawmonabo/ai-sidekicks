@@ -2,6 +2,7 @@
 name = "search-index"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 description = "The daemon's session search index: Tantivy in a Node-API addon."
 license = "Apache-2.0"
 publish = false
@@ -40,3 +41,6 @@ tantivy = { version = "0.26.2", default-features = false, features = ["mmap"] }
 [features]
 # The budgets' measurement runs, compiled into the tests only when asked for.
 measurements = ["dep:libc"]
+
+[lints]
+workspace = true

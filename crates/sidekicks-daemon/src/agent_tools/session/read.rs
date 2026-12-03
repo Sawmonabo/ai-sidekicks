@@ -539,15 +539,13 @@ fn parts_of(row: &TranscriptReadRow) -> Option<RowParts<'_>> {
             entry.omitted_patches.as_ref(),
         ),
     };
-    let changed_paths = omitted
-        .map(|patches| {
-            patches
-                .as_slice()
-                .iter()
-                .map(|patch| patch.path.as_str())
-                .collect()
-        })
-        .unwrap_or_default();
+    let changed_paths = omitted.map_or_default(|patches| {
+        patches
+            .as_slice()
+            .iter()
+            .map(|patch| patch.path.as_str())
+            .collect()
+    });
     Some(RowParts {
         id,
         event_type,
@@ -611,14 +609,13 @@ fn changed_files_of(body: &str) -> Vec<String> {
     };
     list.get("files")
         .and_then(Value::as_array)
-        .map(|files| {
+        .map_or_default(|files| {
             files
                 .iter()
                 .filter_map(|file| file.get("path").and_then(Value::as_str))
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

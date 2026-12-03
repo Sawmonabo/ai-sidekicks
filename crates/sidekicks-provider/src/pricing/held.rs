@@ -320,8 +320,7 @@ impl HeldRequestRepricing {
                 lock(&self.held_keys)
                     .kind_held
                     .remove(&account_id)
-                    .map(|account| account.keys)
-                    .unwrap_or_default()
+                    .map_or_default(|account| account.keys)
             }
             Ok(_) => HashSet::new(),
             Err(error) if is_account_not_found(&*error) => {

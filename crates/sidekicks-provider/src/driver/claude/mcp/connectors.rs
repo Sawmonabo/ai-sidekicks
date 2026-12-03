@@ -169,14 +169,11 @@ pub(crate) fn read_claude_account_servers(
     marks: Option<&ClaudeConnectorMarks>,
 ) -> ClaudeMcpAccountServers {
     let reply = &answers.mcp_status;
-    let emissions = normalize_claude_mcp_status_reply(reply)
-        .map(|read| read.emissions)
-        .unwrap_or_default();
+    let emissions = normalize_claude_mcp_status_reply(reply).map_or_default(|read| read.emissions);
     let rows = reply
         .servers
         .as_ref()
-        .map(|rows| rows.0.as_slice())
-        .unwrap_or_default();
+        .map_or_default(|rows| rows.0.as_slice());
     let settings = ClaudeSettingsReply::read(answers.settings.as_deref());
     let organization = read_claude_organization_servers(rows, settings.effective.as_ref());
     let (connectors, connector_readings) = rows

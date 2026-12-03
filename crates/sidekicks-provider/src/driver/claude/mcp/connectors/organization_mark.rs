@@ -280,7 +280,7 @@ pub(crate) fn read_connector_list(body: &[u8]) -> Option<ClaudeConnectorMarks> {
         }
     };
     Some(index_connector_marks(
-        &list.data.map(|entries| entries.0).unwrap_or_default(),
+        &list.data.map_or_default(|entries| entries.0),
     ))
 }
 

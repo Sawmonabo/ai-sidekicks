@@ -156,8 +156,7 @@ pub(crate) async fn prepare_shell_launch(
     let rules = PathRules::NATIVE;
     let shell_name = Path::new(shell_path)
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     let nonce_pair = (
         SHELL_MARK_NONCE_FILE_ENVIRONMENT_NAME.to_owned(),
         mark_nonce.nonce_file.to_string_lossy().into_owned(),

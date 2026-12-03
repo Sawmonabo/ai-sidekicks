@@ -21,7 +21,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "cargo rustc -p sidekicks-search --lib --crate-type cdylib --profile wasm-release --target wasm32-unknown-unknown --message-format=json-render-diagnostics | node --experimental-strip-types write-dist.ts && tsc -b --force",
+    "build": "cargo rustc -p sidekicks-search --lib --crate-type cdylib --profile wasm-release --target wasm32-unknown-unknown --message-format=json-render-diagnostics -- -C link-arg=-zstack-size=65536 | node --experimental-strip-types write-dist.ts && tsc -b --force",
     "typecheck": "tsc -b && tsc -p tsconfig.test.json && tsc -p tsconfig.write-dist.json",
     "lint": "eslint src write-dist.ts"
   }

@@ -12,14 +12,17 @@ use crate::version::IndexVersion;
 
 /// The sessions carrying every queried tag, or a tag nested under it, with each one's last
 /// activity.
-pub struct TaggedSessions {
+pub(crate) struct TaggedSessions {
     folds: Vec<String>,
     activity: HashMap<u64, u64>,
 }
 
 impl TaggedSessions {
     /// The sessions `version` holds tag rows of for every one of `folds`; none for no fold.
-    pub fn read(version: &IndexVersion, folds: Vec<String>) -> tantivy::Result<TaggedSessions> {
+    pub(crate) fn read(
+        version: &IndexVersion,
+        folds: Vec<String>,
+    ) -> tantivy::Result<TaggedSessions> {
         let mut carrying: Option<HashMap<u64, u64>> = None;
         for fold in &folds {
             let mut sessions: HashMap<u64, u64> = HashMap::new();
@@ -45,12 +48,12 @@ impl TaggedSessions {
     }
 
     /// The sessions, in no order.
-    pub fn sessions(&self) -> Vec<u64> {
+    pub(crate) fn sessions(&self) -> Vec<u64> {
         self.activity.keys().copied().collect()
     }
 
     /// The sessions most recently active first, sessions equally active in session key order.
-    pub fn by_activity(&self) -> Vec<u64> {
+    pub(crate) fn by_activity(&self) -> Vec<u64> {
         let mut sessions: Vec<(u64, u64)> = self
             .activity
             .iter()
@@ -64,7 +67,7 @@ impl TaggedSessions {
 
     /// Each named session's tag rows a queried tag matches, by key ascending, in the order the
     /// sessions are named.
-    pub fn hits_of(
+    pub(crate) fn hits_of(
         &self,
         version: &IndexVersion,
         sessions: &[u64],

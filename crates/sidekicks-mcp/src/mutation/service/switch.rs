@@ -307,8 +307,7 @@ fn set_project_switch(
     let project = McpOverrideOrigin::Placed(project_root.clone());
     let mut places = disabled_in
         .take()
-        .map(|places| places.as_slice().to_vec())
-        .unwrap_or_default();
+        .map_or_default(|places| places.as_slice().to_vec());
     places.retain(|place| *place != project);
     if !wanted {
         places.push(project);

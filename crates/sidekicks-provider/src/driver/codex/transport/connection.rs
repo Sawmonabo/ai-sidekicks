@@ -580,13 +580,12 @@ impl ConnectionShared {
                 .values()
                 .filter_map(|pending| pending.sent_at)
                 .min()
-                .map(|oldest_sent_at| {
+                .map_or_default(|oldest_sent_at| {
                     let silent_since = last_frame_at.map_or(oldest_sent_at, |last_frame_at| {
                         last_frame_at.max(oldest_sent_at)
                     });
                     Instant::now().saturating_duration_since(silent_since)
-                })
-                .unwrap_or_default();
+                });
             self.events.request_timed_out(silent_for);
         }
     }
@@ -693,8 +692,7 @@ impl ConnectionShared {
                     // A refusal can quote the key it refused, so its words are scrubbed here.
                     message: error
                         .and_then(|error| read_member::<String>(error.message.as_deref()))
-                        .map(|message| scrub_credentials(&message))
-                        .unwrap_or_default(),
+                        .map_or_default(|message| scrub_credentials(&message)),
                     reason,
                     data: data.map(Box::new),
                 })

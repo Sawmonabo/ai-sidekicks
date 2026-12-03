@@ -531,13 +531,11 @@ async fn a_rebuilt_fork_still_names_its_rebuilt_parent() {
 
 // The folders the store's files were copied aside into.
 fn aside_copies(data_folder: &Path) -> Vec<PathBuf> {
-    fs::read_dir(data_folder.join("damaged"))
-        .map(|entries| {
-            entries
-                .map(|entry| entry.expect("a copy's entry reads").path())
-                .collect()
-        })
-        .unwrap_or_default()
+    fs::read_dir(data_folder.join("damaged")).map_or_default(|entries| {
+        entries
+            .map(|entry| entry.expect("a copy's entry reads").path())
+            .collect()
+    })
 }
 
 // `session_id`'s `session.created`, naming `parent` when it is a fork.

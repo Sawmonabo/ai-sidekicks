@@ -29,14 +29,14 @@
 
 use std::io::{Error as IoError, ErrorKind};
 
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
-
 use sidecar_rust_pty::framing::{FrameReadOutcome, read_frame, write_frame};
 use sidecar_rust_pty::protocol::{
     Envelope, KillResponse, PingResponse, ResizeResponse, SpawnResponse, WriteResponse,
 };
 use sidecar_rust_pty::session::{PtySessionError, PtySessionRegistry};
+use sidecar_rust_pty::write_error_line;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
@@ -238,10 +238,10 @@ async fn dispatch_one(
         | Envelope::ExitCodeNotification(_)
         | Envelope::PingResponse(_)
         | Envelope::DataFrame(_) => {
-            eprintln!(
+            write_error_line(format_args!(
                 "sidecar dispatcher: unexpected inbound envelope kind ({}); skipping",
                 envelope_kind_label(&envelope)
-            );
+            ));
         }
     }
     Ok(())
@@ -287,10 +287,10 @@ where
         // Both closed: write anything still buffered, then exit.
         if dispatch_closed && outbound_closed {
             while let Ok(msg) = dispatch_rx.try_recv() {
-                write_envelope(writer, msg).await?;
+                write_envelope(writer, &msg).await?;
             }
             while let Ok(msg) = outbound_rx.try_recv() {
-                write_envelope(writer, msg).await?;
+                write_envelope(writer, &msg).await?;
             }
             return Ok(());
         }
@@ -313,22 +313,22 @@ where
             continue;
         };
 
-        write_envelope(writer, envelope).await?;
+        write_envelope(writer, &envelope).await?;
     }
 }
 
 /// Serializes one [`Envelope`] to JSON and writes it as a frame; returns serialization or I/O
 /// errors.
-async fn write_envelope<W>(stdout: &mut W, envelope: Envelope) -> std::io::Result<()>
+async fn write_envelope<W>(stdout: &mut W, envelope: &Envelope) -> std::io::Result<()>
 where
     W: AsyncWriteExt + Unpin,
 {
-    let body = serde_json::to_vec(&envelope)
+    let body = serde_json::to_vec(envelope)
         .map_err(|e| IoError::other(format!("failed to serialize Envelope to JSON: {e}")))?;
     write_frame(stdout, &body).await
 }
 
-/// Renders an [`Envelope`] variant as its snake_case `kind` label for log lines.
+/// Renders an [`Envelope`] variant as its `snake_case` `kind` label for log lines.
 fn envelope_kind_label(envelope: &Envelope) -> &'static str {
     match envelope {
         Envelope::SpawnRequest(_) => "spawn_request",
@@ -348,12 +348,16 @@ fn envelope_kind_label(envelope: &Envelope) -> &'static str {
 
 /// Logs a dispatch error that has no session id (the spawn never minted one).
 fn log_dispatch_error(operation: &str, err: &PtySessionError) {
-    eprintln!("sidecar dispatcher: {operation} failed: {err}");
+    write_error_line(format_args!(
+        "sidecar dispatcher: {operation} failed: {err}"
+    ));
 }
 
 /// Log a dispatch error with the session id the request targeted.
 fn log_dispatch_error_for_session(operation: &str, session_id: &str, err: &PtySessionError) {
-    eprintln!("sidecar dispatcher: {operation} failed for session_id={session_id:?}: {err}");
+    write_error_line(format_args!(
+        "sidecar dispatcher: {operation} failed for session_id={session_id:?}: {err}"
+    ));
 }
 
 /// Merges the dispatcher and writer results into the process exit status.
@@ -364,11 +368,7 @@ fn finalize_result(
     dispatch: std::io::Result<()>,
     writer: std::io::Result<()>,
 ) -> std::io::Result<()> {
-    match (dispatch, writer) {
-        (Err(e), _) => Err(e),
-        (Ok(()), Err(e)) => Err(e),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    dispatch.and(writer)
 }
 
 /// Sends an envelope on the dispatch channel, turning a closed receiver into `BrokenPipe`.
@@ -390,8 +390,6 @@ fn try_send_envelope(
 // Tests are inline because `write_merged` is private to the binary crate.
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
@@ -401,40 +399,12 @@ mod tests {
     use tokio::io::AsyncWrite;
     use tokio::time::timeout;
 
+    use super::*;
+
     /// `AsyncWrite` that appends to a shared buffer, so a test can inspect the writer's output
     /// while the writer task is still running.
     struct SharedBufWriter {
         inner: Arc<Mutex<Vec<u8>>>,
-    }
-
-    impl AsyncWrite for SharedBufWriter {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            self.inner.lock().unwrap().extend_from_slice(buf);
-            Poll::Ready(Ok(buf.len()))
-        }
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    /// Yields until `needle` appears in the writer's output, or one second passes.
-    async fn wait_for_output(
-        shared: &Arc<Mutex<Vec<u8>>>,
-        needle: &str,
-    ) -> Result<(), tokio::time::error::Elapsed> {
-        timeout(Duration::from_secs(1), async {
-            while !String::from_utf8_lossy(&shared.lock().unwrap()).contains(needle) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
     }
 
     // `finalize_result`: the dispatcher's error wins, and a writer error is never dropped when the
@@ -495,9 +465,7 @@ mod tests {
             .expect("write_merged did not exit within 100ms after both channels closed")
             .expect("write_merged returned an I/O error to the in-memory buffer");
         assert!(
-            std::str::from_utf8(&buf)
-                .map(|s| s.contains("\"ping_response\""))
-                .unwrap_or(false),
+            std::str::from_utf8(&buf).is_ok_and(|message| message.contains("\"ping_response\"")),
             "writer output did not include the queued PingResponse envelope: {:?}",
             String::from_utf8_lossy(&buf)
         );
@@ -548,40 +516,6 @@ mod tests {
         join_result
             .expect("writer task panicked")
             .expect("write_merged returned an I/O error to the in-memory buffer");
-    }
-
-    /// Decodes the Content-Length frames in a writer buffer, so a test can check where a frame
-    /// appears in the output. Panics on malformed input, which would be a writer bug.
-    fn parse_all_frames(buf: &[u8]) -> Vec<Envelope> {
-        let mut frames = Vec::new();
-        let mut cursor = 0usize;
-        while cursor < buf.len() {
-            // Header: `Content-Length: N\r\n\r\n`
-            let header_end = (cursor..buf.len())
-                .position(|i| buf.get(i..i + 4) == Some(b"\r\n\r\n"))
-                .map(|rel_idx| cursor + rel_idx)
-                .expect("frame header missing CRLFCRLF terminator");
-            let header =
-                std::str::from_utf8(&buf[cursor..header_end]).expect("header is not UTF-8");
-            let len_str = header
-                .strip_prefix("Content-Length: ")
-                .expect("frame header missing 'Content-Length: ' prefix");
-            let body_len: usize = len_str
-                .parse()
-                .expect("Content-Length value is not a usize");
-            let body_start = header_end + 4;
-            let body_end = body_start + body_len;
-            assert!(
-                body_end <= buf.len(),
-                "frame body extends past buffer end (body_end={body_end}, buf.len()={})",
-                buf.len()
-            );
-            let envelope: Envelope = serde_json::from_slice(&buf[body_start..body_end])
-                .expect("frame body did not deserialize as Envelope");
-            frames.push(envelope);
-            cursor = body_end;
-        }
-        frames
     }
 
     /// Guards against live-channel starvation: while `dispatch_rx` stays continuously ready,
@@ -640,7 +574,7 @@ mod tests {
 
         // Stop the producer and close outbound so the writer can exit.
         producer.abort();
-        let _ = producer.await; // join the aborted task (ignore abort error)
+        drop(producer.await); // Join the aborted task.
         drop(outbound_tx);
 
         timeout(Duration::from_millis(200), writer_handle)
@@ -671,15 +605,6 @@ mod tests {
     // `Err(InvalidData)` instead of skipping it. The daemon matches responses by FIFO order with no
     // request ids, so skipping would hang or cross-wire a Promise; failing trips the supervisor's
     // crash budget and the restart resets the FIFO state.
-
-    /// Frames `body` the way `framing::write_frame` does, so the test needs no writer-side framer.
-    fn build_framed(body: &[u8]) -> Vec<u8> {
-        let header = format!("Content-Length: {}\r\n\r\n", body.len());
-        let mut out = Vec::with_capacity(header.len() + body.len());
-        out.extend_from_slice(header.as_bytes());
-        out.extend_from_slice(body);
-        out
-    }
 
     /// A frame whose JSON fails to decode must surface `Err(InvalidData)`, so the process exits
     /// non-zero.
@@ -720,5 +645,78 @@ mod tests {
             msg.contains("deserialize") && msg.contains("Envelope"),
             "diagnostic missing 'deserialize' / 'Envelope' substrings; got: {msg}"
         );
+    }
+
+    impl AsyncWrite for SharedBufWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.inner.lock().unwrap().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Yields until `needle` appears in the writer's output, or one second passes.
+    async fn wait_for_output(
+        shared: &Arc<Mutex<Vec<u8>>>,
+        needle: &str,
+    ) -> Result<(), tokio::time::error::Elapsed> {
+        timeout(Duration::from_secs(1), async {
+            while !String::from_utf8_lossy(&shared.lock().unwrap()).contains(needle) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+    }
+
+    /// Decodes the Content-Length frames in a writer buffer, so a test can check where a frame
+    /// appears in the output. Panics on malformed input, which would be a writer bug.
+    fn parse_all_frames(buf: &[u8]) -> Vec<Envelope> {
+        let mut frames = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < buf.len() {
+            // Header: `Content-Length: N\r\n\r\n`
+            let header_end = (cursor..buf.len())
+                .position(|i| buf.get(i..i + 4) == Some(b"\r\n\r\n"))
+                .map(|rel_idx| cursor + rel_idx)
+                .expect("frame header missing CRLFCRLF terminator");
+            let header =
+                std::str::from_utf8(&buf[cursor..header_end]).expect("header is not UTF-8");
+            let len_str = header
+                .strip_prefix("Content-Length: ")
+                .expect("frame header missing 'Content-Length: ' prefix");
+            let body_len: usize = len_str
+                .parse()
+                .expect("Content-Length value is not a usize");
+            let body_start = header_end + 4;
+            let body_end = body_start + body_len;
+            assert!(
+                body_end <= buf.len(),
+                "frame body extends past buffer end (body_end={body_end}, buf.len()={})",
+                buf.len()
+            );
+            let envelope: Envelope = serde_json::from_slice(&buf[body_start..body_end])
+                .expect("frame body did not deserialize as Envelope");
+            frames.push(envelope);
+            cursor = body_end;
+        }
+        frames
+    }
+
+    /// Frames `body` the way `framing::write_frame` does, so the test needs no writer-side framer.
+    fn build_framed(body: &[u8]) -> Vec<u8> {
+        let header = format!("Content-Length: {}\r\n\r\n", body.len());
+        let mut out = Vec::with_capacity(header.len() + body.len());
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(body);
+        out
     }
 }

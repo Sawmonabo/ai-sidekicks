@@ -123,8 +123,7 @@ impl ClaudeDeliveryStream {
                     // with the process, before the list settles any other call it leaves out.
                     let unrestored = task
                         .listed_task_ids()
-                        .map(|listed| readings.restored_calls.take_unlisted(listed))
-                        .unwrap_or_default();
+                        .map_or_default(|listed| readings.restored_calls.take_unlisted(listed));
                     let mut ends = held.end_unrestored(unrestored.iter().map(String::as_str));
                     ends.extend(held.settle_unlisted(&task, &readings.restored_calls));
                     readings.helper_tool_calls.drop_unlisted(&task);

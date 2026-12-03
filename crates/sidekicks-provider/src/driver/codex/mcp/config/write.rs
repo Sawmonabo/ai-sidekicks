@@ -276,12 +276,10 @@ fn written_members(edits: &[(String, Value)], server_name: &McpServerName) -> Ve
             |(key_path, value)| match key_path.strip_prefix(&entry_path) {
                 Some("") => value
                     .as_object()
-                    .map(|members| members.keys().cloned().collect())
-                    .unwrap_or_default(),
+                    .map_or_default(|members| members.keys().cloned().collect()),
                 Some(member_path) => member_path
                     .strip_prefix('.')
-                    .map(|member| vec![member.to_owned()])
-                    .unwrap_or_default(),
+                    .map_or_default(|member| vec![member.to_owned()]),
                 None => Vec::new(),
             },
         )

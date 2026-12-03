@@ -251,7 +251,7 @@ async fn list_resources(
         },
         McpResourceSource::Reach { binding, reach } => methods
             .client
-            .list_server_resources(session_id, &binding, reach, &methods.spawner)
+            .list_server_resources(session_id, &binding, *reach, &methods.spawner)
             .await
             .map_err(|error| {
                 tracing::warn!(
@@ -436,8 +436,7 @@ async fn compose_session_servers(
 ) -> Result<SessionMcpServerList, HandlerError> {
     let tool_servers = read_session_tool_servers(methods, session_id)
         .await?
-        .map(|(_, tool_servers)| tool_servers)
-        .unwrap_or_default();
+        .map_or_default(|(_, tool_servers)| tool_servers);
     let readings = methods.statuses.session_server_readings(session_id);
     let is_waiting = switches.is_waiting(session_id);
     let servers: Vec<SessionMcpServer> = tool_servers

@@ -38,8 +38,7 @@ fn order(table: &ShellTable) -> Vec<TerminalId> {
         .shared
         .lock_sessions()
         .get(&session())
-        .map(|session| session.order.clone())
-        .unwrap_or_default()
+        .map_or_default(|session| session.order.clone())
 }
 
 /// The refusal code of a request the table refused.

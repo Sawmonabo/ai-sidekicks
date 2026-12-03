@@ -17,7 +17,7 @@ Applies to every change under `crates/`, on top of the [root `AGENTS.md`](../AGE
 
 ## Toolchain and manifests
 
-- `rust-toolchain.toml` pins one exact stable release (`1.99.0`, profile `minimal`, `rustfmt` and `clippy`, target `wasm32-unknown-unknown`); `rust-version` names the same one, and CI installs what the file names. Moving to a new stable is its own PR, which fixes every lint it brings.
+- `rust-toolchain.toml` pins one exact stable release (`1.100.0`, profile `minimal`, `rustfmt` and `clippy`, target `wasm32-unknown-unknown`); `rust-version` names the same one, and CI installs what the file names. Moving to a new stable is its own PR, which fixes every lint it brings.
 - A crate built to WebAssembly (`sidekicks-compression`, the matcher's build of `sidekicks-search`, the workflow checks' build of `sidekicks-contracts`) builds with the root `[profile.wasm-release]` (`panic = "abort"`, LTO, `strip`); the workflow checks' build strips debug info only, since the wasm-bindgen tool reads the link's `target_features` section.
 - The root `Cargo.toml` holds the shared facts: `resolver = "3"`; edition 2024, `rust-version`, license and `publish = false` in `[workspace.package]`; every dependency version once in `[workspace.dependencies]`, internal crates by path. A crate writes `x.workspace = true` and `[lints] workspace = true`. Nothing sets lints through `rustflags`.
 - A dependency entry longer than 100 columns, in any manifest, is written as dotted keys, each key on its own line: in a crate, `x.workspace = true` with `x.features = [...]`; in the root `Cargo.toml`, `x.version = "…"` with `x.features = [...]`, and `x.default-features = false` where used. tombi wraps a long inline table across lines, a TOML 1.1 form, and Turbo reads manifests as TOML 1.0 and refuses it.
@@ -26,7 +26,7 @@ Applies to every change under `crates/`, on top of the [root `AGENTS.md`](../AGE
 
 ## Commands
 
-`cargo fmt` through `tools/format-rust.mjs`, which `pnpm format` runs after Prettier; with `--workspace --exclude search-index --exclude sidecar-rust-pty`: `cargo clippy --all-targets --all-features`, `cargo nextest run`, `cargo test --doc`, `cargo doc --no-deps`; `cargo shear`, `cargo deny check advisories bans sources`, `typos`, `tombi format`. CI sets `CARGO_BUILD_WARNINGS=deny`, so any warning fails it, rustdoc's included, and runs clippy with `--keep-going` so every crate reports. The root `turbo.json` names `CARGO_BUILD_WARNINGS` in `globalEnv`, which Turbo otherwise withholds.
+`cargo fmt` through `tools/format-rust.mjs`, which `pnpm format` runs after Prettier; with `--workspace --exclude search-index --exclude sidecar-rust-pty`: `cargo clippy --all-targets --all-features`, `cargo nextest run`, `cargo test --doc --exclude sidekicks-client-addon --exclude sidekicks-compression`, `cargo doc --no-deps`; `cargo shear`, `cargo deny check advisories bans sources`, `typos`, `tombi format`. CI sets `CARGO_BUILD_WARNINGS=deny`, so any warning fails it, rustdoc's included, and runs clippy with `--keep-going` so every crate reports. The root `turbo.json` names `CARGO_BUILD_WARNINGS` in `globalEnv`, which Turbo otherwise withholds.
 
 ## File contents and order
 
@@ -100,5 +100,5 @@ Memory is why the service is in Rust; each of these holds by default:
 
 ## Unused code and spelling
 
-- An item kept for a consumer a document names carries `#[expect(dead_code, reason = "<the consumer, in plain words>")]`; a file or dependency kept the same way takes one entry in the crate's `[package.metadata.cargo-shear]` with a plain comment, and so does a dependency used only through a path the tool does not follow (the fuzz crate's `file-format`), its comment naming that path. An item a document claims that another crate can reach is `pub` with its `///` and carries no marker: rustc reports nothing on a `pub` item another crate can reach, so an unused `pub` item is found by reading (`rg` for its name across `crates/` at review), and the search of the documents before any deletion (root `AGENTS.md` rule 13) is its record.
+- An item kept for a consumer a document names carries `#[expect(dead_code, reason = "<the consumer, in plain words>")]`; a file or dependency kept the same way takes one entry in the crate's `[package.metadata.cargo-shear]` with a plain comment, and so does a dependency used only through a path the tool does not follow, its comment naming that path. An item a document claims that another crate can reach is `pub` with its `///` and carries no marker: rustc reports nothing on a `pub` item another crate can reach, so an unused `pub` item is found by reading (`rg` for its name across `crates/` at review), and the search of the documents before any deletion (root `AGENTS.md` rule 13) is its record.
 - `typos` checks code with `locale = "en-us"`; documents are not checked. A spelling a provider sends goes in its allow list.

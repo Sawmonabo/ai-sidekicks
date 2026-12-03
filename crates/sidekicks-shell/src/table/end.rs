@@ -86,8 +86,7 @@ impl ShellTable {
             .shared
             .lock_sessions()
             .get(session_id)
-            .map(|session| session.shells.values().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|session| session.shells.values().cloned().collect());
         let endings: Vec<_> = shells
             .iter()
             .filter_map(|shell| self.shared.end_shell(shell))

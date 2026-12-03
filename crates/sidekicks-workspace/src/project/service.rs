@@ -658,8 +658,7 @@ impl ProjectService {
 pub fn project_name_of(folder: &Path) -> ProjectName {
     let folder_name = folder
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     ProjectName::new(cut_to_code_points(&folder_name, PROJECT_NAME_MAX_LEN).to_owned())
         .unwrap_or_else(|_blank| {
             ProjectName::new(slug_base_of(&folder_name))

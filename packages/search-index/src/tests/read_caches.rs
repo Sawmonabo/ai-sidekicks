@@ -8,9 +8,8 @@ use std::sync::Arc;
 
 use tantivy::Directory;
 
-use crate::directory::{FolderDirectory, ReadCache, ReadCaches, ReadMode};
-
 use super::support::ScratchFolder;
+use crate::directory::{FolderDirectory, ReadCache, ReadCaches, ReadMode};
 
 const MEBIBYTE: usize = 1024 * 1024;
 

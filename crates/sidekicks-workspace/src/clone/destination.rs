@@ -131,10 +131,7 @@ pub(crate) fn repository_key_of(url: &str) -> io::Result<String> {
             return resolve_path(local_path.as_deref().unwrap_or(address));
         }
         let host = parsed.host_str().unwrap_or_default().to_lowercase();
-        let port = parsed
-            .port()
-            .map(|port| format!(":{port}"))
-            .unwrap_or_default();
+        let port = parsed.port().map_or_default(|port| format!(":{port}"));
         return Ok(format!("{host}{port}{}", parsed.path()));
     }
     resolve_path(address)

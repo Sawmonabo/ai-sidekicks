@@ -359,8 +359,7 @@ fn describe_recovery_session(session: &DaemonRecoverySession, clock: &LocalClock
                 let at = session
                     .last_applied_at
                     .as_ref()
-                    .map(|instant| format!(" from {}", clock.date_and_time(instant)))
-                    .unwrap_or_default();
+                    .map_or_default(|instant| format!(" from {}", clock.date_and_time(instant)));
                 parts.push(format!("opens at event {}{at}", sequence.get()));
             }
             if let Some(sequence) = session.damaged_from_sequence {

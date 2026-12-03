@@ -319,8 +319,7 @@ impl CodexSessionRecord {
     pub(crate) fn callback_tools(&self) -> Vec<SessionCallbackTool> {
         self.daemon_tool_servers
             .as_ref()
-            .map(|held| held.callback_tools().to_vec())
-            .unwrap_or_default()
+            .map_or_default(|held| held.callback_tools().to_vec())
     }
 
     /// The run of the live turn `turn_id`, if it is live.

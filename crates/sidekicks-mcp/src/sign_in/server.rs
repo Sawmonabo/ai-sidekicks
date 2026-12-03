@@ -546,8 +546,7 @@ impl EnvironmentRowReads {
             .read_entry(project_id)
             .await
             .map_err(|error| internal(Box::new(error)))?
-            .map(|entry| entry.environment_rows)
-            .unwrap_or_default();
+            .map_or_default(|entry| entry.environment_rows);
         self.project_rows.insert(project_id, rows.clone());
         Ok((every_project_rows, rows))
     }
@@ -561,9 +560,8 @@ fn owner_client_of(
     sign_in_settings: Option<McpServerSignInSettings>,
     provider_callback: Option<McpSignInCallback>,
 ) -> Result<Option<OwnerIssuedClient>, OwnerCallbackUnparsed> {
-    let (client_id, callback_url) = sign_in_settings
-        .map(|settings| (settings.client_id, settings.callback_url))
-        .unwrap_or_default();
+    let (client_id, callback_url) =
+        sign_in_settings.map_or_default(|settings| (settings.client_id, settings.callback_url));
     let callback = match provider_callback {
         Some(callback) => Some(callback),
         None => callback_url

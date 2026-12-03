@@ -374,14 +374,12 @@ pub(crate) async fn probe_claude_sign_in(
                 .map(str::to_owned)
         })
     };
-    Ok(sources
-        .map(|sources| ClaudeSignInSources {
-            token_source: named(sources.token_source),
-            api_key_source: named(sources.api_key_source),
-            has_subscription: sources.subscription,
-            has_email: sources.email,
-        })
-        .unwrap_or_default())
+    Ok(sources.map_or_default(|sources| ClaudeSignInSources {
+        token_source: named(sources.token_source),
+        api_key_source: named(sources.api_key_source),
+        has_subscription: sources.subscription,
+        has_email: sources.email,
+    }))
 }
 
 /// Reads the model catalog from a process that keeps nothing on `provider_account_id`'s account:

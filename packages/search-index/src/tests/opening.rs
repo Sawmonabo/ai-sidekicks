@@ -3,10 +3,9 @@
 
 use std::fs;
 
+use super::support::{ScratchFolder, TEST_ARENA_BYTES, batch, event, open_engine};
 use crate::directory::ReadMode;
 use crate::engine::{IndexEngine, OpenFailure};
-
-use super::support::{ScratchFolder, TEST_ARENA_BYTES, batch, event, open_engine};
 
 #[cfg(target_os = "macos")]
 #[test]

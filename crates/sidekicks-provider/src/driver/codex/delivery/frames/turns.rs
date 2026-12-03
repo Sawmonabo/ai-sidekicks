@@ -510,7 +510,7 @@ impl CodexFrameDelivery {
                     .delivery
                     .started_turn_by_turn_id
                     .insert(turn_id.to_owned(), started);
-                for message_id in opening.map(|opening| opening.later).unwrap_or_default() {
+                for message_id in opening.map_or_default(|opening| opening.later) {
                     // `thread/revert` cuts before a whole turn and nowhere inside one.
                     let steered = InboundDelivery::TurnSteered {
                         binding_id: turn_run.binding.binding_id.clone(),

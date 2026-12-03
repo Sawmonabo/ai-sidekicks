@@ -27,11 +27,11 @@ use crate::version::IndexVersion;
 use crate::{GroupMembers, IndexBatch, IndexRowKind};
 
 /// What every call on a closed index fails with.
-pub const CLOSED_MESSAGE: &str = "the search index is closed";
+pub(crate) const CLOSED_MESSAGE: &str = "the search index is closed";
 
 /// Why an index could not be opened.
 #[derive(Debug)]
-pub enum OpenFailure {
+pub(crate) enum OpenFailure {
     /// The folder's files cannot be read as this index: the caller removes the folder and
     /// rebuilds it from the database.
     Unreadable(TantivyError),
@@ -66,22 +66,11 @@ struct Writing {
     running_merges: usize,
 }
 
-impl Writing {
-    fn payload(&self) -> CommitPayload {
-        CommitPayload {
-            last_applied_outbox_id: self.last_applied_outbox_id,
-            highest_row_keys: self.highest_row_keys,
-            segments_to_expunge: self.segments_to_expunge.clone(),
-            owners_removed_while_merging: self.owners_removed_while_merging.clone(),
-        }
-    }
-}
-
 /// A merge under way, resolving to the segment it writes, none when every row it took was deleted.
 pub(crate) type RunningMerge = FutureResult<Option<SegmentMeta>>;
 
 /// The index in one folder.
-pub struct IndexEngine {
+pub(crate) struct IndexEngine {
     index: Index,
     fields: IndexFields,
     reader: IndexReader,
@@ -92,10 +81,28 @@ pub struct IndexEngine {
     read_caches: Arc<ReadCaches>,
 }
 
+// A batch with every key, owner and time checked, so a bad one fails it before anything is staged.
+struct CheckedBatch<'a> {
+    last_applied_outbox_id: u64,
+    removed_keys: Vec<u64>,
+    /// The removed owners as the owner field holds them.
+    removed_owners: Vec<u64>,
+    rows: Vec<CheckedRow<'a>>,
+    group_members: Vec<(u64, Vec<u64>)>,
+}
+
+struct CheckedRow<'a> {
+    key: u64,
+    kind: IndexRowKind,
+    owner: Owner,
+    text: &'a str,
+    tag: Option<(&'a str, u64)>,
+}
+
 impl IndexEngine {
     /// Opens the index in `folder`, creating the folder and an empty index when there is none. The
     /// writer indexes on `indexing_threads` threads, each with an arena of `writer_memory_bytes`.
-    pub fn open(
+    pub(crate) fn open(
         folder: &Path,
         writer_memory_bytes: usize,
         indexing_threads: usize,
@@ -175,7 +182,7 @@ impl IndexEngine {
     }
 
     /// The version searches open on now.
-    pub fn current_version(&self) -> Arc<IndexVersion> {
+    pub(crate) fn current_version(&self) -> Arc<IndexVersion> {
         self.version
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -183,23 +190,15 @@ impl IndexEngine {
     }
 
     /// The read caches of the searches held on this index, bounded together.
-    pub fn read_caches(&self) -> &Arc<ReadCaches> {
+    pub(crate) fn read_caches(&self) -> &Arc<ReadCaches> {
         &self.read_caches
-    }
-
-    fn publish(&self, version: IndexVersion) {
-        *self.version.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(version);
-    }
-
-    fn lock_writing(&self) -> tantivy::Result<MutexGuard<'_, Option<Writing>>> {
-        self.writing.lock().map_err(|_| TantivyError::Poisoned)
     }
 
     /// Indexes `batch` and commits it durably with its outbox id, then publishes the commit with
     /// the batch's group members. A key out of range fails the batch before anything is staged,
     /// and a batch whose commit fails is rolled back whole, so replaying it is safe. A failure
     /// after the commit, while publishing it, leaves the commit durable.
-    pub fn apply(&self, batch: &IndexBatch) -> tantivy::Result<()> {
+    pub(crate) fn apply(&self, batch: &IndexBatch) -> tantivy::Result<()> {
         let batch = CheckedBatch::check(batch)?;
         let mut guard = self.lock_writing()?;
         let writing = guard.as_mut().ok_or_else(closed)?;
@@ -237,63 +236,8 @@ impl IndexEngine {
         Ok(())
     }
 
-    // Removals first, then rows: a row in the batch is as the database holds it now. A row whose
-    // key is above its slot's highest was never added, so it is added without a delete; any other
-    // row replaces whatever its key holds. The segments of a removed owner, a purged session or a
-    // deleted group, are noted for rewriting, so its words leave the index's files however few its
-    // rows.
-    fn stage(
-        &self,
-        writer: &mut IndexWriter,
-        batch: &CheckedBatch<'_>,
-        committed: &mut CommitPayload,
-    ) -> tantivy::Result<()> {
-        let searcher = self.reader.searcher();
-        let highest_row_keys = &mut committed.highest_row_keys;
-        for key in &batch.removed_keys {
-            if *key <= highest_row_keys[(key % 4) as usize] {
-                writer.delete_term(key_term(&self.fields, *key));
-            }
-        }
-        note_segments_holding(
-            &searcher,
-            &self.fields,
-            &batch.removed_owners,
-            &mut committed.segments_to_expunge,
-        )?;
-        for owner in &batch.removed_owners {
-            writer.delete_term(owner_term(&self.fields, owner_of(*owner)));
-        }
-        // A noted segment no longer searched is gone, merged away or emptied, and its deleted rows
-        // with it.
-        committed.segments_to_expunge.retain(|noted| {
-            searcher
-                .segment_readers()
-                .iter()
-                .any(|segment| segment.segment_id() == *noted)
-        });
-        for row in &batch.rows {
-            let highest = &mut highest_row_keys[(row.key % 4) as usize];
-            if row.key <= *highest {
-                writer.delete_term(key_term(&self.fields, row.key));
-            } else {
-                *highest = row.key;
-            }
-            let document = row_document(
-                &self.fields,
-                row.key,
-                row.kind,
-                row.owner,
-                row.text,
-                row.tag,
-            );
-            writer.add_document(document)?;
-        }
-        commit_with_payload(writer, committed)
-    }
-
     /// Replaces every group's members, published with the current rows.
-    pub fn set_group_members(&self, groups: Vec<(u64, Vec<u64>)>) -> tantivy::Result<()> {
+    pub(crate) fn set_group_members(&self, groups: Vec<(u64, Vec<u64>)>) -> tantivy::Result<()> {
         let guard = self.lock_writing()?;
         guard.as_ref().ok_or_else(closed)?;
         let version = self
@@ -305,7 +249,7 @@ impl IndexEngine {
 
     /// Runs one merge step, the smallest the capped merge policy proposes, off the writer's lock,
     /// then publishes the merged segments; returns whether more merging remains.
-    pub fn merge_segments(&self) -> tantivy::Result<bool> {
+    pub(crate) fn merge_segments(&self) -> tantivy::Result<bool> {
         match self.start_merge()? {
             Some(merge) => self.finish_merge(merge),
             None => Ok(false),
@@ -365,31 +309,136 @@ impl IndexEngine {
 
     /// Waits for the writes and the merge under way, then stops the writer's threads; later writes
     /// fail. Searches already open keep their files until released.
-    pub fn close(&self) -> tantivy::Result<()> {
+    pub(crate) fn close(&self) -> tantivy::Result<()> {
         let writing = self.lock_writing()?.take();
         if let Some(writing) = writing {
             writing.writer.wait_merging_threads()?;
         }
         Ok(())
     }
+
+    // Removals first, then rows: a row in the batch is as the database holds it now. A row whose
+    // key is above its slot's highest was never added, so it is added without a delete; any other
+    // row replaces whatever its key holds. The segments of a removed owner, a purged session or a
+    // deleted group, are noted for rewriting, so its words leave the index's files however few its
+    // rows.
+    fn stage(
+        &self,
+        writer: &mut IndexWriter,
+        batch: &CheckedBatch<'_>,
+        committed: &mut CommitPayload,
+    ) -> tantivy::Result<()> {
+        let searcher = self.reader.searcher();
+        let highest_row_keys = &mut committed.highest_row_keys;
+        for key in &batch.removed_keys {
+            if *key <= highest_row_keys[(key % 4) as usize] {
+                writer.delete_term(key_term(&self.fields, *key));
+            }
+        }
+        note_segments_holding(
+            &searcher,
+            &self.fields,
+            &batch.removed_owners,
+            &mut committed.segments_to_expunge,
+        )?;
+        for owner in &batch.removed_owners {
+            writer.delete_term(owner_term(&self.fields, owner_of(*owner)));
+        }
+        // A noted segment no longer searched is gone, merged away or emptied, and its deleted rows
+        // with it.
+        committed.segments_to_expunge.retain(|noted| {
+            searcher
+                .segment_readers()
+                .iter()
+                .any(|segment| segment.segment_id() == *noted)
+        });
+        for row in &batch.rows {
+            let highest = &mut highest_row_keys[(row.key % 4) as usize];
+            if row.key <= *highest {
+                writer.delete_term(key_term(&self.fields, row.key));
+            } else {
+                *highest = row.key;
+            }
+            let document = row_document(
+                &self.fields,
+                row.key,
+                row.kind,
+                row.owner,
+                row.text,
+                row.tag,
+            );
+            writer.add_document(document)?;
+        }
+        commit_with_payload(writer, committed)
+    }
+
+    fn publish(&self, version: IndexVersion) {
+        *self.version.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(version);
+    }
+
+    fn lock_writing(&self) -> tantivy::Result<MutexGuard<'_, Option<Writing>>> {
+        self.writing
+            .lock()
+            .map_err(|_poisoned| TantivyError::Poisoned)
+    }
 }
 
-// A batch with every key, owner and time checked, so a bad one fails it before anything is staged.
-struct CheckedBatch<'a> {
-    last_applied_outbox_id: u64,
-    removed_keys: Vec<u64>,
-    /// The removed owners as the owner field holds them.
-    removed_owners: Vec<u64>,
-    rows: Vec<CheckedRow<'a>>,
-    group_members: Vec<(u64, Vec<u64>)>,
+/// The merge an idle step runs: the one the policy proposes over the fewest rows, deleted included.
+pub(crate) fn smallest_candidate(
+    policy: &CappedMergePolicy,
+    segments: &[SegmentMeta],
+) -> Option<Vec<SegmentId>> {
+    let rows_of = |id: &SegmentId| {
+        segments
+            .iter()
+            .find(|segment| segment.id() == *id)
+            .map_or(0, tantivy::SegmentMeta::max_doc)
+    };
+    policy
+        .compute_merge_candidates(segments)
+        .into_iter()
+        .map(|candidate| candidate.0)
+        .min_by_key(|ids| ids.iter().map(|id| u64::from(rows_of(id))).sum::<u64>())
 }
 
-struct CheckedRow<'a> {
-    key: u64,
-    kind: &'a IndexRowKind,
-    owner: Owner,
-    text: &'a str,
-    tag: Option<(&'a str, u64)>,
+/// The largest key or outbox id: JavaScript numbers hold integers exactly up to it.
+const MAX_KEY: u64 = (1 << 53) - 1;
+
+/// `value` as a key or an outbox id, which are integers from 0 to 2^53 - 1; any other value fails
+/// as an invalid argument.
+pub(crate) fn key_from_js(value: i64) -> tantivy::Result<u64> {
+    u64::try_from(value)
+        .ok()
+        .filter(|key| *key <= MAX_KEY)
+        .ok_or_else(|| {
+            TantivyError::InvalidArgument(format!("{value} is not an integer from 0 to 2^53 - 1"))
+        })
+}
+
+/// `values` as keys.
+pub(crate) fn keys_of(values: &[i64]) -> tantivy::Result<Vec<u64>> {
+    values.iter().map(|value| key_from_js(*value)).collect()
+}
+
+/// Each group's key with its sessions' keys, as a batch or a load carries them.
+pub(crate) fn group_members_from_js(
+    groups: &[GroupMembers],
+) -> tantivy::Result<Vec<(u64, Vec<u64>)>> {
+    groups
+        .iter()
+        .map(|group| Ok((key_from_js(group.group_key)?, keys_of(&group.session_keys)?)))
+        .collect()
+}
+
+impl Writing {
+    fn payload(&self) -> CommitPayload {
+        CommitPayload {
+            last_applied_outbox_id: self.last_applied_outbox_id,
+            highest_row_keys: self.highest_row_keys,
+            segments_to_expunge: self.segments_to_expunge.clone(),
+            owners_removed_while_merging: self.owners_removed_while_merging.clone(),
+        }
+    }
 }
 
 impl<'a> CheckedBatch<'a> {
@@ -426,7 +475,7 @@ impl<'a> CheckedBatch<'a> {
                 };
                 Ok(CheckedRow {
                     key: key_from_js(row.key)?,
-                    kind: &row.kind,
+                    kind: row.kind,
                     owner,
                     text: &row.text,
                     tag,
@@ -483,24 +532,6 @@ fn roll_back(writer: &mut IndexWriter, error: TantivyError) -> TantivyError {
     }
 }
 
-/// The merge an idle step runs: the one the policy proposes over the fewest rows, deleted included.
-pub(crate) fn smallest_candidate(
-    policy: &CappedMergePolicy,
-    segments: &[SegmentMeta],
-) -> Option<Vec<SegmentId>> {
-    let rows_of = |id: &SegmentId| {
-        segments
-            .iter()
-            .find(|segment| segment.id() == *id)
-            .map_or(0, |segment| segment.max_doc())
-    };
-    policy
-        .compute_merge_candidates(segments)
-        .into_iter()
-        .map(|candidate| candidate.0)
-        .min_by_key(|ids| ids.iter().map(|id| u64::from(rows_of(id))).sum::<u64>())
-}
-
 fn read_payload(index: &Index) -> tantivy::Result<CommitPayload> {
     match index.load_metas()?.payload {
         None => Ok(CommitPayload::default()),
@@ -512,31 +543,4 @@ fn read_payload(index: &Index) -> tantivy::Result<CommitPayload> {
 
 fn closed() -> TantivyError {
     TantivyError::SystemError(CLOSED_MESSAGE.to_string())
-}
-
-/// The largest key or outbox id: JavaScript numbers hold integers exactly up to it.
-const MAX_KEY: u64 = (1 << 53) - 1;
-
-/// `value` as a key or an outbox id, which are integers from 0 to 2^53 - 1; any other value fails
-/// as an invalid argument.
-pub fn key_from_js(value: i64) -> tantivy::Result<u64> {
-    u64::try_from(value)
-        .ok()
-        .filter(|key| *key <= MAX_KEY)
-        .ok_or_else(|| {
-            TantivyError::InvalidArgument(format!("{value} is not an integer from 0 to 2^53 - 1"))
-        })
-}
-
-/// `values` as keys.
-pub fn keys_of(values: &[i64]) -> tantivy::Result<Vec<u64>> {
-    values.iter().map(|value| key_from_js(*value)).collect()
-}
-
-/// Each group's key with its sessions' keys, as a batch or a load carries them.
-pub fn group_members_from_js(groups: &[GroupMembers]) -> tantivy::Result<Vec<(u64, Vec<u64>)>> {
-    groups
-        .iter()
-        .map(|group| Ok((key_from_js(group.group_key)?, keys_of(&group.session_keys)?)))
-        .collect()
 }

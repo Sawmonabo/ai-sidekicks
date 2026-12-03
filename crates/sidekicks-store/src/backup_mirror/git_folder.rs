@@ -709,8 +709,7 @@ fn is_index_file(relative: &Path) -> bool {
 fn is_index_level(relative: &Path) -> bool {
     let folders: Vec<Component<'_>> = relative
         .parent()
-        .map(|parent| parent.components().collect())
-        .unwrap_or_default();
+        .map_or_default(|parent| parent.components().collect());
     match folders.as_slice() {
         [] => true,
         [Component::Normal(worktrees), Component::Normal(_)] => *worktrees == WORKTREES_FOLDER_NAME,

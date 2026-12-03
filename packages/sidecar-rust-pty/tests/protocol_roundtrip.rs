@@ -1,6 +1,6 @@
 //! Tests for the daemon-to-sidecar wire protocol. Every [`Envelope`] variant is serialized and
 //! deserialized back unchanged. The rest pin the wire format the daemon's TS mirror
-//! (`runtime-daemon/src/pty/host/protocol.ts`) depends on: `kind` is a top-level snake_case
+//! (`runtime-daemon/src/pty/host/protocol.ts`) depends on: `kind` is a top-level `snake_case`
 //! key on every envelope the daemon reads, `bytes` fields travel as base64 strings, a `None` error
 //! is absent while a `None` signal code is `null`, and a payload written the way the TS producer
 //! writes it deserializes.
@@ -11,12 +11,6 @@ use sidecar_rust_pty::protocol::{
     PingResponse, PtySignal, ResizeRequest, ResizeResponse, SpawnRequest, SpawnResponse,
     WriteRequest, WriteResponse,
 };
-
-/// Serializes to JSON and deserializes back.
-fn round_trip(envelope: &Envelope) -> Envelope {
-    let json = serde_json::to_string(envelope).expect("serialize must succeed");
-    serde_json::from_str(&json).expect("deserialize must succeed")
-}
 
 #[test]
 fn round_trip_spawn_request() {
@@ -190,8 +184,7 @@ fn exit_code_notification_signal_code_none_serializes_as_json_null() {
     assert_eq!(
         json["signal_code"],
         Value::Null,
-        "signal_code None must serialize as JSON null, not absent (got {})",
-        json
+        "signal_code None must serialize as JSON null, not absent (got {json})"
     );
     // `null` alone would not distinguish an absent key, so check the key is present.
     assert!(
@@ -225,10 +218,10 @@ fn data_frame_bytes_round_trips_as_base64_string() {
     );
 
     let recovered: Envelope = serde_json::from_value(json).expect("deserialize from value");
-    match recovered {
-        Envelope::DataFrame(df) => assert_eq!(df.bytes, original.bytes),
-        other => panic!("expected DataFrame variant, got: {other:?}"),
-    }
+    let Envelope::DataFrame(frame) = recovered else {
+        panic!("expected DataFrame variant, got: {recovered:?}");
+    };
+    assert_eq!(frame.bytes, original.bytes);
 }
 
 /// The discriminant must sit on the top-level JSON object of every envelope the sidecar sends, so
@@ -311,17 +304,18 @@ fn hand_rolled_spawn_request_json_deserializes_to_envelope() {
         "cols": 80,
     });
     let envelope: Envelope = serde_json::from_value(raw).expect("deserialize must succeed");
-    match envelope {
-        Envelope::SpawnRequest(req) => {
-            assert_eq!(req.command, "ls");
-            assert_eq!(req.args, vec!["-la".to_string()]);
-            assert_eq!(req.env, vec![("PATH".to_string(), "/usr/bin".to_string())]);
-            assert_eq!(req.cwd, "/tmp");
-            assert_eq!(req.rows, 24);
-            assert_eq!(req.cols, 80);
-        }
-        other => panic!("expected SpawnRequest, got: {other:?}"),
-    }
+    let Envelope::SpawnRequest(request) = envelope else {
+        panic!("expected SpawnRequest, got: {envelope:?}");
+    };
+    assert_eq!(request.command, "ls");
+    assert_eq!(request.args, vec!["-la".to_string()]);
+    assert_eq!(
+        request.env,
+        vec![("PATH".to_string(), "/usr/bin".to_string())]
+    );
+    assert_eq!(request.cwd, "/tmp");
+    assert_eq!(request.rows, 24);
+    assert_eq!(request.cols, 80);
 }
 
 #[test]
@@ -333,11 +327,15 @@ fn hand_rolled_write_request_json_with_base64_bytes_deserializes() {
         "bytes": "AAH/",
     });
     let envelope: Envelope = serde_json::from_value(raw).expect("deserialize must succeed");
-    match envelope {
-        Envelope::WriteRequest(wr) => {
-            assert_eq!(wr.session_id, "s-1");
-            assert_eq!(wr.bytes, vec![0u8, 1, 255]);
-        }
-        other => panic!("expected WriteRequest, got: {other:?}"),
-    }
+    let Envelope::WriteRequest(request) = envelope else {
+        panic!("expected WriteRequest, got: {envelope:?}");
+    };
+    assert_eq!(request.session_id, "s-1");
+    assert_eq!(request.bytes, vec![0u8, 1, 255]);
+}
+
+/// Serializes to JSON and deserializes back.
+fn round_trip(envelope: &Envelope) -> Envelope {
+    let json = serde_json::to_string(envelope).expect("serialize must succeed");
+    serde_json::from_str(&json).expect("deserialize must succeed")
 }

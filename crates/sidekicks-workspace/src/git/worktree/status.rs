@@ -412,8 +412,7 @@ fn occupants_of(occupancy: &MountOccupancy, folder: &Path) -> (Vec<SessionId>, O
         occupancy
             .standing_by_folder
             .get(folder)
-            .map(|standing| standing.iter().map(|session| session.session_id).collect())
-            .unwrap_or_default(),
+            .map_or_default(|standing| standing.iter().map(|session| session.session_id).collect()),
         occupancy.running_by_folder.get(folder).copied(),
     )
 }

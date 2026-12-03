@@ -4,13 +4,12 @@
 
 use std::collections::HashMap;
 
-use crate::engine::IndexEngine;
-use crate::{IndexBatch, IndexRow, IndexRowKind, RemovedOwner, SearchQuery};
-
 use super::seeded_set::{SeededSetSize, generate};
 use super::support::{
     ScratchFolder, batch, live_counts, members, open_engine, queries_over, rank_all,
 };
+use crate::engine::IndexEngine;
+use crate::{IndexBatch, IndexRow, IndexRowKind, RemovedOwner, SearchQuery};
 
 const SIZE: SeededSetSize = SeededSetSize {
     sessions: 30,
@@ -21,14 +20,6 @@ const SIZE: SeededSetSize = SeededSetSize {
 const REPLAYED_OUTBOX_ID: i64 = 7;
 
 type Snapshot = Vec<((u64, u64, Vec<u64>), (Vec<u64>, HashMap<u64, Vec<u64>>))>;
-
-fn snapshot(engine: &IndexEngine, queries: &[SearchQuery]) -> Snapshot {
-    let version = engine.current_version();
-    queries
-        .iter()
-        .map(|query| (live_counts(&version, query), rank_all(&version, query)))
-        .collect()
-}
 
 #[test]
 fn applying_a_batch_twice_equals_applying_it_once_and_its_outbox_id_survives_a_reopen() {
@@ -97,9 +88,12 @@ fn applying_a_batch_twice_equals_applying_it_once_and_its_outbox_id_survives_a_r
     let final_members = directory
         .group_members
         .iter()
-        .map(|(group, sessions)| match *group == changed_group {
-            true => (*group, changed_members.clone()),
-            false => (*group, sessions.clone()),
+        .map(|(group, sessions)| {
+            if *group == changed_group {
+                (*group, changed_members.clone())
+            } else {
+                (*group, sessions.clone())
+            }
         })
         .collect();
     reopened
@@ -114,4 +108,12 @@ fn applying_a_batch_twice_equals_applying_it_once_and_its_outbox_id_survives_a_r
         once,
         "applied again after the reopen"
     );
+}
+
+fn snapshot(engine: &IndexEngine, queries: &[SearchQuery]) -> Snapshot {
+    let version = engine.current_version();
+    queries
+        .iter()
+        .map(|query| (live_counts(&version, query), rank_all(&version, query)))
+        .collect()
 }

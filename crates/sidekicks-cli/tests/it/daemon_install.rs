@@ -12,7 +12,7 @@ use sidekicks_contracts::app_identity::DAEMON_LAUNCHD_LABEL;
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_platforms::{has_file_mode, service_registration};
 
-use crate::helpers::{PrivateFolders, built_daemon_program, path_text, text};
+use crate::helpers::{CLI_PROGRAM, PrivateFolders, built_daemon_program, path_text, text};
 
 /// The line `daemon install --while-signed-out` prints before it asks for the password.
 const FILES_LINE: &str = "With this on, sign-ins and secrets are kept in files readable by this \
@@ -235,7 +235,7 @@ fn system_service_list() -> PathBuf {
 
 /// Runs the built `sidekicks` with `arguments` under this account's own home and folders.
 fn run_sidekicks_as_this_account(arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sidekicks"))
+    Command::new(CLI_PROGRAM)
         .args(arguments)
         .output()
         .expect("the program runs")

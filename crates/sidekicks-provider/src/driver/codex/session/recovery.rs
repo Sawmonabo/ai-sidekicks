@@ -445,14 +445,13 @@ impl CodexServiceRecovery {
                 .lock()
                 .restart_waits
                 .get_mut(&service.id())
-                .map(|waits| {
+                .map_or_default(|waits| {
                     let (answered, waiting) = waits
                         .drain(..)
                         .partition(|(waiting, _)| *waiting == session_id);
                     *waits = waiting;
                     answered
-                })
-                .unwrap_or_default();
+                });
             for (_, answer) in waits {
                 let _unheard = answer.send(result.clone());
             }

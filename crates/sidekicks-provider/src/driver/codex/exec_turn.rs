@@ -71,7 +71,7 @@ pub(crate) fn read_exec_turn(printed: &str) -> Option<ExecTurnEnd> {
                 let Some(thread_id) = thread_id.take() else {
                     continue;
                 };
-                let counts = event.usage.map(UsageAxisCounts::from).unwrap_or_default();
+                let counts = event.usage.map_or_default(UsageAxisCounts::from);
                 return Some(ExecTurnEnd::Completed { thread_id, counts });
             }
             TURN_FAILED_EVENT => return Some(ExecTurnEnd::Failed),

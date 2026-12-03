@@ -17,36 +17,37 @@
 //!   async reactor.
 //! - **Locking.** The per-session `writer` mutex is held across the blocking write so writes cannot
 //!   interleave. The `sessions` and `master` mutexes are held only for map operations and `resize`,
-//!   never across blocking I/O. `exited` is a lock-free `AtomicBool`, so the kill path takes no
-//!   lock.
+//!   never across blocking I/O. On Unix the signal path checks `exited` without another lock.
 //! - **`signal_code` is always `None`.** portable-pty keeps only a `strsignal()` string and drops
 //!   the signal number, and a signal-terminated child reports `exit_code` 1.
-//! - **Kill.** On unix [`PtySessionRegistry::kill`] delivers the requested [`PtySignal`] with
-//!   `libc::kill(2)`; on Windows it returns [`PtySessionError::WindowsKillNotImplemented`].
+//! - **Kill.** On Unix [`PtySessionRegistry::kill`] delivers the requested
+//!   [`PtySignal`](crate::protocol::PtySignal) with `libc::kill(2)`; on Windows it returns
+//!   [`PtySessionError::WindowsKillNotImplemented`].
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
+#[cfg(unix)]
+use crate::protocol::PtySignal;
 use crate::protocol::{
-    DataFrame, DataStream, Envelope, ExitCodeNotification, KillRequest, KillResponse, PtySignal,
+    DataFrame, DataStream, Envelope, ExitCodeNotification, KillRequest, KillResponse,
     ResizeRequest, ResizeResponse, SpawnRequest, SpawnResponse, WriteRequest, WriteResponse,
 };
+use crate::write_error_line;
 
-/// `(killer, pid)` for one session. The [`ChildKiller`] clone lets `Drop` soft-kill the child; the
-/// pid lets the unix `Drop` escalate to SIGKILL, and is `None` when portable-pty cannot report one
-/// (no escalation then).
-///
-/// An alias because `clippy::type_complexity` flags the nested type.
-type KillerEntry = (Box<dyn ChildKiller + Send + Sync>, Option<u32>);
-
-/// Read buffer size, so one [`DataFrame`] carries at most 8 KiB.
-const READ_CHUNK_BYTES: usize = 8 * 1024;
+struct KillerEntry {
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    #[cfg(unix)]
+    pid: Option<u32>,
+}
 
 /// Errors from [`PtySessionRegistry`] methods; the dispatcher sends each as the `error` string of
 /// the wire response.
@@ -75,44 +76,6 @@ pub enum PtySessionError {
     PidUnavailable(String),
 }
 
-impl std::fmt::Display for PtySessionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownSession(id) => write!(f, "session_id {id:?} is not active"),
-            Self::PortablePty(msg) => write!(f, "portable-pty error: {msg}"),
-            Self::WriterUnavailable(id) => {
-                write!(
-                    f,
-                    "writer for session {id:?} has already been taken or is unavailable"
-                )
-            }
-            Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::WindowsKillNotImplemented => {
-                write!(f, "Windows kill translation is not implemented")
-            }
-            Self::PidUnavailable(id) => write!(
-                f,
-                "session_id {id:?} has no pid available; kill cannot proceed"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PtySessionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for PtySessionError {
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
 /// Per-session resources held by the registry.
 ///
 /// [`PtySessionRegistry::spawn`] inserts the handle and the waiter task removes it at exit. The
@@ -128,9 +91,7 @@ struct SessionHandle {
 
     /// `None` when portable-pty cannot report a pid; unix `kill` then fails with
     /// [`PtySessionError::PidUnavailable`].
-    ///
-    /// `allow(dead_code)` on Windows because the Windows kill arm does not read it.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(unix)]
     pid: Option<u32>,
 
     /// Set once the waiter has seen `Child::wait()` return.
@@ -143,7 +104,8 @@ struct SessionHandle {
     /// one atomic is involved, and `Relaxed` would let the pid read move past the load.
     ///
     /// `Arc` so the waiter task holds its own handle.
-    exited: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(unix)]
+    exited: Arc<AtomicBool>,
 }
 
 /// The session-keyed registry the dispatcher drives; one per sidecar process.
@@ -163,11 +125,10 @@ pub struct PtySessionRegistry {
     /// Atomic so spawns need no lock.
     next_session_id: Arc<AtomicU64>,
 
-    /// Per-session `(ChildKiller, pid)`, used by `Drop` to terminate children still running when
-    /// the registry is dropped.
+    /// Per-session child killers, used by `Drop` to terminate children still running.
     ///
-    /// The pid is stored here because `Drop` cannot reach `SessionHandle` (behind the async mutex)
-    /// and the unix SIGKILL escalation needs it. A `std::sync::Mutex` is used because `Drop` cannot
+    /// Unix entries also store the pid for SIGKILL escalation because `Drop` cannot reach
+    /// `SessionHandle` behind the async mutex. A `std::sync::Mutex` is used because `Drop` cannot
     /// await. `spawn()` inserts an entry; the waiter removes it inside its `spawn_blocking`
     /// closure, on the thread that reaped, so `Drop` rarely sees a stale killer for a recycled pid.
     /// The waiter's later removals are a fallback for a panicked closure. A soft-kill error in
@@ -240,23 +201,25 @@ impl PtySessionRegistry {
             .spawn_command(cmd)
             .map_err(|e| PtySessionError::PortablePty(e.to_string()))?;
 
-        // Capture the pid before `child` moves into the waiter; portable-pty's own killer sends
-        // only SIGHUP, so unix `kill` needs it.
+        // On Unix the portable-pty killer sends only SIGHUP; other signals need the pid.
+        #[cfg(unix)]
         let pid = child.process_id();
 
         // Clone a killer before `child` moves into the waiter; `Drop` uses it. It must be `Sync`
         // because the map is shared across threads.
         let killer = child.clone_killer();
 
-        // The waiter sets this right after `Child::wait()` returns; see `SessionHandle::exited`.
-        let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(unix)]
+        let exited = Arc::new(AtomicBool::new(false));
 
         // Insert the handle before spawning the tasks: a fast-exiting child could otherwise finish
         // the waiter's `map.remove` before this insert and leak an entry for a reaped session.
         let handle = Arc::new(SessionHandle {
             master: Mutex::new(pair.master),
             writer: Mutex::new(Some(writer)),
+            #[cfg(unix)]
             pid,
+            #[cfg(unix)]
             exited: Arc::clone(&exited),
         });
 
@@ -266,12 +229,15 @@ impl PtySessionRegistry {
             .insert(session_id.clone(), handle);
 
         // Inserted after `sessions`, so a session in `killers` is also in `sessions` (or the waiter
-        // is mid-cleanup). The pid rides along for the `Drop` escalation. A poisoned mutex means a
-        // panic in a short critical section, so surface it.
-        self.killers
-            .lock()
-            .expect("killers mutex poisoned")
-            .insert(session_id.clone(), (killer, pid));
+        // is mid-cleanup). A poisoned mutex means a panic in a short critical section.
+        self.killers.lock().expect("killers mutex poisoned").insert(
+            session_id.clone(),
+            KillerEntry {
+                killer,
+                #[cfg(unix)]
+                pid,
+            },
+        );
 
         // One merged reader, so every frame is `Stdout`. The waiter awaits it before emitting the
         // exit notification.
@@ -282,6 +248,7 @@ impl PtySessionRegistry {
         let _waiter_task = spawn_waiter_task(
             session_id.clone(),
             child,
+            #[cfg(unix)]
             exited,
             self.outbound.clone(),
             self.sessions.clone(),
@@ -331,7 +298,7 @@ impl PtySessionRegistry {
 
         let bytes = req.bytes;
         let (writer_returned, result) = tokio::task::spawn_blocking(move || {
-            let res = writer.write_all(&bytes).and_then(|_| writer.flush());
+            let res = writer.write_all(&bytes).and_then(|()| writer.flush());
             (writer, res)
         })
         .await
@@ -364,7 +331,7 @@ impl PtySessionRegistry {
         let handle = self.lookup(&req.session_id).await?;
 
         // Guard against a recycled pid: the waiter has already reaped the child.
-        if handle.exited.load(std::sync::atomic::Ordering::Acquire) {
+        if handle.exited.load(Ordering::Acquire) {
             return Err(PtySessionError::UnknownSession(req.session_id.clone()));
         }
 
@@ -375,8 +342,7 @@ impl PtySessionRegistry {
             .ok_or_else(|| PtySessionError::PidUnavailable(req.session_id.clone()))?;
         let signal_num = posix_signal_number(req.signal);
 
-        // Non-blocking. Safety: `pid` comes from `Child::process_id` and `signal_num` from `libc`
-        // constants.
+        // SAFETY: the PID comes from the child process and the signal is a libc constant.
         let rc = unsafe { libc::kill(pid, signal_num) };
         if rc != 0 {
             return Err(PtySessionError::Io(std::io::Error::last_os_error()));
@@ -390,8 +356,11 @@ impl PtySessionRegistry {
 
     /// On Windows, always returns [`PtySessionError::WindowsKillNotImplemented`].
     #[cfg(windows)]
-    pub async fn kill(&self, _req: KillRequest) -> Result<KillResponse, PtySessionError> {
-        Err(PtySessionError::WindowsKillNotImplemented)
+    pub fn kill(
+        &self,
+        _req: KillRequest,
+    ) -> std::future::Ready<Result<KillResponse, PtySessionError>> {
+        std::future::ready(Err(PtySessionError::WindowsKillNotImplemented))
     }
 
     fn mint_session_id(&self) -> String {
@@ -447,14 +416,15 @@ impl Drop for PtySessionRegistry {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        for (session_id, (mut killer, _pid)) in killers_guard.drain() {
+        for (session_id, mut entry) in killers_guard.drain() {
             // Soft kill: SIGHUP on unix, `TerminateProcess` on Windows.
-            if let Err(err) = killer.kill() {
+            if let Err(err) = entry.killer.kill() {
                 // ESRCH on an already-reaped child is expected; skip the escalation because the
                 // child is gone.
-                eprintln!(
+                write_error_line(format_args!(
                     "session registry drop ({session_id:?}): soft kill on child failed: {err}"
-                );
+                ));
+                #[cfg(unix)]
                 continue;
             }
 
@@ -462,12 +432,12 @@ impl Drop for PtySessionRegistry {
             // OS cannot create a thread and would skip the writer drain in `main()`; on failure
             // this session's escalation is skipped and logged.
             #[cfg(unix)]
-            if let Some(pid) = _pid {
+            if let Some(pid) = entry.pid {
                 let Ok(pid) = libc::pid_t::try_from(pid) else {
-                    eprintln!(
+                    write_error_line(format_args!(
                         "session registry drop ({session_id:?}): pid {pid} does not fit \
                          pid_t; SIGKILL escalation skipped"
-                    );
+                    ));
                     continue;
                 };
                 let session_id_for_thread = session_id.clone();
@@ -483,23 +453,65 @@ impl Drop for PtySessionRegistry {
                             let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
                             if rc != 0 {
                                 // ESRCH between the check and the kill is a tiny race; log it only.
-                                eprintln!(
+                                write_error_line(format_args!(
                                     "session registry drop ({session_id_for_thread:?}): \
                                      SIGKILL escalation returned errno {} (likely ESRCH \
                                      from a between-check-and-kill race; child is gone)",
                                     std::io::Error::last_os_error()
-                                );
+                                ));
                             }
                         }
                     });
                 if let Err(err) = spawned {
-                    eprintln!(
+                    write_error_line(format_args!(
                         "session registry drop ({session_id:?}): could not start the SIGKILL \
                          escalation thread: {err}"
-                    );
+                    ));
                 }
             }
         }
+    }
+}
+
+impl std::fmt::Display for PtySessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownSession(id) => write!(f, "session_id {id:?} is not active"),
+            Self::PortablePty(msg) => write!(f, "portable-pty error: {msg}"),
+            Self::WriterUnavailable(id) => {
+                write!(
+                    f,
+                    "writer for session {id:?} has already been taken or is unavailable"
+                )
+            }
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::WindowsKillNotImplemented => {
+                write!(f, "Windows kill translation is not implemented")
+            }
+            Self::PidUnavailable(id) => write!(
+                f,
+                "session_id {id:?} has no pid available; kill cannot proceed"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PtySessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::UnknownSession(_)
+            | Self::PortablePty(_)
+            | Self::WriterUnavailable(_)
+            | Self::WindowsKillNotImplemented
+            | Self::PidUnavailable(_) => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for PtySessionError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
     }
 }
 
@@ -513,6 +525,9 @@ fn posix_signal_number(signal: PtySignal) -> libc::c_int {
         PtySignal::Sighup => libc::SIGHUP,
     }
 }
+
+/// Read buffer size, so one [`DataFrame`] carries at most 8 KiB.
+const READ_CHUNK_BYTES: usize = 8 * 1024;
 
 /// Spawns the blocking read loop for one session.
 ///
@@ -545,10 +560,8 @@ fn spawn_reader_task(
                     }
                     seq = seq.wrapping_add(1);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                    // Retry on EINTR; portable-pty does not.
-                    continue;
-                }
+                // Retry on EINTR; portable-pty does not.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => {
                     // Any other read error ends the pump; the waiter reports the exit.
                     return;
@@ -562,8 +575,7 @@ fn spawn_reader_task(
 ///
 /// It blocks in `Child::wait()`, awaits `reader_task` to EOF so every trailing [`DataFrame`]
 /// precedes the [`Envelope::ExitCodeNotification`], sends the notification, and removes the
-/// session. `exited` is stored with `Release` inside the `spawn_blocking` closure (see
-/// [`SessionHandle::exited`]).
+/// session. On Unix the waiter marks the child as reaped before yielding to the async runtime.
 ///
 /// ## No drain timeout
 ///
@@ -575,23 +587,22 @@ fn spawn_reader_task(
 fn spawn_waiter_task(
     session_id: String,
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
-    exited: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(unix)] exited: Arc<AtomicBool>,
     outbound: mpsc::UnboundedSender<Envelope>,
     sessions: Arc<Mutex<HashMap<String, Arc<SessionHandle>>>>,
     killers: Arc<std::sync::Mutex<HashMap<String, KillerEntry>>>,
     reader_task: JoinHandle<()>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        // Store `exited` right after `wait()` returns, on the reaping thread; see
-        // `SessionHandle::exited`.
+        #[cfg(unix)]
         let exited_for_closure = Arc::clone(&exited);
         let killers_for_closure = Arc::clone(&killers);
         let session_id_for_closure = session_id.clone();
         let join_result = tokio::task::spawn_blocking(move || {
             let result = child.wait();
-            exited_for_closure.store(true, std::sync::atomic::Ordering::Release);
-            // Drop the killer here too, on the reaping thread, so `Drop` never sees a stale killer
-            // for a recycled pid. The removals below are a fallback for a panicked closure.
+            #[cfg(unix)]
+            exited_for_closure.store(true, Ordering::Release);
+            // Remove the killer before waiting for reader EOF to narrow the Unix pid reuse race.
             let _ = killers_for_closure
                 .lock()
                 .expect("killers mutex poisoned")
@@ -603,25 +614,30 @@ fn spawn_waiter_task(
         // Drain the reader before notifying, so every `DataFrame` reaches the channel first; no
         // timeout (see above). A panicked reader is ignored: nothing in the notification depends on
         // it.
-        let _ = reader_task.await;
+        drop(reader_task.await);
 
         // Both wait failures (an `io::Error`, or a panicked wait thread) report exit code 1 with no
         // signal; the stderr line tells them apart. portable-pty drops the signal number (see the
-        // module docs), so `signal_code` is always `None`. The `as i32` wrap lets Windows NTSTATUS
-        // codes such as 0xC0000005 round-trip as negative values.
+        // module docs), so `signal_code` is always `None`. The signed cast preserves the bits of
+        // Windows NTSTATUS codes such as 0xC0000005, which the wire carries as negative values.
         let exit_code = match join_result {
-            Ok(Ok(status)) => status.exit_code() as i32,
+            Ok(Ok(status)) => status.exit_code().cast_signed(),
             Ok(Err(io_err)) => {
-                eprintln!("session waiter ({session_id:?}): Child::wait() failed: {io_err}");
+                write_error_line(format_args!(
+                    "session waiter ({session_id:?}): Child::wait() failed: {io_err}"
+                ));
                 1
             }
             Err(join_err) => {
-                eprintln!("session waiter ({session_id:?}): wait thread panicked: {join_err}");
+                write_error_line(format_args!(
+                    "session waiter ({session_id:?}): wait thread panicked: {join_err}"
+                ));
                 1
             }
         };
         // Fallback for a closure that failed before its own store.
-        exited.store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(unix)]
+        exited.store(true, Ordering::Release);
 
         let notification = ExitCodeNotification {
             session_id: session_id.clone(),
@@ -631,10 +647,10 @@ fn spawn_waiter_task(
         // A waiter cannot propagate to `main()`: if the writer is dead the notification is lost,
         // so log it and still clean up.
         if let Err(send_err) = outbound.send(Envelope::ExitCodeNotification(notification)) {
-            eprintln!(
+            write_error_line(format_args!(
                 "session waiter ({session_id:?}): outbound channel closed (writer dead); \
                  lost exit notification: {send_err}"
-            );
+            ));
         }
 
         // Later writes, resizes and kills on this id return `UnknownSession`.
@@ -652,6 +668,7 @@ fn spawn_waiter_task(
 #[cfg(all(test, unix))]
 mod registry_lifecycle_tests {
     use std::time::Duration;
+
     use tokio::time::timeout;
 
     use super::*;
@@ -702,9 +719,9 @@ mod registry_lifecycle_tests {
     /// scheduling shape.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn fast_exiting_child_lifecycle_returns_registry_to_zero() {
-        let (registry, mut rx) = PtySessionRegistry::new();
-
         const N: usize = 16;
+
+        let (registry, mut rx) = PtySessionRegistry::new();
         let mut session_ids: Vec<String> = Vec::with_capacity(N);
         for _ in 0..N {
             let resp = registry
@@ -725,7 +742,7 @@ mod registry_lifecycle_tests {
         // Drain until one exit per spawn.
         let mut exits_seen: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(N);
-        let _ = timeout(Duration::from_secs(10), async {
+        let _deadline = timeout(Duration::from_secs(10), async {
             while exits_seen.len() < N {
                 match rx.recv().await {
                     Some(Envelope::ExitCodeNotification(n)) => {

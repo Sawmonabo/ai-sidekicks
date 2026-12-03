@@ -307,9 +307,7 @@ impl From<ClaudeSessionError> for DriverError {
 
 // A refusal's further words after its reason's, set off by a space.
 fn detail_suffix(detail: Option<&str>) -> String {
-    detail
-        .map(|detail| format!(" {detail}"))
-        .unwrap_or_default()
+    detail.map_or_default(|detail| format!(" {detail}"))
 }
 
 /// Whether `error` is, or was caused by, the refusal of a session that is unavailable for

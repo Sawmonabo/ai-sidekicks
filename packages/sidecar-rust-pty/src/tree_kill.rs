@@ -7,8 +7,6 @@
 //! The caller owns spawning and the timeout: reaping must not block the sidecar's main loop, so it
 //! runs `taskkill` with a bound and emits `ExitCodeNotification` even if reaping is incomplete.
 
-#![cfg(target_os = "windows")]
-
 /// Builds the argv `["taskkill", "/T", "/F", "/PID", "<pid>"]`.
 ///
 /// The caller may replace the first element with the full `taskkill.exe` path to avoid PATH
