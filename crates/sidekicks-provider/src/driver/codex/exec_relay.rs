@@ -38,11 +38,10 @@ use sidekicks_contracts::command::{CommandId, ExitCode};
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
-use sidekicks_platforms::Spawner;
+use sidekicks_platforms::{PinnedProcess, Spawner};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::{OnceCell, mpsc};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -55,6 +54,7 @@ use self::message::{MessageHead, RoutedMessage, text_of};
 use self::methods::{ClientMethod, INITIALIZED_METHOD};
 use crate::bearer_token::BearerToken;
 use crate::command::channel::CommandChannel;
+use crate::command::channel::follower::CommandChannelFollower;
 use crate::command::channel::records::LineCapture;
 use crate::command::running_set::RunningCommandSets;
 use crate::command::waiting_checks::InputWaitReader;
@@ -139,6 +139,8 @@ pub(crate) struct RelayedCommand {
     /// Whether the executor writes the person's input to it: it runs on a terminal or keeps its
     /// input open.
     pub(crate) accepts_input: bool,
+    /// Whether this input runs through the executor's terminal.
+    pub(crate) has_terminal: bool,
     /// The start of the service it was started for.
     pub(crate) service_start: u64,
 }
@@ -154,13 +156,7 @@ struct CommandRecord {
 struct SessionChannel {
     channel: Arc<CommandChannel>,
     environment: Vec<(String, String)>,
-    follower: JoinHandle<()>,
-}
-
-impl Drop for SessionChannel {
-    fn drop(&mut self) {
-        self.follower.abort();
-    }
+    follower: CommandChannelFollower,
 }
 
 /// One service's relay.
@@ -322,8 +318,7 @@ impl CodexExecRelay {
         let Some(channel) = channel.and_then(|cell| cell.get().cloned()) else {
             return Ok(());
         };
-        self.close_session_channel(session_id, &channel.channel)
-            .await
+        self.close_session_channel(session_id, &channel).await
     }
 
     // Closes `session_id`'s `channel`, which a session's close and an open that found its session
@@ -332,9 +327,9 @@ impl CodexExecRelay {
     async fn close_session_channel(
         &self,
         session_id: SessionId,
-        channel: &CommandChannel,
+        channel: &SessionChannel,
     ) -> std::io::Result<()> {
-        match channel.close().await {
+        match channel.follower.close_channel().await {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
             Err(_) | Ok(()) => {}
         }
@@ -425,9 +420,9 @@ impl CodexExecRelay {
     // starts the service again and settles its connections. The former executor's commands end as
     // its connection did.
     fn take_executor(&self, executor: Arc<CodexExecutor>) {
-        if let Some(process_id) = executor.process_id() {
+        if let Some(process) = executor.process() {
             for channel in lock(&self.channels).values().filter_map(|cell| cell.get()) {
-                channel.channel.bind(process_id);
+                channel.channel.bind(process.clone());
             }
         }
         let mut ended = executor.ended();
@@ -670,15 +665,15 @@ impl CodexExecRelay {
         session_id: SessionId,
         executor: &CodexExecutor,
     ) -> std::io::Result<Option<Arc<SessionChannel>>> {
-        let (Some(sets), Some(process_id)) = (
+        let (Some(sets), Some(process)) = (
             self.dependencies.command_output.port().cloned(),
-            executor.process_id(),
+            executor.process().cloned(),
         ) else {
             return Ok(None);
         };
         let cell = Arc::clone(lock(&self.channels).entry(session_id).or_default());
         let channel = Arc::clone(
-            cell.get_or_try_init(|| self.open_session_channel(session_id, sets, process_id))
+            cell.get_or_try_init(|| self.open_session_channel(session_id, sets, process))
                 .await?,
         );
         // Read once the cell holds the channel: a session forgotten before then keeps none, so
@@ -689,34 +684,36 @@ impl CodexExecRelay {
         if is_kept {
             return Ok(Some(channel));
         }
-        self.close_session_channel(session_id, &channel.channel)
-            .await?;
+        self.close_session_channel(session_id, &channel).await?;
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "the session closed while its command channel opened",
         ))
     }
 
-    // Opens `session_id`'s channel for the executor `process_id` and follows its records into
+    // Opens `session_id`'s channel for the pinned executor and follows its records into
     // `sets`; a channel that cannot be followed takes its folder with it.
     async fn open_session_channel(
         &self,
         session_id: SessionId,
         sets: Arc<RunningCommandSets>,
-        process_id: u32,
+        process: PinnedProcess,
     ) -> std::io::Result<Arc<SessionChannel>> {
         let folder = compose_codex_command_channel_folder(
             &self.dependencies.command_channel_root,
             session_id,
         );
         let caller_processes = Arc::clone(&self.dependencies.caller_processes);
-        let channel =
-            tokio::task::spawn_blocking(move || CommandChannel::open(folder, caller_processes))
-                .await
-                .map_err(std::io::Error::other)??;
+        let wrapper = self.dependencies.wrapper_program.clone();
+        let askpass = self.dependencies.askpass_program.clone();
+        let channel = tokio::task::spawn_blocking(move || {
+            CommandChannel::open(folder, caller_processes, &wrapper, &askpass)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
         let channel = Arc::new(channel);
         match self
-            .follow_session_channel(session_id, &channel, sets, process_id)
+            .follow_session_channel(session_id, &channel, sets, process)
             .await
         {
             Ok(followed) => Ok(followed),
@@ -733,13 +730,13 @@ impl CodexExecRelay {
         }
     }
 
-    // The opened `channel` bound to the executor `process_id` and followed into `sets`.
+    // The opened `channel` bound to the pinned executor and followed into `sets`.
     async fn follow_session_channel(
         &self,
         session_id: SessionId,
         channel: &Arc<CommandChannel>,
         sets: Arc<RunningCommandSets>,
-        process_id: u32,
+        process: PinnedProcess,
     ) -> std::io::Result<Arc<SessionChannel>> {
         let environment = channel
             .environment()
@@ -757,7 +754,7 @@ impl CodexExecRelay {
             })
             .collect::<std::io::Result<Vec<_>>>()?;
         let watch = channel.watch().await?;
-        channel.bind(process_id);
+        channel.bind(process);
         // The relay's channel serves the session's own service, never a run's process apart.
         let followed = crate::command::channel::records::follow_channel_records(
             session_id,
@@ -784,7 +781,7 @@ impl CodexExecRelay {
         Ok(Arc::new(SessionChannel {
             channel: Arc::clone(channel),
             environment,
-            follower,
+            follower: CommandChannelFollower::new(Arc::clone(channel), Some(follower)),
         }))
     }
 }

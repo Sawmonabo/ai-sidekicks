@@ -26,6 +26,7 @@ pub(crate) mod os_text;
 pub(crate) mod private_folder;
 pub(crate) mod process;
 pub(crate) mod real_path;
+pub(crate) mod relayed_terminal;
 pub(crate) mod run_folder;
 pub(crate) mod secret_pipe;
 pub(crate) mod shell_folder_start;

@@ -19,9 +19,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sidekicks_platforms::{
-    POSIX_SHELL, TerminalSignal, end_as_child_ended, end_by_stop_signal, exec_command,
-    name_program, pass_on_stop_signals, read_child_exit, read_descriptor_path, run_foreground_job,
-    signal_command_group, start_in_own_group, stop_signal_number, take_in_orphans, wait_for_exit,
+    POSIX_SHELL, RUNS_COMMAND_WRAPPER, TerminalSignal, end_as_child_ended, end_by_stop_signal,
+    exec_command, name_program, pass_on_stop_signals, read_child_exit, read_descriptor_path,
+    run_foreground_job, signal_command_group, start_in_own_group, stop_signal_number,
+    take_in_orphans, wait_for_exit, wraps_relayed_command,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::standard_error::write_error_line;
@@ -159,6 +160,14 @@ pub(crate) fn run_command_wrapper_with(
         );
         return ExitCode::from(64);
     };
+    let is_supported = match &form {
+        WrapperForm::Relayed { is_tty, .. } => wraps_relayed_command(*is_tty),
+        WrapperForm::Line(_) | WrapperForm::Inner { .. } => RUNS_COMMAND_WRAPPER,
+    };
+    if !is_supported {
+        write_error_line("sidekicks-command-wrapper takes only relayed terminal commands here");
+        return ExitCode::from(64);
+    }
     match form {
         WrapperForm::Line(line) => {
             let agent_command = std::env::var(COMMAND_PROVIDER_VARIABLE)
@@ -268,8 +277,11 @@ fn exec_failed(error: &io::Error) -> ExitCode {
 
 /// Joins the conversation's channel: its records and its requests, both `None`, the command then
 /// run uncovered, when no channel is named or joining fails, which is said on standard error.
-fn join_channel(process_arguments: &[OsString]) -> (SharedRecords, Option<PartyRequests>) {
-    let (records, requests) = match ChannelParty::join(process_arguments) {
+fn join_channel(
+    process_arguments: &[OsString],
+    report_exit_early: bool,
+) -> (SharedRecords, Option<PartyRequests>) {
+    let (records, requests) = match ChannelParty::join(process_arguments, report_exit_early) {
         Ok(PartyStart::Joined(party)) => (Some(party.records), Some(party.requests)),
         Ok(PartyStart::Unchanneled) => (None, None),
         Err(error) => {
@@ -396,7 +408,7 @@ fn run_line_command(
     line: &OsStr,
     command: String,
 ) -> ExitCode {
-    let (records, mut requests) = join_channel(process_arguments);
+    let (records, mut requests) = join_channel(process_arguments, false);
     let state = Arc::new(Mutex::new(CommandState::NotStarted));
     pass_signals_to_group(&state, &records);
     let stdout_path = read_descriptor_path(io::stdout()).ok();
@@ -527,8 +539,8 @@ fn run_child(
     }
 }
 
-/// Runs a relayed command: told to the daemon by its process handle, then run as the wrapper's
-/// child or, with a terminal, in a terminal of its own; the daemon's stop ends it.
+/// Reports a relayed command by its process handle, then runs it in the requested terminal or
+/// directly as the wrapper's child.
 fn run_relayed_command(
     process_arguments: &[OsString],
     inner_program: fn() -> io::Result<PathBuf>,
@@ -537,11 +549,12 @@ fn run_relayed_command(
     is_tty: bool,
     words: &[OsString],
 ) -> ExitCode {
-    let (records, requests) = join_channel(process_arguments);
-    let state = Arc::new(Mutex::new(CommandState::NotStarted));
-    if !is_tty {
+    let (records, requests) = join_channel(process_arguments, is_tty);
+    let state = (!is_tty).then(|| {
+        let state = Arc::new(Mutex::new(CommandState::NotStarted));
         pass_signals_to_group(&state, &records);
-    }
+        state
+    });
     send_record(
         &records,
         &PartyRecord::Starting {
@@ -554,18 +567,17 @@ fn run_relayed_command(
             process: Some(process.to_owned()),
         },
     );
-    if is_tty {
-        return run_in_terminal(
+    match state {
+        Some(state) => run_child(word_command(arg0, words), &state, &records, requests),
+        None => run_in_terminal(
             process_arguments,
             inner_program,
             arg0,
             words,
-            &state,
             &records,
             requests,
-        );
+        ),
     }
-    run_child(word_command(arg0, words), &state, &records, requests)
 }
 
 /// Follows the daemon's requests on a thread of its own, running `stop` at each `Stop`; a request

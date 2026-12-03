@@ -2,6 +2,37 @@
 //! every platform answers; each platform's module reads it the way that platform shows it.
 
 use crate::terminal::{TerminalDevice, TerminalMasterReading};
+use std::time::Duration;
+
+/// The cheap checks' delays after the last output; past the last, one comes every gap.
+const CHEAP_CHECK_DELAYS: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+];
+
+/// The gap between cheap checks past their delays.
+pub(crate) const CHEAP_INPUT_WAIT_GAP: Duration = Duration::from_millis(500);
+
+/// When the cheap check numbered `checks_done` comes after the last output: 50, 100 and 200 ms,
+/// then every 500 ms.
+pub fn cheap_input_check_delay(checks_done: usize) -> Duration {
+    if let Some(delay) = CHEAP_CHECK_DELAYS.get(checks_done) {
+        return *delay;
+    }
+    let past =
+        u32::try_from(checks_done.saturating_add(1) - CHEAP_CHECK_DELAYS.len()).unwrap_or(u32::MAX);
+    CHEAP_CHECK_DELAYS[CHEAP_CHECK_DELAYS.len() - 1] + CHEAP_INPUT_WAIT_GAP * past
+}
+
+/// The first gap after a positive cheap input check before reading threads in full.
+pub const FIRST_FULL_INPUT_WAIT_GAP: Duration = Duration::from_secs(1);
+
+/// The rolling window and upper delay of full input-wait reads.
+pub const FULL_INPUT_WAIT_WINDOW: Duration = Duration::from_secs(60);
+
+/// The maximum full input-wait reads per command in the rolling window.
+pub const FULL_INPUT_WAITS_PER_WINDOW: usize = 6;
 
 /// The terminal a command's wait is read on: the device of its program side and what its master
 /// shows, read by whoever holds the master.

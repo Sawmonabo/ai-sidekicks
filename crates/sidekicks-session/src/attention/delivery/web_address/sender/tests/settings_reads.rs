@@ -1,6 +1,4 @@
-//! The settings file's reads: the switch off drops what waits, the file decides over its
-//! announcement, a read that fails during an attempt leaves it to run, and a pass whose read fails
-//! is passed again a minute later.
+//! The switch off drops what waits, and a failed settings read retries the delivery pass.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -73,50 +71,41 @@ async fn the_switch_off_drops_every_waiting_message_uncounted(#[case] when: Swit
     fixture.stop().await;
 }
 
-// A pass whose settings read fails while a retry 30 minutes out is armed is passed again a minute
-// later on the monotonic clock, so a message due now goes then, not at the armed instant.
-// Mutation: the pass's retry scheduled only while nothing is armed.
+// A failed settings read retries the pass on the monotonic clock while a later send stays armed
+// on the wall clock.
 #[tokio::test]
 async fn a_failed_pass_is_passed_again_a_minute_later_whatever_is_armed() {
     let (port, received) = serve_answers(vec![
-        Answer::Status(StatusCode::INTERNAL_SERVER_ERROR),
         Answer::Status(StatusCode::INTERNAL_SERVER_ERROR),
         Answer::Status(StatusCode::INTERNAL_SERVER_ERROR),
         Answer::Status(StatusCode::OK),
     ])
     .await;
     let mut fixture = Fixture::new(port).await;
-    fixture.start().await;
+    // Keep the decision as the only change that wakes the sender after we inject the failure.
+    let (_, due_now) = fixture.raise_waiting_entry().await;
     let (_, retried) = fixture.waiting().await;
-    fixture.until_delivery(&retried, "pending", 1).await;
+    fixture.start().await;
+    let first_pass = fixture.until_resting(0).await;
     fixture.advance(RETRY_DELAYS[0]);
-    fixture.until_delivery(&retried, "pending", 2).await;
-    fixture.advance(RETRY_DELAYS[1]);
-    fixture.until_delivery(&retried, "pending", 3).await;
-    let armed = fixture.clock.now() + RETRY_DELAYS[2];
-    fixture
-        .until("the third retry is armed", |fixture| {
-            fixture
-                .sender()
-                .timer
-                .instant()
-                .is_some_and(|instant| instant >= armed)
-        })
-        .await;
+    let ended = fixture.until_resting(first_pass).await;
+    let armed = Some(fixture.clock.now() + RETRY_DELAYS[1]);
+    assert_eq!(fixture.sender().timer.instant(), armed);
 
     fixture
         .settings
         .fails_next_read
         .store(true, Ordering::SeqCst);
-    let (_, due_now) = fixture.waiting().await;
-    fixture
-        .until("the failed pass schedules its retry", |fixture| {
-            fixture
-                .scheduler
-                .waiting_job_names()
-                .contains(&SEND_RETRY_JOB)
-        })
-        .await;
+    fixture.decide_sent(&due_now).await;
+    fixture.until_resting(ended).await;
+    assert!(
+        fixture
+            .scheduler
+            .waiting_job_names()
+            .contains(&SEND_RETRY_JOB),
+        "the failed pass schedules its retry while the send is armed"
+    );
+    assert_eq!(fixture.sender().timer.instant(), armed);
     assert_eq!(
         fixture.delivery(&due_now),
         (Some("pending".to_owned()), Some(0))
@@ -126,10 +115,10 @@ async fn a_failed_pass_is_passed_again_a_minute_later_whatever_is_armed() {
     tokio::time::resume();
 
     fixture.until_delivery(&due_now, "delivered", 1).await;
-    assert_eq!(requests(&received), 4);
+    assert_eq!(requests(&received), 3);
     assert_eq!(
         fixture.delivery(&retried),
-        (Some("pending".to_owned()), Some(3)),
+        (Some("pending".to_owned()), Some(2)),
         "the armed retry still waits for its instant"
     );
     fixture.stop().await;

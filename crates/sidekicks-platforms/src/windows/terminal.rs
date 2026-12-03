@@ -6,6 +6,10 @@ use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind, Read, Write};
 use std::num::NonZeroU32;
+use std::os::windows::io::{
+    AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, IntoRawHandle as _,
+    OwnedHandle,
+};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::ptr;
@@ -209,7 +213,7 @@ pub fn send_console_break(pid: u32) -> io::Result<()> {
 /// processes or read its input mode.
 pub fn read_console(pid: u32) -> io::Result<ConsoleReading> {
     attach_to_console(pid)?;
-    let process_ids = console_process_ids(pid)?;
+    let process_ids = console_process_ids(Some(pid))?;
     let ConsoleInput { mode, .. } = read_console_input()?;
     Ok(ConsoleReading {
         process_ids,
@@ -574,9 +578,58 @@ fn attach_to_console(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// The ids of every process on the attached console, the helper itself and `start_process_id`
-/// left out.
-fn console_process_ids(start_process_id: u32) -> io::Result<Vec<u32>> {
+/// The observer's temporary attachment to the command's console, which must end before it idles.
+pub(crate) struct ConsoleAttachment {
+    is_attached: bool,
+}
+
+impl ConsoleAttachment {
+    /// Attaches this dedicated process to the console of `pid`, or returns the system's error.
+    pub(crate) fn attach(pid: u32) -> io::Result<Self> {
+        // SAFETY: the dedicated observer starts without a console, and `pid` names its command.
+        if unsafe { AttachConsole(pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let attachment = Self { is_attached: true };
+        // SAFETY: the handler is a static function and reads no state.
+        if unsafe { SetConsoleCtrlHandler(Some(ignore_console_control), TRUE) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(attachment)
+    }
+
+    /// Detaches the observer so it cannot keep the command's console alive while the command ends.
+    /// Fails with the system's error when detaching fails.
+    pub(crate) fn leave(mut self) -> io::Result<()> {
+        self.detach()
+    }
+
+    fn detach(&mut self) -> io::Result<()> {
+        if !std::mem::take(&mut self.is_attached) {
+            return Ok(());
+        }
+        // SAFETY: the guard owns this process's temporary console attachment, with no other
+        // attachments in use by this process.
+        if unsafe { FreeConsole() } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ConsoleAttachment {
+    fn drop(&mut self) {
+        if let Err(error) = self.detach() {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the console observer could not detach"
+            );
+        }
+    }
+}
+
+/// The ids of every process on the attached console, the helper and optional starter left out.
+pub(crate) fn console_process_ids(start_process_id: Option<u32>) -> io::Result<Vec<u32>> {
     let mut process_ids = vec![0_u32; CONSOLE_PROCESS_LIST_START_LENGTH];
     loop {
         let capacity =
@@ -596,8 +649,9 @@ fn console_process_ids(start_process_id: u32) -> io::Result<Vec<u32>> {
         process_ids.resize(count, 0);
     }
     let helper_process_id = std::process::id();
-    process_ids
-        .retain(|process_id| *process_id != helper_process_id && *process_id != start_process_id);
+    process_ids.retain(|process_id| {
+        *process_id != helper_process_id && Some(*process_id) != start_process_id
+    });
     Ok(process_ids)
 }
 
@@ -607,15 +661,28 @@ struct ConsoleInput {
     waiting_events: u32,
 }
 
-/// The input mode and waiting input events of the attached console, read through a fresh `CONIN$`
-/// handle, since the standard handles do not follow an attach.
-fn read_console_input() -> io::Result<ConsoleInput> {
-    // SAFETY: the name is a static wide string ending in NUL, and the security attributes and
-    // template handle are optional, so null.
-    let console_input = unsafe {
+/// Whether input echo is off on the attached console. Fails when its input mode cannot be read.
+pub(crate) fn is_console_echo_off() -> io::Result<bool> {
+    let input = open_console_input(GENERIC_READ)?;
+    Ok(read_input_mode(input.as_handle())? & ENABLE_ECHO_INPUT == 0)
+}
+
+fn read_input_mode(input: BorrowedHandle<'_>) -> io::Result<CONSOLE_MODE> {
+    let mut mode = 0;
+    // SAFETY: the input handle and the mode's output buffer are live for the call.
+    if unsafe { GetConsoleMode(input.as_raw_handle(), &raw mut mode) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(mode)
+}
+
+/// Opens the input of this process's attached console with the requested access.
+pub(crate) fn open_console_input(access: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: the name is a static NUL-terminated string and optional pointers are null.
+    let input = unsafe {
         CreateFileW(
             w!("CONIN$"),
-            GENERIC_READ | GENERIC_WRITE,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             ptr::null(),
             OPEN_EXISTING,
@@ -623,27 +690,26 @@ fn read_console_input() -> io::Result<ConsoleInput> {
             ptr::null_mut(),
         )
     };
-    if console_input == INVALID_HANDLE_VALUE {
+    if input == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    let mut mode: CONSOLE_MODE = 0;
-    let mut waiting_events: u32 = 0;
-    // SAFETY: the handle was opened above and is still open, and the mode pointer names a live
-    // local.
-    let is_mode_read = unsafe { GetConsoleMode(console_input, &raw mut mode) } != 0;
-    // SAFETY: the handle is still open, and the count pointer names a live local.
-    let input_read = if is_mode_read
-        && unsafe { GetNumberOfConsoleInputEvents(console_input, &raw mut waiting_events) } != 0
-    {
+    // SAFETY: the new handle is owned by nothing else.
+    Ok(unsafe { OwnedHandle::from_raw_handle(input) })
+}
+
+/// The input mode and waiting input events of the attached console, read through a fresh `CONIN$`
+/// handle, since the standard handles do not follow an attach.
+fn read_console_input() -> io::Result<ConsoleInput> {
+    let console_input = open_console_input(GENERIC_READ | GENERIC_WRITE)?;
+    let input_read = read_input_mode(console_input.as_handle()).and_then(|mode| {
+        let waiting_events = read_input_event_count(console_input.as_handle())?;
         Ok(ConsoleInput {
             mode,
             waiting_events,
         })
-    } else {
-        Err(io::Error::last_os_error())
-    };
+    });
     // SAFETY: the handle was opened above and is closed once, here.
-    let closed = if unsafe { CloseHandle(console_input) } == 0 {
+    let closed = if unsafe { CloseHandle(console_input.into_raw_handle()) } == 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
@@ -660,6 +726,17 @@ fn read_console_input() -> io::Result<ConsoleInput> {
             Err(read_error)
         }
     }
+}
+
+/// Counts the unread events on a live console input handle. Fails for other handle types.
+pub(crate) fn read_input_event_count(input: BorrowedHandle<'_>) -> io::Result<u32> {
+    let mut waiting_events = 0;
+    // SAFETY: the handle is open and the count pointer names a live local.
+    if unsafe { GetNumberOfConsoleInputEvents(input.as_raw_handle(), &raw mut waiting_events) } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(waiting_events)
 }
 
 /// Answers every console control event as handled, so the helper outlives the break it sends.

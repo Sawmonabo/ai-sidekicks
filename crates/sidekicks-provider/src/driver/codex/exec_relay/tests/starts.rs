@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use sidekicks_contracts::command::CommandId;
+use sidekicks_platforms::wraps_relayed_command;
 use sidekicks_workspace::git::process::environment::NO_PROMPT_ENVIRONMENT;
 
 use super::{
@@ -31,13 +32,14 @@ async fn wraps_a_sessions_start_and_gives_a_copy_s_start_no_way_to_ask() {
     );
     let (executor, mut fake) = initialized_executor().await;
     relay.take_executor(Arc::clone(&executor));
-    let start = |id: u64, thread: &str, call: &str, process: &str| {
+    let start = |id: u64, thread: &str, call: &str, process: &str, is_tty: bool| {
         json!({ "id": id, "method": "process/start", "params": {
             "processId": process,
             "argv": ["/usr/bin/git", "fetch"],
             "cwd": "file:///tmp",
             "env": { "KEPT": "1" },
-            "tty": false,
+            "tty": is_tty,
+            "pipeStdin": !is_tty,
             "arg0": null,
             "shellSnapshot": {
                 "scopeId": "scope-1",
@@ -50,14 +52,14 @@ async fn wraps_a_sessions_start_and_gives_a_copy_s_start_no_way_to_ask() {
 
     let session_start = tokio::spawn(Arc::clone(&relay).forward_process_start(
         Arc::clone(&executor),
-        start(1, THREAD, CALL, EXECUTOR_PROCESS),
+        start(1, THREAD, CALL, EXECUTOR_PROCESS, true),
         EXECUTOR_PROCESS.to_owned(),
         true,
     ));
     let wrapped = fake.next_sent().await;
     let copy_start = tokio::spawn(Arc::clone(&relay).forward_process_start(
         Arc::clone(&executor),
-        start(2, COPY_THREAD, "call-copy", "8-copy"),
+        start(2, COPY_THREAD, "call-copy", "8-copy", true),
         "8-copy".to_owned(),
         true,
     ));
@@ -70,7 +72,10 @@ async fn wraps_a_sessions_start_and_gives_a_copy_s_start_no_way_to_ask() {
     copy_start.await.expect("the copy's start is passed on");
 
     let params = &wrapped["params"];
-    assert_eq!(params["argv"][0], json!(folder.path().join("wrapper")));
+    assert_eq!(
+        params["argv"][0],
+        json!(std::env::current_exe().expect("the wrapper stand-in's path"))
+    );
     assert_eq!(params["argv"][4], EXECUTOR_PROCESS);
     assert!(params.get("shellSnapshot").is_none(), "{params}");
     assert_eq!(
@@ -88,4 +93,25 @@ async fn wraps_a_sessions_start_and_gives_a_copy_s_start_no_way_to_ask() {
     assert_eq!(relay.relayed_command(session_id, &copy_call), None);
     assert!(relay.relayed_command(session_id, &command_id()).is_some());
     session_start.abort();
+
+    if !wraps_relayed_command(false) {
+        let pipe_start = tokio::spawn(relay.forward_process_start(
+            executor,
+            start(3, THREAD, "call-pipe", "9-pipe", false),
+            "9-pipe".to_owned(),
+            true,
+        ));
+        let unwrapped = fake.next_sent().await;
+        assert_eq!(
+            unwrapped["params"]["argv"],
+            json!(["/usr/bin/git", "fetch"])
+        );
+        assert_eq!(unwrapped["params"]["pipeStdin"], true);
+        fake.write(&json!({
+            "id": unwrapped["id"],
+            "error": { "code": -32603, "message": "spawn failed" },
+        }))
+        .await;
+        pipe_start.await.expect("the piped start is passed on");
+    }
 }

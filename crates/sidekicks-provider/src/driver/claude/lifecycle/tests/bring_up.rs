@@ -8,14 +8,16 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::RUNS_COMMAND_WRAPPER;
 
 use crate::command::channel::command_channel_root;
-use crate::command::running_set::unbound_running_command_sets;
 use crate::driver::ProviderAccountFolders;
 use crate::driver::claude::account::credentials::SECURE_STORAGE_FOLDER_VARIABLE;
 use crate::driver::claude::session::scripted::channel::{ScriptedChannel, ScriptedWrite};
 use crate::driver::claude::session::scripted::driver::{ScriptedDriver, create_params};
 use crate::driver::claude::session::scripted::settle;
+use crate::driver::claude::spawn::launch::ClaudeLaunchError;
+use crate::driver::contract::error::DriverError;
 use crate::driver::session_control::{CloseSessionParams, CreateSessionParams, SessionCloseCause};
 use crate::driver::test_registry::new_session_id;
+
 // Killed by a failed spawn that leaves the command channel it opened: its folder stays under the
 // root, and the session's next spawn would take it as held.
 #[tokio::test]
@@ -24,21 +26,25 @@ async fn a_channel_opened_for_a_spawn_that_fails_is_closed() {
         return;
     }
     let fixture = ScriptedDriver::new();
-    fixture
-        .services
-        .ports
-        .command_output
-        .register(unbound_running_command_sets())
-        .expect("the running commands register once");
+    fixture.register_running_commands();
     let session_id = new_session_id();
     fixture.starts.script_failed_session("the spawn failed");
 
+    let failure = fixture
+        .driver
+        .create_session(create_params(session_id))
+        .await
+        .expect_err("the scripted spawn fails");
     assert!(
-        fixture
-            .driver
-            .create_session(create_params(session_id))
-            .await
-            .is_err()
+        matches!(
+            &failure,
+            DriverError::Internal(source)
+                if matches!(
+                    source.downcast_ref::<ClaudeLaunchError>(),
+                    Some(ClaudeLaunchError::Spawn(_))
+                )
+        ),
+        "the channel opened before the failed spawn: {failure:?}"
     );
 
     let session_folder =

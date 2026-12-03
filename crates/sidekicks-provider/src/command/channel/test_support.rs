@@ -2,19 +2,21 @@
 //! party, and a party's records sealed and written where the channel reads them.
 
 use std::io::{BufReader, Lines};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 
 use hpke::Kem as _;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
-use sidekicks_platforms::harness_test_name;
+use sidekicks_platforms::{harness_test_name, link_program, pin_process_for_inspection};
 
 use super::{
     ChannelKem, ChannelPrivateKey, ChannelPublicKey, CommandChannel, DaemonRequest, Direction,
     PARTY_KEY_ARGUMENT_PREFIX, PartyId, PartyRecord, REQUESTS_FOLDER, open, parse_record_name,
     public_key_hex, record_context, record_name, seal, write_record,
 };
+use crate::command::askpass::command_askpass_program_path;
+use crate::command::wrapper::command_wrapper_program_path;
 
 /// The process a test starts as a party: it prints `ready <its id>`, starts a party of its own
 /// under it where `NESTED_KEY_VARIABLE` names that party's key, and waits for its input to end.
@@ -31,10 +33,31 @@ pub(crate) fn new_party_keys() -> KeyPair {
     ChannelKem::gen_keypair()
 }
 
+/// Links this test binary as the wrapper and askpass in `folder` and returns their paths.
+pub(crate) fn link_command_helpers(folder: &Path) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(folder).expect("the fixture's link folder is made");
+    let program = std::env::current_exe().expect("the fixture program");
+    let wrapper = command_wrapper_program_path(folder);
+    let askpass = command_askpass_program_path(folder);
+    link_program(&program, &wrapper).expect("the wrapper fixture is linked");
+    link_program(&program, &askpass).expect("the askpass fixture is linked");
+    (wrapper, askpass)
+}
+
 /// This test binary started as a party holding `keys`, its own party under it holding `nested`
 /// where given.
 pub(crate) fn party_command(keys: &KeyPair, nested: Option<&KeyPair>) -> Command {
-    let mut command = Command::new(std::env::current_exe().expect("the test program"));
+    let program = std::env::current_exe().expect("the test program");
+    named_party_command(&program, keys, nested)
+}
+
+/// Starts a test party through `program`, which may be a link to this test binary.
+pub(crate) fn named_party_command(
+    program: &Path,
+    keys: &KeyPair,
+    nested: Option<&KeyPair>,
+) -> Command {
+    let mut command = Command::new(program);
     command
         .arg(format!(
             "{PARTY_KEY_ARGUMENT_PREFIX}{}",
@@ -93,13 +116,20 @@ pub(crate) fn sealed(
 /// A channel in its own folder under `folder`, bound to `provider` where one is given.
 pub(crate) fn open_channel_bound_to(folder: &Path, provider: Option<u32>) -> CommandChannel {
     let name = provider.map_or_else(|| "unbound".to_owned(), |provider| provider.to_string());
+    let program = std::env::current_exe().expect("the fixture's program");
     let channel = CommandChannel::open(
         folder.join(name),
         Arc::new(ProcessTableReader::for_this_program().expect("a reader")) as _,
+        &program,
+        &program,
     )
     .expect("the channel opens");
     if let Some(provider) = provider {
-        channel.bind(provider);
+        channel.bind(
+            pin_process_for_inspection(provider)
+                .expect("the fixture program can be inspected")
+                .expect("the fixture program is live"),
+        );
     }
     channel
 }

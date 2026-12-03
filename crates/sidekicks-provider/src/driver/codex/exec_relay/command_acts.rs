@@ -17,6 +17,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_platforms::COMMAND_TERMINAL_END_OF_INPUT;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::command::channel::stop::{COMMAND_STOP_WAIT, StoppedCommandParties};
@@ -39,8 +40,8 @@ use crate::port::running_command_publisher::{
 /// How long one write waits for the executor's answer before it is sent again.
 const WRITE_WAIT: Duration = Duration::from_secs(5);
 
-/// The byte a terminal reads as the end of input.
-const END_OF_INPUT: &str = "\u{4}";
+/// The existing end-of-input act sent on a command's streamed input.
+const STREAM_END_OF_INPUT: &str = "\u{4}";
 
 // The executor's answer to a write.
 #[derive(Deserialize)]
@@ -90,7 +91,11 @@ impl CodexDriver {
             }
             return Ok(StoppedCommandParties::default());
         };
-        let (stop, parties) = match relay.executor() {
+        let executor = relay.executor();
+        let exited = executor
+            .as_ref()
+            .and_then(|executor| executor.watch_started_exit(&command.executor_process_id));
+        let (stop, parties) = match executor {
             Some(executor) => {
                 relay
                     .stop_through_wrapper(
@@ -101,7 +106,7 @@ impl CodexDriver {
                     )
                     .await
             }
-            None => (WrapperStop::NoWrapper, StoppedCommandParties::default()),
+            None => (WrapperStop::UseExecutor, StoppedCommandParties::default()),
         };
         // A command still running after its wrapper was asked is refused before Codex's terminate,
         // which would kill the wrapper while it ends its command's group.
@@ -115,13 +120,25 @@ impl CodexDriver {
             &command.terminal_process_id,
         )
         .await?;
-        // Codex answers `terminated: false` for a terminal it no longer holds, as one the wrapper
-        // ended has been let go, so after the wrapper's end that answer is the stop done.
         if is_terminated || matches!(stop, WrapperStop::Ended) {
-            Ok(parties)
-        } else {
-            Err(not_stopped(&params.command_id).into())
+            return Ok(parties);
         }
+        // The terminal can end while the service is answering the stop. Match its own process
+        // even if the provider closes its item before the stop receives the answer.
+        if relay
+            .exited_command(params.session_id, &params.command_id)
+            .is_some_and(|ended| ended == command)
+        {
+            return Ok(parties);
+        }
+        if let Some(mut exited) = exited
+            && tokio::time::timeout(COMMAND_STOP_WAIT, exited.wait_for(Option::is_some))
+                .await
+                .is_ok_and(|result| result.is_ok())
+        {
+            return Ok(parties);
+        }
+        Err(not_stopped(&params.command_id).into())
     }
 
     // Stops the command `params` names, which the relay does not hold, as Codex's background
@@ -169,7 +186,11 @@ impl CodexDriver {
         };
         let mut text = params.text.unwrap_or_default();
         if params.is_end_of_input {
-            text.push_str(END_OF_INPUT);
+            text.push_str(if command.has_terminal {
+                COMMAND_TERMINAL_END_OF_INPUT
+            } else {
+                STREAM_END_OF_INPUT
+            });
         }
         write_input(&executor, &command, &text, command_id).await
     }

@@ -16,7 +16,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
-use sidekicks_platforms::connect_unix_domain_socket;
+use sidekicks_platforms::connect_socket;
 use tokio::io::AsyncWriteExt as _;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory as _};
 use uuid::Uuid;
@@ -329,7 +329,7 @@ fn sender_mode(level: PermissionLevel) -> &'static str {
 async fn write_frame(inbox: &Path, frame: &Value) -> io::Result<()> {
     let mut line = serde_json::to_vec(frame).expect("a frame serializes");
     line.push(b'\n');
-    let mut connection = connect_unix_domain_socket(inbox).await?;
+    let mut connection = connect_socket(inbox).await?;
     connection.write_all(&line).await?;
     connection.shutdown().await
 }

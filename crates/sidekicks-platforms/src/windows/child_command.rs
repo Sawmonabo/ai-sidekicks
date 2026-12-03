@@ -28,6 +28,18 @@ pub fn prepare_child_command(command: &mut Command, _daemon_pid: u32) {
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
+/// Ends a console intermediary with its child's full exit code, after its resources are closed.
+#[expect(
+    clippy::exit,
+    reason = "ExitCode holds only eight of the child's 32 exit code bits"
+)]
+pub(crate) fn exit_with_child_status(status: ExitStatus) -> ! {
+    let code = status
+        .code()
+        .expect("a Windows exit always carries its code");
+    std::process::exit(code)
+}
+
 /// Wraps `command` as a child that ends with the daemon: it opens no console window and runs in a
 /// job that ends its whole tree when the daemon's handle to it closes, the daemon's crash included,
 /// so `_daemon_pid` is not read. The caller spawns it on the daemon's spawner thread; the spawn

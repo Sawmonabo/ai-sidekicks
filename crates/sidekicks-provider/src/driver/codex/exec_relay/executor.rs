@@ -31,7 +31,7 @@ use process_wrap::tokio::ChildWrapper;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
-use sidekicks_platforms::{Spawner, wrap_child_command};
+use sidekicks_platforms::{PinnedProcess, Spawner, pin_child_process, wrap_child_command};
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::Command;
@@ -170,7 +170,7 @@ pub(super) struct CodexExecutor {
     client_replies: Mutex<HashMap<String, oneshot::Sender<WatchedAnswer>>>,
     ledger: Mutex<ProcessLedger>,
     ended: watch::Sender<bool>,
-    process_id: Option<u32>,
+    process: Option<PinnedProcess>,
     initialize_result: Mutex<Option<Box<RawValue>>>,
 }
 
@@ -207,20 +207,27 @@ impl CodexExecutor {
             .stderr()
             .take()
             .expect("the executor's standard error is piped");
-        let process_id = child.id();
+        let process = child
+            .id()
+            .map(pin_child_process)
+            .transpose()
+            .map_err(|error| CodexError::Transport {
+                detail: "The Codex executor's identity could not be read.".to_owned(),
+                cause: Some(Box::new(error)),
+            })?;
         tokio::spawn(log_error_lines(errors));
-        let executor = Self::over(output, input, process_id);
+        let executor = Self::over(output, input, process);
         tokio::spawn(own_executor_child(child, executor.ended.subscribe()));
         executor.initialize().await?;
         Ok(executor)
     }
 
     /// The connection over `output` and `input`, the executor's standard output and input, for
-    /// the process `process_id` names; nothing is sent until a request is.
+    /// the pinned `process`; nothing is sent until a request is.
     pub(super) fn over(
         output: impl AsyncRead + Send + Unpin + 'static,
         input: impl AsyncWrite + Send + Unpin + 'static,
-        process_id: Option<u32>,
+        process: Option<PinnedProcess>,
     ) -> Arc<Self> {
         let (lines, queued) = mpsc::channel(LINE_QUEUE_CAPACITY);
         let (own_lines, own_queued) = mpsc::channel(OWN_LINE_QUEUE_CAPACITY);
@@ -245,7 +252,7 @@ impl CodexExecutor {
             client_replies: Mutex::new(HashMap::new()),
             ledger: Mutex::new(ProcessLedger::default()),
             ended: watch::Sender::new(false),
-            process_id,
+            process,
             initialize_result: Mutex::new(None),
         });
         tokio::spawn(write_lines(input, queued, Arc::downgrade(&executor)));
@@ -253,9 +260,9 @@ impl CodexExecutor {
         executor
     }
 
-    /// The executor's process id, when the system gave one.
-    pub(super) fn process_id(&self) -> Option<u32> {
-        self.process_id
+    /// The executor's pinned process, where a child was started.
+    pub(super) fn process(&self) -> Option<&PinnedProcess> {
+        self.process.as_ref()
     }
 
     /// Whether the connection still runs.
@@ -521,6 +528,16 @@ impl CodexExecutor {
                 watch::Sender::new(is_ended.then_some(ProcessEnd { exit_code: None }))
             })
             .subscribe()
+    }
+
+    /// Subscribes to a process already watched by its start, without reopening a closed watch.
+    pub(super) fn watch_started_exit(
+        &self,
+        process_id: &str,
+    ) -> Option<watch::Receiver<Option<ProcessEnd>>> {
+        lock(&self.exits)
+            .get(process_id)
+            .map(watch::Sender::subscribe)
     }
 
     /// Stops watching `process_id`, whose start the executor refused, so it never ends.

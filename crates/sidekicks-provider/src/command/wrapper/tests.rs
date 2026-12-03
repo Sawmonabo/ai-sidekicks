@@ -10,7 +10,7 @@ use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 use sidekicks_platforms::{
     CAN_TAKE_IN_ORPHANS, DOES_POSIX_SHELL_LACK_BUILTIN, DOES_TERMINAL_OUTLIVE_ITS_LEADER,
     LeftoverSweep, POSIX_SHELL, TerminalSignal, create_file_atomically, harness_test_name,
-    name_program, pin_running_process, read_child_exit, send_signal, wait_for_exit,
+    pin_running_process, read_child_exit, send_signal, wait_for_exit,
 };
 
 use super::{COMMAND_PROVIDER_VARIABLE, GO_WAIT, run_command_wrapper_with};
@@ -28,6 +28,9 @@ const SELF_STOPPING_COMMAND: &str = "echo ready; kill -STOP $$; sleep 30";
 /// The variable a started wrapper reads its own arguments from, joined by the unit separator.
 const WRAPPER_ARGUMENTS_VARIABLE: &str = "SIDEKICKS_TEST_WRAPPER_ARGUMENTS";
 
+/// The program the test wrapper uses for its inner form.
+const WRAPPER_STAND_IN_VARIABLE: &str = "SIDEKICKS_TEST_WRAPPER_STAND_IN";
+
 /// The test the started wrapper runs as.
 const WRAPPER_PROCESS_TEST: &str = "a_wrapper_process_runs_its_arguments";
 
@@ -42,12 +45,11 @@ fn harness_arguments() -> [String; 5] {
     ]
 }
 
-/// This test binary started as a wrapper over `own`, under the name `name` where it is given, its
-/// standard streams piped.
-fn wrapper(own: &[&str], name: Option<&Path>) -> Command {
+/// This test binary started as a wrapper over `own`, using `stand_in` for any inner form.
+fn wrapper(own: &[&str], stand_in: Option<&Path>) -> Command {
     let mut command = Command::new(std::env::current_exe().expect("the test program"));
-    if let Some(name) = name {
-        name_program(&mut command, name.as_os_str()).expect("the name is set");
+    if let Some(stand_in) = stand_in {
+        command.env(WRAPPER_STAND_IN_VARIABLE, stand_in);
     }
     command
         .args(harness_arguments())
@@ -77,10 +79,9 @@ fn a_wrapper_process_runs_its_arguments() {
 /// The program a wrapper process restarts as for its inner form: the stand-in it was started as,
 /// since this binary itself would read the inner form's arguments as the harness's.
 fn stand_in_program() -> std::io::Result<PathBuf> {
-    std::env::args_os()
-        .next()
-        .map(PathBuf::from)
-        .ok_or_else(|| std::io::Error::other("the wrapper process has no name"))
+    std::env::var_os(WRAPPER_STAND_IN_VARIABLE).map_or_else(std::env::current_exe, |stand_in| {
+        Ok(PathBuf::from(stand_in))
+    })
 }
 
 /// A script standing in for the wrapper's link inside a command's terminal: it starts this binary
@@ -109,12 +110,15 @@ fn write_stand_in(folder: &Path, is_output_dropped: bool) -> std::path::PathBuf 
 /// A channel this test answers as the daemon, for wrappers it starts, bound to this test's process,
 /// the provider's place here.
 fn open_channel(folder: &Path) -> CommandChannel {
+    let program = std::env::current_exe().expect("the test program");
     let channel = CommandChannel::open(
         folder.join("channel"),
         Arc::new(ProcessTableReader::for_this_program().expect("a reader")) as _,
+        &program,
+        &program,
     )
     .expect("the channel opens");
-    channel.bind(std::process::id());
+    channel.bind(sidekicks_platforms::this_process());
     channel
 }
 

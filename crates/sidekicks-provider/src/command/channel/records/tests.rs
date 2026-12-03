@@ -17,7 +17,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::BoundedInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_platforms::{InputTerminal, InputWaitReading, TerminalSignal, send_signal};
+use sidekicks_platforms::{InputTerminal, InputWaitReading, pin_running_process};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::watch;
@@ -443,7 +443,10 @@ async fn an_askpass_s_answer_waits_for_it_and_its_end_closes_its_prompt() {
             })
             .await;
         } else {
-            send_signal(askpass, TerminalSignal::Kill).expect("the askpass is killed");
+            let askpass_process = pin_running_process(askpass)
+                .expect("the askpass fixture can be pinned")
+                .expect("the askpass fixture is live");
+            assert!(askpass_process.kill().expect("the askpass is killed"));
             until_prompt_shown(&mut feed, row, false).await;
             until("the dead askpass is let go", || {
                 channel.party_process(askpass).is_none()

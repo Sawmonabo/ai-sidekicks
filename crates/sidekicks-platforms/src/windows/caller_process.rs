@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use interprocess::local_socket::tokio::Stream;
-use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FALSE};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FALSE};
 use windows_sys::Win32::Networking::WinSock::{
     SIO_AF_UNIX_GETPEERPID, SOCKET, SOCKET_ERROR, WSAGetLastError, WSAIoctl,
 };
@@ -25,6 +25,7 @@ use windows_sys::Win32::System::Threading::{
 use crate::caller_process::ParentProcess;
 use crate::windows::error_codes::win32_code;
 use crate::windows::pinned_process::{PinnedProcess, open_process};
+use crate::windows::process_start::read_parent_id;
 use crate::windows::socket::unix_domain::UnixDomainStream;
 
 /// Reads no peer: Windows has no caller check yet. Always fails with `Unsupported`.
@@ -94,12 +95,57 @@ pub fn unix_domain_listener_process(
     )))
 }
 
-/// Reads no parent: Windows has no caller check yet. Always fails with `Unsupported`.
-pub fn read_parent_process(_process: &PinnedProcess) -> io::Result<ParentProcess> {
-    Err(io::Error::new(
-        ErrorKind::Unsupported,
-        "Windows reads no process's parent yet",
-    ))
+/// Pins a running process with only the rights to read it and wait for its exit. Answers
+/// `None` for an ended or inaccessible process, or the system's error for another failure.
+pub fn pin_process_for_inspection(id: u32) -> io::Result<Option<PinnedProcess>> {
+    let handle = match open_process(id, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE) {
+        Ok(handle) => handle,
+        Err(error)
+            if matches!(
+                win32_code(&error),
+                Some(ERROR_INVALID_PARAMETER | ERROR_ACCESS_DENIED)
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let pinned = PinnedProcess {
+        id,
+        process: Some(Arc::new(handle)),
+        job: None,
+        job_handle: None,
+    };
+    if pinned.wait_for_exit(Duration::ZERO)? {
+        return Ok(None);
+    }
+    Ok(Some(pinned))
+}
+
+/// The parent of the pinned process, pinned in turn. A parent no longer alive or whose id now
+/// belongs to a later process ends the walk. Fails with the system's error if a read fails.
+pub fn read_parent_process(process: &PinnedProcess) -> io::Result<ParentProcess> {
+    let Some(child) = process.record()? else {
+        return Ok(ParentProcess::Ended);
+    };
+    let Some(parent_id) = read_parent_id(process)? else {
+        return Ok(ParentProcess::Ended);
+    };
+    let Some(parent) = pin_process_for_inspection(parent_id)? else {
+        return Ok(ParentProcess::Root);
+    };
+    let Some(parent_record) = parent.record()? else {
+        return Ok(ParentProcess::Root);
+    };
+    // The parent's numeric id stays on the child even after that parent ends. A process opening
+    // under that id now can only be the original parent if it predates the child.
+    if parent_record.start() >= child.start() {
+        return Ok(ParentProcess::Root);
+    }
+    if process.wait_for_exit(Duration::ZERO)? {
+        return Ok(ParentProcess::Ended);
+    }
+    Ok(ParentProcess::Pinned(parent))
 }
 
 /// The most UTF-16 units a program's path can take, its ending NUL included.

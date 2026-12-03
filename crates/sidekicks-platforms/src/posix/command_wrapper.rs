@@ -2,12 +2,13 @@
 //! secret across that start, passing its stop signals on and its child's end on as its own, and
 //! driving the terminal of its own it starts a command in from its standard input.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read as _};
 use std::num::NonZeroUsize;
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcgetsid, tcsetattr};
 use nix::unistd::{Pid, isatty, tcgetpgrp, tcsetpgrp};
 use polling::{Event, Events, PollMode, Poller};
+use secrecy::{ExposeSecret as _, SecretBox};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
@@ -28,6 +30,28 @@ use crate::posix::terminal::posix_signal;
 use crate::posix::terminal::pty::Pty;
 use crate::terminal::TerminalSignal;
 
+/// Whether a provider can set the wrapper as its shell-command prefix.
+pub const RUNS_COMMAND_WRAPPER: bool = true;
+
+/// Whether the executor's stop reaches a relayed wrapper's separate command session.
+pub const EXECUTOR_STOPS_RELAYED_COMMAND_TREE: bool = false;
+
+/// Whether the wrapper runs provider login-shell lines in an ordinary non-login shell instead.
+pub const WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN: bool = true;
+
+/// The terminal's explicit end-of-input control character.
+pub const COMMAND_TERMINAL_END_OF_INPUT: &str = "\u{4}";
+
+/// Whether the command wrapper supports a start with the given terminal setting.
+pub const fn wraps_relayed_command(_has_terminal: bool) -> bool {
+    true
+}
+
+/// No command console helper runs on this system; always returns `None`.
+pub fn run_command_console_helper(_arguments: &[OsString]) -> Option<ExitCode> {
+    None
+}
+
 /// Replaces this process with the program `command` starts, which takes the signal actions a
 /// started program takes (`SIGPIPE` back at its default); returns only on failure, with the exec's
 /// error.
@@ -35,25 +59,47 @@ pub fn exec_command(command: &mut Command) -> io::Error {
     command.exec()
 }
 
-/// Replaces this process with the program `command` starts as [`exec_command`] does, `secret`
+/// No monitor SID is required for command parties on POSIX.
+pub fn command_party_monitor() -> io::Result<Option<OsString>> {
+    Ok(None)
+}
+
+/// No process access list has to be set on POSIX before generating the party key.
+pub fn protect_command_party(_monitor: Option<&OsStr>) -> io::Result<()> {
+    Ok(())
+}
+
+/// Replaces this process with `program`, passing `arguments` including its argument zero, `secret`
 /// waiting for it on a pipe whose descriptor `secret_variable` names in its environment, so the
 /// secret shows in no argument and no environment another process reads. Returns only on failure,
 /// with the pipe's or the exec's error.
-pub fn exec_with_secret(command: &mut Command, secret_variable: &str, secret: &[u8]) -> io::Error {
-    match make_secret_pipe(secret) {
-        Ok(reader) => {
-            command.env(secret_variable, reader.as_raw_fd().to_string());
-            command.exec()
-        }
-        Err(error) => error,
+pub fn restart_with_secret(
+    program: &Path,
+    arguments: &[OsString],
+    secret_variable: &str,
+    secret: SecretBox<[u8]>,
+    _monitor: Option<&OsStr>,
+    _report_exit_early: bool,
+) -> io::Error {
+    let mut command = Command::new(program);
+    if let Some((name, words)) = arguments.split_first() {
+        command.arg0(name).args(words);
     }
+    let reader = match make_secret_pipe(secret.expose_secret()) {
+        Ok(reader) => reader,
+        Err(error) => return error,
+    };
+    drop(secret);
+    command.env(secret_variable, reader.as_raw_fd().to_string());
+    command.exec()
 }
 
-/// Reads to its end and closes the descriptor a start through [`exec_with_secret`] or
-/// [`SecretPipe::spawn_with_secret`](crate::SecretPipe::spawn_with_secret) left open, named by
-/// `descriptor` as its variable holds it. Fails with `InvalidInput` for a value that names no
-/// descriptor, else with the read's error.
-pub fn take_inherited_secret(descriptor: &OsStr) -> io::Result<Vec<u8>> {
+/// Reads to its end and closes the descriptor a start through [`restart_with_secret`] or
+/// [`SecretPipe::spawn_with_secret`](crate::SecretPipe::spawn_with_secret) left open and
+/// `variable` names. Fails with `InvalidInput` for a missing descriptor, else with the read's error.
+pub fn take_inherited_secret(variable: &str) -> io::Result<SecretBox<[u8]>> {
+    let descriptor = std::env::var_os(variable)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party secret named"))?;
     let number: i32 = descriptor
         .to_str()
         .and_then(|text| text.parse().ok())
@@ -64,7 +110,7 @@ pub fn take_inherited_secret(descriptor: &OsStr) -> io::Result<Vec<u8>> {
     let mut secret = Vec::new();
     File::open(format!("/dev/fd/{number}"))?.read_to_end(&mut secret)?;
     nix::unistd::close(number).map_err(io::Error::from)?;
-    Ok(secret)
+    Ok(SecretBox::new(secret.into_boxed_slice()))
 }
 
 /// Starts `command` under `name` as the name its program reads as its own. Never fails on macOS
@@ -199,7 +245,7 @@ pub fn end_as_child_ended(status: ExitStatus) -> (ExitCode, Option<io::Error>) {
 
 /// The window size of the terminal this process's standard input is, read once; `None` when its
 /// standard input is no terminal. Fails with the system's error on any other refusal.
-pub fn read_standard_input_window_size() -> io::Result<Option<WindowSize>> {
+pub(crate) fn read_standard_input_window_size() -> io::Result<Option<WindowSize>> {
     let mut size = libc::winsize {
         ws_row: 0,
         ws_col: 0,
@@ -233,14 +279,14 @@ pub fn read_standard_input_window_size() -> io::Result<Option<WindowSize>> {
 /// This process's standard input set raw, every byte passed through as typed, until
 /// [`RawStandardInput::leave`] puts back the settings it had.
 #[must_use = "the standard input stays raw until it is left"]
-pub struct RawStandardInput {
+pub(crate) struct RawStandardInput {
     settings: Termios,
 }
 
 impl RawStandardInput {
     /// Sets this process's standard input raw; `None` when it is no terminal. Fails with the
     /// system's error when its settings cannot be read or set.
-    pub fn enter() -> io::Result<Option<Self>> {
+    pub(crate) fn enter() -> io::Result<Option<Self>> {
         let input = io::stdin();
         if !isatty(&input).map_err(io::Error::from)? {
             return Ok(None);
@@ -253,7 +299,7 @@ impl RawStandardInput {
     }
 
     /// Puts back the settings the standard input had. Fails with the system's error.
-    pub fn leave(self) -> io::Result<()> {
+    pub(crate) fn leave(self) -> io::Result<()> {
         tcsetattr(io::stdin(), SetArg::TCSANOW, &self.settings).map_err(io::Error::from)
     }
 }
@@ -262,7 +308,7 @@ impl RawStandardInput {
 /// after a hangup or a terminate `SIGCONT` too, stopped or not, so a stopped job takes it. Fails
 /// with the system's error when the group cannot be read or a signal is refused; a group that has
 /// ended takes nothing and is no failure.
-pub fn signal_foreground_group(pty: &Pty, signal: TerminalSignal) -> io::Result<()> {
+pub(crate) fn signal_foreground_group(pty: &Pty, signal: TerminalSignal) -> io::Result<()> {
     let group = tcgetpgrp(pty.file()).map_err(io::Error::from)?;
     let group = u32::try_from(group.as_raw()).map_err(io::Error::other)?;
     if signal_group_once(group, posix_signal(signal))? {
@@ -274,7 +320,7 @@ pub fn signal_foreground_group(pty: &Pty, signal: TerminalSignal) -> io::Result<
 /// Kills every process of the session the terminal `pty` is the master of started, its foreground
 /// group and its leader's group, whatever signal they ignore. Fails with the system's error when
 /// the terminal's groups cannot be read or a kill is refused.
-pub fn end_terminal_session(pty: &Pty) -> io::Result<()> {
+pub(crate) fn end_terminal_session(pty: &Pty) -> io::Result<()> {
     let master = pty.file();
     let foreground = tcgetpgrp(master).map_err(io::Error::from)?;
     let session = tcgetsid(master).map_err(io::Error::from)?;
@@ -300,7 +346,7 @@ pub fn blocking_terminal_master(pty: &Pty) -> io::Result<File> {
 
 /// A watch on a terminal's master for output its program wrote that no read has taken yet, which
 /// another thread can wake; one poller, so a wait costs no thread and no spin.
-pub struct TerminalOutputWatch {
+pub(crate) struct TerminalOutputWatch {
     // Declared before the master, so it drops first, while the master it watches is still open.
     poller: Poller,
     // Held only to keep the registered handle open.
@@ -313,7 +359,7 @@ const MASTER_KEY: usize = 0;
 impl TerminalOutputWatch {
     /// Watches `master`, a terminal's master, through a handle of its own. Fails with the system's
     /// error.
-    pub fn new(master: &File) -> io::Result<Self> {
+    pub(crate) fn new(master: &File) -> io::Result<Self> {
         let master = master.try_clone()?;
         let poller = Poller::new()?;
         // SAFETY: the watch owns the master's handle and drops it after the poller, so the handle
@@ -329,7 +375,7 @@ impl TerminalOutputWatch {
     /// no timeout until [`TerminalOutputWatch::wake`] is called and with one until it passes. A
     /// terminal whose program side all closed reads as holding some, since a read of it then
     /// answers at once. Fails with the system's error.
-    pub fn wait(&self, timeout: Option<Duration>) -> io::Result<bool> {
+    pub(crate) fn wait(&self, timeout: Option<Duration>) -> io::Result<bool> {
         let give_up_at = timeout.map(|timeout| Instant::now() + timeout);
         let mut events = Events::with_capacity(NonZeroUsize::MIN);
         loop {
@@ -349,13 +395,13 @@ impl TerminalOutputWatch {
 
     /// Wakes the current wait, or the next one where none is under way. Fails with the system's
     /// error.
-    pub fn wake(&self) -> io::Result<()> {
+    pub(crate) fn wake(&self) -> io::Result<()> {
         self.poller.notify()
     }
 }
 
 /// Waits for the command `pty` started to exit, past a stop or a continue, reaps it and answers
 /// its status; the PTY's drop then sends it nothing. Blocks; fails with the system's error.
-pub fn wait_for_terminal_command(pty: &Pty) -> io::Result<ExitStatus> {
+pub(crate) fn wait_for_terminal_command(pty: &Pty) -> io::Result<ExitStatus> {
     pty.reap()
 }

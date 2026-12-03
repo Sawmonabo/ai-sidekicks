@@ -25,7 +25,8 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    ChildEnd, ChildExit, ProgramStart, Spawner, read_child_exit, secret_pipe,
+    ChildEnd, ChildExit, PinnedProcess, ProgramStart, RUNS_COMMAND_WRAPPER, Spawner,
+    pin_child_process, read_child_exit, secret_pipe,
 };
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 use sidekicks_std::port_registration::PortRegistration;
@@ -148,6 +149,7 @@ pub(crate) struct ClaudeTurnHolds {
 /// One live Claude Code process.
 pub(crate) struct ClaudeCodeProcess {
     identity: ProviderProcessIdentity,
+    pinned: Option<PinnedProcess>,
     input: ClaudeInputWriter,
     requests: ClaudeControlRequests,
     ends: Arc<ChildEnds>,
@@ -258,6 +260,15 @@ impl ClaudeCodeProcess {
             })?,
             spawn_sequence,
         };
+        let pinned = RUNS_COMMAND_WRAPPER.then(|| pin_child_process(identity.process_id)).and_then(|pinned| {
+            match pinned {
+                Ok(process) => Some(process),
+                Err(error) => {
+                    tracing::warn!(%error, "the Claude Code process could not be pinned for its command channel");
+                    None
+                }
+            }
+        });
         // Registered once it runs, so an export of a process that never started is never held.
         let export = turn_holds.as_ref().filter(|_| is_exporting).map(|holds| {
             holds.exports.register(
@@ -315,6 +326,7 @@ impl ClaudeCodeProcess {
         ));
         Ok(Self {
             identity,
+            pinned,
             input,
             requests,
             ends: ends_sender,
@@ -428,6 +440,10 @@ impl ClaudeCodeProcess {
 }
 
 impl ClaudeProcessChannel for ClaudeCodeProcess {
+    fn pinned_process(&self) -> Option<PinnedProcess> {
+        self.pinned.clone()
+    }
+
     fn send_control_request(
         &self,
         request: ClaudeControlRequest,

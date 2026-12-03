@@ -66,7 +66,9 @@ async fn each_environment_is_admitted_by_its_own_token() {
     );
 
     let added = relay
-        .start(tokio::process::Command::new("false"))
+        .start(tokio::process::Command::new(
+            folder.path().join("unexpected-executor"),
+        ))
         .await
         .expect("the relay readies its running executor's next start");
     for retired in [&presented, &copy_presented] {

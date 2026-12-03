@@ -9,6 +9,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_platforms::EXECUTOR_STOPS_RELAYED_COMMAND_TREE;
 
 use super::{
     CALL, EXECUTOR_PROCESS, THREAD, command_id, exited, initialized_executor, relay_reporting_to,
@@ -36,6 +37,7 @@ async fn resends_a_late_write_under_its_write_id() {
         executor_process_id: EXECUTOR_PROCESS.to_owned(),
         terminal_process_id: "7".to_owned(),
         accepts_input: true,
+        has_terminal: true,
         service_start: 0,
     };
     let answering = async {
@@ -59,11 +61,10 @@ async fn resends_a_late_write_under_its_write_id() {
     assert_eq!(first["params"]["chunk"], "eWVzCg==");
 }
 
-// A terminate of a command a wrapper runs first has the wrapper asked, through the session's real
-// channel, to end its command, and is held until the executor reports the command ended or the
-// hold runs out. Killed by a terminate passed on at once.
+// A terminate of a paired command goes straight to an executor that owns the whole tree.
+// Otherwise the relay asks the wrapper first and waits until the command ends or the hold runs out.
 #[tokio::test]
-async fn a_terminate_asks_the_paired_wrapper_first_and_passes_on_at_the_commands_end() {
+async fn a_terminate_goes_to_the_owner_of_the_commands_tree() {
     let folder = tempfile::tempdir().expect("a test folder");
     let session_id = new_session_id();
     let sets = unbound_running_command_sets();
@@ -87,6 +88,7 @@ async fn a_terminate_asks_the_paired_wrapper_first_and_passes_on_at_the_commands
             executor_process_id: EXECUTOR_PROCESS.to_owned(),
             terminal_process_id: "7".to_owned(),
             accepts_input: false,
+            has_terminal: false,
             service_start: 0,
         },
     );
@@ -145,6 +147,16 @@ async fn a_terminate_asks_the_paired_wrapper_first_and_passes_on_at_the_commands
     let terminating = tokio::spawn(
         Arc::clone(&relay).forward_terminate(Arc::clone(&executor), terminate.to_string()),
     );
+    if EXECUTOR_STOPS_RELAYED_COMMAND_TREE {
+        assert_eq!(fake.next_sent().await, terminate);
+        terminating.await.expect("the terminate passed on");
+        assert_eq!(
+            written_requests(),
+            [DaemonRequest::Acknowledged {}, DaemonRequest::Go {}]
+        );
+        end_party(wrapper);
+        return;
+    }
     poll_until(
         || written_requests().last() == Some(&DaemonRequest::Stop {}),
         |is_stop_last| *is_stop_last,
