@@ -8,7 +8,7 @@ Install rustup, which installs the toolchain `rust-toolchain.toml` pins, and a C
 
 ## Desktop tests
 
-On Linux or WSL, install `xvfb`, `xauth`, and `openbox` to run the Electron tiers in the background. From the repository root, `pnpm turbo run test:e2e --filter=@ai-sidekicks/desktop` builds the fixtures and runs the tests. With the fixtures already built, `pnpm --dir apps/desktop exec vitest run --project=e2e` uses the same private display. Smoke, including the GC probe, bundle, and endurance also use a private display.
+On Linux or WSL, install `xvfb`, `xauth`, `openbox`, and `util-linux` to run the Electron tiers in the background. From the repository root, `pnpm turbo run test:e2e --filter=@ai-sidekicks/desktop` builds the fixtures and runs the tests. With the fixtures already built, `pnpm --dir apps/desktop exec vitest run --project=e2e` uses the same private display. Smoke, including the GC probe, bundle, and endurance also use a private display.
 
 On macOS and Windows, the main-unit, renderer, and headless browser tiers run locally. Native window tests run in the dedicated GitHub-hosted macOS job.
 

@@ -349,7 +349,7 @@ function startApplication(): void {
         link: daemonLink,
         helper: helperProcess,
         startService:
-          process.env[EXTERNALLY_MANAGED_SERVICE_ENV] === "1"
+          __TEST_TIER_BUILD__ && process.env[EXTERNALLY_MANAGED_SERVICE_ENV] === "1"
             ? undefined
             : () => startServiceDetached(resolveServiceProgram(installLocation), process.env),
         readServiceStatus: async () => {

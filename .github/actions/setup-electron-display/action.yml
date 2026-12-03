@@ -59,6 +59,7 @@ runs:
         packages=()
         command -v Xvfb >/dev/null || packages+=(xvfb)
         command -v xauth >/dev/null || packages+=(xauth)
+        command -v setpriv >/dev/null || packages+=(util-linux)
         if [ "$NEEDS_WINDOW_MANAGER" = "true" ] && ! command -v openbox >/dev/null; then
           packages+=(openbox)
         fi
