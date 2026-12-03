@@ -8,7 +8,7 @@ use crate::index::{IndexBatch, IndexRow, IndexRowKind, RemovedOwner, SearchIndex
 
 use super::seeded_set::{SeededSetSize, generate};
 use super::support::{
-    ScratchFolder, batch, live_counts, members, open_index, queries_over, rank_all,
+    ScratchFolder, TEST_OPTIONS, batch, live_counts, members, queries_over, rank_all,
 };
 
 const SIZE: SeededSetSize = SeededSetSize {
@@ -73,7 +73,8 @@ fn applying_a_batch_twice_equals_applying_it_once_and_its_outbox_id_survives_a_r
     };
 
     let folder = ScratchFolder::new("apply");
-    let index = open_index(folder.path());
+    let open = || SearchIndex::open(folder.path(), TEST_OPTIONS).expect("the index opens");
+    let index = open();
     assert_eq!(index.last_applied_outbox_id(), 0);
     index
         .apply(&IndexBatch {
@@ -88,7 +89,7 @@ fn applying_a_batch_twice_equals_applying_it_once_and_its_outbox_id_survives_a_r
     index.close().expect("the index closes");
     drop(index);
 
-    let reopened = open_index(folder.path());
+    let reopened = open();
     assert_eq!(reopened.last_applied_outbox_id(), REPLAYED_OUTBOX_ID);
     let final_members: Vec<(u64, Vec<u64>)> = directory
         .group_members

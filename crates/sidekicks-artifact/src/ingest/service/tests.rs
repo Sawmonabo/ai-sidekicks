@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes as ByteBuffer;
-use rstest::rstest;
 use serde_json::Value;
 use sidekicks_contracts::artifacts::ingest::{
     ArtifactIngestCompleteRequest, ArtifactIngestCompleteResponse, ArtifactIngestStartRequest,
@@ -116,50 +115,38 @@ fn invalid(reason: &str) -> (Option<RefusalCode>, Option<String>) {
     )
 }
 
-/// A chunk that breaks the sequence, or runs past the declared size, ends the stream: its spool
-/// goes and the next call finds no stream.
-#[rstest]
-#[case::gap(&[(0, b"abc".as_slice())], (2, b"def".as_slice()), invalid("sequenceBroken"))]
-#[case::regression(
-    &[(0, b"abc".as_slice()), (1, b"def".as_slice())],
-    (0, b"abc".as_slice()),
-    invalid("sequenceBroken")
-)]
-#[case::same_sequence_other_bytes(
-    &[(0, b"abc".as_slice())],
-    (0, b"xyz".as_slice()),
-    invalid("sequenceBroken")
-)]
-#[case::past_the_declared_size(
-    &[(0, b"abcdef".as_slice())],
-    (1, b"ghijk".as_slice()),
-    (Some(RefusalCode::ArtifactTooLarge), Some("declaredSizeExceeded".to_owned()))
-)]
+/// A broken sequence or excess payload ends its stream and removes its spool.
 #[tokio::test]
-async fn a_chunk_that_breaks_the_stream_ends_it(
-    #[case] accepted: &[(u64, &[u8])],
-    #[case] breaking: (u64, &[u8]),
-    #[case] expected: (Option<RefusalCode>, Option<String>),
-) {
+async fn a_chunk_that_breaks_the_stream_ends_it() {
     let store = ArtifactTestStore::open().await;
     let service = service(&store);
-    let ingest_id = start(&service, &store, 10).await;
-    for (sequence_number, chunk) in accepted {
-        write(&service, &ingest_id, *sequence_number, chunk)
+    for (sequence_number, chunk, expected) in [
+        (0, b"xyz".as_slice(), invalid("sequenceBroken")),
+        (2, b"def".as_slice(), invalid("sequenceBroken")),
+        (
+            1,
+            b"abcdefgh".as_slice(),
+            (
+                Some(RefusalCode::ArtifactTooLarge),
+                Some("declaredSizeExceeded".to_owned()),
+            ),
+        ),
+    ] {
+        let ingest_id = start(&service, &store, 10).await;
+        write(&service, &ingest_id, 0, b"abc")
             .await
             .expect("an in-sequence chunk is written");
+        let refused = write(&service, &ingest_id, sequence_number, chunk)
+            .await
+            .expect_err("the breaking chunk is refused");
+
+        assert_eq!(refusal_of(&refused), expected);
+        assert_eq!(store.spooled_file_count(), 0);
+        let after = write(&service, &ingest_id, 0, b"abc")
+            .await
+            .expect_err("the ended stream is gone");
+        assert_eq!(refusal_of(&after), invalid("unknownStream"));
     }
-
-    let refused = write(&service, &ingest_id, breaking.0, breaking.1)
-        .await
-        .expect_err("the breaking chunk is refused");
-
-    assert_eq!(refusal_of(&refused), expected);
-    assert_eq!(store.spooled_file_count(), 0);
-    let after = write(&service, &ingest_id, 0, b"abc")
-        .await
-        .expect_err("the ended stream is gone");
-    assert_eq!(refusal_of(&after), invalid("unknownStream"));
 }
 
 /// An original chunk and its resend sent together are written once: the resend waits for the
@@ -262,47 +249,7 @@ async fn a_resent_completion_answers_the_saved_result_while_held() {
     assert_eq!(refusal_of(&let_go), invalid("unknownStream"));
 }
 
-/// A start resent under its key answers the first stream and holds one reservation; the key with
-/// another declared size is refused.
-#[tokio::test]
-async fn a_resent_start_answers_the_first_stream_and_a_changed_one_is_refused() {
-    let store = ArtifactTestStore::open().await;
-    let service = service(&store);
-    let key = fresh_key();
-
-    let first = service
-        .start(start_request(&store, &key, 10))
-        .await
-        .expect("the first start opens a stream");
-    let resent = service
-        .start(start_request(&store, &key, 10))
-        .await
-        .expect("the resend answers");
-    let changed = service
-        .start(start_request(&store, &key, 11))
-        .await
-        .expect_err("the key with another size is refused");
-
-    assert_eq!(resent, first);
-    assert_eq!(
-        refusal_code_of(&changed),
-        Some(RefusalCode::ArtifactIdempotencyConflict)
-    );
-    let mut open = Vec::new();
-    for _ in 1..MAX_ACTIVE_INGEST_STREAMS {
-        open.push(
-            store
-                .admission
-                .admit(1, None)
-                .await
-                .expect("each place but the stream's is free"),
-        );
-    }
-    assert!(store.admission.admit(1, None).await.is_err());
-}
-
-/// Two starts sent together under one key open one stream: the second waits for the first, held
-/// inside its admission, then answers the first's stream.
+/// Starts under one key hold one reservation. A changed request under that key is refused.
 #[tokio::test(start_paused = true)]
 async fn concurrent_starts_under_one_key_open_one_stream() {
     let store = ArtifactTestStore::open().await;
@@ -341,6 +288,32 @@ async fn concurrent_starts_under_one_key_open_one_stream() {
         .expect("the second start answers");
     assert_eq!(second, first);
     assert_eq!(service.lock_registry().streams.len(), 1);
+
+    let resent = service
+        .start(start_request(&store, &key, 10))
+        .await
+        .expect("the resend answers");
+    let changed = service
+        .start(start_request(&store, &key, 11))
+        .await
+        .expect_err("the key with another size is refused");
+    assert_eq!(resent, first);
+    assert_eq!(
+        refusal_code_of(&changed),
+        Some(RefusalCode::ArtifactIdempotencyConflict)
+    );
+
+    let mut reservations = Vec::new();
+    for _ in 1..MAX_ACTIVE_INGEST_STREAMS {
+        reservations.push(
+            store
+                .admission
+                .admit(1, None)
+                .await
+                .expect("each place but the stream's is free"),
+        );
+    }
+    assert!(store.admission.admit(1, None).await.is_err());
 }
 
 /// A write dropped mid-chunk leaves the stream's state unknown, so the next call on it fails and

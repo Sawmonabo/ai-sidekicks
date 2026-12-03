@@ -212,63 +212,14 @@ async fn a_verdict_settles_a_waiting_plan_once_with_the_callers_statements() {
     assert_eq!(fixture.store.count_events("plan.accepted"), 0);
 }
 
-// A seed copy written twice into one fresh session leaves one manifest and one
-// `artifact.published` there, and a second fresh session's copy of the same plan stands beside it,
-// each over the planning manifest's stored bytes. Killed by the guard removed (the first session
-// holds two) and by the guard keyed on the plan alone (the second session's copy refused).
+// The copy is unique to its fresh session and keeps listing after the planning row is removed.
 #[tokio::test]
-async fn a_seed_copy_is_written_once_per_fresh_session() {
-    let fixture = Fixture::new().await;
-    let verdicts = verdicts(&fixture);
-    let plan_id = fixture.take(false).await;
-    let text = payloads(&fixture, "plan.proposed")[0]["text"]
-        .as_str()
-        .expect("the plan's text")
-        .to_owned();
-    let first = fresh_session(&fixture);
-    let second = fresh_session(&fixture);
-
-    for fresh in [first, first, second] {
-        verdicts
-            .write_seed_manifest(fresh, plan_id, text.clone())
-            .await
-            .expect("the seed copy is written or already there");
-    }
-
-    let hashes_in = |session_id: SessionId| {
-        fixture.store.read_rows(
-            &format!(
-                "SELECT content_hash FROM artifact_manifests
-                  WHERE session_id = ?1 AND plan_id = '{}'",
-                plan_id.text().as_str()
-            ),
-            session_id.text().as_str(),
-        )
-    };
-    let planning = hashes_in(fixture.store.session_id);
-    assert_eq!(planning.len(), 1);
-    assert_eq!(hashes_in(first), planning);
-    assert_eq!(hashes_in(second), planning);
-    assert_eq!(
-        fixture.store.read_rows(
-            "SELECT CAST(count(*) AS TEXT) FROM session_events
-              WHERE type = 'artifact.published' AND session_id = ?1",
-            first.text().as_str(),
-        ),
-        ["1"]
-    );
-}
-
-// A fresh session lists its seed plan accepted under the plan's title; once the planning session's
-// plan row is deleted it still does, from its hand-off row, and with neither row it lists nothing.
-// Killed by an inner join on the plan (the entry lost with the plan row), by the title not read
-// from the hand-off row (a NULL title fails the read), and by the state not read as accepted.
-#[tokio::test]
-async fn a_seed_plan_lists_accepted_from_its_hand_off_once_the_plan_row_is_gone() {
+async fn a_seed_plan_survives_removal_of_its_planning_row() {
     let fixture = Fixture::new().await;
     let verdicts = verdicts(&fixture);
     let plan_id = fixture.take(false).await;
     let fresh = fresh_session(&fixture);
+    let second = fresh_session(&fixture);
     let text = payloads(&fixture, "plan.proposed")[0]["text"]
         .as_str()
         .expect("the plan's text")
@@ -286,10 +237,35 @@ async fn a_seed_plan_lists_accepted_from_its_hand_off_once_the_plan_row_is_gone(
         .await,
         PlanSettleOutcome::Settled
     );
-    verdicts
-        .write_seed_manifest(fresh, plan_id, text)
-        .await
-        .expect("the seed copy is written");
+    for session_id in [fresh, fresh, second] {
+        verdicts
+            .write_seed_manifest(session_id, plan_id, text.clone())
+            .await
+            .expect("the seed copy is written or already there");
+    }
+    let hashes_in = |session_id: SessionId| {
+        fixture.store.read_rows(
+            &format!(
+                "SELECT content_hash FROM artifact_manifests
+                  WHERE session_id = ?1 AND plan_id = '{}'",
+                plan_id.text().as_str()
+            ),
+            session_id.text().as_str(),
+        )
+    };
+    let planning = hashes_in(fixture.store.session_id);
+    assert_eq!(planning.len(), 1);
+    assert_eq!(hashes_in(fresh), planning);
+    assert_eq!(hashes_in(second), planning);
+    assert_eq!(
+        fixture.store.read_rows(
+            "SELECT CAST(count(*) AS TEXT) FROM session_events
+              WHERE type = 'artifact.published' AND session_id = ?1",
+            fresh.text().as_str(),
+        ),
+        ["1"]
+    );
+
     let listed = async || -> Vec<(PlanId, String, PlanState)> {
         list_artifacts(&fixture.store.reads, fresh)
             .await

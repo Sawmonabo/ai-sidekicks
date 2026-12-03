@@ -8,7 +8,6 @@ use std::path::Path;
 use tantivy::Term;
 use tantivy::index::SegmentId;
 
-use crate::index::engine::RunningMerge;
 use crate::index::{IndexBatch, IndexRowKind, RemovedOwner, SearchIndex};
 
 use super::support::{ScratchFolder, batch, event, open_index, row};
@@ -94,57 +93,46 @@ fn rewrites_the_segments_a_purge_or_a_group_deletion_touched() {
 // Two segments of 100 rows each, one holding the purged session's one row, merging while the purge
 // commits: the merged segment holds that row deleted, half a percent of its rows, which alone
 // would never rewrite it.
-fn purge_during_a_merge(index: &SearchIndex) -> RunningMerge {
-    let mut first: Vec<_> = (0..99)
-        .map(|ordinal| event(ordinal * 4, KEPT_SESSION, "kept words"))
-        .collect();
-    first.push(event(99 * 4, PURGED_SESSION, "purgedonly words"));
-    index.apply(&batch(1, first)).expect("the first rows apply");
-    let second = (100..200)
-        .map(|ordinal| event(ordinal * 4, KEPT_SESSION, "kept words"))
-        .collect();
-    index
-        .apply(&batch(2, second))
-        .expect("the second rows apply");
-    let merge = index
-        .start_merge()
-        .expect("a merge starts")
-        .expect("the two segments merge");
-    index
-        .apply(&removal(PURGED_SESSION, false, 3))
-        .expect("the purge applies");
-    merge
-}
-
-// After a restart, every merge expunges the purged session's words and keeps the rest.
-fn assert_merges_expunge_the_purge(folder: &Path) {
-    let index = open_index(folder);
-    while index.merge_segments().expect("a merge step runs") {}
-    assert!(!files_hold(&index, "purgedonly"));
-    assert!(files_hold(&index, "kept"));
-}
-
 #[test]
-fn a_purge_during_a_merge_leaves_the_merged_segment_due_for_rewriting() {
-    let folder = ScratchFolder::new("purge-during-merge");
-    {
+fn a_purge_during_a_merge_is_expunged_after_a_restart() {
+    for save_merge in [true, false] {
+        let folder = ScratchFolder::new("purge-during-merge");
+        {
+            let index = open_index(folder.path());
+            let mut first: Vec<_> = (0..99)
+                .map(|ordinal| event(ordinal * 4, KEPT_SESSION, "kept words"))
+                .collect();
+            first.push(event(99 * 4, PURGED_SESSION, "purgedonly words"));
+            index.apply(&batch(1, first)).expect("the first rows apply");
+            let second = (100..200)
+                .map(|ordinal| event(ordinal * 4, KEPT_SESSION, "kept words"))
+                .collect();
+            index
+                .apply(&batch(2, second))
+                .expect("the second rows apply");
+            let merge = index
+                .start_merge()
+                .expect("a merge starts")
+                .expect("the two segments merge");
+            index
+                .apply(&removal(PURGED_SESSION, false, 3))
+                .expect("the purge applies");
+            if save_merge {
+                assert!(index.finish_merge(merge).expect("the merge ends"));
+                index.close().expect("the index closes");
+            } else {
+                // The daemon stops with the merged segment on disk before recording it.
+                merge.wait().expect("the merge ends");
+            }
+        }
         let index = open_index(folder.path());
-        let merge = purge_during_a_merge(&index);
-        assert!(index.finish_merge(merge).expect("the merge ends"));
-        index.close().expect("the index closes");
+        let merged = only_segment(&index);
+        while index.merge_segments().expect("a merge step runs") {}
+        assert!(
+            !files_hold(&index, "purgedonly"),
+            "saved merge: {save_merge}"
+        );
+        assert!(files_hold(&index, "kept"));
+        assert!(!files_left(folder.path(), merged));
     }
-    assert_merges_expunge_the_purge(folder.path());
-}
-
-#[test]
-fn a_stop_after_a_merge_the_purge_raced_still_rewrites_the_merged_segment() {
-    let folder = ScratchFolder::new("purge-during-merge-stop");
-    {
-        let index = open_index(folder.path());
-        let merge = purge_during_a_merge(&index);
-        // The merge's segment replaces the two in the index's files, and the daemon stops before
-        // the merge's end is noted.
-        merge.wait().expect("the merge ends");
-    }
-    assert_merges_expunge_the_purge(folder.path());
 }
