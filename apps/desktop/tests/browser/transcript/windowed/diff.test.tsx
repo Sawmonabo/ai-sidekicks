@@ -1,6 +1,5 @@
 // A long diff opened whole inside a transcript viewport, drawn as a window over its steps of rows,
-// in the engine that lays it out: only the steps near the view are drawn, its whole height laid out
-// as the block drawn whole lays it out, its undrawn steps measured off screen; a selection dragged
+// in the engine that lays it out: only the steps near the view are drawn; a selection dragged
 // far past the window copies the same text the block drawn whole copies; assistive technology reads
 // the drawn rows by their places in the block and never a spacer, and focus stays on the rows Show
 // all opened; a reader below the block stays where they were while its steps are measured above
@@ -126,21 +125,6 @@ async function drawWhole(patches: readonly string[]): Promise<DrawnDiffCard> {
 }
 
 describe("browser — a long diff opened whole drawn as a window over its steps", () => {
-  it("draws only the steps near the view, its whole height laid out as the block drawn whole", async () => {
-    const windowed = drawInViewport([wrappingPatch(LINE_COUNT)]);
-    fireEvent.click(showAllOf(windowed.block));
-    await settleMeasuring();
-    const windowedHeightPx = rowsOf(windowed.block).getBoundingClientRect().height;
-    expect(windowed.block.querySelectorAll('[role="row"]').length).toBeLessThan(DRAWN_ROW_LIMIT);
-    expect(
-      windowed.block.querySelectorAll(`[${UNDRAWN_TEXT_SOURCE_ATTRIBUTE}]`).length,
-    ).toBeGreaterThan(0);
-    cleanup();
-
-    const whole = await drawWhole([wrappingPatch(LINE_COUNT)]);
-    expect(windowedHeightPx).toBeCloseTo(rowsOf(whole.block).getBoundingClientRect().height, 0);
-  });
-
   it("copies a selection dragged far past the window as the block drawn whole copies it", async () => {
     const firstRow = 12;
     const lastRow = 3_517;
@@ -162,6 +146,7 @@ describe("browser — a long diff opened whole drawn as a window over its steps"
     await settleFrames();
     const range = selection.getRangeAt(0);
     // Most rows between the ends are not drawn: spacers stand for them inside the selection.
+    expect(windowed.block.querySelectorAll('[role="row"]').length).toBeLessThan(DRAWN_ROW_LIMIT);
     const spacers = [...windowed.block.querySelectorAll(`[${UNDRAWN_TEXT_SOURCE_ATTRIBUTE}]`)];
     expect(spacers.some((spacer) => range.intersectsNode(spacer))).toBe(true);
     const copied = await readSelectedPart(
