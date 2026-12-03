@@ -92,19 +92,3 @@ export function sampleUserMessageRow(
     payload: { sessionId: SAMPLE_PAYLOAD_SESSION_ID, actor: "user", message: overrides.message },
   });
 }
-
-/** A non-run row — the arm a receipt takes. */
-export function sampleGeneralRow(overrides: SampleRowOverrides = {}): ProjectedTranscriptRow {
-  return {
-    kind: "general",
-    id: overrides.id ?? "event-02",
-    sessionId: SAMPLE_SESSION_ID,
-    sequence: 2,
-    cursor: "cursor-at-2" as EventCursor,
-    category: "sessionLifecycle",
-    type: overrides.type ?? "session.created",
-    timestamp: overrides.timestamp ?? "2026-09-02T10:00:01.000Z",
-    payload: { ...overrides.payload },
-    ...(overrides.actor === undefined ? {} : { actor: overrides.actor }),
-  };
-}

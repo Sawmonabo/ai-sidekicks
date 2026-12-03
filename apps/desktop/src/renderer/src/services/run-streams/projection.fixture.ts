@@ -118,13 +118,6 @@ const QUEUE_ROW_CARRIED_OPTIONAL_MEMBERS: Readonly<
   notDeliveredReason: true,
 };
 
-/** The registered payload one beat travels as on the `agent.run.subscribe` stream. */
-export function projectRunStateStreamDelivery(
-  event: ProjectedSessionEvent,
-): RunStreamProjection<RunStateStreamDelivery> {
-  return projectRunStateStreamBeat(event);
-}
-
 /**
  * The change one beat carries on a narrowed run stream's frame, at the beat's cursor, or
  * `undefined` when the subscription is not one of the two narrowed run streams; `session.subscribe`

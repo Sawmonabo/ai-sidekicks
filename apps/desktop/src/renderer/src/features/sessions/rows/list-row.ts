@@ -54,6 +54,8 @@ export function isSessionBeingDeleted(state: string | undefined): boolean {
 /**
  * The activity a row draws at `nowMilliseconds`, aged so a session whose renewals stopped draws
  * idle; `undefined` for a row the daemon's list lacks.
+ *
+ * @consumedBy the sessions list's activity indicator
  */
 export function drawnSessionActivityOf(
   row: SessionListRow,
@@ -72,6 +74,8 @@ export function drawnSessionActivityOf(
 /**
  * The first instant after `nowMilliseconds` at which any of `rows` would draw differently: its
  * age reading the next count, or its activity lapsing to idle. `Infinity` when none will.
+ *
+ * @consumedBy the sessions list's age and activity refresh
  */
 export function sessionRowsChangeAt(
   rows: readonly SessionListRow[],

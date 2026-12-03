@@ -32,6 +32,8 @@ const transcriptRowFooterRegistry = new SingleEntryRegistry<TranscriptRowFooterR
 /**
  * The call the footer's owner makes to register its renderer. A second owner is refused
  * naming both, not decided by import order.
+ *
+ * @consumedBy the transcript message edit and undo controls
  */
 export function registerTranscriptRowFooterRenderer(
   owner: string,
