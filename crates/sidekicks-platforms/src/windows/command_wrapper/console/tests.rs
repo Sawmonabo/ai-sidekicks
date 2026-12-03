@@ -187,6 +187,42 @@ fn a_stalled_output_pipe_does_not_hold_the_console_open_after_leader_exit() {
     assert!(wait_handle(descendant.as_raw_handle(), 3_000).expect("reap the output producer"));
 }
 
+#[test]
+fn the_requested_shell_runs_a_script_in_the_command_directory() {
+    let directory = tempfile::tempdir().expect("isolated command directory");
+    std::fs::write(
+        directory.path().join("fixture.cmd"),
+        b"@echo off\r\nif not \"%~1\"==\"fixture-argument\" exit /b 86\r\nexit /b 37\r\n",
+    )
+    .expect("write a local batch fixture");
+    let output = stand_in("the_wrapper_launching_the_requested_shell")
+        .env("SIDEKICKS_TEST_CONSOLE_CWD", directory.path())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("run the wrapper with redirected streams");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+#[ignore = "run only as the wrapper with a known shell and working folder"]
+fn the_wrapper_launching_the_requested_shell() {
+    let folder = std::env::var_os("SIDEKICKS_TEST_CONSOLE_CWD").expect("fixture directory");
+    let system = std::env::var_os("SystemRoot").expect("system folder");
+    let mut shell = std::process::Command::new("cmd");
+    shell
+        .current_dir(folder)
+        .env("PATH", Path::new(&system).join("System32"))
+        .env("PATHEXT", ".EXE")
+        .args(["/d", "/c", "fixture.cmd", "fixture-argument"]);
+    let status = run_command_console(&shell, None, |_| {}, |_| {}, |_| {})
+        .expect("run the requested shell in the native console");
+    assert_eq!(status.code(), Some(37));
+}
+
 fn read_fixture_file(path: &Path, deadline: Instant) -> String {
     loop {
         match std::fs::read_to_string(path) {
