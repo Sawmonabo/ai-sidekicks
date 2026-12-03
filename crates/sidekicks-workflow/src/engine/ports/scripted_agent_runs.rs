@@ -89,16 +89,9 @@ impl ScriptedAgentRunner {
         self.controls.resumes.load(Ordering::SeqCst)
     }
 
-    /// Holds every run at the gate until [`Self::admit`].
+    /// Holds every run at the memory gate.
     pub(crate) fn hold(&self) {
         self.controls.admission.send_replace(None);
-    }
-
-    /// Admits every run at the gate.
-    pub(crate) fn admit(&self) {
-        self.controls
-            .admission
-            .send_replace(Some(StepAdmissionOutcome::Admitted));
     }
 
     /// Starts every run at `permission_level`.

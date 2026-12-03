@@ -601,8 +601,6 @@ mod tests {
     use crate::test_rows::test_node_id;
 
     const RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e62";
-    const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e60";
-
     fn step_key(id: &str) -> StepKey {
         StepKey {
             node_id: test_node_id(id),

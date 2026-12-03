@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::engine::ports::scripted_agent_runs::ScriptedAgentRunner;
 use crate::engine::tick::commit::SettlementAnswer;
-use crate::engine::tick::commit::tests::{TurnHarness, report, sequence, test_node};
+use crate::engine::tick::commit::tests::{TurnHarness, report, sequence};
 use crate::engine::tick::{StepReportKind, StepSettlement};
 use crate::kinds::step_context::StepRecords;
 use crate::kinds::{PersonAsk, PersonWait};
@@ -11,11 +11,8 @@ use rusqlite::params;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::instant::instant;
 use sidekicks_contracts::wire::text::ComposedText;
-use sidekicks_contracts::workflow::definition::document::WorkflowNode;
-use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::run::status::WorkflowStepStatus;
 const AT: &str = "2026-10-02T00:05:00.000Z";
 
@@ -37,33 +34,6 @@ fn step_json(harness: &TurnHarness, column: &str, execution_index: u32) -> Value
         SqlValue::Real(_) | SqlValue::Blob(_) => {
             panic!("no step column the tests read is {column}")
         }
-    }
-}
-
-/// The stored events' types, in order.
-fn event_types(harness: &TurnHarness) -> Vec<String> {
-    harness
-        .events()
-        .into_iter()
-        .map(|(_, event_type, _, _)| event_type)
-        .collect()
-}
-
-/// The test node with `retry` as `[maxTries, waitMs]` and `on_error`.
-fn node(retry: [u64; 2], on_error: &str) -> WorkflowNode {
-    let mut node = serde_json::to_value(test_node()).expect("the test's node writes");
-    node["retry"] = json!({ "maxTries": retry[0], "waitMs": retry[1] });
-    node["onError"] = json!(on_error);
-    serde_json::from_value(node).expect("the test's node reads")
-}
-
-/// An item holding `json`.
-fn item(json: Value) -> WorkflowItem {
-    WorkflowItem {
-        json: AnyValue(json),
-        binary: None,
-        paired_item: None,
-        error: None,
     }
 }
 

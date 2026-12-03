@@ -82,7 +82,7 @@ impl DaemonLife {
             limits,
             runs_under_way,
         } = *parts;
-        let gate = Arc::new(ScriptedGate::new(None));
+        let gate = Arc::new(ScriptedGate::new());
         let agents = Arc::new(ScriptedAgentRunner::new(Some(
             StepAdmissionOutcome::Admitted,
         )));
