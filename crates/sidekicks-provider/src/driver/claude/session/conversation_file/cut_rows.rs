@@ -20,7 +20,7 @@ use serde::Deserialize;
 use crate::driver::claude::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
 use crate::driver::rewind::RewindTargetPresence;
 use crate::inbound_json::decode_inbound_json;
-use crate::lenient_json::{LenientList, lenient_object, read_lenient};
+use crate::lenient_json::{Lenient as _, LenientList, lenient_object, read_lenient};
 
 /// How much of the file one read takes, from its end back.
 const BLOCK_BYTES: u64 = 1024 * 1024;
