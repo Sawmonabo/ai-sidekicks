@@ -23,7 +23,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
-use sidekicks_platforms::{FolderArrivalWatch, RUNS_COMMAND_WRAPPER};
+use sidekicks_platforms::{FolderArrivalWatch, PinnedProcess, RUNS_COMMAND_WRAPPER};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::task::JoinHandle;
@@ -637,11 +637,15 @@ impl ClaudeCommandChannels {
             .join(session_id.to_string())
             .join(mint_uuid_v7().to_string());
         let caller_processes = Arc::clone(&self.caller_processes);
+        let wrapper = self.programs.wrapper_program.clone();
+        let askpass = self.programs.askpass_program.clone();
         // The open makes its folders, a blocking call.
         let channel = Arc::new(
-            tokio::task::spawn_blocking(move || CommandChannel::open(folder, caller_processes))
-                .await
-                .map_err(io::Error::other)??,
+            tokio::task::spawn_blocking(move || {
+                CommandChannel::open(folder, caller_processes, &wrapper, &askpass)
+            })
+            .await
+            .map_err(io::Error::other)??,
         );
         match self
             .follow_ready(session_id, apart_run, &channel, sets)
@@ -761,10 +765,10 @@ impl ClaudeCommandChannel {
         self.channel.requests_folder()
     }
 
-    /// Binds the channel to the started process `provider_process_id` and follows its records into
+    /// Binds the channel to the pinned provider process and follows its records into
     /// the session's running commands; a later call, for a restarted process, only binds it.
-    pub(crate) fn follow(&self, provider_process_id: u32) {
-        self.channel.bind(provider_process_id);
+    pub(crate) fn follow(&self, process: PinnedProcess) {
+        self.channel.bind(process);
         let Some(watch) = lock(&self.watch).take() else {
             return;
         };

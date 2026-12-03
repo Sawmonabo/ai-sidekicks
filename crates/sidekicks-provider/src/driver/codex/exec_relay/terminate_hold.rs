@@ -1,14 +1,15 @@
-//! A relayed command's end. Codex's terminate kills the wrapper's process group alone, which
+//! A relayed command's end. On POSIX, Codex's terminate kills the wrapper's process group alone, which
 //! leaves the command's own group running, so the relay first has every party under the wrapper
 //! end, then the wrapper end its command's whole session, and passes the terminate on once the
 //! command ended or the hold ran out; a stop the person or an undo asks takes the same ladder and
-//! waits longer for its end.
+//! waits longer for its end. The native console command ends with Codex's job.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use sidekicks_contracts::command::CommandId;
+use sidekicks_platforms::EXECUTOR_STOPS_RELAYED_COMMAND_TREE;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::command::channel::stop::{COMMAND_STOP_WAIT, StoppedCommandParties};
@@ -36,8 +37,8 @@ pub(super) enum WrapperStop {
     Ended,
     /// The wrapper was asked and the command had not ended when the wait ran out.
     StillRunning,
-    /// No wrapper runs the command, or none could be asked.
-    NoWrapper,
+    /// Stop through the executor alone.
+    UseExecutor,
 }
 
 impl CodexExecRelay {
@@ -72,6 +73,9 @@ impl CodexExecRelay {
         command: &RelayedCommand,
         wait: Duration,
     ) -> (WrapperStop, StoppedCommandParties) {
+        if EXECUTOR_STOPS_RELAYED_COMMAND_TREE {
+            return (WrapperStop::UseExecutor, StoppedCommandParties::default());
+        }
         let wrapper = self
             .dependencies
             .command_output
@@ -82,7 +86,7 @@ impl CodexExecRelay {
                 Some((party, channel.read_command_parties(party)?, channel))
             });
         let Some((party, parties, channel)) = wrapper else {
-            return (WrapperStop::NoWrapper, StoppedCommandParties::default());
+            return (WrapperStop::UseExecutor, StoppedCommandParties::default());
         };
         let mut exited = executor.watch_exit(&command.executor_process_id);
         let stopping = tokio::spawn(async move {
@@ -104,7 +108,7 @@ impl CodexExecRelay {
                     error = &error as &(dyn std::error::Error + 'static),
                     "a relayed command's wrapper could not be asked to stop it"
                 );
-                (WrapperStop::NoWrapper, StoppedCommandParties::default())
+                (WrapperStop::UseExecutor, StoppedCommandParties::default())
             }
             Err(_elapsed) => (WrapperStop::StillRunning, StoppedCommandParties::default()),
         }

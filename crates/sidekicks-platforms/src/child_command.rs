@@ -39,15 +39,16 @@ pub struct ChildExit {
 /// ended the child itself, or read from a lasting child's exit, and `None` otherwise. Never fails.
 pub fn read_child_exit(status: &ExitStatus, asked_end: Option<ChildEnd>) -> ChildExit {
     ChildExit {
-        exit_code: wire_exit_code(status.code()),
+        exit_code: status.code().map_or(0, exit_code_from_status),
         signal_number: exit_signal_number(*status),
         signal_name: exit_signal_name(*status, asked_end),
     }
 }
 
-// Windows reports its unsigned 32-bit code as an `i32` of the same bits.
-fn wire_exit_code(code: Option<i32>) -> i64 {
-    code.map_or(0, |code| i64::from(code.cast_unsigned()))
+/// The wire value of an operating system's exit status code. Windows returns a DWORD in the
+/// same bits as the standard library's signed code. POSIX returns a nonnegative byte.
+pub fn exit_code_from_status(code: i32) -> i64 {
+    i64::from(code.cast_unsigned())
 }
 
 /// Moves the lasting child `_process_id` out of the daemon's scope, so ending the daemon does not

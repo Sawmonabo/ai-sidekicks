@@ -20,6 +20,7 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::core::BOOL;
 
 use crate::shell_start::{ShellLaunch, ShellStart, ShellStartError};
+use crate::windows::child_command::exit_with_child_status;
 use crate::windows::shell_start_confirmation::receive_launch;
 
 /// The arguments that start a shell as a login shell: none, since Windows' shells have no login
@@ -104,11 +105,6 @@ pub(crate) fn start_failure_words(code: i32) -> Option<&'static str> {
 /// shell's. It ends through `std::process::exit`, since `ExitCode` holds only a `u8` and setting a
 /// raw 32-bit code on it is not stable; the exit hands the code to `ExitProcess` as the same 32
 /// bits.
-#[expect(
-    clippy::exit,
-    reason = "the shell's 32-bit exit code passes on only through process::exit, since ExitCode \
-              holds a u8"
-)]
 pub fn start_program(start: &ShellStart) -> io::Error {
     // Registered before the shell starts; a routine is never inherited, so the shell keeps the
     // console's default handling.
@@ -131,11 +127,7 @@ pub fn start_program(start: &ShellStart) -> io::Error {
         Ok(status) => status,
         Err(error) => return error,
     };
-    // Windows reports the unsigned 32-bit code as an `i32` of the same bits.
-    let code = status
-        .code()
-        .expect("a Windows exit always carries its code");
-    std::process::exit(code)
+    exit_with_child_status(status)
 }
 
 /// Keeps this process alive through the console's control events, so its wait relays the shell's

@@ -19,14 +19,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sidekicks_platforms::{
-    POSIX_SHELL, TerminalSignal, end_as_child_ended, end_by_stop_signal, exec_command,
-    name_program, pass_on_stop_signals, read_child_exit, read_descriptor_path, run_foreground_job,
-    signal_command_group, start_in_own_group, stop_signal_number, take_in_orphans, wait_for_exit,
+    POSIX_SHELL, RUNS_COMMAND_CONSOLE, RUNS_COMMAND_WRAPPER, TerminalSignal, end_as_child_ended,
+    end_by_stop_signal, exec_command, name_program, pass_on_stop_signals, read_child_exit,
+    read_descriptor_path, run_command_console_helper, run_foreground_job, signal_command_group,
+    start_in_own_group, stop_signal_number, take_in_orphans, wait_for_exit,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::standard_error::write_error_line;
 
-use self::terminal::run_in_terminal;
+use self::terminal::{run_in_console, run_in_terminal};
 use crate::command::channel::party::{
     ChannelParty, PartyRecords, PartyRequests, PartyStart, RequestError, own_arguments,
 };
@@ -153,6 +154,9 @@ pub(crate) fn run_command_wrapper_with(
     own_arguments: &[OsString],
     inner_program: fn() -> io::Result<PathBuf>,
 ) -> ExitCode {
+    if let Some(exit) = run_command_console_helper(own_arguments) {
+        return exit;
+    }
     let Some(form) = read_form(own_arguments) else {
         write_error_line(
             "sidekicks-command-wrapper takes one line, or the relay's flags and words",
@@ -282,7 +286,7 @@ fn join_channel(process_arguments: &[OsString]) -> (SharedRecords, Option<PartyR
     };
     let records = Arc::new(Mutex::new(records));
     // The command's own processes that outlive their parent stay below the wrapper.
-    if let Err(error) = take_in_orphans() {
+    if RUNS_COMMAND_WRAPPER && let Err(error) = take_in_orphans() {
         note(
             &records,
             &format!("could not take in its command's orphans: {error}"),
@@ -555,6 +559,9 @@ fn run_relayed_command(
         },
     );
     if is_tty {
+        if RUNS_COMMAND_CONSOLE {
+            return run_in_console(arg0, words, &records, requests);
+        }
         return run_in_terminal(
             process_arguments,
             inner_program,

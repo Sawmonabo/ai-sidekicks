@@ -2,6 +2,25 @@
 //! every platform answers; each platform's module reads it the way that platform shows it.
 
 use crate::terminal::{TerminalDevice, TerminalMasterReading};
+use std::time::Duration;
+
+/// The first gap after a positive cheap input check before reading threads in full.
+pub const FIRST_FULL_INPUT_WAIT_GAP: Duration = Duration::from_secs(1);
+
+/// The rolling window and upper delay of full input-wait reads.
+pub const FULL_INPUT_WAIT_WINDOW: Duration = Duration::from_secs(60);
+
+/// The maximum full input-wait reads per command in the rolling window.
+pub const FULL_INPUT_WAITS_PER_WINDOW: usize = 6;
+
+/// The command's confirmed wait and whether its input must be masked while echo is off or unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandConsoleInput {
+    /// Whether a console reader is confirmed blocked on input.
+    pub is_waiting: bool,
+    /// Whether the application must mask the person's input.
+    pub should_mask_input: bool,
+}
 
 /// The terminal a command's wait is read on: the device of its program side and what its master
 /// shows, read by whoever holds the master.

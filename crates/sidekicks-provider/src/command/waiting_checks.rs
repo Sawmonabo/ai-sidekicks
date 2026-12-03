@@ -14,7 +14,8 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use regex::RegexSet;
 use sidekicks_platforms::{
-    InputTerminal, InputWaitReading, Spawner, may_wait_for_input, read_input_wait,
+    FIRST_FULL_INPUT_WAIT_GAP, FULL_INPUT_WAIT_WINDOW, FULL_INPUT_WAITS_PER_WINDOW, InputTerminal,
+    InputWaitReading, Spawner, may_wait_for_input, read_input_wait,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -29,18 +30,6 @@ const CHEAP_CHECK_DELAYS: [Duration; 3] = [
 
 /// The gap between cheap checks past their delays.
 const CHEAP_CHECK_GAP: Duration = Duration::from_millis(500);
-
-/// How long after a passed cheap check the first full read comes.
-const FIRST_FULL_READ_DELAY: Duration = Duration::from_secs(1);
-
-/// The longest gap the full reads' doubling reaches.
-const LONGEST_FULL_READ_GAP: Duration = Duration::from_secs(60);
-
-/// The most full reads in any minute.
-const FULL_READS_A_MINUTE: usize = 6;
-
-/// The minute the full reads are counted over.
-const FULL_READ_WINDOW: Duration = Duration::from_secs(60);
 
 /// The prompt endings a last line reads as: the editor's nine specific ones and its two broad
 /// ones, then the agent's seven, each as the source spells it, case folded only where it was.
@@ -143,11 +132,11 @@ impl CheckSchedule {
     fn next_check(&self) -> (Instant, CheckKind) {
         match self.next_full_read {
             Some((due, _)) => {
-                let room = (self.full_reads.len() >= FULL_READS_A_MINUTE)
+                let room = (self.full_reads.len() >= FULL_INPUT_WAITS_PER_WINDOW)
                     .then(|| {
                         self.full_reads
                             .front()
-                            .map(|oldest| *oldest + FULL_READ_WINDOW)
+                            .map(|oldest| *oldest + FULL_INPUT_WAIT_WINDOW)
                     })
                     .flatten();
                 (room.map_or(due, |room| room.max(due)), CheckKind::Full)
@@ -163,7 +152,8 @@ impl CheckSchedule {
     fn cheap_checked(&mut self, now: Instant, passed: bool) {
         self.cheap_checks_done += 1;
         if passed {
-            self.next_full_read = Some((now + FIRST_FULL_READ_DELAY, FIRST_FULL_READ_DELAY));
+            self.next_full_read =
+                Some((now + FIRST_FULL_INPUT_WAIT_GAP, FIRST_FULL_INPUT_WAIT_GAP));
         }
     }
 
@@ -173,14 +163,14 @@ impl CheckSchedule {
         while self
             .full_reads
             .front()
-            .is_some_and(|oldest| now.duration_since(*oldest) >= FULL_READ_WINDOW)
+            .is_some_and(|oldest| now.duration_since(*oldest) >= FULL_INPUT_WAIT_WINDOW)
         {
             self.full_reads.pop_front();
         }
         let gap = self
             .next_full_read
-            .map_or(FIRST_FULL_READ_DELAY, |(_, gap)| gap * 2)
-            .min(LONGEST_FULL_READ_GAP);
+            .map_or(FIRST_FULL_INPUT_WAIT_GAP, |(_, gap)| gap * 2)
+            .min(FULL_INPUT_WAIT_WINDOW);
         self.next_full_read = Some((now + gap, gap));
     }
 }
