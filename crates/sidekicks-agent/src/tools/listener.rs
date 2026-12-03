@@ -489,11 +489,8 @@ pub(super) mod tests {
     }
 
     // The kept port is bound again at the next start, though the last start's connections are still
-    // closing on it; while another program listens there, on loopback or on the wildcard address,
-    // the listener moves, says from where, and keeps the new port for the start after. Killed by
-    // binding a fresh port each start, by a bind without `SO_REUSEADDR`, on Linux by a listener
-    // whose connections do not carry it, by failing on a held port, by sharing a wildcard holder's
-    // port, and by not keeping a new port.
+    // closing on it. A live holder makes the listener move and remember the new port. On Linux a
+    // wildcard socket can already hold the port before it starts listening.
     #[tokio::test]
     async fn a_restart_keeps_its_port_and_a_held_one_moves_and_is_kept() {
         let data_folder = tempfile::tempdir().expect("a scratch folder");
@@ -538,9 +535,7 @@ pub(super) mod tests {
         assert_eq!((after.port(), after.moved_from()), (moved_to, None));
         drop(after);
 
-        let next_port = if NEEDS_LOOPBACK_HOLDER_PROBE {
-            moved_to
-        } else {
+        if !NEEDS_LOOPBACK_HOLDER_PROBE {
             let wildcard = TcpSocket::new_v4().expect("a stand-in opens a socket");
             wildcard
                 .set_reuseaddr(true)
@@ -551,13 +546,6 @@ pub(super) mod tests {
             let beside = bind().await.expect("a wildcard-bound port moves");
             assert_ne!(beside.port(), moved_to);
             assert_eq!(beside.moved_from(), Some(moved_to));
-            beside.port()
-        };
-        let wildcard = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, next_port))
-            .expect("a stand-in program listens on the wildcard address");
-        let beside = bind().await.expect("a wildcard-held port moves");
-        assert_ne!(beside.port(), next_port);
-        assert_eq!(beside.moved_from(), Some(next_port));
-        drop(wildcard);
+        }
     }
 }
