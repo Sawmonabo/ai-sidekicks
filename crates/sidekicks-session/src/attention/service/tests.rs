@@ -6,14 +6,12 @@ use super::build_retirement::{PROVIDER_BUILD_RETIREMENT_JOB, PROVIDER_BUILD_RETI
 use super::{AttentionService, AttentionServiceDependencies, DecisionTask, MERGE_WINDOW};
 use crate::attention::banner_launcher::counting_starter::CountingStarter;
 use crate::attention::banner_launcher::{BannerLauncher, WindowlessAppStarter};
-use crate::attention::read::read_attention_projection;
 use crate::attention::test_log::AttentionTestLog;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::OptionalExtension as _;
 use serde_json::json;
-use sidekicks_contracts::attention::{AttentionItem, AttentionSubscribeRequest};
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -27,7 +25,6 @@ use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout};
 const MACHINE_DEVICE: &str = "device-machine";
-const WORKFLOW_RUN: &str = "018f0000-0000-7000-8000-000000000004";
 // Long enough for a write and a read on a loaded machine; a missed wake fails at it.
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -284,39 +281,6 @@ async fn the_start_sweep_gates_an_open_wait_and_withholds_only_an_ends_banner() 
     Fixture::pass(&mut task).await;
     assert_eq!(fixture.banner(&waiting), (Some("pending".to_owned()), None));
     assert_eq!(fixture.launches(), 1);
-}
-
-/// The machine's change count, `None` before its first bump.
-fn machine_version(log: &AttentionTestLog) -> Option<i64> {
-    log.database
-        .reader()
-        .query_row(
-            "SELECT version FROM attention_versions WHERE scope_key = ''",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .expect("the count read runs")
-}
-
-/// The provider builds the whole projection lists, as their state words.
-fn listed_builds(log: &AttentionTestLog) -> Vec<String> {
-    read_attention_projection(
-        &log.database.reader(),
-        &AttentionSubscribeRequest {
-            session_id: None,
-            scope: None,
-            run_id: None,
-        },
-    )
-    .expect("the whole projection reads")
-    .items
-    .into_iter()
-    .filter_map(|item| match item {
-        AttentionItem::ProviderBuild(build) => Some(build.state_word.as_str().to_owned()),
-        AttentionItem::Moment(_) | AttentionItem::Notify(_) => None,
-    })
-    .collect()
 }
 
 /// Records `provider`'s build `version` at `recorded_at`, moved to from `from_version` when given,

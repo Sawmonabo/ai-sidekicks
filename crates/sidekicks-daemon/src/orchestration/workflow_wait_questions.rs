@@ -223,12 +223,9 @@ fn form_question(
 
 /// The one page a reply wait asks: its prompt as free text under the workflow's name, required,
 /// so it takes no skip.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the workflow engine's composition, which builds the bridge and registers it"
-    )
+#[expect(
+    dead_code,
+    reason = "the workflow engine's composition, which builds the bridge and registers it"
 )]
 fn reply_question(workflow_name: &WorkflowName, prompt: &ComposedText) -> QuestionPages {
     let page = QuestionPrompt {

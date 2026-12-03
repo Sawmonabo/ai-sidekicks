@@ -361,14 +361,6 @@ fn recording_driver(
     driver
 }
 
-/// The ids of `commands`.
-fn ids(commands: &[(CommandId, CommandStopCause)]) -> Vec<CommandId> {
-    commands
-        .iter()
-        .map(|(command_id, _)| command_id.clone())
-        .collect()
-}
-
 // The driver takes both stops at once; the step still waits for the command's ending, then for
 // the helper's terminal state, and answers only once both are in the store. Killed by answering
 // once the stops are taken, and by answering once the endings alone are in the log.

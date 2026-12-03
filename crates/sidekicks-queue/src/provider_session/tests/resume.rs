@@ -13,17 +13,13 @@ use std::sync::{Arc, Mutex};
 
 use rstest::rstest;
 use rusqlite::params;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::PROVIDERS;
 use sidekicks_provider::driver::idle_sleep::{KeptSchedule, SessionSleepState};
 use sidekicks_provider::driver::session_control::{
     ProviderTurnAnswer, ResumedRunAnswer, SessionToolServer,
@@ -39,7 +35,6 @@ use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id
 use tokio::time::timeout;
 
 use super::{Opening, READ_STATEMENT_CAPACITY, WAIT};
-use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::resumed_runs::ResumedRuns;
 /// The recurring job the wake's test stores for the session.
 const CRON: &str = "0 9 * * 1";

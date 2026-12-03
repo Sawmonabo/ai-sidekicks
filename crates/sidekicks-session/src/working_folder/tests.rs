@@ -6,9 +6,7 @@ use notify::NullWatcher;
 use rusqlite::params;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId};
-use sidekicks_contracts::session::directory::{
-    SessionWorkingFolderDisposition, SessionWorkingFolderUpdateRequest,
-};
+use sidekicks_contracts::session::directory::SessionWorkingFolderDisposition;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
@@ -18,10 +16,8 @@ use sidekicks_workspace::execution_root::test_fixture::{
     ExecutionRootFixture, MOUNT_ID, SESSION_ID,
 };
 use sidekicks_workspace::git::process::test_git_runner;
-use sidekicks_workspace::git::worktree::creation::LiveRunFolderReader;
 use sidekicks_workspace::git::worktree::event_emitter::WorktreeEventEmitter;
 use sidekicks_workspace::git::worktree::removal::{WorktreeSessionSweep, WorktreeSweep};
-use sidekicks_workspace::run_setup_gates::RunSetupGate;
 use sidekicks_workspace::run_setup_gates::execution_root::context::{
     SessionRunBinder, context_statement, release_run_context_statement,
 };
@@ -97,17 +93,6 @@ impl Fixture {
             .write(vec![context_statement(&binding, &WireInstant::now())])
             .await
             .expect("the workflow run's context is written");
-    }
-
-    async fn set(&self, folder: &Path) -> SessionWorkingFolderDisposition {
-        self.folders
-            .set(&SessionWorkingFolderUpdateRequest {
-                session_id: session_id(),
-                path: wire_path(folder),
-            })
-            .await
-            .expect("the move is taken")
-            .disposition
     }
 
     /// Holds `folder` as the session's pending move, asked for `workspace_id`.

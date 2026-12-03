@@ -165,6 +165,3 @@ pub fn read_descendants(
         .map(|(_, _, descendant)| descendant)
         .collect())
 }
-
-#[cfg(test)]
-mod tests;

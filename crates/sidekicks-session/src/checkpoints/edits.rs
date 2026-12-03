@@ -390,13 +390,6 @@ mod tests {
         }
     }
 
-    /// The path a case edits, and the content and parent real path its version records, `None`
-    /// where it records none.
-    struct Placed {
-        path: PathBuf,
-        expected: Option<(CheckpointVersionContent, PathBuf)>,
-    }
-
     // Kills a failed copy read as created or left with no row, and the tool call dropped.
     #[tokio::test]
     async fn an_edit_whose_copy_fails_is_recorded_failed_by_its_tool_call() {

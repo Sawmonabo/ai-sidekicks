@@ -172,10 +172,19 @@ async fn a_kept_provider_sign_in_renews_through_the_daemons_store_alone() {
     let (target, accounts) = provider_target(&harness, provider, &server);
     let address = McpServerAddress::new(&server.base).expect("a server address");
     harness
+        .admitted_clients
+        .mark_own_client_unfinished(&harness.service.custody.test_digest(&address).await)
+        .await
+        .expect("the unfinished daemon flow is recorded");
+    let browser_url = harness
         .service
         .launch(&target, &[], &accounts)
         .await
         .expect("the provider's flow opens the browser");
+    assert_eq!(
+        browser_url.as_str(),
+        "https://login.example.com/authorize?state=test-state"
+    );
     wait_for_completion(&harness).await;
 
     let authorizer = harness.authorizer(&server.base).await;

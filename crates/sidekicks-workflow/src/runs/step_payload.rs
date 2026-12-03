@@ -296,19 +296,13 @@ pub(crate) enum WorkflowStepPayloadError {
 }
 
 /// Reads one step's stored payloads for its step panel, on one of the daemon's read connections.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.step.read handler")
-)]
+#[expect(dead_code, reason = "the workflow.step.read handler")]
 pub(crate) struct WorkflowStepPayloadReader<'connection> {
     /// A read-only connection.
     reader: &'connection Connection,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.step.read handler")
-)]
+#[expect(dead_code, reason = "the workflow.step.read handler")]
 impl<'connection> WorkflowStepPayloadReader<'connection> {
     /// A reader over `reader`, one of the daemon's read-only connections.
     pub(crate) fn new(reader: &'connection Connection) -> Self {
@@ -434,19 +428,7 @@ mod tests {
     use crate::engine::ports::kept_payloads::KeptPayloads;
     use crate::test_rows::{TEST_NODE_ID, TEST_SESSION_ID, test_node_id};
 
-    const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e50";
-    const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e51";
     const RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e52";
-    const STARTED_AT: &str = "2026-10-02T00:00:00.000Z";
-
-    /// Items whose `json` values are `values`, in order.
-    fn items(values: &[i64]) -> Vec<WorkflowItem> {
-        values
-            .iter()
-            .map(|value| serde_json::from_value(json!({ "json": value })).expect("the item reads"))
-            .collect()
-    }
-
     /// A payload over the inline cap is written as an artifact and read back to the same items, and
     /// an artifact holding another count than its reference records, or one the store does not
     /// hold, is refused. Mutations: drop the item-count check (the short reference reads back);

@@ -69,18 +69,6 @@ fn completed() -> StepReportKind {
     })
 }
 
-/// The id of the stored event of `event_type`.
-fn event_id(harness: &Harness, event_type: &str) -> String {
-    harness
-        .rows
-        .query_row(
-            "SELECT id FROM session_events WHERE type = ?1",
-            [event_type],
-            |row| row.get(0),
-        )
-        .expect("the event is stored")
-}
-
 /// The stored error of the step of `node_id`, as JSON.
 fn step_error(harness: &Harness, node_id: &str) -> Value {
     let error_json =

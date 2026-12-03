@@ -2,10 +2,6 @@
 //! own session and again by a rebuild, its form's schema kept as asked, and its answers handed to
 //! the wait, which may refuse one.
 
-use std::sync::Mutex;
-
-use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::event::session::SessionEvent;
@@ -21,10 +17,8 @@ use sidekicks_store::events::projection::SessionProjection as _;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::read::{SessionEventFilter, SessionEventReads};
 
-use crate::questions::QuestionSettledState;
 use crate::questions::projection::QuestionsProjection;
 use crate::questions::service::test_fixture::Fixture;
-use crate::questions::waits::{QuestionWaitAnswer, QuestionWaitError, QuestionWaits};
 
 /// A fresh wait id.
 fn fresh_wait_id() -> UuidTextForm {
@@ -95,29 +89,6 @@ async fn rebuild(fixture: &Fixture) {
         .write(statements)
         .await
         .expect("the rebuild writes");
-}
-
-/// A door of the workflow waits that keeps each answer it is handed and answers as scripted.
-struct RecordingWaits {
-    handed: Mutex<Vec<QuestionWaitAnswer>>,
-    refusal: Option<(usize, QuestionAnswerInvalidReason)>,
-}
-
-impl QuestionWaits for RecordingWaits {
-    fn answer_wait(
-        &self,
-        answer: QuestionWaitAnswer,
-    ) -> BoxFuture<'_, Result<QuestionSettledState, QuestionWaitError>> {
-        self.handed
-            .lock()
-            .expect("the test's record is never poisoned")
-            .push(answer);
-        let answered = match self.refusal {
-            Some((page, reason)) => Err(QuestionWaitError::Refused { page, reason }),
-            None => Ok(QuestionSettledState::Answered),
-        };
-        async move { answered }.boxed()
-    }
 }
 
 /// `question.wait.settled` settles in its own write the open question its wait holds in its own

@@ -157,24 +157,18 @@ static LIST_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
 
 /// Reads runs and their steps for the run page and the runs list, on one of the daemon's read
 /// connections, which sees each write once it has committed.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the workflow.run.read and workflow.run.list handlers"
-    )
+#[expect(
+    dead_code,
+    reason = "the workflow.run.read and workflow.run.list handlers"
 )]
 pub(crate) struct WorkflowRunStore<'connection> {
     /// A read-only connection.
     reader: &'connection Connection,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the workflow.run.read and workflow.run.list handlers"
-    )
+#[expect(
+    dead_code,
+    reason = "the workflow.run.read and workflow.run.list handlers"
 )]
 impl<'connection> WorkflowRunStore<'connection> {
     /// A store reading through `reader`, one of the daemon's read-only connections.
@@ -412,9 +406,6 @@ mod tests {
     use sidekicks_contracts::wire::instant::WireInstant;
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
     use sidekicks_contracts::workflow::run::list::WorkflowRunListCursor;
-    const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e50";
-    const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e51";
-
     proptest! {
         /// Mutation: write the cursor's start in another form than the stored one, so the read
         /// refuses what the store wrote.

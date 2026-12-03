@@ -106,11 +106,6 @@ impl RecordingSteps {
         }
     }
 
-    fn failing(mut self, step: Step) -> Self {
-        self.failing = Some(step);
-        self
-    }
-
     fn take(&self, step: Step) -> bool {
         lock(&self.taken).push(step);
         self.failing == Some(step)

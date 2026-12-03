@@ -76,7 +76,7 @@ pub(crate) const ENGINE_TICK_STATEMENT_CAPACITY: usize = 3 + resuming::REPIN_STA
 const KIND_CHECKED: &str = "the start checked that the table lists every node's kind";
 
 /// What reaches the tick from outside its own steps.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
+#[expect(dead_code, reason = "the daemon's workflow engine")]
 pub(crate) enum EngineTickInput {
     /// A run the start wrote, which the tick walks from its trigger step, or a node run from the
     /// earlier steps it reuses.

@@ -14,10 +14,9 @@ use sidekicks_session::run::engine::undo::RollbackCompanions;
 
 use super::super::client_key;
 use super::{
-    ANSWER_EDIT, ANSWER_STEER_EDIT, ANSWER_STEER_WORDS, DaemonTurnOpening, LATER_WORDS,
-    OPENING_EDIT, OPENING_WORDS, SECOND_STEER_WORDS, STEER_EDIT, STEER_POSITION, STEER_WORDS,
-    Scene, SteerLanding, TARGET_POSITION, applied_in_place, cut_words, daemon_turn_scene, position,
-    steer_scene,
+    ANSWER_EDIT, ANSWER_STEER_EDIT, ANSWER_STEER_WORDS, LATER_WORDS, OPENING_EDIT, OPENING_WORDS,
+    SECOND_STEER_WORDS, STEER_EDIT, STEER_POSITION, STEER_WORDS, Scene, SteerLanding,
+    TARGET_POSITION, applied_in_place, cut_words, daemon_turn_scene, position, steer_scene,
 };
 use crate::service::undo::reach::{QueuedOpeningKind, TurnOpening, UndoReach};
 use crate::service::undo::{ConversationCut, ProviderCut};
@@ -259,8 +258,7 @@ async fn restoring_files_on_a_steer_is_exact_where_it_has_no_point_of_its_own() 
 async fn an_undo_on_a_steer_into_an_answer_turn_goes_back_to_that_turns_start(
     #[case] is_cut_at_turns: bool,
 ) {
-    let answer_turn =
-        daemon_turn_scene(applied_in_place(), is_cut_at_turns, DaemonTurnOpening::None).await;
+    let answer_turn = daemon_turn_scene(applied_in_place(), is_cut_at_turns).await;
     let scene = &answer_turn.scene;
     let start = &answer_turn.turn_start;
 

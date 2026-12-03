@@ -28,9 +28,7 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
 use sidekicks_store::events::log_service::test_fixture::open_log;
-use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::read::SessionEventReads;
-use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 
 use super::{
     QueueRecorder, QueueRecorderDeps, RecordSendError, RecordedSend, SendRefusal, SendRoute,
@@ -45,12 +43,10 @@ const READ_STATEMENT_CAPACITY: usize = 1;
 /// More changes than any test's queue holds.
 const CHANGES_READ_MAX: usize = 16;
 
-/// A session taking messages, its lead run running, and a recorder over its database beside an
-/// appender of the session's other events.
+/// A session taking messages, with a running lead and a recorder over its database.
 struct Fixture {
     database: TestDatabase,
     recorder: QueueRecorder,
-    appender: SessionEventAppender,
     signals: Arc<QueueChangeSignals>,
     session_id: SessionId,
     run_id: RunId,
@@ -64,8 +60,6 @@ async fn fixture() -> Fixture {
     let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
     insert_run(&database, session_id, run_id, "running");
     let signals = Arc::new(QueueChangeSignals::new());
-    let appender =
-        SessionEventAppender::new(Arc::clone(&log.service), SESSION_EVENT_VERSION.clone());
     let recorder = QueueRecorder::new(QueueRecorderDeps {
         event_log: log.service,
         writer: log.writer,
@@ -78,7 +72,6 @@ async fn fixture() -> Fixture {
     Fixture {
         database,
         recorder,
-        appender,
         signals,
         session_id,
         run_id,

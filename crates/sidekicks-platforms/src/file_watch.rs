@@ -3,6 +3,7 @@
 //! programs may watch together.
 
 use std::io;
+use std::time::SystemTime;
 
 /// Whether one watch on a folder reports every change in the tree under it, as `FSEvents` on
 /// macOS and `ReadDirectoryChangesW` on Windows do; inotify on Linux watches one folder at a time,
@@ -31,4 +32,29 @@ pub fn inotify_watch_ceiling() -> io::Result<Option<u64>> {
     {
         Ok(None)
     }
+}
+
+/// The clock used to compare file change times with the start of a watch or rescan. Linux can
+/// stamp a file with its coarse clock, which can still read the previous second when the precise
+/// wall clock has rolled over.
+pub fn file_change_clock_now() -> SystemTime {
+    #[cfg(target_os = "linux")]
+    {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use nix::time::{ClockId, clock_gettime};
+
+        match clock_gettime(ClockId::CLOCK_REALTIME_COARSE) {
+            Ok(time) if time.tv_sec() < 0 => UNIX_EPOCH,
+            Ok(time) => UNIX_EPOCH + Duration::from(time),
+            Err(error) => {
+                tracing::warn!(%error, "the file change clock could not be read");
+                SystemTime::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or(UNIX_EPOCH)
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    SystemTime::now()
 }

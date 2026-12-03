@@ -4,24 +4,20 @@ use rstest::rstest;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use sidekicks_contracts::project::ProjectId;
-use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDocumentHashedBody, WorkflowNode, WorkflowNodeId, WorkflowVersionId,
 };
 use sidekicks_contracts::workflow::run::control::WorkflowNodeExecuteScope;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::{WorkflowRunStatus, WorkflowStepStatus};
-use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
 
 use super::{PartialRunPlan, SettledStep, plan_partial_run};
 use crate::definitions::versions::history::WorkflowVersions;
-use crate::engine::tick::{RunGraph, RunPin};
+use crate::engine::tick::RunGraph;
 use crate::kinds::{NodeKindTable, PassThroughExecutor, loop_test_kind, main_test_kind};
 use crate::test_rows::{
     TEST_SESSION_ID, TestSettledStep, insert_later_workflow_version, insert_run,
-    insert_settled_step, insert_workflow_version_body, test_node_id, test_step_sources,
-    workflow_tables,
+    insert_settled_step, insert_workflow_version_body, test_node_id, workflow_tables,
 };
 
 mod retry;
@@ -160,35 +156,6 @@ fn store_run(connection: &Connection, run_id: &str, version_id: &str) {
     );
 }
 
-/// The settled step a test expects: run `run_id`'s succeeded first attempt at `execution_index` of
-/// `node_id`, on `version_id`, fed by `sources`, giving no pin and reusing no step.
-fn settled(
-    run_id: &str,
-    node_id: &str,
-    execution_index: u64,
-    version_id: &str,
-    sources: &[(&str, u32)],
-) -> SettledStep {
-    SettledStep {
-        step: WorkflowStepKey {
-            workflow_run_id: WorkflowRunId::new(run_id).expect("the test's run id"),
-            node_id: test_node_id(node_id),
-            attempt: SafeInt::new(1).expect("an attempt"),
-            execution_index: SafeInt::new(execution_index).expect("an execution index"),
-        },
-        status: WorkflowStepStatus::Succeeded,
-        workflow_version_id: WorkflowVersionId::new(version_id).expect("the test's version id"),
-        session_id: SessionId::new(TEST_SESSION_ID).expect("the test's session id"),
-        sources: serde_json::from_value(test_step_sources(sources)).expect("the sources read"),
-        input_ref: WorkflowPayloadRef::Inline { items: Vec::new() },
-        output_ref: WorkflowPayloadRef::Inline { items: Vec::new() },
-        output_item_counts: vec![SafeInt::new(0).expect("a count")],
-        pin_hash: None,
-        reused_from: None,
-        cancellation_reason: None,
-    }
-}
-
 /// A step a test run stores at its position in the run, which is its execution index: its node,
 /// the `(node, execution index)` that fed each slot, its attempt and status, the pin it ran on and
 /// the `(run, execution index, version)` of the step it reused.
@@ -269,31 +236,6 @@ const CHAIN_STEPS: &[(&str, &[(&str, u32)])] = &[
 /// A node of a plan's list with the run its step came from.
 type KeptStep = (String, WorkflowRunId);
 
-/// The plan of a partial run of version 2, whose body is `target_body`, on `target` over `scope`,
-/// given `pins`.
-fn planned(
-    connection: &Connection,
-    target_body: &Value,
-    target: &str,
-    scope: WorkflowNodeExecuteScope,
-    pins: &HashMap<WorkflowNodeId, RunPin>,
-) -> PartialRunPlan {
-    let version = WorkflowVersions::new(connection)
-        .read_version(WorkflowVersionId::new(SECOND_VERSION_ID).expect("the test's version id"))
-        .expect("the target version reads");
-    let graph = graph_of(&parsed(target_body));
-    plan_partial_run(
-        connection,
-        &version,
-        &graph,
-        &test_node_id(target),
-        scope,
-        pins,
-        None,
-    )
-    .expect("the plan reads")
-}
-
 /// `plan` as the nodes it executes, each reused node and each node read as prior input, the last
 /// two each with the run its steps came from.
 fn kept_runs(plan: PartialRunPlan) -> (Vec<String>, Vec<KeptStep>, Vec<KeptStep>) {
@@ -323,23 +265,6 @@ fn kept_runs(plan: PartialRunPlan) -> (Vec<String>, Vec<KeptStep>, Vec<KeptStep>
         kept(reused),
         kept(inputs),
     )
-}
-
-/// The plan of a partial run of version 2, whose body is `target_body`, on `target` over `scope`
-/// with no pins, as [`kept_runs`] lists it.
-fn plan(
-    connection: &Connection,
-    target_body: &Value,
-    target: &str,
-    scope: WorkflowNodeExecuteScope,
-) -> (Vec<String>, Vec<KeptStep>, Vec<KeptStep>) {
-    kept_runs(planned(
-        connection,
-        target_body,
-        target,
-        scope,
-        &HashMap::new(),
-    ))
 }
 
 /// The ids `ids` as a plan lists them.

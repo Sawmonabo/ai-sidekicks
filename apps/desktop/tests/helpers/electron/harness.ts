@@ -87,7 +87,7 @@ export interface AppUnderTest extends LaunchedApp {
 /** What a tier states about the app it launches. */
 export interface LaunchAppOptions {
   /**
-   * Extra environment for the Electron process, merged over `process.env`.
+   * Extra environment for the Electron process. The isolated service's environment takes priority.
    *
    * Nothing reaches the renderer except through the main process, the boundary the shipped
    * application enforces.
@@ -143,9 +143,8 @@ async function launchApp(options: LaunchAppOptions): Promise<LaunchedApp> {
   // readiness wait reserves the two later slices off it. Cleanup takes its slice as a ceiling, so
   // it is not handed this clock (`cleanup/bounded.ts`).
   const deadline = new LaunchDeadline(LAUNCH_BUDGET_MS);
-  // A launch that plays no scenario runs main's supervisor, which looks for the service; it
-  // finds the test's own and starts none on the person's account. A scenario launch reaches no
-  // service. The wait draws on the readiness slice, since the launch cannot be ready without it.
+  // A live launch's supervisor connects to the harness-owned service. That service must be ready
+  // before Electron starts, so the wait draws on the readiness slice.
   const serviceEnvironment =
     options.scenarioId === undefined
       ? (await startIsolatedService(deadline.remainingMs(POST_READINESS_RESERVE_MS))).environment
@@ -166,8 +165,8 @@ async function launchApp(options: LaunchAppOptions): Promise<LaunchedApp> {
       }),
       env: {
         ...process.env,
-        ...serviceEnvironment,
         ...options.env,
+        ...serviceEnvironment,
         // An automated launch asks for an unobtrusive window: an ordinary macOS reveal activates
         // the application, steals focus and switches Space. A fixture build honors this; a
         // release build cannot (`src/main/windows/reveal.ts`). A launch whose test presses the

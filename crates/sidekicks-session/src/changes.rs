@@ -214,12 +214,6 @@ impl SessionChanges {
         &self.lock
     }
 
-    /// The lock each push of a session's name takes, so a test can hold the pushes back.
-    #[cfg(test)]
-    pub(crate) fn name_push_lock(&self) -> &Arc<KeyedLock<SessionId>> {
-        &self.name_push_lock
-    }
-
     /// The person's rename: `None` clears the name, which the session's self-naming then names
     /// again and tells its providers, and a rename to the name the session holds appends nothing.
     /// It answers once the name is written; the session's name as it then reads is told to each

@@ -13,9 +13,10 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::file_facts;
+use sidekicks_platforms::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, file_facts};
 use sidekicks_provider::port::command_capture::CommandWindowEnd;
 use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -38,15 +39,20 @@ use crate::checkpoints::copies::{
 use crate::checkpoints::schema::{
     CheckpointVersionContent, CheckpointVersionLeg, CopyMode, NotKeptReason,
 };
-use crate::checkpoints::shadows::{ShadowComparison, ShadowTaken, compare_shadow};
+use crate::checkpoints::shadows::{
+    ShadowComparison, ShadowTaken, compare_shadow, compare_shadow_prefix,
+};
 use crate::checkpoints::store::shadows::{
-    Shadow, delete_unused_shadow_statement, retire_current_shadow_statement,
+    Shadow, ShadowContent, delete_unused_shadow_statement, retire_current_shadow_statement,
     unlink_window_shadows_statement, unused_shadows, window_shadows,
 };
 use crate::checkpoints::store::{
     CheckpointVersion, CommandWindowClosing, CommandWindowId, close_command_window_statement,
     insert_version_statement, recorded_paths,
 };
+
+// Combined old and new bytes one window can read to resolve ambiguous shadow timestamps.
+const SHADOW_EVIDENCE_BYTES: usize = 64 * 1024;
 
 /// What a before-image's copy kept.
 enum KeptImage {
@@ -152,12 +158,38 @@ impl WindowRecorder {
                 ))
             })
             .await?;
+        let checkout = before.checkout_real_path.clone();
         let linked = tokio::task::spawn_blocking(move || {
+            let mut remaining_bytes = SHADOW_EVIDENCE_BYTES;
             linked
                 .into_iter()
                 .map(|shadow| {
-                    let now = file_facts(Path::new(shadow.path.as_str())).ok();
-                    let comparison = compare_shadow(&shadow, now);
+                    let now = match file_facts(Path::new(shadow.path.as_str())) {
+                        Ok(facts) => Some(facts),
+                        Err(error) if is_gone(&error) => None,
+                        Err(error) => {
+                            tracing::warn!(%error, "a shadow's current file facts could not be read");
+                            return (shadow, ShadowComparison::Unverified);
+                        }
+                    };
+                    let comparison = match compare_shadow(&shadow, now) {
+                        ShadowComparison::Unchanged
+                            if FILE_CHANGE_TIMES_MAY_MISS_WRITES
+                                && matches!(&shadow.content, ShadowContent::NotKept { .. }) =>
+                        {
+                            ShadowComparison::Unverified
+                        }
+                        ShadowComparison::Unverified => compare_shadow_prefix(
+                            &shadow,
+                            &checkout,
+                            &mut remaining_bytes,
+                        )
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%error, "a shadow's byte evidence could not be read");
+                            ShadowComparison::Unverified
+                        }),
+                        comparison => comparison,
+                    };
                     (shadow, comparison)
                 })
                 .collect::<Vec<(Shadow, ShadowComparison)>>()
@@ -242,7 +274,7 @@ impl WindowRecorder {
             tree_after: Some(after.capture.tree.clone()),
             head_after: after.capture.head.clone(),
             commit_after: Some(after.capture.objects.commit().clone()),
-            is_covered: window.began == Some(true),
+            is_covered: window.began == Some(true) && !reading.has_unverified_paths,
         }));
         statements.push(unlink_window_shadows_statement(window_id));
         let hold = self.shadow_lock.acquire(session_id).await;
