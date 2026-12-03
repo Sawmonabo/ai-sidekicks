@@ -93,6 +93,8 @@ pub struct WindowReading {
     /// The paths no row can name, not UTF-8 or past the length bound, and a linked shadow's path
     /// that lies outside the checkout; none records anything.
     pub unnamable: Vec<PathBuf>,
+    /// Whether a linked shadow left a path's change unverified.
+    pub has_unverified_paths: bool,
 }
 
 /// `relative` named under the checkout's real path, its components pushed one at a time so the
@@ -136,6 +138,9 @@ pub fn read_window_changes(changes: &WindowChanges<'_>) -> WindowReading {
             reading.unnamable.push(relative.to_path_buf());
             continue;
         };
+        if let Some((_, ShadowComparison::Unverified)) = evidence.record {
+            reading.has_unverified_paths = true;
+        }
         let (content, shadow_step) = read_path(&evidence, changes.absent_before.contains(relative));
         match shadow_step {
             ShadowStep::Keep => {}
@@ -192,7 +197,7 @@ fn read_path(
     };
     if let Some((shadow, comparison)) = evidence.record {
         return match comparison {
-            ShadowComparison::Unchanged => (None, ShadowStep::Keep),
+            ShadowComparison::Unchanged | ShadowComparison::Unverified => (None, ShadowStep::Keep),
             ShadowComparison::Changed => {
                 let content = match &shadow.content {
                     ShadowContent::Cloned { .. } => PlannedContent::Shadow(shadow.shadow_id),

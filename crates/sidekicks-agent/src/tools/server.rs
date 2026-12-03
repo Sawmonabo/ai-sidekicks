@@ -2,7 +2,7 @@
 //! from the HTTP request it came on: the session and tool server its path names, and the spawn
 //! entry its secret admits, so a replaced spawn is never answered from a request's memory. A
 //! listing shows each tool the way the spawn's provider loads it; a call is mapped to the run that
-//! made it, checked against its tool's schema before any handler runs, held with progress, and
+//! made it, checked against its tool's contract before any handler runs, held with progress, and
 //! canceled when its caller goes away. On the daemon's hooks entry the spawn's driver lists the
 //! tools its hook rows call and answers each call itself. A client of the revision without a
 //! handshake hears a changed tool list on the `subscriptions/listen` request it holds open, as a
@@ -297,7 +297,7 @@ impl AgentToolServer {
         let tool_name = FreeFormText::new(tool.description.name.to_owned())
             .expect("a tool's declared name is a provider tool name");
         let arguments = request.arguments.unwrap_or_default();
-        let fault = (tool.received_fault)(&Value::Object(arguments.clone())).map_err(|error| {
+        let fault = (tool.received_fault)(&arguments).map_err(|error| {
             McpError::internal_error(format!("the tool's check does not build: {error}"), None)
         })?;
         let result = match fault {

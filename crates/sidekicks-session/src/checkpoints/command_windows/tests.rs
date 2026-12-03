@@ -10,6 +10,7 @@ use crate::checkpoints::store::shadows::{
 use crate::checkpoints::store::{CommandWindowId, open_command_window_statement};
 use rstest::rstest;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_platforms::FILE_CHANGE_TIMES_MAY_MISS_WRITES;
 use sidekicks_provider::port::command_capture::{
     CommandCapture as _, CommandWindowEnd, CommandWindowId as PortWindowId, CommandWindowStart,
 };
@@ -28,7 +29,7 @@ fn write_large(path: &Path, byte: u8) {
 // recording a large file whose shadow is unchanged.
 #[tokio::test]
 async fn a_large_file_a_command_changes_keeps_its_shadow_and_takes_a_fresh_one() {
-    let fixture = Fixture::with_repository(&[]).await;
+    let fixture = Fixture::with_repository(&[("small.txt", "before")]).await;
     for (name, byte) in [("big.bin", b'a'), ("still.bin", b's')] {
         write_large(&fixture.checkout.join(name), byte);
     }
@@ -39,10 +40,12 @@ async fn a_large_file_a_command_changes_keeps_its_shadow_and_takes_a_fresh_one()
     assert_eq!(first.len(), 1, "the open shadows the large file: {first:?}");
     let (first_id, first_clone, _) = first[0].clone();
     write_large(&fixture.checkout.join("big.bin"), b'b');
+    std::fs::write(fixture.checkout.join("small.txt"), b"after")
+        .expect("the command also changes a small file");
     fixture.windows.command_began(&window, true).await;
     fixture
         .close(
-            window,
+            window.clone(),
             CommandWindowEnd::Exited {
                 exit_code: Some(0),
                 signal: None,
@@ -88,6 +91,37 @@ async fn a_large_file_a_command_changes_keeps_its_shadow_and_takes_a_fresh_one()
         );
     }
     assert_eq!(fixture.version_of("still.bin"), None);
+    let stable = fixture.shadows_of("still.bin");
+    if FILE_CHANGE_TIMES_MAY_MISS_WRITES && stable[0].1.is_none() {
+        assert_eq!(fixture.covered(&window), Some(0));
+        let next = fixture.open_window().await;
+        write_large(&fixture.checkout.join("still.bin"), b't');
+        fixture.windows.command_began(&next, true).await;
+        fixture
+            .close(
+                next,
+                CommandWindowEnd::Exited {
+                    exit_code: Some(0),
+                    signal: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            fixture
+                .version_of("still.bin")
+                .map(|version| version.content),
+            Some(CheckpointVersionContent::NotKept {
+                reason: NotKeptReason::TooLarge
+            })
+        ));
+    }
+    let small = fixture
+        .version_of("small.txt")
+        .expect("the known edit is recorded");
+    assert!(matches!(
+        small.content,
+        CheckpointVersionContent::Copy { .. }
+    ));
 }
 
 // Killed by skipping the settle, or by settling a window as covered.
