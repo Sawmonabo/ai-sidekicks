@@ -47,7 +47,6 @@ use tokio_util::task::TaskTracker;
 
 #[cfg(test)]
 pub(crate) use self::answers::STAND_IN_CODEX;
-#[cfg(test)]
 pub(crate) use self::answers::{StandInReplies, answer_as_codex_service};
 #[cfg(test)]
 pub(crate) use self::stand_in::{
