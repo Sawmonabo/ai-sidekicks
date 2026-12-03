@@ -76,7 +76,7 @@ fn find_next_thread() -> io::Result<NextThread> {
         )
     })?;
     // SAFETY: the address names the ntdll export with the NextThread ABI.
-    Ok(unsafe { std::mem::transmute::<_, NextThread>(address) })
+    Ok(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, NextThread>(address) })
 }
 
 fn process_reads_console(
@@ -161,13 +161,12 @@ fn reads_console(
     if !was_pending {
         // An input handle is signaled when it receives an event. Some readers wait for that
         // signal before reading. Exclude other calls which just happened to name this handle.
-        let number = match *single_wait_call {
-            Some(number) => number,
-            None => {
-                let number = measure_single_handle_wait()?;
-                *single_wait_call = Some(number);
-                number
-            }
+        let number = if let Some(number) = *single_wait_call {
+            number
+        } else {
+            let number = measure_single_handle_wait()?;
+            *single_wait_call = Some(number);
+            number
         };
         if number != before.number {
             return Ok(false);
@@ -265,9 +264,10 @@ fn measure_single_handle_wait() -> io::Result<u16> {
     } else {
         Ok(())
     };
-    waiter
-        .join()
-        .map_err(|_| io::Error::other("the wait calibration thread ended unexpectedly"))??;
+    // A thread's panic payload can be any type and need not be displayable.
+    waiter.join().map_err(|_panic_payload| {
+        io::Error::other("the wait calibration thread ended unexpectedly")
+    })??;
     signal?;
     result
 }

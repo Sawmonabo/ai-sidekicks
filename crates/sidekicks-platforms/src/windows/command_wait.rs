@@ -86,9 +86,13 @@ pub const fn wraps_relayed_command(has_terminal: bool) -> bool {
 
 /// Runs the relayed command in a nested console and reports its leader's exit and input state.
 /// Returns `None` for a pre-start stop. Startup or forwarding failures are returned as errors.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the shared signature takes ownership of the restart callback used on POSIX"
+)]
 pub fn run_relayed_terminal(
     command: RelayedTerminalCommand<'_>,
-    observer: Arc<dyn RelayedTerminalObserver>,
+    observer: &Arc<dyn RelayedTerminalObserver>,
 ) -> io::Result<Option<ExitStatus>> {
     let observes_input = observer.observes_input();
     if observes_input {
@@ -100,7 +104,7 @@ pub fn run_relayed_terminal(
     let observed = observes_input.then(|| Arc::new(Observation::new()));
     let mut observing = None;
     let active = observed.clone();
-    let activity_observer = Arc::clone(&observer);
+    let activity_observer = Arc::clone(observer);
     let status = run_command_console(
         command.command,
         command.argument_zero,
@@ -114,7 +118,7 @@ pub fn run_relayed_terminal(
                 match pinned {
                     Ok(process) => {
                         let observed = Arc::clone(observed);
-                        let observer = Arc::clone(&observer);
+                        let observer = Arc::clone(observer);
                         observing = Some(
                             thread::Builder::new()
                                 .name("command console wait".to_owned())
@@ -142,9 +146,10 @@ pub fn run_relayed_terminal(
             observed.end();
         }
         let done = observing.and_then(|thread| {
+            // A thread's panic payload can be any type and need not be displayable.
             thread
                 .join()
-                .map_err(|_| io::Error::other("the console observer panicked"))?
+                .map_err(|_panic_payload| io::Error::other("the console observer panicked"))?
         });
         if let Err(error) = done {
             observer.warn(&format!("the command console observation failed: {error}"));
@@ -473,7 +478,7 @@ impl ConsoleObserver {
         stop_helper(&mut self.child)?;
         self.reader
             .join()
-            .map_err(|_| io::Error::other("the console observer reader panicked"))
+            .map_err(|_panic_payload| io::Error::other("the console observer reader panicked"))
     }
 }
 

@@ -412,13 +412,13 @@ async fn a_refused_seal_answers_its_cause_and_writes_nothing(#[case] cause: Keyc
         )
     );
     assert_eq!(snapshot(fixture.data_folder.path()), before);
-    assert!(
+    assert_eq!(
         fixture
             .keychain
             .accounts()
             .await
-            .expect("the keychain lists its accounts")
-            .is_empty()
+            .expect("the keychain lists its accounts"),
+        [] as [String; 0]
     );
     assert!(!fixture.has_row(minted.account_id()).await);
     assert_eq!(*lock(&fixture.status_legs.calls), 0);
@@ -460,13 +460,13 @@ async fn a_resupply_of_an_account_that_signs_in_another_way_is_refused() {
         panic!("the re-supply answers a refusal");
     };
     assert_eq!(refusal.code, RefusalCode::ProviderAccountNotFound);
-    assert!(
+    assert_eq!(
         fixture
             .keychain
             .accounts()
             .await
-            .expect("the keychain lists its accounts")
-            .is_empty()
+            .expect("the keychain lists its accounts"),
+        [] as [String; 0]
     );
     assert_eq!(*lock(&fixture.status_legs.calls), 0);
     let after = fixture

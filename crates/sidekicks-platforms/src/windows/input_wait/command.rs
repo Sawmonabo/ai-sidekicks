@@ -105,11 +105,7 @@ impl OwnedCommand {
         Ok(members)
     }
 
-    pub(super) fn check_members(
-        &self,
-        members: &[PinnedProcess],
-        process_ids: &[u32],
-    ) -> io::Result<()> {
+    pub(super) fn check_members(members: &[PinnedProcess], process_ids: &[u32]) -> io::Result<()> {
         if members.len() != process_ids.len() {
             return Err(scope_error());
         }

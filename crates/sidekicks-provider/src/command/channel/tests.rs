@@ -13,8 +13,8 @@ use super::test_support::{
     open_channel_bound_to, party_command, ready_parties, sealed, sent_requests,
 };
 use super::{
-    AdmittedParty, ChannelKem, CommandChannel, DaemonRequest, Direction, PartyId, PartyProgram,
-    PartyRecord, REQUESTS_FOLDER, command_channel_root, record_context, record_name,
+    AdmittedParty, ChannelKem, CommandChannel, DaemonRequest, Direction, InspectedParty, PartyId,
+    PartyProgram, PartyRecord, REQUESTS_FOLDER, command_channel_root, record_context, record_name,
     remove_channel_folders, seal, write_record,
 };
 use crate::command::askpass::command_askpass_program_path;
@@ -105,14 +105,16 @@ fn a_record_opens_only_under_its_own_context_key_and_a_rising_number() {
         .expect("a record seals")
     };
     let mut admitted = AdmittedParty {
-        public_key: party_keys.1.clone(),
-        can_wrap_command: true,
-        can_ask: false,
+        inspected: InspectedParty {
+            public_key: party_keys.1.clone(),
+            can_wrap_command: true,
+            can_ask: false,
+            first_argument: None,
+        },
         last_sequence: 0,
         next_request: 0,
         is_wrapper: false,
         is_nested: false,
-        first_argument: None,
         is_asking: false,
         wrapper: None,
         parent: None,
@@ -186,7 +188,7 @@ async fn only_an_owned_helper_under_the_bound_provider_is_admitted() {
             .expect("the party is refused")
             .is_none()
     );
-    assert!(names_in(&channel.requests_folder()).is_empty());
+    assert_eq!(names_in(&channel.requests_folder()), [] as [String; 0]);
     end_party(party);
     end_party(outsider);
 }

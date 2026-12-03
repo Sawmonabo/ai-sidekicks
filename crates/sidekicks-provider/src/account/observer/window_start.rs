@@ -715,7 +715,10 @@ mod tests {
 
             look(&fixture, &account).await;
             assert_eq!(window_starts(&fixture, &claude()), 0);
-            assert!(usage_rows(&database, &account).is_empty());
+            assert_eq!(
+                usage_rows(&database, &account),
+                [] as [(Option<String>, i64); 0]
+            );
         }
     }
 
@@ -734,7 +737,7 @@ mod tests {
         );
 
         look(&fixture, &account).await;
-        assert!(fixture.wakes.calls().is_empty());
+        assert_eq!(fixture.wakes.calls(), [] as [WakeHelperCall; 0]);
 
         fixture
             .registry

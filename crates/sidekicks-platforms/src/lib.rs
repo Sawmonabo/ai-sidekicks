@@ -497,7 +497,7 @@ pub use process_containment::{
     stable_working_folder, take_in_orphans,
 };
 pub use process_identity::{pin_identified_process, process_identity};
-pub use process_start::{ProcessStart, read_verified_helper_arguments};
+pub use process_start::{ProcessStart, VerifiedHelperArguments, read_verified_helper_arguments};
 pub use process_tree::{end_processes, process_table, tree_under};
 pub use program_install_folders::{ProgramFolder, program_install_folders};
 pub use program_link::{ProgramLinkError, link_program};

@@ -63,7 +63,7 @@ type SharedTail = Arc<(Mutex<OutputTail>, Condvar)>;
 /// actual exit after output is drained. The caller owns command-channel stops and observations.
 pub fn run_relayed_terminal(
     command: RelayedTerminalCommand<'_>,
-    observer: Arc<dyn RelayedTerminalObserver>,
+    observer: &Arc<dyn RelayedTerminalObserver>,
 ) -> io::Result<Option<ExitStatus>> {
     let window = match read_standard_input_window_size() {
         Ok(window) => window.unwrap_or(FALLBACK_WINDOW),
@@ -116,7 +116,7 @@ pub fn run_relayed_terminal(
     );
     let running = Arc::new(Mutex::new(true));
     let signaled = Arc::clone(&terminal);
-    let signal_observer = Arc::clone(&observer);
+    let signal_observer = Arc::clone(observer);
     let signal_running = Arc::clone(&running);
     if let Err(error) = pass_on_stop_signals(move |signal| {
         if *signal_running
@@ -142,7 +142,7 @@ pub fn run_relayed_terminal(
     let reporting = observer.observes_input().then(|| {
         report_terminal(
             Arc::clone(&terminal),
-            Arc::clone(&observer),
+            Arc::clone(observer),
             Arc::clone(&tail),
         )
     });
@@ -164,9 +164,10 @@ pub fn run_relayed_terminal(
     };
     if let Some(reporting) = reporting {
         let result = reporting.and_then(|thread| {
+            // A thread's panic payload can be any type and need not be displayable.
             thread
                 .join()
-                .map_err(|_| io::Error::other("the terminal reporter panicked"))
+                .map_err(|_panic_payload| io::Error::other("the terminal reporter panicked"))
         });
         if let Err(error) = result {
             observer.warn(&format!("could not report its terminal: {error}"));

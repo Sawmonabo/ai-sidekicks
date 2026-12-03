@@ -424,8 +424,15 @@ impl ClaudeKeychainItems {
     {
         let service = claude_keychain_service(environment);
         let account = claude_keychain_account(environment);
-        let work = call(service.clone(), account, self.clone());
-        match self.turn.run(&service, work, Result::is_ok).await {
+        match self
+            .turn
+            .run(
+                &service,
+                call(service.clone(), account, self.clone()),
+                Result::is_ok,
+            )
+            .await
+        {
             Ok(Ok(answer)) => Ok(answer),
             Ok(Err(refusal)) => Err(ClaudeCredentialReadError::KeychainRefused(refusal)),
             Err(HeldWorkEnd::Interrupted(error)) => {

@@ -188,6 +188,8 @@ mod tests {
         first_provider, fixed_session_id, new_agent_id, registry_of_first_providers,
     };
 
+    type ExpectedRefusal = (RefusalCode, Option<(&'static str, Value)>);
+
     fn row(model_id: &str, effort_levels: &[&str]) -> ProviderModel {
         ProviderModel {
             id: test_token(model_id),
@@ -289,10 +291,7 @@ mod tests {
         #[case] registered: usize,
         #[case] has_output_speed: bool,
         #[case] catalog: Option<Vec<ProviderModel>>,
-        #[case] expected: Result<
-            AgentBindingSwitchBoundary,
-            (RefusalCode, Option<(&'static str, Value)>),
-        >,
+        #[case] expected: Result<AgentBindingSwitchBoundary, ExpectedRefusal>,
     ) {
         let session_id = fixed_session_id();
         let catalog_reader = PROVIDERS

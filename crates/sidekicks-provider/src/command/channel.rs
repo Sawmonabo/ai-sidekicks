@@ -164,9 +164,7 @@ enum Direction {
 
 /// A party the daemon admitted: the key its arguments hold and the last sequence number opened.
 struct AdmittedParty {
-    public_key: ChannelPublicKey,
-    can_wrap_command: bool,
-    can_ask: bool,
+    inspected: InspectedParty,
     last_sequence: u64,
     next_request: u64,
     /// Whether the party is a wrapper that speaks for its command, as its `starting` record shows.
@@ -174,8 +172,6 @@ struct AdmittedParty {
     /// Whether the party sits under another admitted party, so it speaks for no command: only its
     /// `starting`, which is answered `go` alone, and an askpass's `asking` are taken from it.
     is_nested: bool,
-    /// The first of the party's own arguments, which is an askpass's prompt.
-    first_argument: Option<String>,
     /// Whether the party opened an askpass's prompt, which only an answer ends.
     is_asking: bool,
     /// The nearest admitted wrapper above it that speaks for its command.
@@ -243,6 +239,7 @@ struct InspectedParty {
     public_key: ChannelPublicKey,
     can_wrap_command: bool,
     can_ask: bool,
+    /// The first of the party's own arguments, which is an askpass's prompt.
     first_argument: Option<String>,
 }
 
@@ -420,7 +417,7 @@ impl CommandChannel {
                 io::Error::new(ErrorKind::NotFound, "no such party on the command channel")
             })?;
             admitted.next_request += 1;
-            (admitted.public_key.clone(), admitted.next_request)
+            (admitted.inspected.public_key.clone(), admitted.next_request)
         };
         let context = record_context(Direction::ToParty, party, sequence);
         let sealed = seal(&self.keys, &public_key, &context, &plaintext)?;
@@ -566,13 +563,7 @@ impl CommandChannel {
         let Some((pinned, inspected)) = visible_process_read(candidate)? else {
             return Ok(Admission::Refused(None));
         };
-        let InspectedParty {
-            public_key,
-            can_wrap_command,
-            can_ask,
-            first_argument,
-        } = inspected;
-        let refusal_key = can_ask.then(|| public_key.clone());
+        let refusal_key = inspected.can_ask.then(|| inspected.public_key.clone());
         let Some(provider) = lock(&self.provider).clone() else {
             return Ok(Admission::Refused(refusal_key));
         };
@@ -588,14 +579,11 @@ impl CommandChannel {
             return Ok(Admission::Refused(refusal_key));
         };
         Ok(Admission::Admitted(AdmittedParty {
-            public_key,
-            can_wrap_command,
-            can_ask,
+            inspected,
             last_sequence: 0,
             next_request: 0,
             is_wrapper: false,
             is_nested,
-            first_argument,
             is_asking: false,
             wrapper,
             parent,
@@ -673,7 +661,7 @@ impl AdmittedParty {
             return None;
         }
         let context = record_context(Direction::ToDaemon, party, sequence);
-        let plaintext = open(daemon, &self.public_key, &context, sealed)?;
+        let plaintext = open(daemon, &self.inspected.public_key, &context, sealed)?;
         let record = match serde_json::from_slice(&plaintext) {
             Ok(record) => record,
             Err(error) => {
@@ -686,7 +674,9 @@ impl AdmittedParty {
             }
         };
         let is_asking = matches!(record, PartyRecord::Asking {});
-        if (is_asking && !self.can_ask) || (!is_asking && !self.can_wrap_command) {
+        if (is_asking && !self.inspected.can_ask)
+            || (!is_asking && !self.inspected.can_wrap_command)
+        {
             return None;
         }
         self.last_sequence = sequence;
@@ -722,7 +712,7 @@ impl AdmittedParty {
             is_nested: self.is_nested,
             wrapper: self.wrapper,
             record,
-            first_argument: self.first_argument.clone(),
+            first_argument: self.inspected.first_argument.clone(),
         })
     }
 }

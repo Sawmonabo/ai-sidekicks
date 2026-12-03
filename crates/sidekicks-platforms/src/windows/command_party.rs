@@ -383,8 +383,16 @@ fn create_private_pipe(capacity: usize) -> io::Result<(OwnedHandle, OwnedHandle)
     let security = security_attributes(&descriptor);
     let (mut reader, mut writer) = (ptr::null_mut(), ptr::null_mut());
     let capacity = u32::try_from(capacity).expect("the private pipe's capacity fits a u32");
-    // SAFETY: the attributes and both output pointers stay live across this call.
-    if unsafe { CreatePipe(&raw mut reader, &raw mut writer, &security, capacity) } == FALSE {
+    // SAFETY: the descriptor, its attributes and both output locations stay live across the call.
+    let created = unsafe {
+        CreatePipe(
+            &raw mut reader,
+            &raw mut writer,
+            &raw const security,
+            capacity,
+        )
+    };
+    if created == FALSE {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: CreatePipe returned two new handles that no object owns yet.
@@ -526,26 +534,17 @@ mod tests {
             let mut flags = 0;
             let previous = descriptor.to_str().unwrap().parse::<usize>().unwrap();
             // SAFETY: the remembered number is queried as a handle, never as a pointer.
-            assert_eq!(
-                unsafe {
-                    GetHandleInformation(ptr::with_exposed_provenance_mut(previous), &raw mut flags)
-                },
-                FALSE,
-                "the key handle is closed"
-            );
+            let queried = unsafe {
+                GetHandleInformation(ptr::with_exposed_provenance_mut(previous), &raw mut flags)
+            };
+            assert_eq!(queried, FALSE, "the key handle is closed");
             let reporter = take_command_party_exit_reporter().expect("the exit pipe is claimed");
             assert_eq!(
                 reporter.is_some(),
                 std::env::var_os(EXIT_PIPE_VARIABLE).is_some()
             );
             assert!(std::env::var_os(PARTY_EXIT_VARIABLE).is_none());
-            #[expect(
-                clippy::print_stdout,
-                reason = "the parent waits for the child process id"
-            )]
-            {
-                println!("party ready {}", std::process::id());
-            }
+            println!("party ready {}", std::process::id());
             io::stdout()
                 .flush()
                 .expect("the starting notice was flushed");
@@ -627,10 +626,11 @@ mod tests {
                 .expect("the child is live");
             let arguments = read_process_arguments(&pinned).expect("read the child arguments");
             let token = unprivileged_test_token().expect("copy the test token without privileges");
-            // SAFETY: the live token was derived from this test's own process. Revert on this
-            // thread after the access checks.
+            // SAFETY: the restricted token comes from this test's own primary token and stays
+            // live through the call. This thread reverts the impersonation after the checks.
+            let impersonated = unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) };
             assert_ne!(
-                unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) },
+                impersonated,
                 FALSE,
                 "use the unprivileged test token: {}",
                 io::Error::last_os_error()
@@ -651,11 +651,8 @@ mod tests {
             });
             let can_query = pin_process_for_inspection(child);
             // SAFETY: only this test thread is impersonating the test token.
-            assert_ne!(
-                unsafe { RevertToSelf() },
-                FALSE,
-                "restore the test thread's token"
-            );
+            let reverted = unsafe { RevertToSelf() };
+            assert_ne!(reverted, FALSE, "restore the test thread's token");
             assert!(
                 can_query
                     .expect("the monitor's inspection works without privileges")

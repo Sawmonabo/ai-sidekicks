@@ -39,12 +39,7 @@ async fn the_call_cap_precedes_dispatch_restores_credit_and_applies_per_connecti
         .await;
     assert_eq!(connection.client.outgoing.available(LaneId::CONTROL), 0);
     assert_call_limit(&connection.client.answer().await, 101);
-    assert!(
-        harness
-            .script
-            .dispatched("connection.initialize")
-            .is_empty()
-    );
+    assert_eq!(harness.script.dispatched("connection.initialize"), []);
     assert_eq!(
         connection.client.outgoing.available(LaneId::CONTROL),
         INITIAL_LANE_CREDIT

@@ -401,7 +401,7 @@ async fn a_purge_keeps_rows_and_stop_intent_until_its_provider_steps_succeed() {
             Some(<&'static str>::from(SessionState::PurgeRequested))
         );
         assert_eq!(event_count(&reader, session_id), 1);
-        assert!(receipts(&reader).is_empty());
+        assert_eq!(receipts(&reader), []);
         assert_eq!(
             stop_intent.read().await,
             Some(StopIntent::Sessions(named.clone())),

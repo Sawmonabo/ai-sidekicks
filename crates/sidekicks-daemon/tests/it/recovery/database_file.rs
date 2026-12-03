@@ -494,10 +494,10 @@ async fn a_fresh_file_with_broken_structure_is_refused(#[case] case: FreshFileCa
                 missing,
                 vec!["index idx_session_groups_name_folded".to_owned()]
             );
-            assert!(extra.is_empty());
+            assert_eq!(extra, Vec::<String>::new());
         }
         (FreshFileCase::ExtraTrigger, Err(FreshFileError::SchemaDiffers { missing, extra })) => {
-            assert!(missing.is_empty());
+            assert_eq!(missing, Vec::<String>::new());
             assert_eq!(extra, vec!["trigger stray".to_owned()]);
         }
         (FreshFileCase::SwappedIndexes, Err(FreshFileError::Integrity(_))) => {}

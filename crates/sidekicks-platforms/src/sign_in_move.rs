@@ -9,9 +9,14 @@
 //! [`SignInMove`] has no value, so [`sign_in_move`] answers `None` there and nothing else is
 //! called.
 
+#[cfg(not(target_os = "macos"))]
+use std::future::Ready;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitStatus;
+
+#[cfg(not(target_os = "macos"))]
+use secrecy::zeroize::Zeroizing;
 
 /// One sign-in to move: its keychain item, by service and account, and the file it moves to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,22 +147,22 @@ pub enum SignInMove {}
 #[cfg(not(target_os = "macos"))]
 impl SignInMove {
     /// Moves sign-ins into files; never called, since no value exists.
-    pub async fn move_into_files(
+    pub fn move_into_files(
         &self,
         _spawner: &crate::Spawner,
         _sign_ins: &[KeychainSignIn],
         _step_bound: std::time::Duration,
-    ) -> Result<(), SignInMoveError> {
+    ) -> Ready<Result<(), SignInMoveError>> {
         match *self {}
     }
 
     /// Moves sign-ins back into the keychain; never called, since no value exists.
-    pub async fn move_into_keychain(
+    pub fn move_into_keychain(
         &self,
         _spawner: &crate::Spawner,
         _sign_ins: &[KeychainSignIn],
         _step_bound: std::time::Duration,
-    ) -> Result<(), SignInMoveError> {
+    ) -> Ready<Result<(), SignInMoveError>> {
         match *self {}
     }
 
@@ -167,24 +172,24 @@ impl SignInMove {
     }
 
     /// Reads a keychain item; never called, since no value exists.
-    pub async fn read_item(
+    pub fn read_item(
         &self,
         _spawner: &crate::Spawner,
         _service: &str,
         _account: &str,
         _bound: std::time::Duration,
-    ) -> Result<Option<secrecy::zeroize::Zeroizing<Vec<u8>>>, KeychainItemRefusal> {
+    ) -> Ready<Result<Option<Zeroizing<Vec<u8>>>, KeychainItemRefusal>> {
         match *self {}
     }
 
     /// Deletes a keychain item; never called, since no value exists.
-    pub async fn delete_item(
+    pub fn delete_item(
         &self,
         _spawner: &crate::Spawner,
         _service: &str,
         _account: &str,
         _bound: std::time::Duration,
-    ) -> Result<bool, KeychainItemRefusal> {
+    ) -> Ready<Result<bool, KeychainItemRefusal>> {
         match *self {}
     }
 }

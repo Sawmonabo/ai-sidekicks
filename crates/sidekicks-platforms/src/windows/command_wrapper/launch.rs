@@ -34,11 +34,12 @@ pub(super) struct ConsoleCommand {
 }
 
 /// Starts the requested executable attached to `console` with its own descendant job.
-/// The executor's job remains an ancestor. No wrapper handle is inherited.
+/// The caller keeps `console` open through the start. The executor's job remains an ancestor.
+/// No wrapper handle is inherited.
 pub(super) fn start(
     command: &Command,
     argument_zero: Option<&OsStr>,
-    console: &HPCON,
+    console: HPCON,
 ) -> io::Result<ConsoleCommand> {
     let cwd = command.get_current_dir();
     let environment = command_environment(command);
@@ -59,7 +60,7 @@ pub(super) fn start(
     let job = create_kill_on_close_job(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
     let jobs = [job.as_handle()];
     let mut attributes = AttributeList::new(2)?;
-    attributes.attach_pseudo_console(console)?;
+    attributes.attach_pseudo_console(&console)?;
     attributes.update(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
 
     // SAFETY: neither start supplies raw security attributes.

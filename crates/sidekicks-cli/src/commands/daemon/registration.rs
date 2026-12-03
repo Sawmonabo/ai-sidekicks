@@ -329,7 +329,7 @@ mod tests {
         let ending = report_failure(&read_home_refusal(failure), &mut context);
 
         assert_eq!(ending, ProcessEnding::Exit(exit));
-        assert!(context.stdout.is_empty());
+        assert_eq!(context.stdout, b"");
         assert_eq!(context.stderr, format!("{stderr}\n").as_bytes());
     }
 }

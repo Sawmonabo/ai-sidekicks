@@ -191,7 +191,9 @@ impl WindowRecorder {
                             tracing::warn!(%error, "a shadow's byte evidence could not be read");
                             ShadowComparison::Unverified
                         }),
-                        comparison => comparison,
+                        comparison @ (ShadowComparison::Unchanged | ShadowComparison::Changed) => {
+                            comparison
+                        }
                     };
                     (shadow, comparison)
                 })
