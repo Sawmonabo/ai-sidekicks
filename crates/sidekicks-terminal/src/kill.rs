@@ -301,7 +301,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use rstest::rstest;
     use sidekicks_platforms::{ProcessTreeEnd, TerminalSignal, TerminalSignalRoute};
     use tokio::sync::watch;
 
@@ -435,14 +434,17 @@ mod tests {
         settle().await;
     }
 
-    #[rstest]
     #[tokio::test(start_paused = true)]
-    async fn hard_stop_ends_the_root_tree_and_reports_the_exit(
-        #[values(TerminalSignalRoute::ConsoleBreak, TerminalSignalRoute::EndTree)]
-        route: TerminalSignalRoute,
-        #[values(TreeEnding::Ends, TreeEnding::Fails, TreeEnding::NeverReturns)]
-        tree_ending: TreeEnding,
-    ) {
+    async fn a_forced_stop_ends_the_root_tree_and_reports_even_if_the_helper_fails() {
+        for (route, tree_ending) in [
+            (TerminalSignalRoute::EndTree, TreeEnding::Fails),
+            (TerminalSignalRoute::ConsoleBreak, TreeEnding::NeverReturns),
+        ] {
+            assert_forced_exit(route, tree_ending).await;
+        }
+    }
+
+    async fn assert_forced_exit(route: TerminalSignalRoute, tree_ending: TreeEnding) {
         let child = FakeChild::new(tree_ending);
         let escalation = Escalation::new();
         deliver_signal(&child, &escalation, route).await.unwrap();

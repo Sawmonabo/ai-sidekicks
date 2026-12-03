@@ -115,39 +115,34 @@ mod tests {
     }
 
     #[test]
-    fn a_command_past_the_limit_is_cut_and_its_rest_dropped_across_reads() {
-        let mut output = b"\x1b]0;".to_vec();
-        output.resize(output.len() + OSC_PAYLOAD_LIMIT_BYTES + 5_000, b'a');
-        output.extend_from_slice(b"\x07after\x1b]2;title\x07");
-
-        let mut expected = b"\x1b]0;".to_vec();
+    fn an_overlong_command_drops_only_its_excess_across_reads() {
+        let mut at_limit = b"\x1b]0;".to_vec();
         // The `0` counts toward the payload; the separator does not.
-        expected.resize(expected.len() + OSC_PAYLOAD_LIMIT_BYTES - 1, b'a');
-        expected.extend_from_slice(b"\x07after\x1b]2;title\x07");
-        assert_eq!(limit_in_reads(&output, 64 * 1024), expected);
-
-        // A command at the limit, and output with no command, pass untouched and uncopied.
-        let mut at_limit = b"\x1b]".to_vec();
-        at_limit.resize(at_limit.len() + OSC_PAYLOAD_LIMIT_BYTES, b'a');
+        at_limit.resize(at_limit.len() + OSC_PAYLOAD_LIMIT_BYTES - 1, b'a');
+        let mut output = at_limit.clone();
+        output.resize(output.len() + 5_000, b'a');
         at_limit.push(0x07);
+
         assert_eq!(limit_in_reads(&at_limit, 64 * 1024), at_limit);
+        for (termination, next_output) in [
+            (&b"\x07"[..], &b"after\x1b]2;title\x07"[..]),
+            (&b""[..], &b"\x1b\\\x1b[31mred"[..]),
+        ] {
+            let output_prefix = output.len();
+            let expected_prefix = at_limit.len();
+            output.extend_from_slice(termination);
+            output.extend_from_slice(next_output);
+            at_limit.extend_from_slice(next_output);
+
+            assert_eq!(limit_in_reads(&output, 64 * 1024), at_limit);
+            output.truncate(output_prefix);
+            at_limit.truncate(expected_prefix);
+        }
+
         let plain = b"plain \x1b[1moutput\x1b[0m";
-        let mut cut = Vec::new();
         assert!(std::ptr::eq(
-            OscPayloadLimit::new().limit(plain, &mut cut),
+            OscPayloadLimit::new().limit(plain, &mut Vec::new()),
             plain.as_slice()
         ));
-    }
-
-    #[test]
-    fn a_cut_command_ending_in_an_escape_keeps_the_sequence_after_it() {
-        let mut output = b"\x1b]".to_vec();
-        output.resize(output.len() + OSC_PAYLOAD_LIMIT_BYTES + 1, b'a');
-        output.extend_from_slice(b"\x1b\\\x1b[31mred");
-
-        let mut expected = b"\x1b]".to_vec();
-        expected.resize(expected.len() + OSC_PAYLOAD_LIMIT_BYTES, b'a');
-        expected.extend_from_slice(b"\x07\x1b\\\x1b[31mred");
-        assert_eq!(limit_in_reads(&output, 4096), expected);
     }
 }

@@ -611,22 +611,22 @@ mod tests {
         }
     }
 
-    // Kills judging a process by its tree rather than by its own folder, dropping the end of the
-    // processes inside, and judging a shell given its told folder by its own: a shell working
-    // inside is answered, one outside is kept, under one outside the child working inside is ended
-    // while the shell lives, and one outside told to start inside is answered.
+    // Closing a folder ends its descendants and escaped carriers that work inside. It keeps
+    // unrelated processes and parent shells working outside, including those in a sibling folder
+    // whose name starts with the same bytes.
     #[tokio::test]
-    async fn each_process_is_judged_by_its_own_folder_and_ended_inside_with_its_tree() {
+    async fn a_folder_close_keeps_outside_shells_and_ends_inside_children_and_escaped_carriers() {
         let scratch = tempfile::tempdir().expect("a scratch folder");
         let tree = scratch.path().join("tree");
-        let outside = scratch.path().join("outside");
+        let outside = scratch.path().join("tree-next");
         for folder in [&tree, &outside] {
             std::fs::create_dir(folder).expect("a folder is made");
         }
         let inside_shell = StandIn::start(&tree, None);
-        let outside_shell = StandIn::start(&outside, None);
-        let mut parent_shell = StandIn::start(&outside, Some(&tree));
+        let nonce = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d10";
+        let mut parent_shell = StandIn::start_carrying(&outside, Some(&tree), Some(nonce));
         let told_shell = StandIn::start(&outside, None);
+        let mut escaped = StandIn::start_carrying(&tree, None, Some(nonce));
         let tree_key = canonical_folder_path(&tree)
             .await
             .expect("the tree's folder resolves");
@@ -634,11 +634,10 @@ mod tests {
         let ended = end_processes_inside(
             vec![
                 (inside_shell.process_id(), None),
-                (outside_shell.process_id(), None),
                 (parent_shell.process_id(), None),
                 (told_shell.process_id(), Some(tree.clone())),
             ],
-            HashSet::new(),
+            HashSet::from([nonce.to_owned()]),
             &tree_key,
         )
         .await
@@ -653,90 +652,11 @@ mod tests {
             "the child working inside is ended"
         );
         assert!(parent_shell.is_running(), "the shell outside lives");
-    }
-
-    // Kills dropping the nonce search: a process carrying a shell's nonce that left the shell's
-    // tree and works inside is ended, while the shell outside lives.
-    #[tokio::test]
-    async fn a_process_that_left_its_shell_s_tree_is_found_by_its_nonce_and_ended_inside() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let tree = scratch.path().join("tree");
-        let outside = scratch.path().join("outside");
-        for folder in [&tree, &outside] {
-            std::fs::create_dir(folder).expect("a folder is made");
-        }
-        let nonce = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d10";
-        let mut shell = StandIn::start_carrying(&outside, None, Some(nonce));
-        let mut escaped = StandIn::start_carrying(&tree, None, Some(nonce));
-        let tree_key = canonical_folder_path(&tree)
-            .await
-            .expect("the tree's folder resolves");
-
-        let ended = end_processes_inside(
-            vec![(shell.process_id(), None)],
-            HashSet::from([nonce.to_owned()]),
-            &tree_key,
-        )
-        .await
-        .expect("the processes inside are ended");
-
-        assert!(
-            ended.roots_inside.is_empty(),
-            "the shell outside is not closed"
-        );
-        assert_eq!(
-            ended.carried_nonces,
-            HashSet::from([nonce.to_owned()]),
-            "the nonce a process carries is kept"
-        );
         assert!(
             escaped.ends_within_wait(),
             "the process that left the tree is ended"
         );
-        assert!(shell.is_running(), "the shell outside lives");
-    }
-
-    // Kills dropping the folder hold: an open begun after the close waits while the hold lasts,
-    // so no shell of its session starts in the folder, and goes on once the hold drops.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_open_begun_after_a_folder_close_waits_until_the_hold_drops() {
-        let (_gate, gate_reader) = watch::channel(true);
-        let fixture = table_fixture(gate_reader).await;
-        let request = TerminalOpenRequest {
-            session_id: session(),
-            client_idempotency_key: ClientUuid::new(
-                "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0001".to_owned(),
-            )
-            .expect("a client UUID"),
-        };
-
-        let hold = fixture
-            .table
-            .close_shells_in_folder(&fixture.working_folder)
-            .await
-            .expect("the folder's shells close");
-        let mut opening = tokio::spawn({
-            let table = Arc::clone(&fixture.table);
-            async move { table.open(request).await }
-        });
-        let is_held = tokio::time::timeout(Duration::from_millis(300), &mut opening)
-            .await
-            .is_err();
-        let shell_count_while_held = fixture
-            .table
-            .shared
-            .lock_sessions()
-            .get(&session())
-            .map_or(0, |session| session.shells.len());
-        drop(hold);
-        let opened = opening.await.expect("the open's task ends");
-
-        assert!(is_held, "the open waits while the hold lasts");
-        assert_eq!(
-            shell_count_while_held, 0,
-            "no shell starts while the hold lasts"
-        );
-        opened.expect("the open goes on once the hold drops");
+        assert_eq!(ended.carried_nonces, HashSet::from([nonce.to_owned()]));
     }
 
     // Kills dropping the held open's wake on the session's deletion: a deletion begun while a
@@ -763,15 +683,26 @@ mod tests {
             let table = Arc::clone(&fixture.table);
             async move { table.open(request).await }
         });
-        let is_held = tokio::time::timeout(Duration::from_millis(300), &mut opening)
-            .await
-            .is_err();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut opening)
+                .await
+                .is_err(),
+            "the open waits while the hold lasts"
+        );
+        assert!(
+            fixture
+                .table
+                .shared
+                .lock_sessions()
+                .get(&session())
+                .is_none_or(|session| session.shells.is_empty()),
+            "no shell starts while the hold lasts"
+        );
         let deleted =
             tokio::time::timeout(LINE_WAIT, fixture.table.close_session_shells(&session())).await;
         drop(hold);
         let opened = opening.await.expect("the open's task ends");
 
-        assert!(is_held, "the open waits while the hold lasts");
         drop(
             deleted
                 .expect("the deletion settles while the folder's hold lasts")

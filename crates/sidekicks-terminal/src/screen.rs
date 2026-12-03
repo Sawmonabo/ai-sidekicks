@@ -150,20 +150,6 @@ impl<L: ScreenListener> TerminalScreen<L> {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-impl<L: ScreenListener> TerminalScreen<L> {
-    /// A screen copy of `rows` by `columns` cells with no shell behind it, for another crate's
-    /// tests of its listener.
-    pub fn without_shell(rows: u16, columns: u16, listener: L) -> Self {
-        Self::new(rows, columns, listener)
-    }
-
-    /// Draws `output` through `processor` as a shell's read loop draws each chunk.
-    pub fn draw_output(&mut self, processor: &mut Processor, output: &[u8]) {
-        self.take_output(processor, Bytes::copy_from_slice(output));
-    }
-}
-
 /// A screen's size in cells, with no lines beyond the visible ones.
 pub(crate) struct TerminalSize {
     rows: u16,

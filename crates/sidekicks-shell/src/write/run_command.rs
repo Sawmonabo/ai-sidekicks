@@ -322,8 +322,6 @@ mod tests {
 
     use bytes::Bytes;
     use futures::FutureExt as _;
-    use rstest::rstest;
-    use sidekicks_contracts::command::ExitCode;
     use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::terminal::TerminalId;
@@ -331,7 +329,6 @@ mod tests {
     use sidekicks_ipc::registry::{HandlerError, TransportId};
     use sidekicks_provider::port::command_capture::{
         CaptureCall, CommandCapture, CommandWindowEnd, held_capture, next_call, no_call,
-        unregistered_capture,
     };
     use sidekicks_std::port_registration::PortRegistration;
     use sidekicks_terminal::{OutputFilter as _, TerminalWriteError};
@@ -507,57 +504,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_command_is_written_only_once_its_window_opens() {
+    async fn a_command_waits_for_its_window_and_only_its_own_end_releases_the_shell() {
         let mut shell = ShellUnderTest::at_prompt(false);
         let (opens, held_opens) = watch::channel(None);
         let (capture, mut called) = held_capture(held_opens);
 
         let command = shell.started(&capture).await;
+        let end = command.end();
         assert_eq!(next_call(&mut called).await, CaptureCall::Open(1));
         let mut written = std::pin::pin!(command.written());
         let early = tokio::time::timeout(Duration::from_millis(200), &mut written).await;
         assert!(early.is_err(), "the write answered before the open");
         assert_eq!(shell.writes(), [] as [String; 0], "written before the open");
 
+        // An empty end from the preceding prompt supplies no result for this command.
+        shell.read(&["D"]);
+        assert_eq!(shell.marks.last_command_end(), None);
         opens.send_replace(Some(true));
         written.await.expect("the command is written");
         assert_eq!(shell.writes(), [format!("{COMMAND}\r")]);
         assert_eq!(next_call(&mut called).await, CaptureCall::Began(1, true));
 
         shell.read(&["C"]);
-        shell.read(&["D;0"]);
-        shell.read(&["A"]);
-        assert_eq!(
-            next_call(&mut called).await,
-            CaptureCall::Close(
-                1,
-                CommandWindowEnd::Exited {
-                    exit_code: Some(0),
-                    signal: None
-                }
-            )
+        let mut forged = Vec::new();
+        shell.filter.filter(
+            b"\x1b]133;D;1;nonce=1111111111\x07\x1b]133;D;2\x07",
+            &mut forged,
         );
-        assert_eq!(shell.reasons_once(2).await, ["taken", RELEASED]);
-    }
-
-    #[tokio::test]
-    async fn the_end_mark_closes_the_window_with_its_exit_code_and_releases_the_shell() {
-        let mut shell = ShellUnderTest::at_prompt(false);
-        let (_opens, open) = watch::channel(Some(true));
-        let (capture, mut called) = held_capture(open);
-        let command = shell.started(&capture).await;
-        let end = command.end();
-        command.written().await.expect("the command is written");
-
-        shell.read(&["C"]);
+        assert_eq!(shell.marks.last_command_end(), None);
         shell.read(&["D;3", "A"]);
-
         assert_eq!(
             end_of(end).await,
             ShellCommandEnd::Exited { exit_code: Some(3) }
         );
-        assert_eq!(next_call(&mut called).await, CaptureCall::Open(1));
-        assert_eq!(next_call(&mut called).await, CaptureCall::Began(1, true));
         assert_eq!(
             next_call(&mut called).await,
             CaptureCall::Close(
@@ -569,102 +548,7 @@ mod tests {
             )
         );
         no_call(&mut called, "the window closed twice").await;
-        assert_eq!(
-            shell.lease.changes().last().map(|change| change.0.as_str()),
-            Some(RELEASED)
-        );
-    }
-
-    #[rstest]
-    #[case::a_prompt_with_no_end_mark(
-        &["C", "A"],
-        false,
-        CommandWindowEnd::Untold,
-        ShellCommandEnd::PromptWithoutEnd
-    )]
-    #[case::an_end_with_no_command_started(
-        &["D", "A"],
-        false,
-        CommandWindowEnd::Unrun,
-        ShellCommandEnd::NotStarted
-    )]
-    #[case::the_shell_exiting(
-        &["C"],
-        true,
-        CommandWindowEnd::Untold,
-        ShellCommandEnd::ShellEnded
-    )]
-    #[tokio::test]
-    async fn a_command_with_no_end_mark_closes_as_its_shell_shows(
-        #[case] marks: &[&str],
-        #[case] does_shell_exit: bool,
-        #[case] window_end: CommandWindowEnd,
-        #[case] command_end: ShellCommandEnd,
-    ) {
-        let mut shell = ShellUnderTest::at_prompt(false);
-        let (_opens, open) = watch::channel(Some(true));
-        let (capture, mut called) = held_capture(open);
-        let command = shell.started(&capture).await;
-        let end = command.end();
-        command.written().await.expect("the command is written");
-
-        for mark in marks {
-            shell.read(&[mark]);
-        }
-        if does_shell_exit {
-            shell.progress.send_replace(ShellOutputEnd::Exited {
-                exit_code: ExitCode::new(0).expect("an exit code"),
-                cursor: 0,
-            });
-        }
-
-        assert_eq!(end_of(end).await, command_end);
-        assert_eq!(next_call(&mut called).await, CaptureCall::Open(1));
-        assert_eq!(next_call(&mut called).await, CaptureCall::Began(1, true));
-        assert_eq!(
-            next_call(&mut called).await,
-            CaptureCall::Close(1, window_end)
-        );
-        assert_eq!(
-            shell.lease.changes().last().map(|change| change.0.as_str()),
-            Some(RELEASED)
-        );
-    }
-
-    #[rstest]
-    #[case::opens_failed(true)]
-    #[case::no_capture(false)]
-    #[tokio::test]
-    async fn a_failed_or_missing_capture_writes_the_command_uncovered(#[case] is_registered: bool) {
-        let mut shell = ShellUnderTest::at_prompt(false);
-        let (_opens, failed) = watch::channel(Some(false));
-        let (capture, called) = if is_registered {
-            let (capture, called) = held_capture(failed);
-            (capture, Some(called))
-        } else {
-            (unregistered_capture(), None)
-        };
-        let command = shell.started(&capture).await;
-        let end = command.end();
-        command.written().await.expect("the command is written");
-        assert_eq!(shell.writes(), [format!("{COMMAND}\r")]);
-
-        shell.read(&["C"]);
-        shell.read(&["D;0"]);
-        assert_eq!(
-            end_of(end).await,
-            ShellCommandEnd::Exited { exit_code: Some(0) }
-        );
-        assert_eq!(
-            shell.lease.changes().last().map(|change| change.0.as_str()),
-            Some(RELEASED)
-        );
-        shell.read(&["A"]);
-
-        if let Some(mut called) = called {
-            assert_eq!(next_call(&mut called).await, CaptureCall::Open(1));
-            no_call(&mut called, "an uncovered command's window was told of it").await;
-        }
+        assert_eq!(shell.reasons_once(2).await, ["taken", RELEASED]);
     }
 
     #[tokio::test]

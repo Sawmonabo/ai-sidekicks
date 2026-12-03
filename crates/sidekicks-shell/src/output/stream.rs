@@ -511,7 +511,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_window_past_one_attachment_splits_and_a_reconnect_resumes_after_its_offset() {
+    async fn a_reconnect_gets_only_missing_output_or_a_fresh_window_after_a_gap() {
         let total = MAX_ONE_ATTACHMENT_BYTES + 10;
         let shell = FakeShell::new(vec![b'x'; total]);
         let progress = watch::Sender::new(ShellOutputEnd::Running);
@@ -535,30 +535,22 @@ mod tests {
         );
 
         // A watcher that reconnects at the window's old end gets only what came after it.
-        let mut resumed = stream_of(&shell, &progress, Some(total));
-        assert_eq!(
-            shape(&next_frame(&mut resumed).await),
-            [("output", 3, total + 3)]
-        );
-    }
+        drop(stream);
+        let mut stream = stream_of(&shell, &progress, Some(total));
+        let frame = next_frame(&mut stream).await;
+        assert_eq!(shape(&frame), [("output", 3, total + 3)]);
+        let [TerminalOutputChange::Output { data, .. }] = frame.changes.as_ref() else {
+            panic!("a reconnect resumes the live output");
+        };
+        assert_eq!(data.as_bytes(), b"abc");
 
-    #[tokio::test]
-    async fn a_watcher_whose_output_went_by_gets_the_drop_mark_and_a_fresh_scrollback() {
-        let shell = FakeShell::new(b"hello".to_vec());
-        let progress = watch::Sender::new(ShellOutputEnd::Running);
-        let mut stream = stream_of(&shell, &progress, None);
-        assert_eq!(
-            shape(&next_frame(&mut stream).await),
-            [("scrollback", 5, 5)]
-        );
-
-        // The window moved past the watcher's cursor.
+        // The window moves past the watcher's cursor.
         shell.append(b" world");
         shell.trim_to(5);
         progress.send_modify(|_| {});
         let reseeded = next_frame(&mut stream).await;
         assert!(reseeded.dropped.is_some());
-        assert_eq!(shape(&reseeded), [("scrollback", 5, 11)]);
+        assert_eq!(shape(&reseeded), [("scrollback", 5, total + 9)]);
 
         // The connection declared itself behind while output passed it; once caught up it is
         // reseeded, and an exit already come rides the fresh window.
@@ -575,13 +567,13 @@ mod tests {
         shell.is_behind.store(false, Ordering::SeqCst);
         progress.send_replace(ShellOutputEnd::Exited {
             exit_code: sidekicks_contracts::command::ExitCode::new(0).expect("an exit code"),
-            cursor: 12,
+            cursor: total + 10,
         });
         let caught_up = next_frame(&mut stream).await;
         assert!(caught_up.dropped.is_some());
         assert_eq!(
             shape(&caught_up),
-            [("scrollback", 6, 12), ("exited", 0, 12)]
+            [("scrollback", 6, total + 10), ("exited", 0, total + 10)]
         );
         assert!(
             stream
