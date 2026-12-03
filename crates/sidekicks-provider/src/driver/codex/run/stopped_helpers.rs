@@ -208,7 +208,6 @@ mod tests {
     use crate::driver::codex::hooks::server::{
         CodexHookAnswer, CodexHookCall, CodexHookDispatch, CodexHookEvent,
     };
-    use crate::driver::codex::run::turn_interrupt::interrupt_codex_running_turn;
     use crate::driver::run_control::HelperStopReason;
     use crate::driver::test_registry::new_session_id;
     use crate::run::delivery::RunSetupRefusal;

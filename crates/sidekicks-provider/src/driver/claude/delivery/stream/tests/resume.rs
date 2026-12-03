@@ -1,11 +1,11 @@
-use serde_json::{Value, json};
+use serde_json::json;
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 
-use super::{helper_started, init};
 use crate::driver::claude::delivery::mcp_tasks::restore::ClaudeKeptCallsSource;
 use crate::driver::claude::session::scripted::held_calls::{
     Ending, closes, held_call, record, registered, write_kept_files,
 };
+use crate::driver::claude::session::scripted::held_calls::{helper_started, init};
 use crate::driver::claude::session::scripted::{
     SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, settle,
 };

@@ -491,7 +491,7 @@ fn settle(settled: &SetOnce<()>) {
 #[cfg(test)]
 mod tests {
     use std::pin::pin;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use sidekicks_contracts::session::id::SessionId;
 

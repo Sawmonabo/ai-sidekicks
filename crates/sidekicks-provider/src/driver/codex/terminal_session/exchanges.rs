@@ -371,10 +371,7 @@ mod tests {
     use sidekicks_std::port_registration::PortRegistration;
     use tokio_util::task::TaskTracker;
 
-    use super::{
-        CodexTerminalDelivery, CodexTerminalMessage, CodexTerminalTurnEnd, TerminalSeat,
-        deliver_on_seat,
-    };
+    use super::CodexTerminalMessage;
     use crate::driver::codex::service::registry::CodexServiceRegistry;
     use crate::driver::codex::service::supervisor::test_service::start_scripted_terminal_service;
     use crate::driver::codex::terminal_session::TERMINAL_RECONNECT_WINDOW;

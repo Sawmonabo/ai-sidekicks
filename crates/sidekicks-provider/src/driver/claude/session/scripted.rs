@@ -30,7 +30,7 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_workspace::git::process::test_git_runner;
 use sidekicks_workspace::git::worktree::staged_changes::StagedChangesWorktrees;
 use tempfile::TempDir;
-use tokio::sync::{Notify, SetOnce};
+use tokio::sync::SetOnce;
 use tokio_util::sync::CancellationToken;
 
 use self::channel::ScriptedChannel;

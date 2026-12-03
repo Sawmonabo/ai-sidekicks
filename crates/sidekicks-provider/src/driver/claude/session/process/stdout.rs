@@ -260,13 +260,11 @@ impl ClaudeOutputReader {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
     use std::sync::{Arc, Mutex, Weak};
-    use std::task::Context;
     use std::time::Duration;
 
     use sidekicks_platforms::ChildEnd;
-    use tokio::io::{AsyncRead, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::sync::watch;
 
     use super::{CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeOutputReader};
@@ -281,7 +279,6 @@ mod tests {
     use crate::driver::claude::session::transport::user_message::ClaudeWriteAttempt;
     use crate::driver::diagnostics::RecordedEvents;
     use crate::driver::ports::DriverPorts;
-    use crate::port::raw_provider_messages::RawProviderMessages;
     // Keeps the frames it takes and never hands them on, as a session task blocked in a dispatch.
     #[derive(Default)]
     struct HeldFrames(Mutex<Vec<String>>);

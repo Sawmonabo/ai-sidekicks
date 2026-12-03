@@ -389,7 +389,6 @@ mod tests {
         fork_run_request,
     };
     use rstest::rstest;
-    use serde_json::Value;
     use sidekicks_platforms::{Spawner, StandInAnswer, StandInProgram, write_stand_in_program};
 
     const SOURCE_ID: &str = "5b0c5a0e-6f2a-4d47-9a8e-0f6c2d1e3b4a";

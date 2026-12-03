@@ -155,9 +155,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{CodexHookOnlyTools, CodexHookTools};
-    use crate::driver::codex::hooks::server::{
-        CodexHookAnswer, CodexHookEvent, CodexHookInput, HOOK_INPUT_UNREADABLE_REASON,
-    };
+    use crate::driver::codex::hooks::server::HOOK_INPUT_UNREADABLE_REASON;
     use crate::driver::codex::session::test_fixture::{TEST_THREAD, TestCodexSession};
     use crate::driver::test_registry::new_session_id;
     use crate::port::hook_tool_server::{HookToolAnswer, HookToolCall, HookToolServer};

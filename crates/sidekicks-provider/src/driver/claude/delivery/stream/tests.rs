@@ -8,7 +8,6 @@ use crate::run::state_entry::RunStateEntry;
 use crate::run::turn_end::TurnOutcome;
 use rstest::rstest;
 use serde_json::{Value, json};
-use sidekicks_std::mutex_lock::lock;
 
 mod exit;
 mod file_tool_writes;

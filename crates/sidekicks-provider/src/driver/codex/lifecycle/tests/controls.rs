@@ -16,7 +16,6 @@ use crate::driver::codex::service::supervisor::events::{
 use crate::driver::codex::service::supervisor::start::compose_exec_relay;
 use crate::driver::codex::service::supervisor::test_service::start_scripted_account_service_reporting_to;
 use crate::driver::codex::session::errors::CodexError;
-use crate::driver::contract::ProviderDriver as _;
 
 // A service's events that reach the driver's only for an executor's end, once the driver is
 // built on the service.

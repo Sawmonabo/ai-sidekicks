@@ -63,7 +63,6 @@ impl ClaudeRunControls {
 
 #[cfg(test)]
 mod tests {
-    use futures::FutureExt;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use std::sync::Arc;
     use tokio::task::JoinHandle;

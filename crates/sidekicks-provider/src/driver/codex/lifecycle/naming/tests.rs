@@ -9,8 +9,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::{CODEX_NAMING_DEADLINE, TitleRequest, draw_title};
 use crate::driver::codex::pricing::{CodexRecorderPricing, compose_codex_live_pricing};
-use crate::driver::codex::service::home::{CodexHomeKind, CodexServiceHome};
-use crate::driver::codex::service::registry::CodexHomeResolver;
 use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,

@@ -297,9 +297,7 @@ mod tests {
     use crate::driver::codex::session::detached_conversation::CODEX_DETACHED_INTERRUPT_DEADLINE;
     use crate::driver::codex::session::errors::{CodexError, CodexUnansweredCause};
     use crate::driver::codex::session::test_fixture::TestCodexSession;
-    use crate::driver::run_control::{
-        HelperStopOutcome, HelperStopParams, ReattachHelpersParams, ReattachedHelper,
-    };
+    use crate::driver::run_control::{HelperStopOutcome, HelperStopParams, ReattachedHelper};
     use crate::driver::test_registry::{new_run_id, new_session_id};
     use crate::port::usage_sink::UsageSink;
 

@@ -14,7 +14,6 @@ use crate::driver::session_control::{
     LiveRunResume, OpenTurnResume, ProviderTurnAnswer, ResumeSessionParams, ResumedRunAnswer,
 };
 use crate::driver::test_registry::new_run_id;
-use futures::FutureExt as _;
 use rstest::rstest;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;

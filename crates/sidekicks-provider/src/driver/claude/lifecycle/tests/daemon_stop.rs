@@ -10,7 +10,6 @@ use tokio::time::Instant;
 use super::held_calls::{holding_session, keep_record, stopped_tasks};
 use crate::driver::claude::session::scripted::channel::ScriptedChannel;
 use crate::driver::claude::session::scripted::driver::ScriptedDriver;
-use crate::driver::contract::ProviderDriver;
 use crate::driver::daemon_stop::DaemonStopIntent;
 // Fails when a survivor's stop that Claude Code never answers holds the daemon's stop past its
 // deadline. Mutation: the survivors' stop given the person's close deadline, 2 s from now, in

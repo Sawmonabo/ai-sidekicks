@@ -463,7 +463,6 @@ fn request_ids(admitted: Vec<ClaudeAdmittedStart>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use rstest::rstest;
     use serde_json::json;

@@ -76,6 +76,8 @@ pub(crate) struct ScriptedStartRecord {
     pub(crate) listener: Arc<dyn ClaudeProcessListener>,
     /// The account its readers would name, as the launch hands it to them.
     pub(crate) account: ClaudeProcessAccount,
+    /// The environment it starts with.
+    pub(crate) environment: Vec<(String, String)>,
 }
 
 /// What one one-turn process the driver asked for starts with, and how far it may act.
@@ -295,6 +297,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
                     conversation: request.conversation,
                     listener: request.listener,
                     account: request.account,
+                    environment: request.spawn.legs.spawn_environment.clone(),
                 });
                 (
                     channel,

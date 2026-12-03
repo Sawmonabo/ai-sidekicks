@@ -454,15 +454,8 @@ pub(super) async fn remove_left_calibration_folder(data_folder: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::sync::Arc;
 
-    use super::{
-        CodexCalibrationError, CodexCalibrationRequest, compose_codex_calibration_catalog,
-        measure_codex_compaction_limit, read_codex_service_catalog, run_in_scratch_folder,
-    };
-    use crate::driver::codex::service::home::CodexServiceKind;
-    use crate::driver::codex::service::supervisor::CodexService;
+    use super::{CodexCalibrationError, run_in_scratch_folder};
 
     // A run that fails after writing into its scratch folder leaves no folder behind and answers
     // its own failure.

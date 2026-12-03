@@ -455,7 +455,7 @@ impl SocketFolderChanges {
 
 #[cfg(test)]
 mod tests {
-    use futures::{SinkExt as _, StreamExt as _};
+    use futures::StreamExt as _;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -463,8 +463,8 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     use super::{
-        CODEX_DEFAULT_SENT_MESSAGE_BYTES, CODEX_MAX_UNFRAGMENTED_MESSAGE_BYTES_HEADER,
-        CodexSocketEvent, open_codex_web_socket, receive_event, send_within_limit,
+        CODEX_MAX_UNFRAGMENTED_MESSAGE_BYTES_HEADER, CodexSocketEvent, open_codex_web_socket,
+        receive_event, send_within_limit,
     };
     use crate::driver::codex::session::errors::CodexError;
 

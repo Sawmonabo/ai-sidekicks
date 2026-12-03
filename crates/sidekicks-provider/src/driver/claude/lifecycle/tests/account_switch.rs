@@ -30,7 +30,6 @@ use crate::runtime_binding::store::CreateRuntimeBindingInput;
 use crate::runtime_binding::test_store::{
     binding_input, open_store, spawn_config_on, spawned_build, test_provider_account_id,
 };
-use crate::runtime_binding::writer::RuntimeBindingWriter;
 
 // A driver with one session open on the default account's store, the account `to` registered as
 // `to_mode` says, the rows of the session's resting binding and its lead run's binding, each

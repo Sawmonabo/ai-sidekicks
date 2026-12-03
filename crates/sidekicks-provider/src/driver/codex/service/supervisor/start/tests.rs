@@ -1,21 +1,15 @@
 mod kept_stop;
 
-use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use interprocess::local_socket::traits::tokio::Listener as _;
-use sidekicks_platforms::{
-    LeftoverSweep, Spawner, connect_unix_domain_socket, create_file_atomically, harness_test_name,
-};
+use sidekicks_platforms::{Spawner, connect_unix_domain_socket, harness_test_name};
 use tokio::io::AsyncReadExt as _;
-use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
+use super::compose_launch;
 use super::kept_records::retire_former_service;
-use super::kept_records::stop::{KeptServicesStop, stop_kept_services};
-use super::{StartFailure, compose_launch};
 use crate::driver::child_records::UnrecordedChildren;
 use crate::driver::codex::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::driver::codex::service::process::{
@@ -23,8 +17,8 @@ use crate::driver::codex::service::process::{
 };
 use crate::driver::codex::service::record::{LastingServiceRecord, LastingServiceRecordFile};
 use crate::driver::codex::service::supervisor::test_service::{
-    STAND_IN_CODEX, StandInReplies, TestCodexProgram, UnheardEvents, answer_as_codex_service,
-    bind_test_listener, test_codex_service_dependencies, write_failing_codex,
+    TestCodexProgram, UnheardEvents, bind_test_listener, test_codex_service_dependencies,
+    write_failing_codex,
 };
 use crate::driver::codex::service::supervisor::{CodexService, CodexServiceSocket};
 use crate::runtime_binding::test_store::test_provider_account_id;

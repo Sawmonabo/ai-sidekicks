@@ -14,7 +14,6 @@ use crate::driver::claude::account::credentials::SECURE_STORAGE_FOLDER_VARIABLE;
 use crate::driver::claude::session::scripted::channel::{ScriptedChannel, ScriptedWrite};
 use crate::driver::claude::session::scripted::driver::{ScriptedDriver, create_params};
 use crate::driver::claude::session::scripted::settle;
-use crate::driver::contract::ProviderDriver;
 use crate::driver::session_control::{CloseSessionParams, CreateSessionParams, SessionCloseCause};
 use crate::driver::test_registry::new_session_id;
 // Killed by a failed spawn that leaves the command channel it opened: its folder stays under the
@@ -138,6 +137,12 @@ async fn two_sessions_on_two_accounts_brought_up_at_once_each_sign_in_to_their_o
     .await;
 
     assert!(created.iter().all(Result::is_ok), "both sessions open");
+    let settings_file = fixture.folder.path().join("first/home/settings.json");
+    let settings: Value = serde_json::from_slice(
+        &std::fs::read(settings_file).expect("the managed account's settings were written"),
+    )
+    .expect("the managed account's settings are JSON");
+    assert_eq!(settings["cleanupPeriodDays"], 36_500);
     fixture.starts.wait_for_starts(stores.len()).await;
     let started = fixture.starts.take_started();
     assert_eq!(started.len(), stores.len());

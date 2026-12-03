@@ -7,7 +7,6 @@ use interprocess::local_socket::tokio::Listener;
 use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
@@ -15,12 +14,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::task::TaskTracker;
 
 use super::test_copies::{
-    ANSWER, COPY_THREAD, COPY_TURN, CopyTurnEnding, accept_copy, read_only_profile,
-    resting_question, serve_copy,
+    COPY_THREAD, COPY_TURN, accept_copy, read_only_profile, resting_question,
 };
 use super::{CodexSideQuestions, wait_for_side_question_answer};
 use crate::driver::codex::permission_level::compose_codex_profile_name;
-use crate::driver::codex::service::supervisor::CodexService;
 use crate::driver::codex::service::supervisor::test_service::{
     bind_test_listener, next_socket_request, send_on_socket,
 };

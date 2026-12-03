@@ -25,6 +25,7 @@ use crate::driver::claude::session::process::{
     ClaudeProcessEnd, ClaudeProcessLaunch, ClaudeProcessListener, ClaudeStreamFrame,
 };
 use crate::driver::claude::session::transport::inbound::ClaudeInboundRequestEvent;
+use crate::driver::claude::spawn::launch::session_listing::read_claude_session_listing;
 use crate::driver::claude::spawn::settings::ClaudeSpawnSettings;
 use crate::driver::claude::spawn::settings::private_file::compose_claude_settings_folder;
 use crate::driver::ports::DriverPorts;
@@ -35,6 +36,7 @@ use crate::pricing::receiver::TelemetryTarget;
 use crate::pricing::receiver::bearers::{TelemetryBearers, TelemetryHolderId};
 use crate::process_registry::ProviderProcessRegistry;
 use crate::runtime_binding::test_store::test_provider_account_id;
+use crate::spawned_version::ResolvedProviderExecutable;
 /// The token sealed for the test's account.
 const SEALED_TOKEN: &str = "sk-ant-oat01-sealed-test-token-5d2e8b";
 
@@ -101,10 +103,10 @@ impl ClaudeProcessListener for NoSession {
 // A stand-in that reads its token from the descriptor its environment names, as Claude Code does,
 // keeps that descriptor open, and runs a command as the model would, which records its whole
 // environment and what it reads from the same descriptor number.
-const STAND_IN: &str = r#"#!/bin/sh
+const STAND_IN: &str = r#"#!/bin/bash
 handed=$(cat <&"$CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR")
 printf '%s' "$handed" > "$RECORD/handed"
-sh -c 'env > "$RECORD/command-environment"; '\
+bash -c 'env > "$RECORD/command-environment"; '\
 'cat <&"$CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR" > "$RECORD/command-descriptor" 2>&1'
 "#;
 
@@ -368,4 +370,72 @@ async fn a_command_the_model_runs_on_a_token_account_reads_no_token() {
         !recorded("command-descriptor").contains(SEALED_TOKEN),
         "the command reads no token from the inherited descriptor"
     );
+}
+
+// A stand-in that copies the file its last argument names, then answers each control request
+// with an empty success.
+const INITIALIZE_STAND_IN: &str = r#"#!/bin/sh
+for last; do :; done
+cp "$last" "$RECORD/settings"
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  printf '{"type":"control_response","response":{"subtype":"success",'\
+'"request_id":"%s","response":{}}}\n' "$id"
+done
+"#;
+
+// Killed by the command-list read started with the person's hooks on, which runs their
+// `SessionStart` hook on every palette read.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_list_read_turns_the_persons_hooks_off() {
+    let folder = tempfile::tempdir().expect("a scratch folder is made");
+    let program = folder.path().join("claude-stand-in");
+    write_file_atomically(&program, INITIALIZE_STAND_IN, 0o755)
+        .await
+        .expect("the stand-in is written");
+    let launcher = compose_launcher(
+        folder.path(),
+        Arc::new(SealedToken {
+            mode: ProviderAuthMode::OauthSubscription,
+            tokens_read: AtomicUsize::new(0),
+        }),
+        None,
+    );
+    let executable = ResolvedProviderExecutable {
+        requested_command: "claude".to_owned(),
+        resolved_executable_path: program.clone(),
+        start: ProgramStart {
+            program,
+            leading_arguments: Vec::new(),
+        },
+        environment: vec![
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            (
+                "RECORD".to_owned(),
+                folder.path().to_string_lossy().into_owned(),
+            ),
+        ],
+    };
+
+    let listing = tokio::time::timeout(
+        Duration::from_secs(30),
+        read_claude_session_listing(
+            &launcher,
+            &executable,
+            folder.path().to_path_buf(),
+            test_provider_account_id(),
+            false,
+            &[],
+        ),
+    )
+    .await
+    .expect("the read ends");
+
+    assert!(listing.is_ok(), "{listing:?}");
+    let settings: Value = serde_json::from_str(
+        &std::fs::read_to_string(folder.path().join("settings"))
+            .expect("the stand-in copied the file"),
+    )
+    .expect("the file holds the document");
+    assert_eq!(settings["disableAllHooks"], true);
 }

@@ -24,7 +24,6 @@ use crate::driver::daemon_stop::DaemonStopIntent;
 use crate::driver::ports::ProcessGoneListener;
 use crate::driver::session_control::{CloseSessionParams, SessionCloseCause};
 use crate::driver::test_registry::{new_run_id, new_session_id};
-use crate::runtime_binding::resume::ResumeFunctionLegs;
 
 /// How long a close may take before the test counts it as stuck.
 const CLOSE_BOUND: Duration = Duration::from_secs(10);

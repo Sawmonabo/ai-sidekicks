@@ -4,7 +4,6 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_std::mutex_lock::lock;
 use std::sync::Arc;
 
 use crate::driver::claude::session::scripted::channel::{ScriptedAnswer, ScriptedWrite};
