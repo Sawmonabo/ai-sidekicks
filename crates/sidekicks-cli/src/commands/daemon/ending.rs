@@ -10,18 +10,20 @@ use sidekicks_client::daemon_ending::{
     DaemonEnd, DaemonEndingTerms, DaemonEndingVerb, end_daemon, flush_daemon,
 };
 use sidekicks_client::error::ClientError;
-use sidekicks_platforms::CtrlCListener;
+use sidekicks_platforms::{CtrlCListener, DaemonInstance};
 
-/// Ends this machine's background service with `verb` through the client's ending, and answers
+use crate::connected_command::daemon_endpoint;
+
+/// Ends the instance's background service with `verb` through the client's ending, and answers
 /// which end took effect. Fails with `ClientError::Canceled` after a Ctrl-C, and as the ending
 /// does, under the context `doing`, a failed call's `ClientError` kept in the chain.
 pub(crate) async fn end_running_daemon(
+    instance: &DaemonInstance,
     verb: DaemonEndingVerb,
     doing: &'static str,
     ctrl_c: &mut CtrlCListener,
 ) -> anyhow::Result<DaemonEnd> {
-    let endpoint = DaemonEndpoint::this_machine()
-        .context("could not find where the background service listens")?;
+    let endpoint = daemon_endpoint(instance)?;
     let terms = DaemonEndingTerms::default();
     let ended = tokio::select! {
         ended = end_daemon(endpoint, verb, &terms) => ended,

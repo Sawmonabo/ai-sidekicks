@@ -8,14 +8,15 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::Context as _;
-use sidekicks_client::daemon_connection::DaemonEndpoint;
 use sidekicks_client::error::{ClientError, RemoteError};
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
-use sidekicks_platforms::read_child_exit;
+use sidekicks_platforms::{
+    DaemonInstance, ISOLATED_HOME_OPTION, prepare_windowless_command, read_child_exit,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::commands::daemon::start::is_daemon_answering;
-use crate::connected_command::{cancel_on_ctrl_c, run_listening_for_ctrl_c};
+use crate::connected_command::{cancel_on_ctrl_c, daemon_endpoint, run_listening_for_ctrl_c};
 use crate::daemon_program::daemon_program;
 use crate::exit_codes::{CommandFailure, describe_child_ending};
 
@@ -26,6 +27,7 @@ use crate::exit_codes::{CommandFailure, describe_child_ending};
 /// after a Ctrl-C before the mode starts, as `ask` fails, when the daemon's program beside this
 /// one cannot be found, and as [`run_offline_mode`] does.
 pub(crate) fn run_offline_command(
+    instance: &DaemonInstance,
     command: &'static str,
     ask: impl AsyncFnOnce(&CancellationToken) -> anyhow::Result<bool>,
     mode_arguments: Vec<OsString>,
@@ -34,7 +36,7 @@ pub(crate) fn run_offline_command(
         let cancel = CancellationToken::new();
         let is_confirmed = tokio::select! {
             asked = async {
-                refuse_while_running(command, &cancel).await?;
+                refuse_while_running(instance, command, &cancel).await?;
                 ask(&cancel).await
             } => asked?,
             () = cancel_on_ctrl_c(ctrl_c, &cancel) => return Err(ClientError::Canceled.into()),
@@ -42,30 +44,39 @@ pub(crate) fn run_offline_command(
         if !is_confirmed {
             return Ok(false);
         }
-        // The listener stays held but unwatched from here: a Ctrl-C reaches the mode, which shares
-        // the terminal, and the command still reads how the mode ended.
-        run_offline_mode(&daemon_program(None)?, mode_arguments).await?;
+        // The listener stays held while the child runs. An account mode shares the terminal and
+        // receives its Ctrl-C directly, and the command reads how the mode ended.
+        run_offline_mode(instance, &daemon_program(None)?, mode_arguments).await?;
         Ok(true)
     })
 }
 
-/// Runs the daemon's program `program` with `arguments`, its input empty and its error output on
-/// this command's, on a blocking thread, and reads its one answer from its standard output. Fails
-/// with the mode's refusal or failure as a `ClientError::Remote`, so the command ends as it would
-/// on the service's own answer; as the program's start fails; and, naming how the program ended,
-/// when its answer does not read.
+/// Runs the daemon's program `program` with `arguments` for `instance` on a blocking thread.
+/// An isolated mode starts without a Windows console window. Fails as the start does, as a
+/// `ClientError::Remote` when the mode refuses or fails, or with the process's ending if its
+/// standard output does not carry an answer.
 pub(crate) async fn run_offline_mode(
+    instance: &DaemonInstance,
     program: &Path,
-    arguments: Vec<OsString>,
+    mut arguments: Vec<OsString>,
 ) -> anyhow::Result<()> {
+    let isolated_home = instance.isolated_home();
+    if let Some(home) = isolated_home {
+        drop(arguments.splice(..0, [OsString::from(ISOLATED_HOME_OPTION), home.into()]));
+    }
+    let is_isolated = isolated_home.is_some();
     let run_program = program.to_owned();
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(run_program)
+        let mut command = Command::new(run_program);
+        command
             .args(arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .output()
+            .stderr(Stdio::inherit());
+        if is_isolated {
+            prepare_windowless_command(&mut command);
+        }
+        command.output()
     })
     .await
     .context("the background service's program stopped before it answered")?
@@ -92,11 +103,11 @@ pub(crate) async fn run_offline_mode(
 /// with `ClientError::Canceled` once `cancel` is canceled, and as the handshake fails other than
 /// as a stopped or starting service's does.
 async fn refuse_while_running(
+    instance: &DaemonInstance,
     command: &'static str,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
-    let endpoint = DaemonEndpoint::this_machine()
-        .context("could not find where the background service listens")?;
+    let endpoint = daemon_endpoint(instance)?;
     // A repairing service is running too, so its details are not shown.
     let mut on_repairing = |_| {};
     let answered = tokio::select! {
@@ -116,7 +127,9 @@ async fn refuse_while_running(
 mod tests {
     use sidekicks_client::error::ClientError;
     use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
-    use sidekicks_platforms::{StandInAnswer, StandInProgram, write_stand_in_program};
+    use sidekicks_platforms::{
+        DaemonInstance, StandInAnswer, StandInProgram, write_stand_in_program,
+    };
 
     use super::run_offline_mode;
 
@@ -150,7 +163,7 @@ mod tests {
         )
         .expect("the stand-in is written");
 
-        let failure = run_offline_mode(&program, vec!["refused".into()])
+        let failure = run_offline_mode(&DaemonInstance::Account, &program, vec!["refused".into()])
             .await
             .expect_err("the mode refused");
         assert!(
@@ -158,7 +171,7 @@ mod tests {
                 if remote.message == "the keychain is locked"),
             "{failure:?}"
         );
-        let failure = run_offline_mode(&program, Vec::new())
+        let failure = run_offline_mode(&DaemonInstance::Account, &program, Vec::new())
             .await
             .expect_err("the mode exited without an answer");
         assert!(

@@ -22,7 +22,9 @@ use sidekicks_std::standard_error::write_error_line;
 use sidekicks_std::standard_output::write_json_line;
 use sidekicks_store::credential_store::KeychainRefusal;
 use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart};
-use sidekicks_store::credential_store::os::{KEYCHAIN_CALL_TIMEOUT, SystemCredentialStore};
+use sidekicks_store::credential_store::os::{
+    CredentialStoreAccess, KEYCHAIN_CALL_TIMEOUT, SystemCredentialStore,
+};
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::data_folder::lock::{DataFolderLock, DataFolderLockError};
 
@@ -39,12 +41,16 @@ pub(crate) struct ModeFolders {
 /// cannot be written, that failure on standard error; `mode` names the mode in a failure.
 pub(crate) fn run_data_folder_mode<Act>(
     mode: &str,
+    isolated_home: Option<&Path>,
     act: impl FnOnce(ModeFolders) -> Act,
 ) -> ExitCode
 where
     Act: Future<Output = DaemonModeOutcome<()>>,
 {
-    let outcome = match std::env::home_dir() {
+    let home = isolated_home
+        .map(Path::to_path_buf)
+        .or_else(std::env::home_dir);
+    let outcome = match home {
         None => DaemonModeOutcome::failed(format!("the {mode} found no home folder")),
         Some(home) => match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -116,12 +122,23 @@ pub(crate) async fn hold_data_folder(
 pub(crate) fn login_session_secret_items(
     data_folder: PathBuf,
 ) -> Result<Arc<SecretItems>, DaemonModeOutcome<()>> {
+    mode_secret_items(
+        data_folder,
+        Arc::new(SystemCredentialStore {
+            offer: secret_store_offer(),
+        }),
+    )
+}
+
+/// Builds the offline mode's secret items with the chosen access for this data folder.
+pub(crate) fn mode_secret_items(
+    data_folder: PathBuf,
+    access: Arc<dyn CredentialStoreAccess>,
+) -> Result<Arc<SecretItems>, DaemonModeOutcome<()>> {
     SecretItems::new(SecretItemsStart {
         data_folder,
         runs_while_logged_out: false,
-        access: Arc::new(SystemCredentialStore {
-            offer: secret_store_offer(),
-        }),
+        access,
         call_timeout: KEYCHAIN_CALL_TIMEOUT,
     })
     .map_err(|failure| not_started("the secrets could not be reached", &failure))

@@ -31,9 +31,10 @@ use sidekicks_client::error::ClientError;
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::daemon::service_status::DaemonCannotStart;
 use sidekicks_platforms::{
-    CtrlCListener, LastingChild, LastingCommand, NULL_DEVICE_PATH, PinnedProcess, ServiceOwner,
-    ServiceRegistration, SystemServiceKickstart, SystemServiceOwner, SystemServiceState,
-    leave_daemon_scope, read_child_exit, service_registration, spawn_lasting_child,
+    CtrlCListener, DaemonInstance, ISOLATED_SERVICE_MODE, LastingChild, LastingCommand,
+    NULL_DEVICE_PATH, PinnedProcess, ServiceOwner, ServiceRegistration, SystemServiceKickstart,
+    SystemServiceOwner, SystemServiceState, leave_daemon_scope, read_child_exit,
+    service_registration, spawn_isolated_lasting_child, spawn_lasting_child,
 };
 use tokio::time::{Instant, sleep};
 
@@ -41,7 +42,7 @@ use crate::command_context::CommandContext;
 use crate::commands::daemon::install::system_service::{read_system_service_owner, write_line};
 use crate::commands::daemon::registration::{read_owner, registration_failure};
 use crate::commands::daemon::service_status::read_cannot_start;
-use crate::connected_command::run_listening_for_ctrl_c;
+use crate::connected_command::{daemon_endpoint, run_listening_for_ctrl_c};
 use crate::daemon_program::{daemon_program, is_same_program};
 use crate::exit_codes::{CommandFailure, ExitCode};
 use crate::program::describe_repairing;
@@ -121,9 +122,12 @@ pub(crate) fn start_and_report<Output: Write, ErrorOutput: Write>(
 ) -> anyhow::Result<ExitCode> {
     let deadline = args.deadline();
     let mut repair_line = RepairLine::new(&mut context.stderr);
-    let started = start_daemon(args.daemon_path.as_deref(), deadline, |details| {
-        repair_line.show(details);
-    });
+    let started = start_daemon(
+        &context.instance,
+        args.daemon_path.as_deref(),
+        deadline,
+        |details| repair_line.show(details),
+    );
     repair_line.finish()?;
     let line = match started? {
         DaemonStart::AlreadyRunning => ALREADY_RUNNING_LINE.to_owned(),
@@ -183,13 +187,14 @@ impl<'a, ErrorOutput: Write> RepairLine<'a, ErrorOutput> {
 /// the program's resolution, its start or a handshake that fails other than as a starting
 /// daemon's does.
 pub(crate) fn start_daemon(
+    instance: &DaemonInstance,
     daemon_path: Option<&Path>,
     deadline: Duration,
     mut on_repairing: impl FnMut(DaemonRepairingDetails),
 ) -> anyhow::Result<DaemonStart> {
     run_listening_for_ctrl_c(async |ctrl_c| {
         tokio::select! {
-            started = start_and_wait(daemon_path, deadline, &mut on_repairing) => started,
+            started = start_and_wait(instance, daemon_path, deadline, &mut on_repairing) => started,
             _ = ctrl_c.recv() => Err(ClientError::Canceled.into()),
         }
     })
@@ -413,7 +418,7 @@ pub(crate) fn kickstart_system_service(
 fn refuse_app_turned_off() -> anyhow::Result<()> {
     if matches!(
         // The start this check serves replaces the file, so a torn one needs no warning.
-        read_cannot_start(&mut io::sink())?,
+        read_cannot_start(&DaemonInstance::Account, &mut io::sink())?,
         Some(DaemonCannotStart::TurnedOffInLoginItems {})
     ) {
         return Err(CommandFailure::AppServiceTurnedOff.into());
@@ -423,20 +428,23 @@ fn refuse_app_turned_off() -> anyhow::Result<()> {
 
 /// [`start_daemon`]'s body on its runtime.
 async fn start_and_wait(
+    instance: &DaemonInstance,
     daemon_path: Option<&Path>,
     deadline: Duration,
     mut on_repairing: impl FnMut(DaemonRepairingDetails),
 ) -> anyhow::Result<DaemonStart> {
-    let endpoint = DaemonEndpoint::this_machine()
-        .context("could not find where the background service listens")?;
+    let endpoint = daemon_endpoint(instance)?;
     if is_daemon_answering(&endpoint, &mut on_repairing).await? {
         return Ok(DaemonStart::AlreadyRunning);
     }
-    let registered_path = daemon_path.map(Path::to_owned);
-    let route =
+    let route = if instance.isolated_home().is_some() {
+        StartRoute::LastingChild
+    } else {
+        let registered_path = daemon_path.map(Path::to_owned);
         tokio::task::spawn_blocking(move || start_registered_agent(registered_path.as_deref()))
             .await
-            .context("the background service's start stopped before it answered")??;
+            .context("the background service's start stopped before it answered")??
+    };
     if let StartRoute::Agent = route {
         // The service manager owns the started process, so nothing here ends the wait early.
         let waited = wait_for_handshake(
@@ -466,8 +474,12 @@ async fn start_and_wait(
     }
     let LastingChild {
         process, mut exit, ..
-    } = spawn_daemon(daemon_path).await?;
-    let scope_refused = leave_daemon_scope(process.id()).await.err();
+    } = spawn_daemon(instance, daemon_path).await?;
+    let scope_refused = if instance.isolated_home().is_none() {
+        leave_daemon_scope(process.id()).await.err()
+    } else {
+        None
+    };
     let waited =
         wait_for_handshake(endpoint.clone(), deadline, &mut on_repairing, exit.as_mut()).await;
     match waited {
@@ -484,7 +496,7 @@ async fn start_and_wait(
             }
             let exit = read_child_exit(&status, None);
             // The start this read serves replaces the file, so a torn one needs no warning.
-            Err(match read_cannot_start(&mut io::sink()) {
+            Err(match read_cannot_start(instance, &mut io::sink()) {
                 Ok(cannot_start) => CommandFailure::DaemonExited { exit, cannot_start }.into(),
                 Err(unread) => anyhow::Error::from(CommandFailure::DaemonExited {
                     exit,
@@ -534,8 +546,21 @@ pub(crate) async fn is_daemon_answering(
 /// Starts the daemon's program as a lasting child in this command's folder and environment, its
 /// error output discarded, on a blocking thread. Fails as the program's resolution, the current
 /// folder's read or the start does.
-async fn spawn_daemon(daemon_path: Option<&Path>) -> anyhow::Result<LastingChild> {
+async fn spawn_daemon(
+    instance: &DaemonInstance,
+    daemon_path: Option<&Path>,
+) -> anyhow::Result<LastingChild> {
     let program = daemon_program(daemon_path)?;
+    let is_isolated = instance.isolated_home().is_some();
+    let arguments = match instance.isolated_home() {
+        Some(home) => vec![
+            ISOLATED_SERVICE_MODE.to_owned(),
+            home.to_str()
+                .context("the isolated daemon home path is not UTF-8")?
+                .to_owned(),
+        ],
+        None => Vec::new(),
+    };
     // Opened for writing too, since the child writes its error output to it.
     let error_output = OpenOptions::new()
         .read(true)
@@ -544,20 +569,26 @@ async fn spawn_daemon(daemon_path: Option<&Path>) -> anyhow::Result<LastingChild
         .context("could not open the null device for the background service's error output")?;
     let command = LastingCommand {
         program: program.clone(),
-        arguments: Vec::new(),
+        arguments,
         environment: std::env::vars_os().collect(),
         working_folder: std::env::current_dir().context("could not read the current folder")?,
         error_output,
     };
-    tokio::task::spawn_blocking(move || spawn_lasting_child(command))
-        .await
-        .context("the background service's start stopped before it answered")?
-        .with_context(|| {
-            format!(
-                "could not start the background service's program {}",
-                program.display()
-            )
-        })
+    tokio::task::spawn_blocking(move || {
+        if is_isolated {
+            spawn_isolated_lasting_child(command)
+        } else {
+            spawn_lasting_child(command)
+        }
+    })
+    .await
+    .context("the background service's start stopped before it answered")?
+    .with_context(|| {
+        format!(
+            "could not start the background service's program {}",
+            program.display()
+        )
+    })
 }
 
 /// Ends the started daemon `process` as one that never answered, then reaps it through `exit`.

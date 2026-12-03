@@ -27,8 +27,9 @@ use minidumper::{Client, LoopAction, MinidumpBinary, Server, ServerHandler, Sock
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{
-    LeftoverSweep, SocketPathRefused, check_socket_path, create_held_file, create_private_folder,
-    pin_running_process, rename_replacing, replace_file_atomically,
+    EntryIdentity, LeftoverSweep, SocketPathEntry, SocketPathRefused,
+    check_unix_domain_socket_path, create_held_file, create_private_folder, pin_running_process,
+    read_unix_domain_socket_path_entry, rename_replacing, replace_file_atomically,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
@@ -115,6 +116,15 @@ pub(crate) enum CrashMonitorError {
     SocketPathText {
         /// The path.
         path: PathBuf,
+    },
+    /// Another entry holds the socket path, or the path could not be inspected.
+    #[error("the crash monitor's socket path {} is unavailable", path.display())]
+    SocketEntry {
+        /// The path.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: io::Error,
     },
     /// The dumps folder could not be made.
     #[error("the crash dumps folder {} could not be made", path.display())]
@@ -203,6 +213,8 @@ pub(crate) fn serve_crash_monitor(
         path: dumps_folder.to_path_buf(),
         source,
     })?;
+    // The minidumper server unlinks its path before binding.
+    check_monitor_socket_available(socket_path)?;
     let mut server =
         Server::with_name(SocketName::path(name)).map_err(CrashMonitorError::Channel)?;
     let is_service_connected = Arc::new(AtomicBool::new(false));
@@ -239,6 +251,30 @@ pub(crate) async fn remove_dead_monitor_sockets(run_folder: &Path) {
             "the removal of ended services' crash monitor sockets ended before it finished"
         );
     }
+}
+
+/// Removes the monitor's socket after its child exits. Other entries at the path are preserved.
+/// Fails when the entry cannot be inspected or the socket cannot be removed.
+pub(crate) async fn remove_ended_monitor_socket(socket_path: &Path) -> io::Result<()> {
+    let socket_path = socket_path.to_path_buf();
+    tokio::task::spawn_blocking(move || remove_monitor_socket_file(&socket_path, None))
+        .await
+        .map_err(io::Error::other)?
+}
+
+/// Requires a free monitor path before a new child is launched or binds its socket.
+pub(crate) fn check_monitor_socket_available(socket_path: &Path) -> Result<(), CrashMonitorError> {
+    let source = match read_unix_domain_socket_path_entry(socket_path) {
+        Ok(SocketPathEntry::Absent) => return Ok(()),
+        Ok(SocketPathEntry::Socket(_) | SocketPathEntry::NamedPipe | SocketPathEntry::Other) => {
+            io::Error::from(io::ErrorKind::AddrInUse)
+        }
+        Err(source) => source,
+    };
+    Err(CrashMonitorError::SocketEntry {
+        path: socket_path.to_path_buf(),
+        source,
+    })
 }
 
 /// Connects the service to its monitor at `socket_path`, trying again while the monitor starts
@@ -376,7 +412,7 @@ fn send_within(
 
 // The socket path as the channel names it: checked for the system's bound and held in text.
 fn socket_name(socket_path: &Path) -> Result<&str, CrashMonitorError> {
-    check_socket_path(socket_path).map_err(|source| CrashMonitorError::SocketPath {
+    check_unix_domain_socket_path(socket_path).map_err(|source| CrashMonitorError::SocketPath {
         path: socket_path.to_path_buf(),
         source,
     })?;
@@ -562,20 +598,41 @@ fn remove_dead_monitor_sockets_in(run_folder: &Path) {
         else {
             continue;
         };
-        if service_pid == std::process::id() {
+        let path = entry.path();
+        if service_pid == std::process::id()
+            || path != crash_monitor_socket_path(run_folder, service_pid)
+        {
             continue;
         }
-        let path = entry.path();
+        let identity = match read_unix_domain_socket_path_entry(&path) {
+            Ok(SocketPathEntry::Socket(identity)) => identity,
+            Ok(SocketPathEntry::Absent | SocketPathEntry::NamedPipe | SocketPathEntry::Other) => {
+                continue;
+            }
+            Err(failure) => {
+                log_unremoved_socket(&path, &failure);
+                continue;
+            }
+        };
         match pin_running_process(service_pid) {
             Ok(Some(_running)) => {}
             Ok(None) => {
-                if let Err(failure) = std::fs::remove_file(&path).none_if_missing() {
+                if let Err(failure) = remove_monitor_socket_file(&path, Some(identity)) {
                     log_unremoved_socket(&path, &failure);
                 }
             }
             Err(failure) => log_unremoved_socket(&path, &failure),
         }
     }
+}
+
+fn remove_monitor_socket_file(path: &Path, expected: Option<EntryIdentity>) -> io::Result<()> {
+    if let SocketPathEntry::Socket(identity) = read_unix_domain_socket_path_entry(path)?
+        && expected.is_none_or(|expected| expected == identity)
+    {
+        return std::fs::remove_file(path).none_if_missing().map(drop);
+    }
+    Ok(())
 }
 
 fn log_unremoved_socket(path: &Path, failure: &io::Error) {
@@ -598,23 +655,75 @@ mod tests {
 
     use minidumper::{LoopAction, MinidumpBinary, ServerHandler};
     use rstest::rstest;
-    use sidekicks_platforms::{entry_identity, open_file_identity};
+    use sidekicks_platforms::{
+        CAN_BIND_A_SOCKET_LISTENER, LocalSocketListenerExt as _, bind_socket_listener,
+        entry_identity, open_file_identity, replace_socket_link, short_socket_folder,
+    };
     use tokio_util::sync::CancellationToken;
 
     use super::{
         CrashMonitorError, DumpWriter, PANIC_RECORD_MAX_BYTES, PanicRecord, PanicRecordSendError,
         SERVICE_CONNECTED_MESSAGE_KIND, connect_crash_monitor, crash_monitor_socket_path,
-        panic_record_bytes, send_within,
+        panic_record_bytes, remove_dead_monitor_sockets, send_within, serve_crash_monitor,
     };
 
-    // A writer no service has reached yet.
-    fn dump_writer(dumps_folder: &std::path::Path) -> DumpWriter {
-        DumpWriter {
-            dumps_folder: dumps_folder.to_path_buf(),
-            panic: Mutex::new(Some(b"{}".to_vec())),
-            writing: Mutex::new(None),
-            is_service_connected: Arc::new(AtomicBool::new(false)),
+    #[test]
+    fn the_crash_monitor_preserves_a_file_at_its_socket_path() {
+        let scratch = short_socket_folder().expect("a short scratch folder");
+        let socket_path = crash_monitor_socket_path(scratch.path(), std::process::id());
+        fs::write(&socket_path, b"user file").expect("the socket path holds a file");
+
+        let failure = serve_crash_monitor(&socket_path, scratch.path())
+            .expect_err("the monitor refuses the occupied path");
+
+        assert!(matches!(
+            failure,
+            CrashMonitorError::SocketEntry { source, .. }
+                if source.kind() == io::ErrorKind::AddrInUse
+        ));
+        assert_eq!(
+            fs::read(&socket_path).expect("the file is kept"),
+            b"user file"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_monitor_sweep_removes_a_stale_socket_and_preserves_files_and_links() {
+        if !CAN_BIND_A_SOCKET_LISTENER {
+            return;
         }
+        let scratch = short_socket_folder().expect("a short scratch folder");
+        let mut ended = std::process::Command::new(
+            std::env::current_exe().expect("the test program names itself"),
+        )
+        .args(["--exact", "no-such-test"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("the stand-in service starts");
+        let socket_path = crash_monitor_socket_path(scratch.path(), ended.id());
+        ended.wait().expect("the stand-in service exits");
+
+        fs::write(&socket_path, b"user file").expect("the socket name holds a file");
+        remove_dead_monitor_sockets(scratch.path()).await;
+        assert_eq!(
+            fs::read(&socket_path).expect("the file is kept"),
+            b"user file"
+        );
+
+        let target = scratch.path().join("target");
+        let mut listener = bind_socket_listener(&target).expect("the target binds");
+        listener.do_not_reclaim_name_on_drop();
+        drop(listener);
+        replace_socket_link(&socket_path, &target).expect("the socket name is now a link");
+        remove_dead_monitor_sockets(scratch.path()).await;
+        assert_eq!(
+            fs::read_link(&socket_path).expect("the link is kept"),
+            target
+        );
+
+        fs::rename(&target, &socket_path).expect("the socket name now holds the stale socket");
+        remove_dead_monitor_sockets(scratch.path()).await;
+        assert!(!socket_path.exists(), "the stale socket is removed");
     }
 
     // A dump's file is one its name names, held locked while it is written, so a crash pass leaves
@@ -768,5 +877,15 @@ mod tests {
             "{:?}",
             connected.as_ref().err()
         );
+    }
+
+    // A writer no service has reached yet.
+    fn dump_writer(dumps_folder: &std::path::Path) -> DumpWriter {
+        DumpWriter {
+            dumps_folder: dumps_folder.to_path_buf(),
+            panic: Mutex::new(Some(b"{}".to_vec())),
+            writing: Mutex::new(None),
+            is_service_connected: Arc::new(AtomicBool::new(false)),
+        }
     }
 }

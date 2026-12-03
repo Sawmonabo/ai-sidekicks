@@ -1,8 +1,6 @@
 //! `sidekicks data erase` and `data restore` against the built daemon program's offline modes,
-//! each run under a home, temporary folder and runtime folder of the test's own. No erase acts,
-//! since a successful one would also empty this account's keychain items; a restore touches no
-//! keychain, so one leg lets it act, on the store of a service started apart from the account
-//! through its launcher.
+//! each run under an isolated home. The held-folder test proves the lock refusal, and the restore
+//! uses the store of a service started on that home.
 
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -10,6 +8,7 @@ use std::path::PathBuf;
 use serde_json::json;
 use sidekicks_contracts::daemon::backup::{BACKUP_DATABASE_FILE_NAME, BACKUP_MANIFEST_FILE_NAME};
 use sidekicks_contracts::daemon::data::{DAEMON_DATA_FOLDER_NAME, DAEMON_LOCK_FILE_NAME};
+use sidekicks_platforms::create_new_private_folder;
 
 use crate::helpers::{DaemonEnding, PrivateFolders, built_daemon_program, path_text, text};
 
@@ -18,14 +17,13 @@ use crate::helpers::{DaemonEnding, PrivateFolders, built_daemon_program, path_te
 // mode changes a folder it does not hold.
 #[test]
 fn a_held_data_folder_refuses_the_erase_and_the_restore_with_78_and_keeps_its_files() {
-    built_daemon_program();
     let folders = PrivateFolders::new();
     let (data_folder, marker) = make_data_folder_with_marker(&folders);
     // A service still starting: the lock held, no socket bound, so the command's handshake finds
     // nothing and only the mode's own lock refuses it.
     let lock = File::create(data_folder.join(DAEMON_LOCK_FILE_NAME)).expect("the lock file opens");
     lock.try_lock().expect("the lock is free");
-    let missing_backup = folders.path().join("no-backup");
+    let missing_backup = folders.home().join("no-backup");
 
     for arguments in [
         vec!["data", "restore", "--yes", path_text(&missing_backup)],
@@ -56,7 +54,7 @@ fn a_held_data_folder_refuses_the_erase_and_the_restore_with_78_and_keeps_its_fi
 #[test]
 fn a_restore_puts_the_backup_s_store_back_and_exits_0() {
     let folders = PrivateFolders::new();
-    let daemon = folders.write_isolated_daemon_launcher();
+    let daemon = built_daemon_program();
     let _ending = DaemonEnding::new(&folders);
     let started = folders.run_sidekicks(&[
         "daemon",
@@ -70,9 +68,9 @@ fn a_restore_puts_the_backup_s_store_back_and_exits_0() {
     let stopped = folders.run_sidekicks(&["daemon", "stop", "--yes"]);
     assert_eq!(stopped.status.code(), Some(0), "{}", text(&stopped.stderr));
 
-    let data_folder = folders.path().join("h").join(DAEMON_DATA_FOLDER_NAME);
+    let data_folder = folders.home().join(DAEMON_DATA_FOLDER_NAME);
     let store = data_folder.join("daemon.db");
-    let backup = folders.path().join("backups").join("backup");
+    let backup = folders.home().join("backups").join("backup");
     fs::create_dir_all(&backup).expect("the backup's folder is made");
     fs::copy(&store, backup.join(BACKUP_DATABASE_FILE_NAME)).expect("the store is copied");
     let manifest = json!({
@@ -109,7 +107,6 @@ fn a_restore_puts_the_backup_s_store_back_and_exits_0() {
 // a no and exits 0.
 #[test]
 fn an_erase_with_no_terminal_and_no_yes_exits_64_and_keeps_the_data_folder() {
-    built_daemon_program();
     let folders = PrivateFolders::new();
     let (_, marker) = make_data_folder_with_marker(&folders);
 
@@ -126,8 +123,8 @@ fn an_erase_with_no_terminal_and_no_yes_exits_64_and_keeps_the_data_folder() {
 /// Makes the data folder under the folders' home with a file in it, and answers the folder and
 /// the file.
 fn make_data_folder_with_marker(folders: &PrivateFolders) -> (PathBuf, PathBuf) {
-    let data_folder = folders.path().join("h").join(DAEMON_DATA_FOLDER_NAME);
-    fs::create_dir(&data_folder).expect("the data folder is made");
+    let data_folder = folders.home().join(DAEMON_DATA_FOLDER_NAME);
+    create_new_private_folder(&data_folder).expect("the private data folder is made");
     let marker = data_folder.join("kept");
     fs::write(&marker, "kept").expect("the marker is written");
     (data_folder, marker)

@@ -36,6 +36,7 @@ pub(crate) fn erase_data<Output: Write, ErrorOutput: Write>(
 ) -> anyhow::Result<ExitCode> {
     let prompt = &mut context.stderr;
     let is_erased = run_offline_command(
+        &context.instance,
         "erase",
         async |cancel: &CancellationToken| {
             confirm(ERASE_QUESTION, &args.confirmation, prompt, cancel).await

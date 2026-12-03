@@ -15,8 +15,8 @@ use sidekicks_ipc::protocol_negotiation::ProtocolNegotiator;
 use sidekicks_ipc::registry::MethodRegistryBuilder;
 use sidekicks_ipc::stream::subscriptions::Subscriptions;
 use sidekicks_platforms::{
-    KeepAwakeHold, PowerSourceWatch, WakeWatch, WallClock, WallClockTimer, askpass_socket_path,
-    check_socket_path, read_command_argument_limit,
+    KeepAwakeHold, PowerSourceWatch, WakeWatch, WallClock, WallClockTimer, check_socket_path,
+    check_unix_domain_socket_path, read_command_argument_limit,
 };
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
@@ -82,6 +82,7 @@ use crate::daemon::run_folder::{bind_socket, mint_session_token, prepare_run_fol
 use crate::daemon::service_status::remove_service_status;
 use crate::daemon::start_stopped_error::DaemonStartStoppedError;
 use crate::data_acts::export::set_aside_cut_short_export;
+use crate::data_acts::isolation::{check_isolated_process_state, check_isolated_store_state};
 use crate::ipc::local_gateway::{GatewayServices, LocalGateway};
 use crate::observability::diagnostic_buckets::expiry::{
     DiagnosticExpiryDeps, live_diagnostic_files,
@@ -108,6 +109,7 @@ impl DaemonProcess {
             base_environment,
             credential_store,
             runs_while_logged_out,
+            is_isolated,
             service_log_files,
             provider_registrations,
         } = options;
@@ -116,22 +118,36 @@ impl DaemonProcess {
             (home_folder.as_path(), &run_folder, daemon_program.as_path());
         let monitor_socket_path =
             crash_monitor_socket_path(&run_folder.folder_path, std::process::id());
-        let askpass_socket_path = askpass_socket_path(&run_folder.folder_path);
-        for path in [
-            &run_folder.socket_path,
-            &monitor_socket_path,
-            &askpass_socket_path,
-        ] {
-            check_socket_path(path).map_err(|source| DaemonStartError::SocketPathRefused {
-                path: path.clone(),
+        check_socket_path(&run_folder.socket_path).map_err(|source| {
+            DaemonStartError::SocketPathRefused {
+                path: run_folder.socket_path.clone(),
                 source,
+            }
+        })?;
+        let askpass_socket_path = run_folder.askpass_socket_path();
+        for path in std::iter::once(&monitor_socket_path).chain(askpass_socket_path.as_ref()) {
+            check_unix_domain_socket_path(path).map_err(|source| {
+                DaemonStartError::SocketPathRefused {
+                    path: path.clone(),
+                    source,
+                }
             })?;
         }
         let data_folder = data_folder(home_folder);
+        if is_isolated {
+            check_isolated_process_state(&data_folder)
+                .await
+                .map_err(DaemonStartError::IsolatedData)?;
+        }
         let bun = Arc::new(
             BunInstall::for_release(&tools_folder(&data_folder))
                 .map_err(DaemonStartError::BunClient)?,
         );
+        if is_isolated {
+            bun.skip_download()
+                .await
+                .map_err(DaemonStartError::BunProgram)?;
+        }
         prepare_run_folder(run_folder).await?;
         remove_dead_monitor_sockets(&run_folder.folder_path).await;
         // Under the data folder's lock and before the socket binds, so no export runs meanwhile;
@@ -142,6 +158,7 @@ impl DaemonProcess {
             &self.spawner,
             daemon_program,
             monitor_socket_path,
+            home_folder,
         ));
         let shell_lines = Arc::new(ShellLineReadingBound::new(
             read_command_argument_limit().map_err(DaemonStartError::CommandArgumentLimit)?,
@@ -210,6 +227,11 @@ impl DaemonProcess {
             })
             .await?,
         );
+        if is_isolated {
+            check_isolated_store_state(&data_folder)
+                .await
+                .map_err(DaemonStartError::IsolatedData)?;
+        }
         let database_path = database.database_path.clone();
         let writer = Arc::clone(&database.writer);
         let reads = Arc::clone(&database.pool);
@@ -587,14 +609,16 @@ impl DaemonProcess {
         provider_accounts.start(&followers).await?;
         self.provider_accounts = Some(provider_accounts);
         // After the pass too, so the repricing's start pass meets no run the last stop left live.
-        self.pricing = Some(pricing.start(&self.work_stop));
+        self.pricing = Some(pricing.start(&self.work_stop, !is_isolated));
         // After the sweep, so a delivery the stop left pending is decided before it is sent.
-        let send_settings = settings
-            .watch()
-            .await
-            .map_err(DaemonStartError::WebAddressSettings)?;
-        self.web_address_sender =
-            Some(web_address_sender.start(send_settings, self.work_stop.clone()));
+        if !is_isolated {
+            let send_settings = settings
+                .watch()
+                .await
+                .map_err(DaemonStartError::WebAddressSettings)?;
+            self.web_address_sender =
+                Some(web_address_sender.start(send_settings, self.work_stop.clone()));
+        }
         self.workspace_work
             .as_mut()
             .expect("the workspace services are built before their work begins")
@@ -620,7 +644,7 @@ impl DaemonProcess {
                 data_folder,
                 settings,
                 backups,
-                bun,
+                bun: (!is_isolated).then_some(bun),
                 version,
                 checkpoint_sweep: Arc::clone(&session.checkpoint_sweep),
             },

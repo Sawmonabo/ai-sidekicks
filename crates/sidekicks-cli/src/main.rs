@@ -9,6 +9,7 @@ use std::io;
 
 use anstream::stream::RawStream;
 use anstream::{AutoStream, ColorChoice};
+use sidekicks_platforms::DaemonInstance;
 
 use crate::command_context::CommandContext;
 
@@ -24,6 +25,7 @@ mod program;
 fn main() -> std::process::ExitCode {
     let (stdout, stderr) = (io::stdout().lock(), io::stderr().lock());
     let mut context = CommandContext {
+        instance: DaemonInstance::Account,
         is_stdout_styled: shows_styles(&stdout),
         is_stderr_styled: shows_styles(&stderr),
         stdout,

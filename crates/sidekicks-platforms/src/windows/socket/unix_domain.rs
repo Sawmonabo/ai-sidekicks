@@ -11,6 +11,14 @@ use std::task::{Context, Poll};
 use async_io::{Async, IoSafe};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt as _};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo,
+};
+use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_AF_UNIX;
+
+use crate::socket::path::SocketPathEntry;
+use crate::windows::entry_identity::{open_entry, open_file_identity};
+use crate::windows::file_information::read_information;
 
 /// An open `AF_UNIX` stream to a local socket, read and written as tokio's streams are.
 #[derive(Debug)]
@@ -37,6 +45,26 @@ pub async fn connect_unix_domain_socket(socket_path: &Path) -> io::Result<UnixDo
         .await
         .map_err(io::Error::other)??;
     Ok(UnixDomainStream(Async::new(AfUnixSocket(socket))?.compat()))
+}
+
+/// Classifies the entry at `path` without following links, using the Windows `AF_UNIX` reparse
+/// tag to identify a socket file. Returns `Absent` for a missing entry and propagates read errors.
+pub fn read_unix_domain_socket_path_entry(path: &Path) -> io::Result<SocketPathEntry> {
+    let entry = match open_entry(path) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(SocketPathEntry::Absent);
+        }
+        Err(error) => return Err(error),
+    };
+    let attributes: FILE_ATTRIBUTE_TAG_INFO = read_information(&entry, FileAttributeTagInfo)?;
+    if attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && attributes.ReparseTag == IO_REPARSE_TAG_AF_UNIX
+    {
+        Ok(SocketPathEntry::Socket(open_file_identity(&entry)?))
+    } else {
+        Ok(SocketPathEntry::Other)
+    }
 }
 
 impl AsyncRead for UnixDomainStream {

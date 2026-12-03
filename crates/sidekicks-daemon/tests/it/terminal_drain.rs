@@ -41,7 +41,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::helpers::{
-    DAEMON_PROGRAM, SERVICE_RUN_BOUND, service_run_folder, short_home, spawner, start_ready_service,
+    DAEMON_PROGRAM, SERVICE_RUN_BOUND, ServiceHome, spawner, start_ready_service,
 };
 
 /// The bound on each wait for a shell to start or to write, so a shell that hangs fails the test.
@@ -57,7 +57,7 @@ const STOP_IGNORED_MARK: &str = "stop-ignored";
 /// written its process id.
 struct ServiceWithShell {
     /// The service's home, removed when the test ends.
-    _home: tempfile::TempDir,
+    _home: ServiceHome,
     /// The service's process.
     service: Child,
     /// Standard error past the ready line, read to its end.
@@ -251,7 +251,7 @@ fn seed_session_in(connection: &Connection, session_id: &str, folder: &Path) {
 // a shell in the session through its socket, takes the shell's control, and has it ignore its stop
 // and write its process id, which the shell's process is pinned by.
 async fn start_service_with_shell() -> ServiceWithShell {
-    let home = short_home();
+    let home = ServiceHome::new();
     let data_folder = data_folder(home.path());
     create_missing_private_folders(&data_folder).expect("the data folder is made");
     let project_folder = home.path().join("project");
@@ -265,8 +265,8 @@ async fn start_service_with_shell() -> ServiceWithShell {
     seed_session_in(&database, &session_id, &project_folder);
     drop(database);
 
-    let (service, standard_error) = start_ready_service(home.path()).await;
-    let run_folder = service_run_folder(home.path());
+    let (service, standard_error) = start_ready_service(&home).await;
+    let run_folder = home.run_folder();
     let connection = DaemonConnection::connect(DaemonEndpoint::new(run_folder.clone()))
         .await
         .expect("the client connects");

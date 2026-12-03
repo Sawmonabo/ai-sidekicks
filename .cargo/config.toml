@@ -1,3 +1,19 @@
+[alias]
+test-cli-daemon = [
+  "nextest",
+  "run",
+  "-p",
+  "sidekicks-cli",
+  "-p",
+  "sidekicks-daemon",
+  "--test",
+  "it",
+  "--locked",
+  "--all-features",
+  "-E",
+  "package(sidekicks-cli)",
+]
+
 [env]
 # The bundled SQLite gets the page table the SQLite shell's `.recover` reads. Forced, since `[env]`
 # otherwise yields to a variable already set.

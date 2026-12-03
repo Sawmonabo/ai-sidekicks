@@ -4,14 +4,15 @@
 //! `trusted.delegate` or `user.delegate` attribute and forbids making cgroups below any other it
 //! manages, so the daemon makes none without the mark; it first moves itself into the leaf `daemon`
 //! inside its cgroup, since a cgroup with processes of its own holds no cgroup a controller
-//! reaches, then puts each shell in `shell-<pid>` beside that leaf, so stopping the daemon's unit
-//! still reaches every shell. Without the mark, in the root cgroup, or with no unified hierarchy
-//! mounted (its mount read from `/proc/self/mountinfo`), no cgroup is made, which the start logs
-//! once, and the orphan sweep's search by nonce still finds what a crash leaves. A shell's cgroup
+//! reaches, then puts each shell in a cgroup named for its daemon instance and process id beside
+//! that leaf, so stopping the daemon's unit still reaches every shell. Without the mark, in the
+//! root cgroup, or with no unified hierarchy mounted (as read from `/proc/self/mountinfo`), no
+//! cgroup is made. The start logs this once, and the orphan sweep's search by nonce still finds
+//! what a crash leaves. A shell's cgroup
 //! is ended through `cgroup.kill`, which kills every process in it, one that forks meanwhile
 //! included, or on a kernel before 5.14, which has no such file, by killing each process it lists
-//! until none is left; it is removed whatever the kill did, and the start's sweep removes every
-//! `shell-*` cgroup a previous run left, killing what still runs in one.
+//! until none is left; it is removed whatever the kill did. The start's sweep uses the instance's
+//! name prefix to remove its leftover shell cgroups, killing what still runs in one.
 
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
@@ -24,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use nix::sys::prctl::{set_child_subreaper, set_dumpable};
 use nix::sys::signal::Signal;
+use sha2::{Digest as _, Sha256};
 
+use crate::DaemonInstance;
 use crate::linux::mount_info::{MOUNT_INFO_PATH, MountEntry, mount_entries};
 use crate::linux::pinned_process::{PinnedProcess, pin_running_process};
 
@@ -44,7 +47,7 @@ const DELEGATE_MARKS: [&CStr; 2] = [c"trusted.delegate", c"user.delegate"];
 // The leaf the daemon moves itself into inside its delegated cgroup.
 const DAEMON_LEAF_NAME: &str = "daemon";
 
-// The start of each shell's cgroup's name; the shell's process id follows.
+// The account's shell cgroup prefix; each isolated instance has its own longer prefix.
 const SHELL_CGROUP_PREFIX: &str = "shell-";
 
 // A cgroup's files: the processes in it, the switch that kills them all, and its events.
@@ -55,9 +58,14 @@ const EVENTS_FILE: &str = "cgroup.events";
 // How long ending a shell's cgroup waits for its killed processes to be gone.
 const CGROUP_END_BOUND: Duration = Duration::from_secs(5);
 
-/// The daemon's delegated cgroup, each shell's cgroup made inside it; unset where the daemon took
-/// none.
-static SHELL_CGROUP_PARENT: OnceLock<PathBuf> = OnceLock::new();
+/// The daemon's delegated cgroup and the prefix of its own shell cgroups; unset where the daemon
+/// took no cgroup.
+static SHELL_CGROUPS: OnceLock<ShellCgroups> = OnceLock::new();
+
+struct ShellCgroups {
+    parent: PathBuf,
+    name_prefix: String,
+}
 
 /// One shell's cgroup, ended and removed as it drops: off the runtime's workers, through its
 /// blocking pool, when dropped inside the runtime, and in place otherwise.
@@ -76,7 +84,7 @@ pub(crate) fn take_in_orphans() -> io::Result<()> {
 /// parent ended; marks it not dumpable, so another process of the account cannot read its memory;
 /// and takes its delegated cgroup for the shells' cgroups, where it has one, logging why it has
 /// none. Called once, at the start. Fails with the system's error from the first two.
-pub(crate) fn contain_daemon_descendants() -> io::Result<()> {
+pub(crate) fn contain_daemon_descendants(instance: &DaemonInstance) -> io::Result<()> {
     take_in_orphans()?;
     set_dumpable(false)?;
     let taken = fs::read_to_string(MOUNT_INFO_PATH)
@@ -86,7 +94,7 @@ pub(crate) fn contain_daemon_descendants() -> io::Result<()> {
         });
     match taken {
         Ok(Some(own)) => {
-            SHELL_CGROUP_PARENT.get_or_init(|| own);
+            SHELL_CGROUPS.get_or_init(|| ShellCgroups::new(own, instance));
         }
         Ok(None) => {}
         Err(error) => tracing::warn!(
@@ -97,21 +105,46 @@ pub(crate) fn contain_daemon_descendants() -> io::Result<()> {
     Ok(())
 }
 
-/// Makes the cgroup `shell-<pid>` in the daemon's delegated cgroup and moves the shell process
-/// `pid` into it; `None` where the daemon took no cgroup. A cgroup of that name a crash left is
-/// ended first. Fails with the system's error; a cgroup made but not joined is removed.
+/// Makes a cgroup named for this instance and `pid` in the delegated cgroup and moves the shell
+/// into it; `None` where the daemon took no cgroup. A cgroup of that name a crash left is ended
+/// first. Fails with the system's error; a cgroup made but not joined is removed.
 pub(crate) fn contain_shell(pid: u32) -> io::Result<Option<ShellCgroup>> {
-    let Some(parent) = SHELL_CGROUP_PARENT.get() else {
+    let Some(cgroups) = SHELL_CGROUPS.get() else {
         return Ok(None);
     };
-    move_into_shell_cgroup(parent, pid).map(Some)
+    move_into_shell_cgroup(cgroups.shell_path(pid), pid).map(Some)
 }
 
-/// Ends every `shell-*` cgroup a previous run left in the daemon's delegated cgroup, killing what
-/// still runs in one; nothing where the daemon took no cgroup. Blocking; a failure is logged.
+/// Ends every shell cgroup a previous run of this instance left, killing what still runs in one;
+/// nothing where the daemon took no cgroup. Blocking; a failure is logged.
 pub(crate) fn end_leftover_shell_cgroups() {
-    if let Some(parent) = SHELL_CGROUP_PARENT.get() {
-        end_leftover_shell_cgroups_in(parent);
+    if let Some(cgroups) = SHELL_CGROUPS.get() {
+        end_leftover_shell_cgroups_in(cgroups);
+    }
+}
+
+impl ShellCgroups {
+    fn new(parent: PathBuf, instance: &DaemonInstance) -> Self {
+        let name_prefix = match instance {
+            DaemonInstance::Account => SHELL_CGROUP_PREFIX.to_owned(),
+            DaemonInstance::Isolated(home) => {
+                let (path, identity) = home.path_and_identity();
+                let mut hash = Sha256::new();
+                hash.update(identity.volume.to_le_bytes());
+                hash.update(identity.file.to_le_bytes());
+                hash.update(path.as_os_str().as_bytes());
+                let namespace = base16ct::lower::encode_string(&hash.finalize());
+                format!("isolated-{namespace}-{SHELL_CGROUP_PREFIX}")
+            }
+        };
+        Self {
+            parent,
+            name_prefix,
+        }
+    }
+
+    fn shell_path(&self, pid: u32) -> PathBuf {
+        self.parent.join(format!("{}{pid}", self.name_prefix))
     }
 }
 
@@ -202,9 +235,8 @@ fn is_delegated(folder: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-// Makes `shell-<pid>` in `parent`, ending one a crash left first, and moves process `pid` into it.
-fn move_into_shell_cgroup(parent: &Path, pid: u32) -> io::Result<ShellCgroup> {
-    let folder = parent.join(format!("{SHELL_CGROUP_PREFIX}{pid}"));
+// Makes the shell's cgroup, ending one a crash left first, and moves process `pid` into it.
+fn move_into_shell_cgroup(folder: PathBuf, pid: u32) -> io::Result<ShellCgroup> {
     if let Err(error) = fs::create_dir(&folder) {
         if error.kind() != io::ErrorKind::AlreadyExists {
             return Err(error);
@@ -225,8 +257,9 @@ fn move_into_shell_cgroup(parent: &Path, pid: u32) -> io::Result<ShellCgroup> {
     Ok(ShellCgroup { folder })
 }
 
-// Ends every `shell-*` cgroup in `parent`; a failure is logged.
-fn end_leftover_shell_cgroups_in(parent: &Path) {
+// Ends every cgroup matching the instance's shell prefix; a failure is logged.
+fn end_leftover_shell_cgroups_in(cgroups: &ShellCgroups) {
+    let parent = &cgroups.parent;
     let entries = match fs::read_dir(parent) {
         Ok(entries) => entries,
         Err(error) => {
@@ -244,7 +277,7 @@ fn end_leftover_shell_cgroups_in(parent: &Path) {
                 if entry
                     .file_name()
                     .as_bytes()
-                    .starts_with(SHELL_CGROUP_PREFIX.as_bytes())
+                    .starts_with(cgroups.name_prefix.as_bytes())
                     && entry.file_type().is_ok_and(|file_type| file_type.is_dir()) =>
             {
                 end_cgroup(&entry.path());
@@ -398,9 +431,10 @@ mod tests {
     use std::process::{Child, Command};
 
     use super::{
-        MountEntry, end_cgroup, end_leftover_shell_cgroups_in, own_cgroup_folder,
+        MountEntry, ShellCgroups, end_cgroup, end_leftover_shell_cgroups_in, own_cgroup_folder,
         take_delegated_cgroup, unified_mount,
     };
+    use crate::{DaemonInstance, create_new_private_folder, short_socket_folder};
 
     // A mount table with a v1 controller mounted first and the unified hierarchy, its path escaped,
     // at `mount_point`.
@@ -508,28 +542,49 @@ mod tests {
         assert!(!folder.exists());
     }
 
-    // Fails when the sweep leaves a previous run's shell cgroup, empty or holding a process, or
-    // touches the daemon's own leaf or another cgroup.
+    // A delegated parent may hold cgroups for several daemon instances at once.
     #[test]
-    fn the_start_s_sweep_ends_every_shell_cgroup_a_previous_run_left() {
-        let tree = tempfile::tempdir().expect("a scratch folder");
+    fn the_start_s_sweep_ends_only_its_own_shell_cgroups() {
+        let tree = short_socket_folder().expect("a scratch folder");
+        let account = ShellCgroups::new(tree.path().to_path_buf(), &DaemonInstance::Account);
+        let fixture_home = tree.path().join("fixture");
+        create_new_private_folder(&fixture_home).expect("a private fixture home");
+        let fixture = DaemonInstance::isolated(&fixture_home).expect("an isolated daemon");
+        let fixture_cgroups = ShellCgroups::new(tree.path().to_path_buf(), &fixture);
+        let other_home = tree.path().join("other");
+        create_new_private_folder(&other_home).expect("a separate fixture home");
+        let other_fixture = DaemonInstance::isolated(&other_home).expect("an isolated daemon");
+        let other_cgroups = ShellCgroups::new(tree.path().to_path_buf(), &other_fixture);
         let mut child = waiting_child();
         let empty = tree.path().join("shell-1");
         let populated = tree.path().join("shell-2");
         let daemon = tree.path().join("daemon");
-        let other = tree.path().join("other");
-        for folder in [&empty, &populated, &daemon, &other] {
+        let fixture_leftover = fixture_cgroups.shell_path(3);
+        let other_fixture_shell = other_cgroups.shell_path(4);
+        for folder in [
+            &empty,
+            &populated,
+            &daemon,
+            &fixture_leftover,
+            &other_fixture_shell,
+        ] {
             fs::create_dir(folder).expect("the cgroup folder is made");
         }
         fs::write(populated.join("cgroup.procs"), format!("{}\n", child.id()))
             .expect("the cgroup lists the child");
 
-        end_leftover_shell_cgroups_in(tree.path());
+        end_leftover_shell_cgroups_in(&fixture_cgroups);
+        let account_shell_survived = child.try_wait().expect("the shell is read").is_none();
+        let account_empty_survived = empty.exists();
+        end_leftover_shell_cgroups_in(&account);
         let ended = child.wait().expect("the child is reaped");
 
+        assert!(account_shell_survived);
+        assert!(account_empty_survived);
         assert_eq!(ended.signal(), Some(libc::SIGKILL));
         assert!(!empty.exists());
+        assert!(!fixture_leftover.exists());
         assert!(daemon.exists());
-        assert!(other.exists());
+        assert!(other_fixture_shell.exists());
     }
 }

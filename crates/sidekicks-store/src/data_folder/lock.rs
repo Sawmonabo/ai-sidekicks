@@ -16,6 +16,7 @@ use sidekicks_contracts::daemon::data::{
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::AnyValue;
+use sidekicks_platforms::{LeftoverSweep, replace_file_atomically_without_flush};
 
 /// How long a held lock is tried again before the start is refused: a child the holder started is
 /// briefly between fork and exec sharing the lock file, until its exec closes it.
@@ -125,11 +126,15 @@ impl DataFolderLock {
             }
         }
         let process_id_path = data_folder.join(DAEMON_PROCESS_ID_FILE_NAME);
-        fs::write(&process_id_path, std::process::id().to_string()).map_err(|source| {
-            DataFolderLockError::RecordProcessId {
-                path: process_id_path,
-                source,
-            }
+        replace_file_atomically_without_flush(
+            &process_id_path,
+            std::process::id().to_string().as_bytes(),
+            0o666,
+            LeftoverSweep::Unswept,
+        )
+        .map_err(|error| DataFolderLockError::RecordProcessId {
+            path: process_id_path,
+            source: io::Error::new(error.failure.kind(), error),
         })?;
         Ok(Self { _file: file })
     }
@@ -161,16 +166,32 @@ fn read_holder_process_id(data_folder: &Path) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
+    use sidekicks_contracts::daemon::data::DAEMON_PROCESS_ID_FILE_NAME;
+
     use super::{DataFolderLock, DataFolderLockError};
 
     #[test]
-    fn a_second_take_is_refused_naming_the_holder_without_waiting_for_it() {
+    fn taking_the_lock_replaces_the_pid_entry_and_names_the_holder_to_a_second_caller() {
         let data_folder = tempfile::tempdir().expect("a scratch folder");
+        let other_folder = tempfile::tempdir().expect("a separate scratch folder");
+        let linked_file = other_folder.path().join("linked-file");
+        fs::write(&linked_file, b"keep these bytes").expect("the linked file is written");
+        fs::hard_link(
+            &linked_file,
+            data_folder.path().join(DAEMON_PROCESS_ID_FILE_NAME),
+        )
+        .expect("the PID entry links to the other file");
+
         let _holder = DataFolderLock::take(data_folder.path()).expect("the first take holds");
+        assert_eq!(
+            fs::read(&linked_file).expect("the linked file is read"),
+            b"keep these bytes"
+        );
 
         // On a thread of its own, so a take that waits on the holder fails the test, not hangs it.
         let (answer, answered) = mpsc::channel();

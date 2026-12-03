@@ -58,7 +58,9 @@ impl ProviderRegistry {
                     descriptor: registration.descriptor,
                     driver: (registration.build)(services),
                     capabilities: RwLock::new(None),
-                    stop_recorded_services: registration.stop_recorded_services,
+                    stop_recorded_services: registration
+                        .recorded_services
+                        .map(|services| services.stop),
                 })
                 .collect(),
         }

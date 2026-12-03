@@ -15,12 +15,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon::service_log::ServiceLogFiles;
 
-/// The program's argument that starts the service apart from the account it runs as: providers
-/// start from the service's own environment, never the login shell's, and the secrets stay in the
-/// plain items file in the data folder, never the account's keychain. A test of the program on a
-/// temporary home starts it so; an argument, unlike the environment, is never inherited.
-pub const ISOLATED_SERVICE_MODE: &str = "isolated-service";
-
 /// What the daemon's start runs with.
 pub(crate) struct DaemonStartOptions {
     /// The person's home, which holds the data folder.
@@ -48,6 +42,8 @@ pub(crate) struct DaemonStartOptions {
     /// Whether this is the Mac's system service, which runs while the person is logged out and
     /// keeps the secrets in files.
     pub(crate) runs_while_logged_out: bool,
+    /// Whether the test instance starts without the account's background network jobs.
+    pub(crate) is_isolated: bool,
     /// The service log's files, which the diagnostic-log expiry leaves the live one of alone.
     pub(crate) service_log_files: ServiceLogFiles,
     /// The providers whose drivers the start builds, in their order: the one table of providers,

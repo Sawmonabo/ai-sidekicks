@@ -13,7 +13,7 @@ pub(super) mod home;
 mod managed_daemon;
 mod process;
 pub(super) mod program;
-mod record;
+pub(super) mod record;
 pub(super) mod registry;
 pub(super) mod socket_link;
 mod start_lock;

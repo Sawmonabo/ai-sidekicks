@@ -7,22 +7,29 @@
 //! process exits before its caller's signal.
 
 use std::error::Error;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
+use std::{fs, io};
 
+use sidekicks_contracts::daemon::data::{DAEMON_LOCK_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME};
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 use sidekicks_platforms::{
-    CodeSignatureError, ProgramLinkError, StopRequest, contain_daemon_descendants,
-    create_missing_private_folders, daemon_run_folder, install_tree_sitter_allocator, link_program,
+    CodeSignatureError, DaemonInstance, PathRules, ProgramLinkError, RegularFileOpen, StopRequest,
+    check_private_run_folder, contain_daemon_descendants, create_missing_private_folders,
+    entry_identity, file_facts_of, install_tree_sitter_allocator, link_program, open_regular_file,
     process_identity, restrict_library_search, secret_store_offer, stable_working_folder,
     turn_off_transparent_huge_pages,
 };
 use sidekicks_provider::command::askpass::command_askpass_program_path;
 use sidekicks_provider::command::wrapper::command_wrapper_program_path;
-use sidekicks_provider::driver::PROVIDER_REGISTRATIONS;
+use sidekicks_provider::driver::{PROVIDER_REGISTRATIONS, PROVIDERS};
+use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
+use sidekicks_recovery::database_file::repair::FRESH_FILE_SUFFIX;
+use sidekicks_recovery::database_file::{
+    ROLLBACK_JOURNAL_SUFFIX, SHARED_MEMORY_SUFFIX, WRITE_AHEAD_LOG_SUFFIX,
+};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::standard_error::write_error_line;
@@ -30,12 +37,15 @@ use sidekicks_store::credential_store::os::{
     CredentialStoreAccess, PlainItemsFile, SystemCredentialStore,
 };
 use sidekicks_store::data_folder::lock::{DataFolderLock, DataFolderLockError};
-use sidekicks_store::data_folder::{data_folder, program_link_folder};
+use sidekicks_store::data_folder::{data_folder, program_link_folder, service_log_folder};
+use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
+use sidekicks_store::database::sibling_path;
 use sidekicks_store::events::session::insert::monotonic_ns_now;
 use sidekicks_workspace::clone::askpass::program::git_askpass_program_path;
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::already_running_error::DaemonAlreadyRunningError;
+use crate::daemon::crash::monitor::CRASH_DUMPS_FOLDER_NAME;
 use crate::daemon::login_shell_environment::service_environment;
 use crate::daemon::own_root::become_own_root;
 use crate::daemon::panic_hook::install_panic_hook;
@@ -127,7 +137,6 @@ enum ServiceStartError {
 }
 
 /// How the service was started, which decides where its secrets can be kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ServiceStart {
     /// In the person's login session: the login agent, the app's child or a detached start.
     LoginSession,
@@ -135,15 +144,24 @@ pub(crate) enum ServiceStart {
     /// the login keychain.
     SystemService,
     /// Apart from the account it runs as, as a test of the program on a temporary home starts it:
-    /// on the service's own environment, its secrets in the plain items file.
-    Isolated,
+    /// on its own home and endpoint, with secrets in the plain items file.
+    Isolated(DaemonInstance),
+}
+
+impl ServiceStart {
+    fn instance(&self) -> &DaemonInstance {
+        match self {
+            Self::LoginSession | Self::SystemService => &DaemonInstance::Account,
+            Self::Isolated(instance) => instance,
+        }
+    }
 }
 
 /// Runs the service started as `start`: makes it its own responsible process, prepares the
 /// process, then runs the daemon until its stop. Exits 0 once stopped, 1 with why in the service
 /// log, or on standard error before the log is installed, when the start or a step of the stop
 /// fails.
-pub(crate) fn run_service(start: ServiceStart) -> ExitCode {
+pub(crate) fn run_service(start: &ServiceStart) -> ExitCode {
     if let Err(code) = become_own_root() {
         return code;
     }
@@ -156,21 +174,90 @@ pub(crate) fn run_service(start: ServiceStart) -> ExitCode {
     }
 }
 
+/// Refuses shared data roots and linked entries the isolated daemon writes to on startup.
+/// The test harness creates and controls the private home and its contents.
+pub(crate) fn check_isolated_data_folder(folder: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(folder) {
+        Ok(_) => check_private_run_folder(folder).map_err(io::Error::other)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    for path in [
+        service_log_folder(folder),
+        program_link_folder(folder),
+        folder.join(CRASH_DUMPS_FOLDER_NAME),
+    ] {
+        match entry_identity(&path) {
+            Ok(entry) if entry.is_folder => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "the isolated data folder entry {} is not a directory",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let database = Path::new(DAEMON_DATABASE_FILE_NAME);
+    let companions = [
+        WRITE_AHEAD_LOG_SUFFIX,
+        SHARED_MEMORY_SUFFIX,
+        ROLLBACK_JOURNAL_SUFFIX,
+        FRESH_FILE_SUFFIX,
+    ]
+    .map(|suffix| sibling_path(database, suffix));
+    let files = [
+        Path::new(DAEMON_LOCK_FILE_NAME),
+        Path::new(DAEMON_PROCESS_ID_FILE_NAME),
+        database,
+    ];
+    for path in files
+        .into_iter()
+        .chain(companions.iter().map(PathBuf::as_path))
+    {
+        let is_private_file = match open_regular_file(folder, path)? {
+            RegularFileOpen::Opened(file) => file_facts_of(&file)?.link_count == 1,
+            RegularFileOpen::Gone => true,
+            RegularFileOpen::Link | RegularFileOpen::SpecialFile => false,
+        };
+        if !is_private_file {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the isolated data folder entry {} is not a private regular file",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 // Prepares the process and runs the daemon until its stop. Fails with what went wrong before the
 // service log was installed; from then on a failure is logged and answers the failed exit.
-fn start_and_run(start: ServiceStart) -> Result<ExitCode, ServiceStartError> {
+fn start_and_run(start: &ServiceStart) -> Result<ExitCode, ServiceStartError> {
     restrict_library_search().map_err(ServiceStartError::LibrarySearch)?;
     let folder = stable_working_folder();
     std::env::set_current_dir(&folder)
         .map_err(|source| ServiceStartError::WorkingFolder { folder, source })?;
-    let home_folder = std::env::home_dir().ok_or(ServiceStartError::NoHome)?;
+    let home_folder = match start {
+        ServiceStart::Isolated(instance) => instance.isolated_home().map(Path::to_path_buf),
+        ServiceStart::LoginSession | ServiceStart::SystemService => std::env::home_dir(),
+    }
+    .ok_or(ServiceStartError::NoHome)?;
     let data_folder = data_folder(&home_folder);
-    create_missing_private_folders(&data_folder).map_err(|source| {
-        ServiceStartError::DataFolder {
-            folder: data_folder.clone(),
-            source,
-        }
-    })?;
+    let folder_error = |source| ServiceStartError::DataFolder {
+        folder: data_folder.clone(),
+        source,
+    };
+    if matches!(start, ServiceStart::Isolated(_)) {
+        check_isolated_data_folder(&data_folder).map_err(folder_error)?;
+    }
+    create_missing_private_folders(&data_folder).map_err(folder_error)?;
     // Before the log opens, so a second start writes nothing to the first one's log.
     let data_folder_lock = DataFolderLock::take(&data_folder).map_err(|error| match error {
         DataFolderLockError::Held(held) => ServiceStartError::AlreadyRunning(held.into()),
@@ -195,7 +282,7 @@ fn start_and_run(start: ServiceStart) -> Result<ExitCode, ServiceStartError> {
 // the stop's drain bound. Fails with what went wrong before the daemon's start; from then on a
 // failure is logged and answers the failed exit.
 fn run_daemon(
-    start: ServiceStart,
+    start: &ServiceStart,
     home_folder: PathBuf,
     data_folder_lock: DataFolderLock,
     service_log_files: ServiceLogFiles,
@@ -209,13 +296,17 @@ fn run_daemon(
     install_tree_sitter_allocator();
     // Read once here, so the monotonic clock's zero is the start.
     monotonic_ns_now();
-    contain_daemon_descendants().map_err(ServiceStartError::Containment)?;
+    contain_daemon_descendants(start.instance()).map_err(ServiceStartError::Containment)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(RUNTIME_WORKER_THREADS)
         .enable_all()
         .build()
         .map_err(ServiceStartError::Runtime)?;
-    let run_folder = daemon_run_folder().map_err(ServiceStartError::RunFolder)?;
+    let run_folder = start
+        .instance()
+        .run_folder()
+        .map_err(ServiceStartError::RunFolder)?;
+    let is_isolated = matches!(start, ServiceStart::Isolated(_));
     let process_identity = process_identity(std::process::id())
         .map_err(ServiceStartError::ProcessIdentity)?
         .ok_or_else(|| {
@@ -240,10 +331,28 @@ fn run_daemon(
         ),
         // The test's service keeps its secrets plain in its own items file, so no call reaches
         // the person's keychain.
-        ServiceStart::Isolated => (
-            ProviderBaseEnvironment::Given(Arc::from(service_environment())),
-            Arc::new(PlainItemsFile),
-        ),
+        ServiceStart::Isolated(_) => {
+            let mut environment = service_environment();
+            let rules = PathRules::NATIVE;
+            let home_name = rules.home_environment_name();
+            let provider_names = ReservedEnvironmentNames::of_providers(PROVIDERS);
+            environment.retain(|(name, _)| {
+                let key = rules.environment_name_key(name);
+                key != home_name
+                    && !provider_names
+                        .names()
+                        .iter()
+                        .any(|reserved| rules.environment_name_key(reserved) == key)
+            });
+            environment.push((
+                home_name.to_owned(),
+                home_folder.to_string_lossy().into_owned(),
+            ));
+            (
+                ProviderBaseEnvironment::Given(Arc::from(environment)),
+                Arc::new(PlainItemsFile),
+            )
+        }
     };
     let (exit_code, drain_started) = runtime.block_on(async {
         let mut stop_request = match StopRequest::listen() {
@@ -272,9 +381,15 @@ fn run_daemon(
             stop,
             base_environment,
             credential_store,
-            runs_while_logged_out: start == ServiceStart::SystemService,
+            runs_while_logged_out: matches!(start, ServiceStart::SystemService),
+            is_isolated,
             service_log_files,
-            provider_registrations: PROVIDER_REGISTRATIONS,
+            // The isolated program serves fixtures that use the daemon without host providers.
+            provider_registrations: if is_isolated {
+                &[]
+            } else {
+                PROVIDER_REGISTRATIONS
+            },
         }))
         .await;
         let ran = match started {
@@ -360,4 +475,40 @@ fn report_start_failure(error: &ServiceStartError) {
         describe_error(error)
     );
     write_error_line(&report);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::path::{Path, PathBuf};
+
+    use rstest::rstest;
+    use sidekicks_contracts::daemon::data::DAEMON_LOCK_FILE_NAME;
+    use sidekicks_platforms::create_private_folder;
+    use sidekicks_recovery::database_file::WRITE_AHEAD_LOG_SUFFIX;
+    use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
+    use sidekicks_store::database::sibling_path;
+
+    use super::check_isolated_data_folder;
+
+    #[rstest]
+    #[case::lock(PathBuf::from(DAEMON_LOCK_FILE_NAME))]
+    #[case::wal(sibling_path(Path::new(DAEMON_DATABASE_FILE_NAME), WRITE_AHEAD_LOG_SUFFIX))]
+    fn an_isolated_data_folder_refuses_a_hard_link_to_another_store(#[case] leaf: PathBuf) {
+        let root = tempfile::tempdir().expect("a scratch folder");
+        let data = root.path().join("data");
+        create_private_folder(&data).expect("the private data folder is made");
+        let outside = root.path().join("outside");
+        fs::write(&outside, b"another store's file").expect("the outside file is written");
+        fs::hard_link(&outside, data.join(leaf)).expect("the fixture's hard link is made");
+
+        let refusal = check_isolated_data_folder(&data).expect_err("the hard link is refused");
+
+        assert_eq!(refusal.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            fs::read(&outside).expect("the outside file reads"),
+            b"another store's file"
+        );
+    }
 }

@@ -17,7 +17,8 @@ use windows_sys::Win32::Security::{
     CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, TOKEN_ACCESS_MASK, TOKEN_QUERY,
+    TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 
@@ -46,17 +47,9 @@ impl ProcessUser {
         Self::of_process(process.as_handle())
     }
 
-    // The user the token of `process` names.
-    fn of_process(process: BorrowedHandle<'_>) -> io::Result<Self> {
-        let mut raw_token: HANDLE = std::ptr::null_mut();
-        // SAFETY: the process handle is open, and the call writes a new token handle.
-        if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &raw mut raw_token) }
-            == FALSE
-        {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the handle was just opened and is owned by nothing else.
-        let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+    /// The user the token of the open process names. Fails if its token or user cannot be read.
+    pub(crate) fn of_process(process: BorrowedHandle<'_>) -> io::Result<Self> {
+        let token = open_process_token(process, TOKEN_QUERY)?;
         let mut length = 0_u32;
         // SAFETY: a null buffer of length 0 asks only for the length, which the call writes.
         unsafe {
@@ -202,4 +195,18 @@ impl Drop for UserOnlyDescriptor {
         // SAFETY: the descriptor came from the conversion, which allocated it with `LocalAlloc`.
         unsafe { LocalFree(self.0) };
     }
+}
+
+/// Opens the given process's token with `access`. Fails with the system's error if refused.
+pub(crate) fn open_process_token(
+    process: BorrowedHandle<'_>,
+    access: TOKEN_ACCESS_MASK,
+) -> io::Result<OwnedHandle> {
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the process handle is open, and the call writes a new token handle.
+    if unsafe { OpenProcessToken(process.as_raw_handle(), access, &raw mut raw_token) } == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful call opens the token handle and transfers ownership to the caller.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw_token) })
 }

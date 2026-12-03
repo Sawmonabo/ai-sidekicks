@@ -6,10 +6,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_platforms::{
-    DaemonRunFolder, RUN_FOLDER_FILE_MODE, RunFolderRefused, SocketPathEntry, askpass_socket_path,
+    DaemonRunFolder, EntryIdentity, RUN_FOLDER_FILE_MODE, RunFolderRefused, SocketPathEntry,
     check_private_run_folder, connect_socket, create_private_run_folder, read_socket_path_entry,
 };
 use sidekicks_std::file::atomic_write::{AtomicWriteError, write_file_atomically};
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::random_hex::random_hex;
 use tokio::task::JoinError;
 
@@ -58,22 +59,22 @@ pub(crate) fn mint_session_token() -> Result<String, getrandom::Error> {
 }
 
 /// Makes the run folder ready for the daemon's binds: creates it readable by the person alone,
-/// refuses one another account could reach, and removes the daemon's socket and the askpass
-/// program's socket where nobody answers on them. Fails with [`RunFolderError::AlreadyRunning`]
-/// when a daemon answers on either and with [`RunFolderError::NotASocket`] when anything else
-/// stands at either's path.
+/// refuses one another account could reach, and removes unanswered socket files for the daemon
+/// and, where bound, askpass. Returns [`RunFolderError::AlreadyRunning`] when either endpoint is
+/// serving and [`RunFolderError::NotASocket`] when another entry occupies a socket's path.
 pub(crate) async fn prepare_run_folder(run_folder: &DaemonRunFolder) -> Result<(), RunFolderError> {
     let folder_path = run_folder.folder_path.clone();
     let socket_paths = [
-        run_folder.socket_path.clone(),
-        askpass_socket_path(&run_folder.folder_path),
+        Some(run_folder.socket_path.clone()),
+        run_folder.askpass_socket_path(),
     ];
     let entries = tokio::task::spawn_blocking(move || {
         create_private_run_folder(&folder_path).map_err(RunFolderError::Folder)?;
         check_private_run_folder(&folder_path)?;
         socket_paths
-            .map(|path| read_socket_path_entry(&path).map(|entry| (path, entry)))
             .into_iter()
+            .flatten()
+            .map(|path| read_socket_path_entry(&path).map(|entry| (path, entry)))
             .collect::<io::Result<Vec<_>>>()
             .map_err(RunFolderError::LeftSocket)
     })
@@ -124,7 +125,7 @@ async fn clear_left_socket(path: &Path, entry: SocketPathEntry) -> Result<(), Ru
                 path: path.to_path_buf(),
             });
         }
-        SocketPathEntry::Socket => {}
+        SocketPathEntry::Socket(_) | SocketPathEntry::NamedPipe => {}
     }
     match connect_socket(path).await {
         Ok(_answering) => Err(DaemonAlreadyRunningError {
@@ -133,16 +134,29 @@ async fn clear_left_socket(path: &Path, entry: SocketPathEntry) -> Result<(), Ru
         }
         .into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        // A socket file with no listener behind it is a crashed daemon's.
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-            match tokio::fs::remove_file(path).await {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    Err(RunFolderError::LeftSocket(error))
-                }
-                _ => Ok(()),
-            }
+            let SocketPathEntry::Socket(identity) = entry else {
+                return Err(RunFolderError::LeftSocket(error));
+            };
+            let path = path.to_path_buf();
+            tokio::task::spawn_blocking(move || remove_left_socket_file(path, identity))
+                .await
+                .map_err(RunFolderError::Interrupted)?
         }
         Err(error) => Err(RunFolderError::LeftSocket(error)),
+    }
+}
+
+fn remove_left_socket_file(path: PathBuf, identity: EntryIdentity) -> Result<(), RunFolderError> {
+    match read_socket_path_entry(&path).map_err(RunFolderError::LeftSocket)? {
+        SocketPathEntry::Socket(current) if current == identity => std::fs::remove_file(&path)
+            .none_if_missing()
+            .map(drop)
+            .map_err(RunFolderError::LeftSocket),
+        SocketPathEntry::Socket(_) | SocketPathEntry::Absent => Ok(()),
+        SocketPathEntry::Other | SocketPathEntry::NamedPipe => {
+            Err(RunFolderError::NotASocket { path })
+        }
     }
 }
 
@@ -154,7 +168,7 @@ mod tests {
         bind_socket_listener, create_private_folder, read_socket_path_entry,
     };
 
-    use super::{RunFolderError, prepare_run_folder};
+    use super::{RunFolderError, prepare_run_folder, remove_left_socket_file};
 
     // Fails when anything but a socket at the socket's path is probed, where a connect refused on a
     // regular file would delete it.
@@ -165,12 +179,6 @@ mod tests {
         create_private_folder(&folder_path).expect("the run folder is made");
         let socket_path = folder_path.join("daemon.sock");
         std::fs::write(&socket_path, b"").expect("a regular file stands at the socket's path");
-        // Where the socket's path is a named pipe, a file never stands there.
-        if read_socket_path_entry(&socket_path).expect("the path reads") == SocketPathEntry::Socket
-        {
-            return;
-        }
-
         let result = prepare_run_folder(&DaemonRunFolder {
             token_path: folder_path.join("daemon.token"),
             status_path: folder_path.join("service-status.json"),
@@ -189,23 +197,35 @@ mod tests {
         );
     }
 
-    // Killed by the askpass socket dropped from the sockets the preparation clears: a crashed
-    // daemon's askpass socket then stays, and every later start fails as already running.
     #[tokio::test]
-    async fn a_crashed_daemon_s_askpass_socket_is_removed() {
-        if !CAN_BIND_A_SOCKET_LISTENER {
-            return;
-        }
+    async fn preparation_only_touches_askpass_where_it_binds_a_socket() {
         let scratch = tempfile::tempdir().expect("a scratch folder");
         let folder_path = scratch.path().join("run");
         create_private_folder(&folder_path).expect("the run folder is made");
         let askpass_path = askpass_socket_path(&folder_path);
-        // A listener dropped without removing its socket file, as a crashed daemon leaves it.
-        let mut listener =
-            bind_socket_listener(&askpass_path).expect("the test binds the askpass socket");
-        listener.do_not_reclaim_name_on_drop();
-        drop(listener);
-        assert!(askpass_path.exists(), "the dropped listener left its file");
+        if CAN_BIND_A_SOCKET_LISTENER {
+            let mut listener =
+                bind_socket_listener(&askpass_path).expect("the test binds the askpass socket");
+            listener.do_not_reclaim_name_on_drop();
+            drop(listener);
+            let SocketPathEntry::Socket(original) =
+                read_socket_path_entry(&askpass_path).expect("the stale socket reads")
+            else {
+                panic!("the dropped listener left a socket");
+            };
+            // Keep the former inode allocated while a second start replaces the socket.
+            std::fs::rename(&askpass_path, folder_path.join("original"))
+                .expect("the former socket moves aside");
+            let mut replacement =
+                bind_socket_listener(&askpass_path).expect("the replacement binds");
+            remove_left_socket_file(askpass_path.clone(), original)
+                .expect("the old socket is no longer at this name");
+            assert!(askpass_path.exists(), "the replacement socket is kept");
+            replacement.do_not_reclaim_name_on_drop();
+            drop(replacement);
+        } else {
+            std::fs::write(&askpass_path, b"user file").expect("the unused name holds a file");
+        }
 
         let result = prepare_run_folder(&DaemonRunFolder {
             token_path: folder_path.join("daemon.token"),
@@ -216,9 +236,16 @@ mod tests {
         .await;
 
         assert!(result.is_ok(), "{result:?}");
-        assert!(
-            !askpass_path.exists(),
-            "the askpass socket nobody answers on is removed"
-        );
+        if CAN_BIND_A_SOCKET_LISTENER {
+            assert!(
+                !askpass_path.exists(),
+                "the stale askpass socket is removed"
+            );
+        } else {
+            assert_eq!(
+                std::fs::read(&askpass_path).expect("the unused name still holds the file"),
+                b"user file"
+            );
+        }
     }
 }

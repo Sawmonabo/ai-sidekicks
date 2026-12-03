@@ -75,6 +75,7 @@ pub(crate) fn uninstall<Output: Write, ErrorOutput: Write>(
         // nothing unwritten; a service not running is already stopped.
         run_listening_for_ctrl_c(async |ctrl_c| {
             end_running_daemon(
+                &sidekicks_platforms::DaemonInstance::Account,
                 DaemonEndingVerb::Stop,
                 "could not stop the background service before removing it",
                 ctrl_c,

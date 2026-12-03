@@ -46,17 +46,6 @@ pub(crate) fn named_identity(path: &Path) -> io::Result<EntryIdentity> {
     open_file_identity(&open_entry(path)?)
 }
 
-// The entry at `path` itself, opened as std opens a path, so the entry is the one std made there;
-// the shares let a rename of the entry go on while the handle is open, and a folder opens only with
-// backup semantics.
-fn open_entry(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-}
-
 /// The identity of the open file `file`, equal to [`entry_identity`]'s of any name that still
 /// names it: the volume serial and the 128-bit file id. Fails with the system's error from the
 /// read.
@@ -74,4 +63,14 @@ pub fn open_file_identity(file: &File) -> io::Result<EntryIdentity> {
 pub(crate) fn is_marked_for_deletion(file: &File) -> io::Result<bool> {
     let standard: FILE_STANDARD_INFO = read_information(file, FileStandardInfo)?;
     Ok(standard.DeletePending)
+}
+
+/// Opens the entry itself for metadata reads without following a link. Fails with the system's
+/// open error.
+pub(crate) fn open_entry(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
 }

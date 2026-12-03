@@ -388,7 +388,12 @@ impl LoggedOutServiceUninstall for ServiceRegistration {
         program: &Path,
         arguments: Vec<OsString>,
     ) -> anyhow::Result<()> {
-        run_offline_mode(program, arguments).await
+        run_offline_mode(
+            &sidekicks_platforms::DaemonInstance::Account,
+            program,
+            arguments,
+        )
+        .await
     }
 
     async fn flush_running_service(&self, ctrl_c: &mut CtrlCListener) -> anyhow::Result<()> {
@@ -397,6 +402,7 @@ impl LoggedOutServiceUninstall for ServiceRegistration {
 
     async fn end_running_service(&self, ctrl_c: &mut CtrlCListener) -> anyhow::Result<()> {
         end_running_daemon(
+            &sidekicks_platforms::DaemonInstance::Account,
             DaemonEndingVerb::Stop,
             "could not stop the background service before moving the secrets back",
             ctrl_c,
@@ -584,6 +590,7 @@ mod tests {
             steps: RefCell::new(Vec::new()),
         };
         let mut context = CommandContext {
+            instance: sidekicks_platforms::DaemonInstance::Account,
             stdout: Vec::new(),
             stderr: Vec::new(),
             is_stdout_styled: false,
@@ -633,6 +640,7 @@ mod tests {
             steps: RefCell::new(Vec::new()),
         };
         let mut context = CommandContext {
+            instance: sidekicks_platforms::DaemonInstance::Account,
             stdout: Vec::new(),
             stderr: Vec::new(),
             is_stdout_styled: false,

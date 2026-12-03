@@ -3,12 +3,11 @@
 //! pipe is busy, and checked to be served by a process of this account before the caller writes a
 //! byte, so a process of another account holding the name cannot pose as the daemon.
 
-use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
-use std::path::{Component, Path, Prefix};
+use std::path::Path;
 use std::time::Duration;
 
 use interprocess::local_socket::tokio::Stream;
@@ -18,6 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, SECURITY_IDE
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
 use crate::windows::process_user::ProcessUser;
+use crate::windows::socket::path::is_local_pipe_path;
 
 // The wait between two opens of a pipe whose every instance is busy, as tokio's own client waits.
 const PIPE_BUSY_WAIT: Duration = Duration::from_millis(50);
@@ -49,21 +49,6 @@ async fn connect_pipe_served_by(socket_path: &Path, user: &ProcessUser) -> io::R
     Ok(NamedPipeStream::try_from(pipe)
         .map_err(io::Error::from)?
         .into())
-}
-
-// Refuses remote hosts and ordinary files before opening the name under the process's account.
-fn is_local_pipe_path(path: &Path) -> bool {
-    let mut components = path.components();
-    let Some(Component::Prefix(prefix)) = components.next() else {
-        return false;
-    };
-    let (Prefix::DeviceNS(namespace) | Prefix::Verbatim(namespace)) = prefix.kind() else {
-        return false;
-    };
-    namespace.eq_ignore_ascii_case(OsStr::new("pipe"))
-        && matches!(components.next(), Some(Component::RootDir))
-        && matches!(components.next(), Some(Component::Normal(_)))
-        && components.next().is_none()
 }
 
 // Opens the pipe, again after each wait while every instance is busy.
@@ -109,62 +94,66 @@ fn check_pipe_server(pipe: &OwnedHandle, user: &ProcessUser) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
-    use std::path::Path;
+    use std::path::PathBuf;
+    use std::time::Duration;
 
+    use interprocess::local_socket::traits::tokio::Listener as _;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::windows::named_pipe::ServerOptions;
-    use windows_sys::Win32::Security::WinLocalSystemSid;
+    use windows_sys::Win32::Security::WinNullSid;
 
-    use super::connect_pipe_served_by;
+    use super::{connect_pipe_served_by, connect_socket};
     use crate::windows::process_user::ProcessUser;
+    use crate::{bind_socket_listener, pin_process_for_inspection, read_peer_process};
 
-    // A stand-in daemon of this account serves the pipe; a client that expects another account's
-    // server is refused before the stream exists, so the stand-in reads nothing, and a client that
-    // expects this account's carries its bytes.
     #[tokio::test]
-    async fn the_owner_check_refuses_another_account_s_server_before_a_byte() {
-        let name = format!(
-            r"\\.\pipe\ai-sidekicks-test-owner-check-{}",
+    async fn a_local_pipe_keeps_its_first_owner_and_checks_both_processes() {
+        let socket = PathBuf::from(format!(
+            r"\\.\pipe\ai-sidekicks-test-listener-{}",
             std::process::id()
-        );
-        let mut server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&name)
-            .expect("the stand-in serves the pipe");
-        let other_account = ProcessUser::of_well_known_account(WinLocalSystemSid);
+        ));
+        let listener = bind_socket_listener(&socket).expect("the local pipe binds");
+        let occupied = bind_socket_listener(&socket).expect_err("the first listener owns the pipe");
+        assert_eq!(occupied.kind(), ErrorKind::PermissionDenied);
 
-        let (connected, refused) = tokio::join!(
-            server.connect(),
-            connect_pipe_served_by(Path::new(&name), &other_account)
-        );
-        connected.expect("the refused client reached the stand-in");
-        let refusal = refused.expect_err("another account's server is refused");
-        let mut received = Vec::new();
-        server
-            .read_to_end(&mut received)
-            .await
-            .expect("the stand-in reads to the end");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let different_user = ProcessUser::of_well_known_account(WinNullSid);
+            let (refused, peer) = tokio::join!(
+                connect_pipe_served_by(&socket, &different_user),
+                listener.accept()
+            );
+            let mut peer = peer.expect("the refused client reached the pipe");
+            let refusal = refused.expect_err("a server with a different SID is refused");
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received)
+                .await
+                .expect("the refused client closes its end");
+            assert_eq!(refusal.kind(), ErrorKind::PermissionDenied, "{refusal:?}");
+            assert!(received.is_empty(), "the refused client wrote {received:?}");
+            drop(peer);
 
-        assert_eq!(refusal.kind(), ErrorKind::PermissionDenied, "{refusal:?}");
-        assert!(received.is_empty(), "the refused client wrote {received:?}");
+            let (client, server) = tokio::join!(connect_socket(&socket), listener.accept());
+            let mut client = client.expect("the same account can connect");
+            let mut server = server.expect("the listener accepts the client");
+            let peer = read_peer_process(&server)
+                .expect("the peer is verified")
+                .expect("the live peer is pinned");
+            let own = pin_process_for_inspection(std::process::id())
+                .expect("the test's process reads")
+                .expect("the test's process is live");
+            assert_eq!(
+                peer.record().expect("the peer's record"),
+                own.record().expect("our record")
+            );
 
-        server
-            .disconnect()
-            .expect("the stand-in lets the refused client go");
-        let this_account = ProcessUser::of_this_process().expect("this account reads");
-        let (connected, admitted) = tokio::join!(
-            server.connect(),
-            connect_pipe_served_by(Path::new(&name), &this_account)
-        );
-        connected.expect("the admitted client reached the stand-in");
-        let mut client = admitted.expect("this account's server is admitted");
-        client.write_all(b"token").await.expect("the client writes");
-        let mut read = [0_u8; 5];
-        server
-            .read_exact(&mut read)
-            .await
-            .expect("the stand-in reads");
-
-        assert_eq!(&read, b"token");
+            client.write_all(b"token").await.expect("the client writes");
+            let mut received = [0_u8; 5];
+            server
+                .read_exact(&mut received)
+                .await
+                .expect("the server reads");
+            assert_eq!(&received, b"token");
+        })
+        .await
+        .expect("the pipe serves the verified peer in time");
     }
 }

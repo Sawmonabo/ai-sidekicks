@@ -226,7 +226,8 @@ async fn the_erase_ends_every_recorded_service_a_draining_one_too_and_answers_ea
     let stop_recorded_services = PROVIDER_REGISTRATIONS
         .iter()
         .find(|registration| registration.descriptor.id == DESCRIPTOR.id)
-        .and_then(|registration| registration.stop_recorded_services)
+        .and_then(|registration| registration.recorded_services)
+        .map(|services| services.stop)
         .expect("Codex's entry ends its recorded services");
 
     let stopped = stop_recorded_services(&services.dependencies.data_folder).await;

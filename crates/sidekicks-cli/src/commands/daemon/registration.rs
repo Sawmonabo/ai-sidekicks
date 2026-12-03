@@ -320,6 +320,7 @@ mod tests {
         )))
         .context("could not read where the secrets are kept");
         let mut context = CommandContext {
+            instance: sidekicks_platforms::DaemonInstance::Account,
             stdout: Vec::new(),
             stderr: Vec::new(),
             is_stdout_styled: false,

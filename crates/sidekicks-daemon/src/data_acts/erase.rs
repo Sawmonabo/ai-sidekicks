@@ -33,7 +33,9 @@ use sidekicks_provider::account::homes::AccountHomesReadError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::daemon_stop::{DaemonStopIntent, RecordedServicesStop};
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_session::checkpoints::store::shadows::{every_volume_folder, owed_folders};
+use sidekicks_session::checkpoints::store::shadows::{
+    VolumeFolder, every_volume_folder, owed_folders,
+};
 use sidekicks_session::checkpoints::volume_folders::{VolumeFolderRemoval, remove_volume_folder};
 use sidekicks_store::credential_store::KeychainRefusal;
 use sidekicks_store::credential_store::items::SecretItems;
@@ -352,20 +354,10 @@ pub(crate) async fn stop_every_recorded_service(
 pub(crate) async fn remove_every_volume_folder(
     data_folder: &Path,
 ) -> Result<Vec<VolumeFolderLeft>, VolumeFoldersReadError> {
-    let database_path = data_folder.join(DAEMON_DATABASE_FILE_NAME);
+    let data_folder = data_folder.to_path_buf();
     let folders = tokio::task::spawn_blocking(
         move || -> Result<Vec<VolumeFolderLeft>, Box<dyn Error + Send + Sync>> {
-            if !database_path.try_exists()? {
-                return Ok(Vec::new());
-            }
-            let connection = open_database_reader(&database_path, VOLUME_FOLDERS_STATEMENTS)?;
-            let mut folders: Vec<_> = every_volume_folder(&connection)?
-                .into_iter()
-                .map(|(_session_id, folder)| folder)
-                .collect();
-            folders.extend(owed_folders(&connection)?);
-            drop(connection);
-            Ok(folders
+            Ok(read_volume_folders(&data_folder)?
                 .into_iter()
                 .filter_map(|folder| {
                     let removal_failure = match remove_volume_folder(&folder) {
@@ -385,6 +377,23 @@ pub(crate) async fn remove_every_volume_folder(
         .await
         .map_err(VolumeFoldersReadError::Ended)?
         .map_err(VolumeFoldersReadError::Read)
+}
+
+/// Reads the session folders and pending removals on other volumes.
+pub(super) fn read_volume_folders(
+    data_folder: &Path,
+) -> Result<Vec<VolumeFolder>, Box<dyn Error + Send + Sync>> {
+    let database_path = data_folder.join(DAEMON_DATABASE_FILE_NAME);
+    if !database_path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let connection = open_database_reader(&database_path, VOLUME_FOLDERS_STATEMENTS)?;
+    let mut folders: Vec<_> = every_volume_folder(&connection)?
+        .into_iter()
+        .map(|(_session_id, folder)| folder)
+        .collect();
+    folders.extend(owed_folders(&connection)?);
+    Ok(folders)
 }
 
 /// The erase's last steps: deletes every credential-store item the app made, runs

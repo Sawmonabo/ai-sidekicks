@@ -2,6 +2,7 @@
 //! step is held to the stop's deadline, and how the services a provider's records still name are
 //! ended with no daemon running.
 
+use std::io;
 use std::path::Path;
 
 use futures::future::BoxFuture;
@@ -33,6 +34,15 @@ pub struct RecordedServicesStopError {
 /// name, removing each record. Fails with [`RecordedServicesStopError`], holding every failure.
 pub type RecordedServicesStop =
     fn(&Path) -> BoxFuture<'static, Result<(), RecordedServicesStopError>>;
+
+/// Inspects or stops the lasting services a provider records under the data folder.
+#[derive(Clone, Copy)]
+pub struct RecordedServices {
+    /// Whether the folder holds a service record. Fails when the records cannot be listed.
+    pub has_records: fn(&Path) -> io::Result<bool>,
+    /// Ends each recorded service and removes its record, reporting any failures.
+    pub stop: RecordedServicesStop,
+}
 
 /// Runs `future` to its end, or until `deadline` where the daemon's stop gives one. Fails with
 /// `Elapsed` once the deadline cut it.

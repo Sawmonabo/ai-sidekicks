@@ -7,6 +7,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::SocketAddr;
 use std::path::Path;
 
+use crate::posix::entry_identity::identity_of;
 use crate::socket::path::{SocketPathEntry, SocketPathRefused};
 
 // The longest path a socket address holds: `sun_path`'s bytes less the NUL that ends it. Neither
@@ -35,7 +36,9 @@ pub fn check_socket_path(path: &Path) -> Result<(), SocketPathRefused> {
 /// error other than `NotFound`.
 pub fn read_socket_path_entry(path: &Path) -> io::Result<SocketPathEntry> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => Ok(SocketPathEntry::Socket),
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            Ok(SocketPathEntry::Socket(identity_of(&metadata)))
+        }
         Ok(_) => Ok(SocketPathEntry::Other),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SocketPathEntry::Absent),
         Err(error) => Err(error),
@@ -56,6 +59,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     use super::{check_socket_path, read_socket_path_entry, short_socket_folder};
+    use crate::entry_identity;
     use crate::socket::path::{SocketPathEntry, SocketPathRefused};
 
     // Written out rather than read from the struct, so a wrong measure of `sun_path` fails here.
@@ -88,8 +92,11 @@ mod tests {
         std::os::unix::fs::symlink(scratch.path().join("missing"), &link)
             .expect("the link is made");
 
+        let identity = entry_identity(&at_limit)
+            .expect("the socket's identity reads")
+            .identity;
         for (path, expected) in [
-            (at_limit, SocketPathEntry::Socket),
+            (at_limit, SocketPathEntry::Socket(identity)),
             (file, SocketPathEntry::Other),
             (link, SocketPathEntry::Other),
             (scratch.path().join("missing"), SocketPathEntry::Absent),

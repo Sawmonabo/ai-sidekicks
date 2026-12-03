@@ -1,35 +1,27 @@
-//! What the tests of the built program share: a home, temporary folder and runtime folder of a
-//! test's own, the built daemon program and the launcher that starts it apart from the account,
-//! the ending of the daemon a test started, and readers of a run's output.
+//! The built CLI and daemon, a private home for an isolated service, and the ending of the
+//! service a test starts there.
 
 use std::env::consts::EXE_SUFFIX;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use serde::Deserialize;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_platforms::{
-    LeftoverSweep, PathRules, pin_identified_process, replace_file_atomically,
+    ISOLATED_HOME_OPTION, PathRules, create_new_private_folder, pin_identified_process,
+    prepare_windowless_command, short_socket_folder,
 };
 use tempfile::TempDir;
 
-/// The built CLI executable Cargo provides to integration tests.
-pub(crate) const CLI_PROGRAM: &str = env!("CARGO_BIN_EXE_sidekicks");
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// How long a process the test ends has between the stop and the kill.
-pub(crate) const STOP_GRACE: Duration = Duration::from_secs(5);
-
-// The daemon program's argument that starts the service apart from the account; the command line
-// cannot link the daemon's crate that names it, and a word the daemon does not know ends its
-// program before any service starts.
-const ISOLATED_SERVICE_MODE: &str = "isolated-service";
-
-/// A home, temporary folder and runtime folder of the test's own, so nothing it starts reads or
-/// writes the person's.
+/// A home whose files and local service belong to one test.
 pub(crate) struct PrivateFolders {
-    root: TempDir,
+    home: PathBuf,
+    programs: PathBuf,
+    temporary: PathBuf,
+    _root: TempDir,
 }
 
 /// Ends the daemon these folders run, the one `daemon status --json` names, when it drops, so the
@@ -39,61 +31,33 @@ pub(crate) struct DaemonEnding<'a> {
 }
 
 impl PrivateFolders {
-    /// Makes the three folders in a new temporary folder, its name short enough that the daemon's
-    /// socket under the home fits the system's bound on a socket's path.
+    /// Makes an owner-private home under a short temporary path for the daemon's sockets.
     pub(crate) fn new() -> Self {
-        let root = tempfile::Builder::new()
-            .prefix("s")
-            .tempdir()
-            .expect("a temporary folder is made");
-        for name in ["h", "t", "x"] {
-            fs::create_dir(root.path().join(name)).expect("a private folder is made");
+        let root = short_socket_folder().expect("a short temporary folder is made");
+        let home = root.path().join("h");
+        let programs = home.join("bin");
+        let temporary = home.join("tmp");
+        create_new_private_folder(&home).expect("the private home is made");
+        create_new_private_folder(&programs).expect("the private search path is made");
+        create_new_private_folder(&temporary).expect("the private temporary folder is made");
+        Self {
+            home,
+            programs,
+            temporary,
+            _root: root,
         }
-        Self { root }
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        self.root.path()
+    /// This test's private home.
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
     }
 
-    /// Runs the built `sidekicks` with `arguments` on these folders, and answers how it ended.
+    /// Runs the isolated CLI command and answers how it ended.
     pub(crate) fn run_sidekicks(&self, arguments: &[&str]) -> Output {
-        Command::new(CLI_PROGRAM)
-            .args(arguments)
-            .env(
-                PathRules::NATIVE.home_environment_name(),
-                self.path().join("h"),
-            )
-            .env("TMPDIR", self.path().join("t"))
-            .env("XDG_RUNTIME_DIR", self.path().join("x"))
+        isolated_command(self, &self.home, arguments)
             .output()
             .expect("the program runs")
-    }
-
-    /// Writes `body` as an executable POSIX script `name` in the root, and answers its path.
-    pub(crate) fn write_script(&self, name: &str, body: &str) -> PathBuf {
-        let path = self.path().join(name);
-        replace_file_atomically(
-            &path,
-            format!("#!/bin/sh\n{body}\n").as_bytes(),
-            0o755,
-            LeftoverSweep::Unswept,
-        )
-        .expect("the script is written");
-        path
-    }
-
-    /// Writes a launcher that runs the built daemon program as the service apart from the account,
-    /// its secrets in the plain items file under these folders' home and never the account's
-    /// keychain, and answers its path: the `--daemon-path` of a test that starts a real service,
-    /// since the command starts its program with no argument. `exec` keeps the service the very
-    /// process the command started. Panics as [`built_daemon_program`] does.
-    pub(crate) fn write_isolated_daemon_launcher(&self) -> PathBuf {
-        let daemon = built_daemon_program();
-        self.write_script(
-            "isolated-daemon",
-            &format!("exec '{}' {ISOLATED_SERVICE_MODE}", path_text(&daemon)),
-        )
     }
 }
 
@@ -117,6 +81,35 @@ impl Drop for DaemonEnding<'_> {
     }
 }
 
+/// The built CLI with an explicit `home`, `arguments` and only the fixture's environment.
+pub(crate) fn isolated_command(
+    folders: &PrivateFolders,
+    home: &Path,
+    arguments: &[&str],
+) -> Command {
+    let mut command = Command::new(cli_program());
+    command
+        .arg(ISOLATED_HOME_OPTION)
+        .arg(home)
+        .args(arguments)
+        .current_dir(folders.home())
+        .env_clear()
+        .env(PathRules::NATIVE.home_environment_name(), folders.home())
+        .env("PATH", &folders.programs)
+        .env("TMPDIR", &folders.temporary)
+        .env("TEMP", &folders.temporary)
+        .env("TMP", &folders.temporary)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", system_root);
+    }
+    prepare_windowless_command(&mut command);
+    command
+}
+
 /// The process the daemon these folders run names in `daemon status --json`, or `None` when no
 /// status reads.
 pub(crate) fn read_process_identity(folders: &PrivateFolders) -> Option<ProcessIdentity> {
@@ -132,13 +125,17 @@ pub(crate) fn read_process_identity(folders: &PrivateFolders) -> Option<ProcessI
         .map(|status| status.process_identity)
 }
 
-/// The built daemon executable beside the built CLI. Panics when it is missing, since running
-/// this crate's tests by itself does not build the daemon.
+/// The built CLI executable the test runner names. Panics when the runner omits its path.
+pub(crate) fn cli_program() -> PathBuf {
+    PathBuf::from(std::env::var_os("CARGO_BIN_EXE_sidekicks").expect("the runner names the CLI"))
+}
+
+/// The built daemon executable beside the built CLI. Panics when it is missing.
 pub(crate) fn built_daemon_program() -> PathBuf {
-    let program = Path::new(CLI_PROGRAM).with_file_name(format!("sidekicks-daemon{EXE_SUFFIX}"));
+    let program = cli_program().with_file_name(format!("sidekicks-daemon{EXE_SUFFIX}"));
     assert!(
         program.is_file(),
-        "{} is missing: run `cargo build -p sidekicks-daemon` first",
+        "{} is missing: run `mbx test-cli-daemon` to build both programs",
         program.display()
     );
     program

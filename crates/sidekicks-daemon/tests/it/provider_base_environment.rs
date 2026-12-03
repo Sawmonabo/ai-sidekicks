@@ -3,7 +3,7 @@
 
 use std::fs;
 
-use crate::helpers::{short_home, start_ready_service};
+use crate::helpers::{ServiceHome, start_ready_service};
 
 // The startup file each kind of login shell reads from its home: zsh's, bash's, a POSIX shell's
 // and fish's.
@@ -19,7 +19,7 @@ const STARTUP_FILES: [&str; 4] = [
 // home, which writes the mark, before the start goes on.
 #[tokio::test]
 async fn the_service_a_test_starts_runs_no_login_shell() {
-    let home = short_home();
+    let home = ServiceHome::new();
     let mark = home.path().join("login-shell-ran");
     for startup_file in STARTUP_FILES {
         let path = home.path().join(startup_file);
@@ -29,7 +29,7 @@ async fn the_service_a_test_starts_runs_no_login_shell() {
             .expect("the startup file is written");
     }
 
-    let (_service, _standard_error) = start_ready_service(home.path()).await;
+    let (_service, _standard_error) = start_ready_service(&home).await;
 
     assert!(
         !mark.exists(),

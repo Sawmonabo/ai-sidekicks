@@ -44,7 +44,12 @@ async fn a_killed_crash_monitor_is_replaced_by_one_that_answers() {
     let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts");
     let socket_path = home.monitor_socket_path();
     let deadline = tokio::time::Instant::now() + TEST_WAIT;
-    let monitor = CrashMonitor::start(&spawner, &home.daemon_program, socket_path.clone());
+    let monitor = CrashMonitor::start(
+        &spawner,
+        &home.daemon_program,
+        socket_path.clone(),
+        home.home.path(),
+    );
     let mut progress = monitor.progress();
     let killed_id = tokio::time::timeout(
         FIRST_CONNECT_WAIT,

@@ -9,7 +9,7 @@ use process_wrap::tokio::{ChildWrapper, CommandWrap, CreationFlags, JobObject, K
 use tokio::process::Command;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-use crate::child_command::ChildEnd;
+use crate::child_command::{ChildEnd, prepare_windowless_command};
 use crate::windows::pinned_process::KILLED_EXIT_CODE;
 
 /// Whether a process is asked to stop by a signal it can answer: none exists here, so a caller
@@ -25,7 +25,7 @@ pub const CAN_LINK_A_SOCKET: bool = false;
 /// own job, which ends it at the daemon's end, a crash included, so `daemon_pid` is not read.
 /// Replaces any creation flags set before.
 pub fn prepare_child_command(command: &mut Command, _daemon_pid: u32) {
-    command.creation_flags(CREATE_NO_WINDOW);
+    prepare_windowless_command(command.as_std_mut());
 }
 
 /// Ends a console intermediary with its child's full exit code, after its resources are closed.

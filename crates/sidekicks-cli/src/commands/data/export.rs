@@ -48,7 +48,7 @@ pub(crate) fn export_data<Output: Write, ErrorOutput: Write>(
         })?;
     let stderr = &mut context.stderr;
     let numbers = LocalNumberFormat::read();
-    let exported = run_connected(async |connection, cancel| {
+    let exported = run_connected(&context.instance, async |connection, cancel| {
         let client = connection.client();
         // Not canceled by the token: an export the service started is canceled by its id below.
         let job_id = client

@@ -56,14 +56,16 @@ pub(crate) fn run_secrets_move_mode(destination: &str) -> ExitCode {
             &DaemonModeOutcome::failed(format!("the secrets have no place named {destination}")),
         );
     };
-    run_data_folder_mode("move", move |folders| move_secrets(folders, destination))
+    run_data_folder_mode("move", None, move |folders| {
+        move_secrets(folders, destination)
+    })
 }
 
 /// Runs `secrets check keychain`, holding no lock. Exits 0 once the login keychain took, gave back
 /// and deleted a value; exits 1 with `daemon.data.storeUnavailable` when it refused or kept another
 /// value, or, when the outcome cannot be written, that failure on standard error.
 pub(crate) fn run_keychain_check_mode() -> ExitCode {
-    run_data_folder_mode("check", |folders| async move {
+    run_data_folder_mode("check", None, |folders| async move {
         let secret_items = match login_session_secret_items(folders.data_folder) {
             Ok(secret_items) => secret_items,
             Err(outcome) => return outcome,

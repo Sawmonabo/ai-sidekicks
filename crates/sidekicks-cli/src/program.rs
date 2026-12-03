@@ -8,12 +8,16 @@ use std::any::Any;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
+#[cfg(feature = "test-support")]
+use std::path::PathBuf;
 
 use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::daemon::recovery::{
     DaemonRepairingDetails, DaemonRepairingLinePart, describe_daemon_repairing_line,
 };
+#[cfg(feature = "test-support")]
+use sidekicks_platforms::DaemonInstance;
 use sidekicks_platforms::{end_as_ctrl_c, service_registration};
 
 use crate::command_context::CommandContext;
@@ -33,6 +37,10 @@ use crate::local::number::LocalNumberFormat;
     arg_required_else_help = true
 )]
 pub(crate) struct Cli {
+    /// The private home of an isolated daemon instance.
+    #[cfg(feature = "test-support")]
+    #[arg(long, global = true, hide = true, value_name = "PATH")]
+    isolated_home: Option<PathBuf>,
     /// The command to run.
     #[command(subcommand)]
     command: Command,
@@ -68,6 +76,22 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
         Ok(cli) => cli,
         Err(refusal) => return report_parse_refusal(&refusal, context),
     };
+    #[cfg(feature = "test-support")]
+    {
+        context.instance = match cli.isolated_home.as_deref() {
+            None => DaemonInstance::Account,
+            Some(home) => match DaemonInstance::isolated(home) {
+                Ok(instance) => instance,
+                Err(error) => {
+                    let refusal = Cli::command().error(
+                        clap::error::ErrorKind::InvalidValue,
+                        format!("invalid --isolated-home {}: {error}", home.display()),
+                    );
+                    return report_parse_refusal(&refusal, context);
+                }
+            },
+        };
+    }
     let default_hook = panic::take_hook();
     panic::set_hook(Box::new(|_| {}));
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| run_command(cli.command, context)));
@@ -98,6 +122,8 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap
         let registration_command = ServiceRegistrationCommand::from_arg_matches(daemon)
             .map_err(|refusal| refusal.format(&mut command))?;
         return Ok(Cli {
+            #[cfg(feature = "test-support")]
+            isolated_home: matches.remove_one("isolated_home"),
             command: Command::Daemon(DaemonCommand::Registration(
                 registration,
                 registration_command,
@@ -112,6 +138,19 @@ fn run_command<Output: Write, ErrorOutput: Write>(
     command: Command,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
+    if context.instance.isolated_home().is_some()
+        && matches!(
+            command,
+            Command::Open(_) | Command::Daemon(DaemonCommand::Registration(..))
+        )
+    {
+        return Err(Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "this command requires the account daemon and cannot use --isolated-home",
+            )
+            .into());
+    }
     match command {
         Command::Crash(command) => run_crash_command(&command, context),
         Command::Daemon(command) => run_daemon_command(&command, context),

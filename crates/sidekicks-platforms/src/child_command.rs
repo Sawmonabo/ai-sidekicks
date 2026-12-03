@@ -4,7 +4,12 @@
 
 #[cfg(not(target_os = "linux"))]
 use std::io;
-use std::process::ExitStatus;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
+use std::process::{Command, ExitStatus};
+
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[cfg(unix)]
 use crate::posix::child_command::{exit_signal_name, exit_signal_number};
@@ -33,6 +38,16 @@ pub struct ChildExit {
     /// signal that ended the child, on Windows the end the daemon asked when it ended the child
     /// itself, or read from a lasting child's exit (`SIGTERM` for a stop, `SIGKILL` for a kill).
     pub signal_name: Option<String>,
+}
+
+/// Prepares a Windows child to start without opening a console window, replacing its creation
+/// flags. A command on macOS or Linux needs no preparation.
+pub fn prepare_windowless_command(
+    #[cfg(windows)] command: &mut Command,
+    #[cfg(unix)] _: &mut Command,
+) {
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
 }
 
 /// How the child whose exit is `status` ended, `asked_end` being the end the daemon asked when it

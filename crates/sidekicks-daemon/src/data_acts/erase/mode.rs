@@ -27,14 +27,16 @@ use sidekicks_shell::orphan::guard::sweep_left_orphans;
 use sidekicks_shell::orphan::sweep::OrphanSweepResult;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_store::credential_store::items::SecretItems;
+use sidekicks_store::credential_store::os::PlainItemsFile;
 use sidekicks_store::data_folder::lock::DataFolderLock;
 
 use crate::data_acts::erase::{
     DataEraseOutcome, erase_data, remove_every_volume_folder, stop_every_recorded_service,
 };
+use crate::data_acts::isolation::check_isolated_data_state;
 use crate::data_acts::mode_outcome::{
-    ModeFolders, hold_data_folder, login_session_secret_items, run_data_folder_mode,
-    store_unavailable,
+    ModeFolders, hold_data_folder, login_session_secret_items, mode_secret_items, not_started,
+    run_data_folder_mode, store_unavailable,
 };
 use crate::data_acts::provider_accounts::{
     ModeAccountsError, helper_mode_services, read_homes_to_erase,
@@ -45,17 +47,30 @@ use crate::data_acts::provider_accounts::{
 /// is held, `daemon.data.storeUnavailable` when the keychain cannot be emptied, both with nothing
 /// changed, an internal error naming each failure otherwise, an account left signed in among them,
 /// or, when the outcome cannot be written, that failure on standard error.
-pub(crate) fn run_data_erase_mode() -> ExitCode {
-    run_data_folder_mode("erase", erase_data_folder)
+pub(crate) fn run_data_erase_mode(isolated_home: Option<&Path>) -> ExitCode {
+    run_data_folder_mode("erase", isolated_home, |folders| {
+        erase_data_folder(folders, isolated_home.is_some())
+    })
 }
 
 // Takes the data folder and reaches the login session's secrets, then runs the erase's steps,
 // the providers' legs reading the bundle captured from the login shell.
-async fn erase_data_folder(folders: ModeFolders) -> DaemonModeOutcome<()> {
+async fn erase_data_folder(folders: ModeFolders, is_isolated: bool) -> DaemonModeOutcome<()> {
     let lock = match hold_data_folder(&folders.data_folder).await {
         Ok(lock) => lock,
         Err(outcome) => return outcome,
     };
+    if is_isolated {
+        if let Err(error) = check_isolated_data_state(&folders.data_folder).await {
+            return not_started("the isolated erase was refused", error.as_ref());
+        }
+        let secret_items =
+            match mode_secret_items(folders.data_folder.clone(), Arc::new(PlainItemsFile)) {
+                Ok(secret_items) => secret_items,
+                Err(outcome) => return outcome,
+            };
+        return finish_erase(&folders.data_folder, lock, &secret_items, Vec::new()).await;
+    }
     let secret_items = match login_session_secret_items(folders.data_folder.clone()) {
         Ok(secret_items) => secret_items,
         Err(outcome) => return outcome,
@@ -96,7 +111,7 @@ async fn erase_held_data_folder(
     }
     let recorded_stops = PROVIDER_REGISTRATIONS
         .iter()
-        .filter_map(|registration| registration.stop_recorded_services);
+        .filter_map(|registration| registration.recorded_services.map(|services| services.stop));
     for failure in stop_every_recorded_service(recorded_stops, data_folder).await {
         failures.push(not_ended(&failure));
     }
@@ -119,7 +134,16 @@ async fn erase_held_data_folder(
         )),
     }
 
-    // The lock file sits in the data folder, so it closes before the folder goes.
+    finish_erase(data_folder, lock, secret_items, failures).await
+}
+
+// Releases the lock before deleting its containing folder and reports anything the erase left.
+async fn finish_erase(
+    data_folder: &Path,
+    lock: DataFolderLock,
+    secret_items: &SecretItems,
+    mut failures: Vec<String>,
+) -> DaemonModeOutcome<()> {
     let close_data_folder = move || {
         drop(lock);
         async {}.boxed()

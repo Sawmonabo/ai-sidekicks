@@ -3,6 +3,8 @@
 
 use std::io;
 
+use crate::entry_identity::EntryIdentity;
+
 /// Why a path cannot name a local socket.
 #[derive(Debug, thiserror::Error)]
 pub enum SocketPathRefused {
@@ -25,8 +27,10 @@ pub enum SocketPathRefused {
 pub enum SocketPathEntry {
     /// Nothing: the path is free.
     Absent,
-    /// A socket, which a listener may still serve; a connect tells.
-    Socket,
+    /// A socket file with its identity, which a listener may still serve; a connect tells.
+    Socket(EntryIdentity),
+    /// A named pipe path, which holds no file and may or may not have a listener.
+    NamedPipe,
     /// A file, a folder, a link or anything else that is no socket.
     Other,
 }

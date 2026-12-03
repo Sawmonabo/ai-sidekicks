@@ -270,6 +270,21 @@ impl BunInstall {
         ))
     }
 
+    /// Uses an existing pinned program for an isolated daemon without starting a download.
+    pub(crate) async fn skip_download(&self) -> io::Result<()> {
+        let program = self
+            .bun_folder
+            .join(self.pin.version)
+            .join(self.pin.program_name);
+        let state = if tokio::fs::try_exists(&program).await? {
+            BunInstallState::Installed(program)
+        } else {
+            BunInstallState::Refused("Bun has not been supplied to the isolated service".to_owned())
+        };
+        self.state.send_replace(state);
+        Ok(())
+    }
+
     /// The install of `pin` into `tools_folder`, its archive downloaded through `client` from
     /// under `releases_url`; nothing runs until it is scheduled.
     pub(crate) fn new(

@@ -89,6 +89,12 @@ pub(crate) enum DaemonStartError {
     /// The client bun is fetched through could not be built.
     #[error("bun's download client could not be built")]
     BunClient(#[source] reqwest::Error),
+    /// The isolated instance could not inspect its local Bun program.
+    #[error("the isolated instance's Bun program could not be inspected")]
+    BunProgram(#[source] std::io::Error),
+    /// The isolated data cannot be used without reaching external state.
+    #[error("the isolated data could not be used")]
+    IsolatedData(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The thread that holds the machine awake could not start.
     #[error("the keep-awake hold's thread could not start")]
     KeepAwake(#[source] std::io::Error),

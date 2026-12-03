@@ -29,7 +29,7 @@ use sidekicks_contracts::daemon::status::{
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
-use sidekicks_platforms::service_registration;
+use sidekicks_platforms::{DaemonInstance, service_registration};
 use tokio_util::sync::CancellationToken;
 
 use crate::command_context::CommandContext;
@@ -73,13 +73,15 @@ pub(crate) fn show_status<Output: Write, ErrorOutput: Write>(
     } else {
         Some(LocalClock::read()?)
     };
-    let reply =
-        match run_connected(async |connection, cancel| read_status(connection, cancel).await) {
-            Ok(reply) => reply,
-            Err(failure) => return report_not_answering(failure, clock.is_some(), context),
-        };
+    let reply = match run_connected(&context.instance, async |connection, cancel| {
+        read_status(connection, cancel).await
+    }) {
+        Ok(reply) => reply,
+        Err(failure) => return report_not_answering(failure, clock.is_some(), context),
+    };
     let login_line = match clock {
-        Some(_) => read_status_login_start(&mut context.stderr)?.map(|start| start.line(true)),
+        Some(_) => read_status_login_start(&context.instance, &mut context.stderr)?
+            .map(|start| start.line(true)),
         None => None,
     };
     write_status(&reply, clock.as_ref(), login_line, &mut context.stdout)
@@ -88,7 +90,13 @@ pub(crate) fn show_status<Output: Write, ErrorOutput: Write>(
 /// Whether the service starts at login, for the text form; `None` on a system with no
 /// registration, and where the read failed, whose cause is written to `stderr` as a warning so
 /// the status still shows. Fails as that write does.
-fn read_status_login_start(stderr: &mut impl Write) -> io::Result<Option<LoginStart>> {
+fn read_status_login_start(
+    instance: &DaemonInstance,
+    stderr: &mut impl Write,
+) -> io::Result<Option<LoginStart>> {
+    if instance.isolated_home().is_some() {
+        return Ok(None);
+    }
     let Some(registration) = service_registration() else {
         return Ok(None);
     };
@@ -221,7 +229,8 @@ fn report_not_answering<Output: Write, ErrorOutput: Write>(
     if !is_not_answering {
         return Err(failure);
     }
-    if is_text && let Some(start) = read_status_login_start(&mut context.stderr)? {
+    if is_text && let Some(start) = read_status_login_start(&context.instance, &mut context.stderr)?
+    {
         let line = start.line(false);
         if start.is_turned_off() {
             writeln!(context.stderr, "{line}")?;
@@ -231,7 +240,7 @@ fn report_not_answering<Output: Write, ErrorOutput: Write>(
         writeln!(context.stdout, "{line}")?;
         context.stdout.flush()?;
     }
-    let file = match read_status_file(&mut context.stderr) {
+    let file = match read_status_file(&context.instance, &mut context.stderr) {
         Ok(Some(file)) => file,
         Ok(None) => return Err(failure),
         Err(unread) => return Err(failure.context(format!("{unread:#}"))),

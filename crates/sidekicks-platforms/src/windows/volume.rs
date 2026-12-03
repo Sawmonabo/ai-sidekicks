@@ -6,12 +6,14 @@ use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use windows_sys::Win32::Storage::FileSystem::{
     GetDriveTypeW, GetFinalPathNameByHandleW, GetVolumePathNameW, VOLUME_NAME_GUID,
 };
-use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+use windows_sys::Win32::System::WindowsProgramming::{
+    DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
+};
 
 use crate::volume::{Volume, VolumeId};
 use crate::windows::file_facts::open_for_attributes;
@@ -100,6 +102,26 @@ pub(crate) fn read_volume_root(path: &Path) -> io::Result<VolumeRoot> {
 pub(crate) fn is_remote_root(root: &VolumeRoot) -> bool {
     // SAFETY: a `VolumeRoot` is a live NUL-terminated string.
     unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+/// Whether `path` names a path on a local drive, checking the drive letter before opening the path.
+pub(crate) fn is_local_drive_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a live NUL-terminated drive root.
+    let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+    matches!(
+        drive_type,
+        DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
+    )
 }
 
 /// The volume GUID path (`\\?\Volume{…}\`) of the volume holding the open file or folder `file`,

@@ -101,6 +101,7 @@ windows-sys.features = [
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Console",
+  "Win32_System_Environment",
   "Win32_System_IO",
   "Win32_System_JobObjects",
   "Win32_System_Kernel",
@@ -125,6 +126,8 @@ rustix-openpty.workspace = true
 signal-hook.workspace = true
 
 [features]
+# The daemon's crash handler needs a Universal CRT import on GNU Windows.
+crash-handler = []
 # Helpers other crates' tests use: the per-platform programs a test runs in a terminal, the name
 # the harness gives a test (`harness_test_name`), the process's footprint and the `uptime` line the
 # search index's measurements read, a file whose removal the system refuses, a credential store

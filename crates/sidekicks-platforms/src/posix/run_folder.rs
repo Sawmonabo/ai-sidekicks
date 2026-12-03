@@ -13,17 +13,21 @@ use std::path::{Path, PathBuf};
 use nix::unistd::getuid;
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 
+use crate::entry_identity::EntryIdentity;
+use crate::posix::current_user::read_current_user_home;
+use crate::posix::entry_identity::entry_identity;
 use crate::posix::private_folder::create_private_folder;
-use crate::run_folder::{
-    DaemonRunFolder, RUN_FOLDER_NAME, RunFolderRefused, SERVICE_STATUS_FILE_NAME,
-    SESSION_TOKEN_FILE_NAME,
-};
+use crate::posix::socket::path::check_socket_path;
+use crate::run_folder::{DaemonRunFolder, RUN_FOLDER_NAME, RunFolderRefused, askpass_socket_path};
 
 // The local socket's file name in the run folder.
 const SOCKET_FILE_NAME: &str = "daemon.sock";
 
 // The run folder's name inside the service's data folder.
 const RUN_SUBFOLDER_NAME: &str = "run";
+
+// On Linux the session's runtime folder, whose account-daemon path starts beneath it.
+const RUNTIME_FOLDER_VARIABLE: &str = "XDG_RUNTIME_DIR";
 
 // The permission bits of the folder's group and other accounts.
 const OTHERS_PERMISSION_BITS: u32 = 0o077;
@@ -47,6 +51,63 @@ pub fn daemon_run_folder() -> io::Result<DaemonRunFolder> {
         |name| std::env::var_os(name),
         &home,
     ))
+}
+
+/// The home the user database gives this account, even if the process overrides its home.
+pub(crate) fn native_account_home() -> io::Result<PathBuf> {
+    read_current_user_home()
+}
+
+/// The account run folders an isolated home must avoid, from the native home and runtime roots.
+pub(crate) fn account_run_paths(account_home: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut folders = vec![resolve_daemon_run_folder(|_| None, account_home).folder_path];
+    if cfg!(target_os = "linux") {
+        let runtime_folders = [
+            Some(OsString::from(format!("/run/user/{}", getuid().as_raw()))),
+            std::env::var_os(RUNTIME_FOLDER_VARIABLE),
+        ];
+        for runtime in runtime_folders
+            .into_iter()
+            .flatten()
+            .filter(|path| !path.is_empty())
+        {
+            folders.push(std::path::absolute(join_name(runtime, RUN_FOLDER_NAME))?);
+        }
+    }
+    Ok(folders)
+}
+
+/// Resolves the run folder from the fixture home and its own Linux runtime root.
+pub(crate) fn isolated_run_folder(
+    home: &Path,
+    _identity: EntryIdentity,
+) -> io::Result<DaemonRunFolder> {
+    let runtime = home.join(RUN_SUBFOLDER_NAME).into_os_string();
+    let resolved = resolve_daemon_run_folder(
+        |name| (name == RUNTIME_FOLDER_VARIABLE).then(|| runtime.clone()),
+        home,
+    );
+    let parent = resolved
+        .folder_path
+        .parent()
+        .expect("the fixture run folder has a parent");
+    match entry_identity(parent) {
+        Ok(entry) if entry.is_folder => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the isolated run-folder parent {} is not a directory",
+                    parent.display()
+                ),
+            ));
+        }
+        Err(error) => return Err(error),
+    }
+    check_socket_path(&askpass_socket_path(&resolved.folder_path))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    Ok(resolved)
 }
 
 /// Makes the run folder at `folder`, and every missing folder above it, readable by its owner
@@ -99,7 +160,7 @@ pub(crate) fn resolve_daemon_run_folder(
     read_variable: impl Fn(&str) -> Option<OsString>,
     home: &Path,
 ) -> DaemonRunFolder {
-    let runtime_folder = read_variable("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
+    let runtime_folder = read_variable(RUNTIME_FOLDER_VARIABLE).filter(|value| !value.is_empty());
     let folder_path = match runtime_folder {
         Some(runtime_folder) if cfg!(target_os = "linux") => {
             join_name(runtime_folder, RUN_FOLDER_NAME)
@@ -108,12 +169,8 @@ pub(crate) fn resolve_daemon_run_folder(
             join_name(home.as_os_str().to_owned(), DAEMON_DATA_FOLDER_NAME).join(RUN_SUBFOLDER_NAME)
         }
     };
-    DaemonRunFolder {
-        socket_path: folder_path.join(SOCKET_FILE_NAME),
-        token_path: folder_path.join(SESSION_TOKEN_FILE_NAME),
-        status_path: folder_path.join(SERVICE_STATUS_FILE_NAME),
-        folder_path,
-    }
+    let socket_path = folder_path.join(SOCKET_FILE_NAME);
+    DaemonRunFolder::with_socket(folder_path, socket_path)
 }
 
 // `folder`, with one trailing `/` removed when it is longer than one byte, then `/` and `name`,

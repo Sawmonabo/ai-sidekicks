@@ -175,11 +175,16 @@ struct KeptPlace {
     place: PathBuf,
 }
 
-/// Runs the `database restore` mode with the backup folder as its sole argument.
-/// Writes the outcome as JSON and exits with failure if the restore or outcome write fails.
-pub fn run_database_restore(arguments: &[OsString], schema: &DatabaseSchema) -> ExitCode {
+/// Runs `database restore` on the account's home or the given test home.
+/// Writes the outcome as JSON and exits unsuccessfully when restore or outcome write fails.
+pub fn run_database_restore(
+    arguments: &[OsString],
+    schema: &DatabaseSchema,
+    isolated_home: Option<&Path>,
+) -> ExitCode {
     let outcome = match arguments {
-        [backup_folder] => match restore_from_home(Path::new(backup_folder), schema) {
+        [backup_folder] => match restore_from_home(Path::new(backup_folder), schema, isolated_home)
+        {
             Ok(()) => DaemonModeOutcome::Result(()),
             Err(RestoreError::Held(held)) => held.mode_refusal(),
             Err(missing @ RestoreError::Manifest { .. }) => DaemonModeOutcome::refused(
@@ -217,6 +222,7 @@ pub(crate) async fn restore_backup(
     home: &Path,
     backup_folder: &Path,
     schema: &DatabaseSchema,
+    is_isolated: bool,
 ) -> Result<(), RestoreError> {
     let data_folder = data_folder(home);
     let locked_folder = data_folder.clone();
@@ -251,7 +257,13 @@ pub(crate) async fn restore_backup(
         })?;
     let store = data_folder.join(DAEMON_DATABASE_FILE_NAME);
     check_destination(&store).await?;
-    let kept = check_kept_places(kept, &data_folder, backup_folder).await?;
+    let kept = check_kept_places(
+        kept,
+        &data_folder,
+        backup_folder,
+        is_isolated.then_some(home),
+    )
+    .await?;
     // The restored store's live runs end as a Stop ends them; the data folder's lock keeps the
     // service from writing the intent beside this one.
     StopIntentFile::new(&store)
@@ -274,13 +286,25 @@ pub(crate) async fn restore_backup(
         .map_err(RestoreError::Cleanup)
 }
 
-fn restore_from_home(backup_folder: &Path, schema: &DatabaseSchema) -> Result<(), RestoreError> {
-    let home = std::env::home_dir().ok_or(RestoreError::NoHome)?;
+fn restore_from_home(
+    backup_folder: &Path,
+    schema: &DatabaseSchema,
+    isolated_home: Option<&Path>,
+) -> Result<(), RestoreError> {
+    let home = isolated_home
+        .map(Path::to_path_buf)
+        .or_else(std::env::home_dir)
+        .ok_or(RestoreError::NoHome)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(RestoreError::Runtime)?
-        .block_on(restore_backup(&home, backup_folder, schema))
+        .block_on(restore_backup(
+            &home,
+            backup_folder,
+            schema,
+            isolated_home.is_some(),
+        ))
 }
 
 // The failure of the blocking `step` whose task ended before it finished.
@@ -435,6 +459,7 @@ async fn check_kept_places(
     kept: Vec<KeptPlace>,
     data_folder: &Path,
     backup_folder: &Path,
+    isolated_home: Option<&Path>,
 ) -> Result<Vec<KeptPlace>, RestoreError> {
     let Some(first) = kept.first() else {
         return Ok(kept);
@@ -456,6 +481,14 @@ async fn check_kept_places(
         let resolved = resolve_real_location(place)
             .await
             .map_err(RestoreError::MirrorList)?;
+        if let Some(home) = isolated_home
+            && !PathRules::NATIVE.is_within(home, &resolved)
+        {
+            return Err(RestoreError::MirrorList(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is outside the isolated home", place.display()),
+            )));
+        }
         if is_protected_store_place(data_folder, place)
             || is_protected_store_place(&data, &resolved)
             || paths_overlap(&backup, &resolved)

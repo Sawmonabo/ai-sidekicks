@@ -49,7 +49,7 @@ pub(crate) struct JobDeps {
     /// The service's backups, whose daily run is scheduled here.
     pub(crate) backups: Arc<Backups>,
     /// bun's install, whose first run is scheduled here.
-    pub(crate) bun: Arc<BunInstall>,
+    pub(crate) bun: Option<Arc<BunInstall>>,
     /// The service's own release version, which the crash reports name.
     pub(crate) version: ReleaseVersion,
     /// The sweep over every capture folder and owed folder.
@@ -166,7 +166,9 @@ pub(crate) async fn schedule_jobs(
         .schedule_daily(scheduler)
         .await
         .map_err(JobScheduleError::DailyBackup)?;
-    schedule_bun_install(bun, scheduler)?;
+    if let Some(bun) = bun {
+        schedule_bun_install(bun, scheduler)?;
+    }
     Ok(())
 }
 
