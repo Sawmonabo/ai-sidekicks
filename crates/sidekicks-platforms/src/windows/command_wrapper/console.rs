@@ -29,6 +29,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::w;
 
+use crate::windows::command_party::take_command_party_exit_reporter;
 use crate::windows::pinned_process::read_exit_code;
 use crate::windows::process_containment::{job_has_active_processes, set_job_limits};
 
@@ -58,6 +59,11 @@ pub(crate) fn run_command_console(
     on_ended: impl FnOnce(ExitStatus),
     on_output: impl FnMut(&[u8]) + Send + 'static,
 ) -> io::Result<ExitStatus> {
+    let reporter = take_command_party_exit_reporter()?;
+    let report_exit = |status| {
+        on_ended(status);
+        reporter.map_or(Ok(()), |reporter| reporter.report(status))
+    };
     let size = read_standard_input_window_size()?.unwrap_or(REDIRECTED_SIZE);
     let input_mode = RawStandardInput::enter()?;
     let output_mode = ConsoleMode::enter(
@@ -75,7 +81,7 @@ pub(crate) fn run_command_console(
         command,
         argument_zero,
         on_started,
-        on_ended,
+        report_exit,
         &mut console,
         input,
         &mut output,
@@ -94,7 +100,7 @@ fn relay(
     command: &Command,
     argument_zero: Option<&OsStr>,
     on_started: impl FnOnce(u32),
-    on_ended: impl FnOnce(ExitStatus),
+    report_exit: impl FnOnce(ExitStatus) -> io::Result<()>,
     console: &mut PseudoConsole,
     input: PipeWriter,
     output: &mut CopyThread,
@@ -117,7 +123,7 @@ fn relay(
         let releases_on_last_client = console.finish_attachment()?;
         wait_for_relay(Some(process.as_raw_handle()), &mut input, output)?;
         let status = ExitStatus::from_raw(read_exit_code(process.as_handle())?);
-        on_ended(status);
+        report_exit(status)?;
         // A console descendant can keep using its input and output after the initial command exits.
         if releases_on_last_client && job_has_active_processes(job.as_handle())? {
             wait_for_relay(None, &mut input, output)?;
