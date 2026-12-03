@@ -2,19 +2,21 @@
 //! party, and a party's records sealed and written where the channel reads them.
 
 use std::io::{BufReader, Lines};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 
 use hpke::Kem as _;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
-use sidekicks_platforms::{harness_test_name, pin_process_for_inspection};
+use sidekicks_platforms::{harness_test_name, link_program, pin_process_for_inspection};
 
 use super::{
     ChannelKem, ChannelPrivateKey, ChannelPublicKey, CommandChannel, DaemonRequest, Direction,
     PARTY_KEY_ARGUMENT_PREFIX, PartyId, PartyRecord, REQUESTS_FOLDER, open, parse_record_name,
     public_key_hex, record_context, record_name, seal, write_record,
 };
+use crate::command::askpass::command_askpass_program_path;
+use crate::command::wrapper::command_wrapper_program_path;
 
 /// The process a test starts as a party: it prints `ready <its id>`, starts a party of its own
 /// under it where `NESTED_KEY_VARIABLE` names that party's key, and waits for its input to end.
@@ -29,6 +31,17 @@ pub(crate) type KeyPair = (ChannelPrivateKey, ChannelPublicKey);
 /// A new party's keys.
 pub(crate) fn new_party_keys() -> KeyPair {
     ChannelKem::gen_keypair()
+}
+
+/// Links this test binary as the wrapper and askpass in `folder` and returns their paths.
+pub(crate) fn link_command_helpers(folder: &Path) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(folder).expect("the fixture's link folder is made");
+    let program = std::env::current_exe().expect("the fixture program");
+    let wrapper = command_wrapper_program_path(folder);
+    let askpass = command_askpass_program_path(folder);
+    link_program(&program, &wrapper).expect("the wrapper fixture is linked");
+    link_program(&program, &askpass).expect("the askpass fixture is linked");
+    (wrapper, askpass)
 }
 
 /// This test binary started as a party holding `keys`, its own party under it holding `nested`

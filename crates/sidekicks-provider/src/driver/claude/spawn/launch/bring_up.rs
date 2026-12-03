@@ -313,8 +313,8 @@ mod tests {
 
     use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
     use sidekicks_platforms::{
-        PathRules, RUNS_COMMAND_WRAPPER, Spawner, StandInAnswer, StandInProgram, link_program,
-        this_process, write_stand_in_program,
+        PathRules, RUNS_COMMAND_WRAPPER, Spawner, StandInAnswer, StandInProgram, this_process,
+        write_stand_in_program,
     };
     use sidekicks_std::port_registration::PortRegistration;
     use tokio::runtime::Handle;
@@ -324,11 +324,10 @@ mod tests {
         ClaudeSpawnBoundLegs, bring_up_claude_process,
     };
     use crate::background_work::BackgroundWorkForms;
-    use crate::command::askpass::command_askpass_program_path;
     use crate::command::channel::records::LineCapture;
+    use crate::command::channel::test_support::link_command_helpers;
     use crate::command::running_set::unbound_running_command_sets;
     use crate::command::waiting_checks::SystemInputWaitReader;
-    use crate::command::wrapper::command_wrapper_program_path;
     use crate::driver::CurrentProviderAccount;
     use crate::driver::PROVIDERS;
     use crate::driver::child_records::UnrecordedChildren;
@@ -370,11 +369,7 @@ mod tests {
             return;
         }
         let folder = tempfile::tempdir().expect("a test folder");
-        let fixture = std::env::current_exe().expect("the fixture program");
-        let wrapper_program = command_wrapper_program_path(folder.path());
-        let askpass_program = command_askpass_program_path(folder.path());
-        link_program(&fixture, &wrapper_program).expect("the wrapper fixture is linked");
-        link_program(&fixture, &askpass_program).expect("the askpass fixture is linked");
+        let (wrapper_program, askpass_program) = link_command_helpers(folder.path());
         let spawner = Spawner::new(Handle::current()).expect("a spawner");
         let command_output = Arc::new(PortRegistration::new("running commands"));
         command_output

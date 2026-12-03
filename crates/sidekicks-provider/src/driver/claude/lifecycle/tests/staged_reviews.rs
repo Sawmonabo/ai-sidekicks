@@ -8,7 +8,6 @@ use std::sync::Arc;
 use super::session_controls::{one_turn_outcome, one_turn_reply, opus_spend};
 use super::start_params;
 use crate::bounded_poll::poll_until;
-use crate::command::running_set::unbound_running_command_sets;
 use crate::driver::claude::run::routes::ClaudeBoundRun;
 use crate::driver::claude::session::scripted::binding_id;
 use crate::driver::claude::session::scripted::channel::ScriptedChannel;
@@ -29,6 +28,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::RUNS_COMMAND_WRAPPER;
 use sidekicks_workspace::git::process::test_git_runner;
 use sidekicks_workspace::git::process::test_repository::make_test_repository;
+
 // Lets the session's process run Claude Code's `code-review` skill.
 fn offer_review_skill(fixture: &ScriptedDriver, session_id: SessionId) {
     let parts = fixture.driver.composed_parts().expect("composed");
@@ -52,12 +52,7 @@ fn offer_review_skill(fixture: &ScriptedDriver, session_id: SessionId) {
 async fn the_stop_waits_out_a_staged_review_mid_turn_and_its_spend_is_recorded() {
     let fixture = ScriptedDriver::new();
     make_test_repository(&test_git_runner(), fixture.folder.path(), "work").await;
-    fixture
-        .services
-        .ports
-        .command_output
-        .register(unbound_running_command_sets())
-        .expect("the running commands register once");
+    fixture.register_running_commands();
     let session_id = fixture.create(&Arc::new(ScriptedChannel::default())).await;
     offer_review_skill(&fixture, session_id);
     let reported = ClaudeOneTurnReply {
@@ -117,12 +112,7 @@ async fn a_staged_reviews_command_is_stopped_and_moved_on_the_reviews_own_proces
         return;
     }
     let fixture = ScriptedDriver::new();
-    fixture
-        .services
-        .ports
-        .command_output
-        .register(unbound_running_command_sets())
-        .expect("the running commands register once");
+    fixture.register_running_commands();
     let session_process = Arc::new(ScriptedChannel::default());
     let session_id = fixture.create(&session_process).await;
     let parts = fixture.driver.composed_parts().expect("composed");

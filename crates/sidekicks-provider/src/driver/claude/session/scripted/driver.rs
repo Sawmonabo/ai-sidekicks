@@ -23,9 +23,11 @@ use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_platforms::RUNS_COMMAND_WRAPPER;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_std::scheduler::test_wall_clock::TestWallClock;
+use sidekicks_store::data_folder::program_link_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tempfile::TempDir;
@@ -43,6 +45,8 @@ use super::{
     scripted_posture, scripted_staged_changes,
 };
 use crate::bounded_poll::poll_until;
+use crate::command::channel::test_support::link_command_helpers;
+use crate::command::running_set::unbound_running_command_sets;
 use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::lifecycle::ClaudeDriver;
 use crate::driver::claude::session::permission_level::ClaudeCommandSandboxCheck;
@@ -338,6 +342,20 @@ impl ScriptedDriver {
     /// whose command sandbox cannot start.
     pub(crate) fn new() -> Self {
         Self::with_account_folders_and_sandbox_check(None, sandbox_cannot_run)
+    }
+
+    /// Records running commands and installs the real helper links where Claude Code uses a channel.
+    pub(crate) fn register_running_commands(&self) {
+        if RUNS_COMMAND_WRAPPER {
+            drop(link_command_helpers(&program_link_folder(
+                &self.services.data_folder,
+            )));
+        }
+        self.services
+            .ports
+            .command_output
+            .register(unbound_running_command_sets())
+            .expect("the running commands register once");
     }
 
     /// The driver whose accounts run on `account_folders`, else on Claude Code's default folder in
