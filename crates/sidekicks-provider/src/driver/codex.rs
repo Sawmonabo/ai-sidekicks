@@ -153,8 +153,6 @@ mod tools;
 mod transport;
 mod turn_evidence;
 mod usage_limit_signal;
-#[cfg(test)]
-mod vendored_schema;
 mod version;
 mod web_search;
 mod written_names;

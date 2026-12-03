@@ -1,19 +1,13 @@
-use std::error::Error;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::provider::account::record::{
     BillingMode, ProviderAccountHealthState, ProviderAccountId, ProviderAuthMode,
 };
-use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tempfile::TempDir;
@@ -31,11 +25,7 @@ use crate::driver::codex::service::supervisor::test_service::{
 use crate::driver::contract::account::{ProviderObservation, ProviderObserveLegs};
 use crate::driver::schema::schema_parts;
 use crate::driver::test_registry::NothingServed;
-use crate::port::usage_sink::{
-    MeteredUsage, PricedRequest, ProviderQuotaWindow, RecordedUsage, UsageSink,
-};
 use crate::runtime_binding::test_store::test_provider_account_id;
-use crate::usage_delta_accountant::UsageAxisCounts;
 
 /// Codex's refusal of a limits read.
 fn refused_limits_read() -> (&'static str, Value) {
@@ -64,80 +54,12 @@ fn signed_in_account_read() -> (&'static str, Value) {
     )
 }
 
-/// Each pushed set of quota windows the usage record took, with the account it was filed under; a
-/// whole set is the observer's to record, which no leg reaches.
-#[derive(Default)]
-struct RecordedWindows(Mutex<Vec<(ProviderAccountId, Vec<ProviderQuotaWindow>)>>);
-
-impl UsageSink for RecordedWindows {
-    fn record_metered(
-        &self,
-        _metered: MeteredUsage,
-    ) -> BoxFuture<'_, Result<Option<RecordedUsage>, Box<dyn Error + Send + Sync>>> {
-        async { Ok(None) }.boxed()
-    }
-
-    fn record_cost(
-        &self,
-        _request: PricedRequest,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async { Err("the recorded windows price no request".into()) }.boxed()
-    }
-
-    fn record_quota_windows(
-        &self,
-        _provider: ProviderId,
-        provider_account_id: ProviderAccountId,
-        windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.0).push((provider_account_id, windows));
-        async { Ok(()) }.boxed()
-    }
-
-    fn record_whole_quota_windows(
-        &self,
-        _provider: ProviderId,
-        _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async { Ok(()) }.boxed()
-    }
-
-    fn read_prior_emitted(
-        &self,
-        _session_id: SessionId,
-        _thread_id: String,
-    ) -> BoxFuture<'_, Result<UsageAxisCounts, Box<dyn Error + Send + Sync>>> {
-        async { Ok(UsageAxisCounts::default()) }.boxed()
-    }
-
-    fn read_thread_speed_at(
-        &self,
-        _session_id: SessionId,
-        _at: sidekicks_contracts::wire::instant::WireInstant,
-    ) -> BoxFuture<'_, Result<Option<String>, Box<dyn Error + Send + Sync>>> {
-        async { Ok(None) }.boxed()
-    }
-
-    fn read_run_at(
-        &self,
-        _session_id: SessionId,
-        _at: sidekicks_contracts::wire::instant::WireInstant,
-    ) -> BoxFuture<
-        '_,
-        Result<Option<sidekicks_contracts::run::id::RunId>, Box<dyn Error + Send + Sync>>,
-    > {
-        async { Ok(None) }.boxed()
-    }
-}
-
 /// A registered Codex account whose home's own service the test scripts, and the legs over a
 /// driver registry holding that service, every account resolving to another home, as the one the
 /// unpinned sessions run in.
 struct Fixture {
     legs: Arc<CodexAccountLegs>,
-    database: TestDatabase,
-    recorded: Arc<RecordedWindows>,
+    _database: TestDatabase,
     scripted: ScriptedCodexService,
     account_id: ProviderAccountId,
     folders: ProviderAccountFolders,
@@ -175,27 +97,19 @@ impl Fixture {
             codex_home: data_folder.path().join("unpinned"),
             kind: CodexHomeKind::Account(test_provider_account_id()),
         });
-        let recorded = Arc::new(RecordedWindows::default());
-        let usage = Arc::new(PortRegistration::new("usage"));
-        assert!(
-            usage
-                .register(Arc::clone(&recorded) as Arc<dyn UsageSink>)
-                .is_ok()
-        );
         let accounts = Arc::new(PortRegistration::new("provider account registry"));
         assert!(accounts.register(Arc::new(registry)).is_ok());
         let legs = CodexAccountLegs::new(
             CodexServiceRegistry::holding_on(&scripted, Arc::new(other_home)),
             Arc::clone(&scripted.dependencies),
-            CodexRateLimitFiling::new(usage),
+            CodexRateLimitFiling::new(Arc::new(PortRegistration::new("usage"))),
             accounts,
             Arc::new(NothingServed),
             Arc::new(PortRegistration::new("account home lock")),
         );
         Self {
             legs,
-            database,
-            recorded,
+            _database: database,
             scripted,
             account_id,
             folders: ProviderAccountFolders {
@@ -244,18 +158,6 @@ impl Fixture {
             answered
         );
         observed.expect("the read is answered")
-    }
-
-    // The account's stored reset credits.
-    fn reset_credits(&self) -> Option<i64> {
-        rusqlite::Connection::open(self.database.path())
-            .expect("the database opens")
-            .query_row(
-                "SELECT reset_credits_available FROM provider_accounts WHERE account_id = ?",
-                [self.account_id.as_str()],
-                |row| row.get(0),
-            )
-            .expect("the account's row reads")
     }
 }
 

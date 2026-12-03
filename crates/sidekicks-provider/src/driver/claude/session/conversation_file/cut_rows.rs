@@ -20,7 +20,7 @@ use serde::Deserialize;
 use crate::driver::claude::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
 use crate::driver::rewind::RewindTargetPresence;
 use crate::inbound_json::decode_inbound_json;
-use crate::lenient_json::{Lenient, LenientList, lenient_object, read_lenient};
+use crate::lenient_json::{LenientList, lenient_object, read_lenient};
 
 /// How much of the file one read takes, from its end back.
 const BLOCK_BYTES: u64 = 1024 * 1024;
@@ -381,17 +381,6 @@ mod tests {
             "type": entry_type,
             "uuid": uuid,
             "message": {"content": text},
-        })
-    }
-
-    // A prompt Claude Code took mid-turn, the person's message `source` sent as it.
-    fn steer(uuid: &str, parent: &str, source: &str, text: &str) -> Value {
-        json!({
-            "parentUuid": parent,
-            "isSidechain": false,
-            "type": "attachment",
-            "uuid": uuid,
-            "attachment": {"type": "queued_command", "source_uuid": source, "prompt": text},
         })
     }
 

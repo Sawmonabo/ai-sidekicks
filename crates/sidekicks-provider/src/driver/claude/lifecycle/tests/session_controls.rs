@@ -91,16 +91,6 @@ pub(super) fn counts(input: u64, output: u64) -> UsageAxisCounts {
     }
 }
 
-// The side questions answered so far.
-fn answered(fixture: &ScriptedDriver) -> usize {
-    fixture
-        .engine
-        .deliveries()
-        .iter()
-        .filter(|delivery| delivery.kind == "sessionEvent")
-        .count()
-}
-
 // The run ends the driver reported for `run_id`, in order.
 fn run_ends(fixture: &ScriptedDriver, run_id: RunId) -> Vec<RunStateEntry> {
     fixture

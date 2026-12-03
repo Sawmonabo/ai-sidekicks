@@ -5,12 +5,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use futures::future::BoxFuture;
 use serde_json::Value;
-use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_platforms::{pin_running_process, short_socket_folder};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -26,10 +23,8 @@ use crate::driver::codex::service::supervisor::test_service::{
     test_codex_service_dependencies, write_codex_service_script,
 };
 use crate::driver::codex::service::supervisor::{CodexProgramResolver, CodexServiceDependencies};
-use crate::driver::contract::error::DriverError;
 use crate::driver::daemon_stop::{DaemonStopIntent, daemon_stop_deadline};
 use crate::runtime_binding::test_store::test_provider_account_id;
-use crate::spawned_version::ResolvedProviderExecutable;
 
 mod end;
 
@@ -59,15 +54,13 @@ fn terminal_home(folder: &Path) -> CodexServiceHome {
 }
 
 /// What the services of one test run on: the stand-in as Codex, resolved through `program` when
-/// one is given, its exits and recoveries told on the two receivers; every stand-in the test
+/// one is given, its recoveries told on the receiver; every stand-in the test
 /// launched that still runs is ended when it drops.
 pub(super) struct StandInServices {
     /// The Codex home the services run on: the person's own folder, or an account's home.
     pub(super) home: CodexServiceHome,
     /// What the test's daemon runs its services on.
     pub(super) dependencies: Arc<CodexServiceDependencies>,
-    /// How each process that ended on its own ended.
-    pub(super) exits: mpsc::UnboundedReceiver<Option<ProcessExit>>,
     /// One message per service back after a crash.
     pub(super) recoveries: mpsc::UnboundedReceiver<()>,
     // The script the stand-in starts through, which ends its launches when it drops.
@@ -110,17 +103,6 @@ pub(super) fn stand_in_services_in(
     services_on(terminal_home(folder.path()), folder, program)
 }
 
-/// The services of one test on an account's home in a scratch folder of their own whose socket
-/// paths fit the system's bound on them, the stand-in resolved as it is.
-pub(super) fn account_stand_in_services() -> StandInServices {
-    let folder = short_socket_folder().expect("a scratch folder is made");
-    let home = account_home(
-        folder.path(),
-        CodexHomeKind::Account(test_provider_account_id()),
-    );
-    services_on(home, folder, |program| Arc::new(program))
-}
-
 /// The services of one test on an account's home of `kind` in a scratch folder of their own whose
 /// socket paths fit the system's bound on them, each home's stand-in on its own home and recording
 /// its requests.
@@ -153,15 +135,6 @@ pub(super) fn recorded_requests(services: &StandInServices, codex_home: &Path) -
         .collect()
 }
 
-/// The methods of the requests the service on `codex_home` under [`per_home_services`] was sent,
-/// in order.
-pub(super) fn recorded_methods(services: &StandInServices, codex_home: &Path) -> Vec<String> {
-    recorded_requests(services, codex_home)
-        .iter()
-        .map(|request| request["method"].as_str().unwrap_or_default().to_owned())
-        .collect()
-}
-
 /// The services of one test on `home` in `folder`, which they own, the stand-in resolved through
 /// what `program` makes of it.
 pub(super) fn services_on(
@@ -169,7 +142,7 @@ pub(super) fn services_on(
     folder: TempDir,
     program: impl FnOnce(TestCodexProgram) -> Arc<dyn CodexProgramResolver>,
 ) -> StandInServices {
-    let (heard, exits, recoveries) = ExitsHeard::new();
+    let (heard, _exits, recoveries) = ExitsHeard::new();
     let script = write_codex_service_script(folder.path(), APP_SERVER_STAND_IN, None);
     let dependencies = test_codex_service_dependencies(
         folder.path(),
@@ -186,7 +159,6 @@ pub(super) fn services_on(
     StandInServices {
         home,
         dependencies,
-        exits,
         recoveries,
         script,
         folder,
@@ -297,44 +269,6 @@ pub(super) async fn wait_for_end_and_record_removal(
     tokio::time::timeout(bound.saturating_sub(started_at.elapsed()), removed)
         .await
         .is_ok()
-}
-
-/// Marks every record kept for the folder draining, as a former daemon's start does once its ask
-/// to drain was delivered; answers how many it marked.
-pub(super) fn mark_kept_records_draining(services: &StandInServices) -> usize {
-    let home_record = home_record_file(services).lock().expect("the records lock");
-    let others = home_record.others().expect("the other records list");
-    let mut marked = 0;
-    for locked in std::iter::once(&home_record).chain(&others) {
-        if let Some(mut record) = locked.read().expect("the record reads") {
-            record.is_draining = true;
-            locked
-                .write(&record)
-                .expect("the record is marked draining");
-            marked += 1;
-        }
-    }
-    marked
-}
-
-/// A Codex program that resolves on its first call only, so a second service's start fails.
-pub(super) struct FirstResolveOnly {
-    /// The program the first call resolves.
-    pub(super) program: TestCodexProgram,
-    /// How many calls came.
-    pub(super) calls: AtomicUsize,
-}
-
-impl CodexProgramResolver for FirstResolveOnly {
-    fn resolve<'call>(
-        &'call self,
-        home: &'call CodexServiceHome,
-    ) -> BoxFuture<'call, Result<ResolvedProviderExecutable, DriverError>> {
-        if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
-            return self.program.resolve(home);
-        }
-        Box::pin(async { Err(DriverError::Internal("the second resolve fails".into())) })
-    }
 }
 
 /// A former daemon's planned restart cut short by its own restart: both services left running,

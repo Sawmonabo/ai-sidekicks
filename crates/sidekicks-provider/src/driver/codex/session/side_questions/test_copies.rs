@@ -191,95 +191,28 @@ pub(crate) async fn serve_unprofiled_copy(listener: Listener) -> Vec<Message> {
     later
 }
 
-/// How the copy's one turn ends.
-pub(crate) enum CopyTurnEnding {
-    /// Completed with [`ANSWER`].
-    Answered,
-    /// One usage reading of 1,000 input and 100 output tokens, then completed with [`ANSWER`].
-    MeteredThenAnswered,
-    /// Failed, Codex's policy having refused it.
-    RefusedByPolicy,
-}
-
-/// The words Codex refuses a turn under its policy with.
-pub(crate) const POLICY_REFUSAL: &str = "This request was flagged by the cyber policy.";
-
-/// Serves the copy's connection as Codex: its start, a fork of the stored conversation under
-/// `profile`, one turn ending as `ending` says; answers the fork's params once the daemon let the
-/// connection go.
-pub(crate) async fn serve_copy(
-    listener: Listener,
-    profile: String,
-    ending: CopyTurnEnding,
-) -> Map<String, Value> {
+/// Serves a fork of the stored conversation under `profile` and completes its turn with
+/// [`ANSWER`]. Returns the fork's params once the daemon lets the connection go.
+pub(crate) async fn serve_copy(listener: Listener, profile: String) -> Map<String, Value> {
     let (mut socket, fork, _turn) = open_copy(&listener, &profile).await;
-    if let CopyTurnEnding::MeteredThenAnswered = ending {
-        // The fork's total carries the stored conversation's restored figures beside its request.
-        let total = json!({"inputTokens": 51_000, "outputTokens": 2_100, "totalTokens": 53_100});
-        let last = json!({"inputTokens": 1_000, "outputTokens": 100, "totalTokens": 1_100});
-        send_on_socket(
-            &mut socket,
-            json!({"jsonrpc": "2.0", "method": "thread/tokenUsage/updated", "params": {
-                "threadId": COPY_THREAD,
-                "turnId": COPY_TURN,
-                "tokenUsage": {"total": total, "last": last},
-            }}),
-        )
-        .await;
-    }
-    let turn = match ending {
-        CopyTurnEnding::Answered | CopyTurnEnding::MeteredThenAnswered => {
-            send_on_socket(
-                &mut socket,
-                json!({"jsonrpc": "2.0", "method": "item/completed", "params": {
-                    "threadId": COPY_THREAD,
-                    "turnId": COPY_TURN,
-                    "item": {"type": "agentMessage", "id": "item-1", "text": ANSWER},
-                }}),
-            )
-            .await;
-            json!({"id": COPY_TURN, "items": [], "status": "completed"})
-        }
-        CopyTurnEnding::RefusedByPolicy => json!({
-            "id": COPY_TURN,
-            "items": [],
-            "status": "failed",
-            "error": {
-                "message": POLICY_REFUSAL,
-                "codexErrorInfo": "cyberPolicy",
-                "additionalDetails": null,
-                "misalignment": null,
-            },
-        }),
-    };
+    send_on_socket(
+        &mut socket,
+        json!({"jsonrpc": "2.0", "method": "item/completed", "params": {
+            "threadId": COPY_THREAD,
+            "turnId": COPY_TURN,
+            "item": {"type": "agentMessage", "id": "item-1", "text": ANSWER},
+        }}),
+    )
+    .await;
     send_on_socket(
         &mut socket,
         json!({"jsonrpc": "2.0", "method": "turn/completed", "params": {
             "threadId": COPY_THREAD,
-            "turn": turn,
+            "turn": {"id": COPY_TURN, "items": [], "status": "completed"},
         }}),
     )
     .await;
     // The copy is let go with its connection once its turn ended.
     while let Some(Ok(_message)) = socket.next().await {}
     fork
-}
-
-/// Serves the copy's connection as Codex through its turn's start and never ends the turn, and
-/// answers each later request, the let-go of the conversation among them, so a stop does not wait
-/// out its bound; answers the interrupt the daemon sent once it let the connection go.
-pub(crate) async fn serve_unended_copy(listener: Listener, profile: String) -> Value {
-    let (mut socket, _fork, _turn) = open_copy(&listener, &profile).await;
-    let interrupt = next_socket_request(&mut socket).await;
-    send_on_socket(&mut socket, json!({"id": interrupt["id"], "result": {}})).await;
-    while let Some(Ok(message)) = socket.next().await {
-        let Message::Text(text) = message else {
-            continue;
-        };
-        let request: Value = serde_json::from_str(&text).expect("the daemon sends JSON");
-        if request.get("id").is_some() {
-            send_on_socket(&mut socket, json!({"id": request["id"], "result": {}})).await;
-        }
-    }
-    interrupt
 }

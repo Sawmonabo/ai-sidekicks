@@ -468,20 +468,6 @@ mod tests {
     };
     use crate::driver::codex::session::errors::CodexError;
 
-    /// The deepest nesting `serde_json` reads: its limit is 128 levels, the 128th refused.
-    const DECODE_DEPTH: usize = 127;
-
-    /// One frame past tungstenite's own 16 MiB frame default.
-    const PAST_DEFAULT_FRAME_BYTES: usize = 17 * 1024 * 1024;
-
-    fn nested_to_decode_depth() -> String {
-        format!("{}{}", "[".repeat(DECODE_DEPTH), "]".repeat(DECODE_DEPTH))
-    }
-
-    fn past_default_frame() -> String {
-        format!("\"{}\"", "a".repeat(PAST_DEFAULT_FRAME_BYTES))
-    }
-
     #[tokio::test]
     async fn a_message_past_the_named_limit_is_refused_unsent_and_the_close_reads() {
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);

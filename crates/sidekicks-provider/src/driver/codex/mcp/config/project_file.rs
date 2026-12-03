@@ -385,27 +385,6 @@ args = ["--port", "4000"]  # spaced on purpose
 network_access = false
 "#;
 
-    // A project config whose servers sit in one inline table on the line that names them, a
-    // comment after it, between a top comment and a table behind its own comment.
-    const INLINE_SERVERS_CONFIG: &str = r#"# The project's own Codex settings.
-model = "o4"
-mcp_servers = { other = { command = "other-server", args = ["--port", "4000"] } } # per session
-
-# What the sandbox may reach.
-[sandbox_workspace_write]
-network_access = false
-"#;
-
-    // How the line that names the servers in an inline table starts.
-    const SERVERS_LINE_START: &str = "mcp_servers =";
-
-    // `text`'s lines but the one naming the servers inline.
-    fn lines_without_servers(text: &str) -> Vec<&str> {
-        text.lines()
-            .filter(|line| !line.starts_with(SERVERS_LINE_START))
-            .collect()
-    }
-
     fn server_name(name: &str) -> McpServerName {
         McpServerName::new(name.to_owned()).expect("a server name")
     }

@@ -292,14 +292,12 @@ mod tests {
     use serde_json::json;
     use sidekicks_contracts::run::id::RunId;
     use sidekicks_contracts::run::subagent::SubagentId;
-    use sidekicks_std::port_registration::PortRegistration;
 
     use crate::driver::codex::session::detached_conversation::CODEX_DETACHED_INTERRUPT_DEADLINE;
     use crate::driver::codex::session::errors::{CodexError, CodexUnansweredCause};
     use crate::driver::codex::session::test_fixture::TestCodexSession;
-    use crate::driver::run_control::{HelperStopOutcome, HelperStopParams, ReattachedHelper};
+    use crate::driver::run_control::{HelperStopOutcome, HelperStopParams};
     use crate::driver::test_registry::{new_run_id, new_session_id};
-    use crate::port::usage_sink::UsageSink;
 
     /// The helper's own conversation, which is its id.
     const HELPER_THREAD: &str = "helper-thread";
@@ -536,26 +534,5 @@ mod tests {
             session.scripted.script.sent.try_recv().is_err(),
             "nothing more was sent"
         );
-    }
-
-    // A usage record with no port registered, which bases a restored helper's usage at zero.
-    fn no_usage_record() -> PortRegistration<Arc<dyn UsageSink>> {
-        PortRegistration::new("usage")
-    }
-
-    // A helper re-attached after a restart, as the session's tree holds it, on its conversation
-    // `thread_id`.
-    fn reattached(run_id: RunId, thread_id: &str, parent: Option<&str>) -> ReattachedHelper {
-        let subagent_id = |id: &str| SubagentId::new(id.to_owned()).expect("a helper id");
-        ReattachedHelper {
-            run_id,
-            parent_run_id: new_run_id(),
-            subagent_id: subagent_id(thread_id),
-            parent_subagent_id: parent.map(subagent_id),
-            start_call_id: None,
-            provider_path: None,
-            model_id: None,
-            was_live: true,
-        }
     }
 }

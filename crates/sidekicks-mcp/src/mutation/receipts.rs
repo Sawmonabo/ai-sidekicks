@@ -541,15 +541,6 @@ pub(crate) mod tests {
             .expect("the saved check reads")
     }
 
-    fn count_bindings(database: &TestDatabase) -> i64 {
-        database
-            .reader()
-            .query_row("SELECT count(*) FROM mcp_server_bindings", [], |row| {
-                row.get(0)
-            })
-            .expect("the test counts the bindings")
-    }
-
     /// A digest depends on the receipt key, the idempotency key, the method and every member's
     /// value, never on member order, and is no plain hash of what it covers. Killed by a digest
     /// with no receipt key, with no idempotency key or method in its input, or over the members

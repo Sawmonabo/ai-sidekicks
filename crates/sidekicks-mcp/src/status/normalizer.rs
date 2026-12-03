@@ -298,13 +298,6 @@ mod tests {
         );
     }
 
-    // A session at `ROOT`, whose provider loads `docs` there.
-    fn attribution() -> McpSessionAttribution {
-        let table = Arc::new(McpAttributionTable::default());
-        load_at_root(&table, &["docs"]);
-        attribution_on(table, &[])
-    }
-
     // A session at `ROOT` attributed through `table`, that sent `tool_servers`.
     fn attribution_on(
         table: Arc<McpAttributionTable>,

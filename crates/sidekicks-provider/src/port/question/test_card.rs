@@ -181,12 +181,6 @@ impl QuestionCard {
         self.is_waiting_open_failing.store(true, Ordering::SeqCst);
     }
 
-    /// Fails each later record write before it reaches the card, as a write the store refused.
-    #[cfg(test)]
-    pub(crate) fn fail_records(&self) {
-        self.is_record_failing.store(true, Ordering::SeqCst);
-    }
-
     /// Fails each later settle of a kept answer, the question left open, as a write the store
     /// refused.
     pub fn fail_settles(&self) {

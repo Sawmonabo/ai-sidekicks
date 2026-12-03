@@ -1,36 +1,15 @@
 use std::fs;
 use std::path::Path;
 
-use super::{
-    ClaudeMcpConfigSources, ClaudeMcpRoot, ClaudePersonConfigFiles, read_claude_mcp_config,
-};
+use super::{ClaudeMcpConfigSources, ClaudePersonConfigFiles, read_claude_mcp_config};
 use crate::driver::mcp_server::read::McpServerSignInSettings;
 use serde_json::json;
-use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
-use sidekicks_contracts::place::PlacedPath;
-
-// A root at `folder`, read in place.
-fn attached_root(folder: &Path) -> ClaudeMcpRoot {
-    ClaudeMcpRoot {
-        root: PlacedPath {
-            path: FilesystemPath::new(folder.to_string_lossy().into_owned())
-                .expect("a scratch folder is a path the wire carries"),
-            place: None,
-        },
-        folder: folder.to_path_buf(),
-    }
-}
 
 fn write_json(file: &Path, value: &serde_json::Value) {
     fs::create_dir_all(file.parent().expect("a file sits in a folder"))
         .expect("the file's folder is made");
     fs::write(file, value.to_string()).expect("the file is written");
-}
-
-fn server_name(name: &str) -> McpServerName {
-    McpServerName::new(name.to_owned()).expect("a server name")
 }
 
 // A WebSocket server lists with its address and names too, and a remote entry's `oauth` members

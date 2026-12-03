@@ -106,13 +106,13 @@ impl Drop for OpenQuestion<'_> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::json;
     use tokio::time::{Duration, sleep};
 
     use crate::client::requests::STDIO_TOOL_CALL_IDLE_TIMEOUT;
     use crate::client::tasks::{McpTaskContact, McpToolCallEnd};
     use crate::client::test_server::{
-        CountingSink, Reply, Responder, TestServer, board_accepted, board_answer, board_form,
+        CountingSink, Reply, Responder, board_accepted, board_answer, board_form,
         call_tool_as_dispatched, contact, method_not_found, open_test_server, test_client,
         text_result, track_call,
     };
@@ -128,14 +128,6 @@ mod tests {
             "tools/call" => call(),
             _ => method_not_found(),
         })
-    }
-
-    /// Writes `message` from the server, unasked.
-    fn send(server: &TestServer, message: &Value) {
-        server
-            .unasked
-            .send(message.to_string())
-            .expect("the server is running");
     }
 
     // A question the person holds past the idle window keeps its call waiting, with no cancel and

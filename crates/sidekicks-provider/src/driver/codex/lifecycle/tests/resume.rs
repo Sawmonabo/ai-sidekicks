@@ -2,12 +2,10 @@
 //! binding, a loaded conversation joined as it runs, and a resume Codex refused while closing the
 //! conversation sent again.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::inspector::SessionContextReading;
-use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tempfile::TempDir;
 
@@ -22,34 +20,18 @@ use crate::driver::codex::transport::connection::scripted_service::ScriptedServi
 use crate::driver::schema::schema_parts;
 use crate::driver::session_control::{DriverResumeResult, LiveRunResume, ResumeSessionParams};
 use crate::driver::test_registry::{new_agent_id, new_session_id, test_driver_services};
-use crate::port::context_reading_publisher::ContextReadingPublisher;
-use crate::port::permission_ask::test_port::RecordedAsks;
 use crate::port::run_host::test_host::RecordingRunEngine;
-use crate::runtime_binding::store::{RuntimeBinding, RuntimeBindingStore};
+use crate::runtime_binding::store::RuntimeBinding;
 use crate::runtime_binding::test_store::{
     binding_input, compose_test_resume_params, open_store, spawn_config_on, spawned_build,
     test_provider_account_id,
 };
 
-/// Every context reading the driver publishes, in order.
-#[derive(Default)]
-struct CollectedReadings(Mutex<Vec<SessionContextReading>>);
-
-impl ContextReadingPublisher for CollectedReadings {
-    fn publish_context_reading(&self, reading: SessionContextReading) {
-        lock(&self.0).push(reading);
-    }
-}
-
 /// A driver on a scripted service, with the stores and ports a resume reaches, and a binding of
 /// [`TEST_THREAD`] to resume.
 struct ResumeHarness {
     scripted: ScriptedCodexService,
-    database: TestDatabase,
-    bindings: Arc<RuntimeBindingStore>,
-    engine: Arc<RecordingRunEngine>,
-    readings: Arc<CollectedReadings>,
-    asks: Arc<RecordedAsks>,
+    _database: TestDatabase,
     driver: CodexDriver,
     session_id: SessionId,
     binding: RuntimeBinding,
@@ -65,8 +47,6 @@ impl ResumeHarness {
         let database = TestDatabase::new(schema_parts());
         let bindings = Arc::new(open_store(&database).await);
         let engine = Arc::new(RecordingRunEngine::default());
-        let readings = Arc::new(CollectedReadings::default());
-        let asks = Arc::new(RecordedAsks::default());
         let mut services = test_driver_services();
         services.runtime_bindings = Arc::clone(&bindings) as _;
         let ports = &services.ports;
@@ -90,18 +70,6 @@ impl ResumeHarness {
                 .register(Arc::new(OneFolder(folder.path().join("work"))) as _)
                 .is_ok()
         );
-        assert!(
-            ports
-                .context_readings
-                .register(Arc::clone(&readings) as _)
-                .is_ok()
-        );
-        assert!(
-            ports
-                .permission_asks
-                .register(Arc::clone(&asks) as _)
-                .is_ok()
-        );
         let mut driver = CodexDriver::new(&services);
         driver.registry = CodexServiceRegistry::holding(&scripted);
         let mut input = binding_input(
@@ -116,11 +84,7 @@ impl ResumeHarness {
             .expect("the binding is recorded");
         Self {
             scripted,
-            database,
-            bindings,
-            engine,
-            readings,
-            asks,
+            _database: database,
             driver,
             session_id: new_session_id(),
             binding,

@@ -1,27 +1,24 @@
 //! A live session's close, the daemon's stop and an in-place resume that failed, through the
 //! driver.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_contracts::session::id::SessionId;
-use sidekicks_std::mutex_lock::lock;
 use tokio::time::Instant;
 
 use super::{LiveCodexSession, TEST_TURN, answer_stopping_request};
 use crate::driver::codex::run::start::CODEX_TURN_START_TIMEOUT;
 use crate::driver::codex::run::start::record::CodexTurnRequest;
 use crate::driver::codex::run::turn_end_waiters::CodexTurnEndDeadline;
-use crate::driver::codex::session::errors::{CodexError, CodexSessionSlotState};
+use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::session::inbound::codex_session_inbound;
-use crate::driver::codex::session::slots::{CodexSessionSlots, closing_session_refusal};
+use crate::driver::codex::session::slots::closing_session_refusal;
 use crate::driver::codex::session::state::CodexTurnMessage;
 use crate::driver::codex::session::test_fixture::{TEST_THREAD, turn_completed, turn_reply};
 use crate::driver::daemon_stop::DaemonStopIntent;
-use crate::driver::ports::ProcessGoneListener;
 use crate::driver::session_control::{CloseSessionParams, SessionCloseCause};
 use crate::driver::test_registry::{new_run_id, new_session_id};
 
@@ -270,18 +267,6 @@ fn assert_interrupted_before_let_go(methods: &[Value], turn_id: &str) {
             .count(),
         1
     );
-}
-
-/// What held a gone session's slot each time the queue heard its process gone.
-struct HeardGone {
-    slots: Arc<CodexSessionSlots>,
-    holders: Mutex<Vec<Option<CodexSessionSlotState>>>,
-}
-
-impl ProcessGoneListener for HeardGone {
-    fn process_gone(&self, session_id: SessionId) {
-        lock(&self.holders).push(self.slots.describe_holder(session_id));
-    }
 }
 
 // A one-message turn.

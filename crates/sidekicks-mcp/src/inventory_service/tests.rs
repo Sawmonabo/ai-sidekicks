@@ -31,7 +31,6 @@ use tokio::sync::oneshot;
 use super::McpInventoryService;
 use crate::binding::resolver::McpAttributionTable;
 use crate::schema::schema_parts;
-use crate::status::McpServerStatusTracker;
 use crate::status::machine_probe::McpMachineProbeGate;
 use crate::status::notices::McpNoticeBoard;
 use crate::test_inventory::open_test_inventory;
@@ -59,7 +58,6 @@ struct TestInventory {
     database: TestDatabase,
     provider: ProviderId,
     service: Arc<McpInventoryService>,
-    tracker: Arc<McpServerStatusTracker>,
     attribution: Arc<McpAttributionTable>,
     gate: Arc<McpMachineProbeGate>,
     /// The probe scope of each read the driver was asked, in order.
@@ -135,7 +133,6 @@ async fn open_inventory_over(answers: Vec<DriverAnswer>) -> TestInventory {
         database,
         provider,
         service: inventory.service,
-        tracker: inventory.tracker,
         attribution: inventory.attribution,
         gate: inventory.probe_gate,
         probes,

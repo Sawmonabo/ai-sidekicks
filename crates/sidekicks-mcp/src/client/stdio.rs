@@ -80,12 +80,9 @@ pub(crate) struct McpStdioServer {
 #[derive(Clone, Copy)]
 pub(crate) enum McpServerBaseEnvironment<'a> {
     /// A conversation command's, built for the session.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the session's tool-server connection opener starts its servers in it"
-        )
+    #[expect(
+        dead_code,
+        reason = "the session's tool-server connection opener starts its servers in it"
     )]
     Conversation(&'a ProviderEnvironmentRequest<'a>),
     /// A provider process's whole environment, which that provider starts its own servers in.

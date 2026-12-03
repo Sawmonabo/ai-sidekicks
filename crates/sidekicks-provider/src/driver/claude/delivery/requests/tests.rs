@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use sidekicks_contracts::wire::text::NonEmptyText;
 
 use super::ClaudeRequestSession;
 use crate::driver::claude::run::controls::claude_dialog_session;
@@ -19,10 +18,6 @@ fn tool_ask(tool_use_id: &str) -> Value {
         "input": {"command": "ls"},
         "tool_use_id": tool_use_id,
     })
-}
-
-fn text(text: &str) -> NonEmptyText {
-    NonEmptyText::new(text.to_owned()).expect("a test answer is text")
 }
 
 // Killed by handing on an ask Claude Code withdrew while its admission was in flight, and by
