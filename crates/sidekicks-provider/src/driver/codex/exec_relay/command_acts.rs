@@ -91,7 +91,11 @@ impl CodexDriver {
             }
             return Ok(StoppedCommandParties::default());
         };
-        let (stop, parties) = match relay.executor() {
+        let executor = relay.executor();
+        let exited = executor
+            .as_ref()
+            .and_then(|executor| executor.watch_started_exit(&command.executor_process_id));
+        let (stop, parties) = match executor {
             Some(executor) => {
                 relay
                     .stop_through_wrapper(
@@ -116,13 +120,25 @@ impl CodexDriver {
             &command.terminal_process_id,
         )
         .await?;
-        // Codex answers `terminated: false` for a terminal it no longer holds, as one the wrapper
-        // ended has been let go, so after the wrapper's end that answer is the stop done.
         if is_terminated || matches!(stop, WrapperStop::Ended) {
-            Ok(parties)
-        } else {
-            Err(not_stopped(&params.command_id).into())
+            return Ok(parties);
         }
+        // The terminal can end while the service is answering the stop. Match its own process
+        // even if the provider closes its item before the stop receives the answer.
+        if relay
+            .exited_command(params.session_id, &params.command_id)
+            .is_some_and(|ended| ended == command)
+        {
+            return Ok(parties);
+        }
+        if let Some(mut exited) = exited
+            && tokio::time::timeout(COMMAND_STOP_WAIT, exited.wait_for(Option::is_some))
+                .await
+                .is_ok_and(|result| result.is_ok())
+        {
+            return Ok(parties);
+        }
+        Err(not_stopped(&params.command_id).into())
     }
 
     // Stops the command `params` names, which the relay does not hold, as Codex's background
