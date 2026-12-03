@@ -1,7 +1,7 @@
 // Mount the working lead's composer on the app's event projection and settle its reads
 // before inspecting its controls.
 
-import { START_OF_LOG_POSITION } from "@ai-sidekicks/contracts/session/event-cursor";
+import { START_OF_LOG_POSITION } from "@ai-sidekicks/contracts/session/id";
 import type { ReactElement } from "react";
 
 import { renderSettled } from "../../helpers/app/harness.js";

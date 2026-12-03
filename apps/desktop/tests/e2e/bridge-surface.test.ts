@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import {
   MACHINE_SETTINGS_DEFAULTS,
   type MachineSettingsReading,
-} from "@ai-sidekicks/contracts/machine-settings";
+} from "@ai-sidekicks/contracts/machine/settings";
 
 import type { AppFacts } from "#shared/app-facts.js";
 import type { AppearanceChoice, AppearanceRecord, TextSize } from "#shared/appearance.js";
@@ -68,21 +68,13 @@ describe.skipIf(!bundleIsBuilt)("end-to-end — the bridge surface", () => {
               unsubscribe();
               reject(new Error("daemon.status never reported connected"));
             }, timeoutMs);
-            const unsubscribe = bridge.daemon.subscribe(
-              "daemon.status",
-              {},
-              (state) => {
-                if (state.connection.kind === "connected") {
-                  clearTimeout(timer);
-                  unsubscribe();
-                  resolve(state);
-                }
-              },
-              (end) => {
+            const unsubscribe = bridge.daemon.subscribeStatus((state) => {
+              if (state.connection.kind === "connected") {
                 clearTimeout(timer);
-                reject(new Error(`daemon.status ended: ${JSON.stringify(end)}`));
-              },
-            );
+                unsubscribe();
+                resolve(state);
+              }
+            });
           }),
         appUnderTest.bodyAllowance.boundedMs(IN_WINDOW_STEP_TIMEOUT_MS),
       );

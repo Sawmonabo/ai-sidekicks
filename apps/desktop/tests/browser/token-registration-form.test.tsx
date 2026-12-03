@@ -11,36 +11,23 @@ import { userEvent } from "vitest/browser";
 
 import { crossMacrotaskBoundary } from "../helpers/macrotask-boundary.js";
 
-import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderAccountRegisterResponse } from "@ai-sidekicks/contracts/provider/account/sign-in";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { TokenRegistrationForm } from "#renderer/features/settings/pages/providers/components/Token/TokenRegistrationForm.js";
 import type { ProviderAccountRegisterCall } from "#renderer/features/settings/pages/providers/sign-in/flow.js";
+import { account } from "#renderer/lib/provider-binding/account/reading.test-support.js";
 
 /** A secret no fixture, scenario, or component copy could produce by accident. */
 const TYPED_TOKEN = "zzq-never-echoed-token-8213";
 
+const PROVIDER = "codex" as ProviderId;
+const DISPLAY_LABEL = "A machine account";
+
 /** The reply a registration gets: the account, and no token member at all. */
 const REGISTERED: ProviderAccountRegisterResponse = {
-  account: {
-    accountId: "pa-0001" as ProviderAccountId,
-    provider: "codex",
-    displayLabel: "A machine account",
-    credentialGeneration: 1,
-    billingMode: "metered",
-    isDefault: false,
-    healthState: "indeterminate",
-    healthObservedAt: null,
-    observedAuthMode: null,
-    loggedInAt: null,
-    expectedReloginAtEstimate: null,
-    probeEnabled: true,
-    lastRefreshObservedAt: null,
-    windowStartEnabled: true,
-    wakeForWindowStartEnabled: false,
-    memoryImport: null,
-  },
+  account: account({ provider: PROVIDER, displayLabel: DISPLAY_LABEL }),
 };
 
 describe("browser — the provider-account token field is write-only in the engine", () => {
@@ -55,7 +42,7 @@ describe("browser — the provider-account token field is write-only in the engi
       <LiveAnnouncerProvider>
         <TokenRegistrationForm
           register={register}
-          provider="codex"
+          provider={PROVIDER}
           accounts={[]}
           secretsPlace="keychain"
         />
@@ -98,7 +85,7 @@ describe("browser — the provider-account token field is write-only in the engi
     expect(field.type).toBe("password");
     expect(field.autocomplete).toBe("off");
     await act(async () => {
-      await userEvent.fill(label, REGISTERED.account.displayLabel);
+      await userEvent.fill(label, DISPLAY_LABEL);
       await userEvent.fill(field, TYPED_TOKEN);
     });
     expect(field.value).toBe(TYPED_TOKEN);
