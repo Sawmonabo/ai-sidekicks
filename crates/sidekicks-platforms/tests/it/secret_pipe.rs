@@ -6,6 +6,7 @@ use std::io::Write as _;
 use std::process::Stdio;
 use std::time::Duration;
 
+use secrecy::ExposeSecret as _;
 use sidekicks_platforms::{
     Spawner, secret_pipe, take_inherited_secret, wrap_leading_child_command,
 };
@@ -93,7 +94,7 @@ async fn a_secret_reaches_the_child_on_its_inherited_pipe_alone() {
 fn secret_reading_stand_in() {
     let secret = take_inherited_secret(SECRET_VARIABLE).expect("the secret reads to its end");
     let mut printed = std::io::stdout().lock();
-    writeln!(printed, "hash={}", secret_hash(&secret)).expect("the hash prints");
+    writeln!(printed, "hash={}", secret_hash(secret.expose_secret())).expect("the hash prints");
     for (name, value) in std::env::vars_os() {
         writeln!(
             printed,
