@@ -151,12 +151,7 @@ async fn a_session_asks_copy_is_locked_down_and_the_persons_holds_no_tool_server
         .filter(|delivery| delivery.kind == "sessionEvent")
         .count();
     assert_eq!(published, 1, "only the person's answer reaches the stream");
-    let modes: Vec<_> = fixture
-        .starts
-        .take_one_turns()
-        .into_iter()
-        .map(|record| record.permission_mode)
-        .collect();
+    let modes = fixture.starts.take_one_turn_modes();
     assert_eq!(
         modes,
         [

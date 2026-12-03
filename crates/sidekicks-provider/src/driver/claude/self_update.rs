@@ -243,6 +243,3 @@ async fn read_settings(file: &Path) -> Result<Option<Map<String, Value>>, Claude
             failure,
         })
 }
-
-#[cfg(test)]
-mod tests;

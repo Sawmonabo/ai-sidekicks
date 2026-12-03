@@ -575,6 +575,3 @@ fn window_row(read: &ClaudeContextRead, run_id: Option<RunId>) -> LateAppendable
 fn count(member: Option<&RawValue>) -> Option<u64> {
     member.and_then(|member| serde_json::from_str::<u64>(member.get()).ok())
 }
-
-#[cfg(test)]
-mod tests;

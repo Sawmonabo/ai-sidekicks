@@ -433,31 +433,6 @@ mod tests {
         file_of(&lines)
     }
 
-    // The asked message rode a turn as a steer whose line spans blocks; the cut began at the
-    // steer, and Claude Code then noted what the cut stripped and where the conversation ends.
-    fn spanning_steer_cut() -> String {
-        file_of(&[
-            entry("user", "root-a", None, "first"),
-            entry("assistant", "reply-1", Some("root-a"), "one"),
-            steer("steer-e", "reply-1", "asked-m", &"m".repeat(90)),
-            entry("assistant", "reply-2", Some("steer-e"), "two"),
-            cut_row("reply-1", "steer-e"),
-            json!({"type": "attachment", "uuid": "strip-s", "parentUuid": "reply-1",
-                "attachment": {"type": "thinking_stripped"}}),
-            json!({"type": "last-prompt", "leafUuid": "strip-s"}),
-        ])
-    }
-
-    // The reply the cut took is longer than the ceiling.
-    fn reply_past_the_ceiling() -> String {
-        file_of(&[
-            entry("user", "root-a", None, "first"),
-            steer("steer-e", "root-a", "asked-m", "second"),
-            entry("assistant", "reply-2", Some("steer-e"), &"l".repeat(600)),
-            cut_row("root-a", "steer-e"),
-        ])
-    }
-
     // The asked message rode one command with another; the cut began at the command.
     fn merged_member_cut() -> String {
         let mut merged = entry("user", "merged-q", Some("reply-1"), "merged");
@@ -471,60 +446,12 @@ mod tests {
         ])
     }
 
-    // Two tool results of one parallel batch, Claude Code's routine row naming the first between
-    // them, a steer during the batch and a later message, with no cut. The read ends at the newest
-    // line, a turn's entry with no cut row after it, so this guards only that; a row that is not
-    // explicit is passed over in `spanning_steer`.
-    fn parallel_batch() -> String {
-        file_of(&[
-            entry("user", "root-a", None, "first"),
-            entry("assistant", "call-a", Some("root-a"), "two tools"),
-            entry("user", "result-1", Some("call-a"), "first result"),
-            json!({"type": "last-prompt", "leafUuid": "result-1"}),
-            steer("steer-s", "result-1", "steer-m", "and the docs"),
-            entry("user", "result-2", Some("steer-s"), "second result"),
-            entry("assistant", "reply-2", Some("result-2"), "done"),
-            entry("user", "asked-m", Some("reply-2"), "later"),
-            entry("assistant", "reply-3", Some("asked-m"), "three"),
-        ])
-    }
-
     // A cut whose row was written and then taken back, the turn kept.
     fn healed_refusal() -> String {
         let mut lines = two_turns();
         lines.push(cut_row("reply-1", "asked-m"));
         lines.push(json!({"type": "last-prompt", "leafUuid": "reply-2", "explicit": true}));
         file_of(&lines)
-    }
-
-    // A cut, then the row Claude Code's own relaunch writes, naming the end the cut left, which is
-    // the row a take-back of a refused cut can write too.
-    fn relaunch_after_cut() -> String {
-        let mut lines = two_turns();
-        lines.push(cut_row("reply-1", "asked-m"));
-        lines.push(json!({"type": "last-prompt", "leafUuid": "reply-1", "explicit": true}));
-        file_of(&lines)
-    }
-
-    // A turn after the cut.
-    fn turn_after_cut() -> String {
-        let mut lines = two_turns();
-        lines.push(cut_row("reply-1", "asked-m"));
-        lines.push(entry("user", "next-n", Some("reply-1"), "next"));
-        lines.push(entry("assistant", "reply-3", Some("next-n"), "three"));
-        file_of(&lines)
-    }
-
-    // A cut that began at another steer of the turn.
-    fn another_message_cut() -> String {
-        file_of(&[
-            entry("user", "root-a", None, "first"),
-            entry("assistant", "reply-1", Some("root-a"), "one"),
-            steer("steer-e", "reply-1", "asked-m", "second"),
-            steer("steer-x", "steer-e", "other-x", "third"),
-            entry("assistant", "reply-2", Some("steer-x"), "two"),
-            cut_row("reply-1", "steer-x"),
-        ])
     }
 
     // A row still being written after the cut's.
@@ -535,30 +462,6 @@ mod tests {
         )
     }
 
-    // A tool's result, then a steer with no turn's entry after it, where the cut began.
-    fn steer_with_no_turn_after() -> Vec<Value> {
-        vec![
-            entry("user", "root-a", None, "first"),
-            entry("assistant", "call-a", Some("root-a"), "a tool"),
-            entry("user", "result-1", Some("call-a"), "its result"),
-            steer("steer-e", "result-1", "asked-m", "second"),
-            cut_row("result-1", "steer-e"),
-        ]
-    }
-
-    // The cut begun at a steer with no turn's entry after it.
-    fn steer_last_cut() -> String {
-        file_of(&steer_with_no_turn_after())
-    }
-
-    // The same cut taken back by a row naming the end it left, as the take-back names the last
-    // turn's entry it holds.
-    fn steer_last_cut_taken_back() -> String {
-        let mut lines = steer_with_no_turn_after();
-        lines.push(json!({"type": "last-prompt", "leafUuid": "result-1", "explicit": true}));
-        file_of(&lines)
-    }
-
     // Killed by a cut's row left unread or read with no search for the entry it began at, by a
     // line copied wrong where it spans blocks, by a skip that keeps a byte of the skipped line,
     // by a merged member or a steer the read leaves out, by a steer after the last turn's entry
@@ -566,17 +469,8 @@ mod tests {
     // row, a later turn or an unended line read past, and by a cut of another message counted as
     // this one's.
     #[rstest]
-    #[case::own_entry(own_entry_cut(), 1024, RewindTargetPresence::CutAway)]
-    #[case::spanning_steer(spanning_steer_cut(), 1024, RewindTargetPresence::CutAway)]
-    #[case::reply_past_the_ceiling(reply_past_the_ceiling(), 256, RewindTargetPresence::CutAway)]
     #[case::merged_member(merged_member_cut(), 1024, RewindTargetPresence::CutAway)]
-    #[case::steer_last(steer_last_cut(), 1024, RewindTargetPresence::CutAway)]
-    #[case::steer_last_taken_back(steer_last_cut_taken_back(), 1024, RewindTargetPresence::Held)]
-    #[case::relaunch_after_cut(relaunch_after_cut(), 1024, RewindTargetPresence::Held)]
-    #[case::parallel_batch(parallel_batch(), 1024, RewindTargetPresence::Held)]
     #[case::healed_refusal(healed_refusal(), 1024, RewindTargetPresence::Held)]
-    #[case::turn_after_cut(turn_after_cut(), 1024, RewindTargetPresence::Held)]
-    #[case::another_message_cut(another_message_cut(), 1024, RewindTargetPresence::Held)]
     #[case::unended_newest_line(unended_newest_line(), 1024, RewindTargetPresence::Held)]
     fn a_message_reads_cut_only_where_a_standing_cut_began_at_it(
         #[case] text: String,

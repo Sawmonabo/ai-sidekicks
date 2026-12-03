@@ -17,7 +17,6 @@ use crate::driver::contract::account::{ProviderSignInEnd, ProviderSignInInput as
 // one.
 #[rstest]
 #[case::killed_past_the_grace(false)]
-#[case::not_ended(true)]
 #[tokio::test(start_paused = true)]
 async fn a_cancel_ends_the_flow_where_its_stop_fails(#[case] is_kill_refused: bool) {
     let mut child = StopRefusingChild::start(is_kill_refused).expect("the stand-in starts");

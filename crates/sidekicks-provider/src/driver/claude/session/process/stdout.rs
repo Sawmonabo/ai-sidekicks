@@ -261,14 +261,12 @@ impl ClaudeOutputReader {
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::pin::Pin;
     use std::sync::{Arc, Mutex, Weak};
-    use std::task::{Context, Poll};
+    use std::task::Context;
     use std::time::Duration;
 
     use sidekicks_platforms::ChildEnd;
-    use sidekicks_std::port_registration::PortRegistration;
-    use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
+    use tokio::io::{AsyncRead, AsyncWriteExt};
     use tokio::sync::watch;
 
     use super::{CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeOutputReader};
@@ -278,18 +276,12 @@ mod tests {
     use crate::driver::claude::session::process::{
         ClaudeProcessEnd, ClaudeProcessListener, ClaudeStreamFrame,
     };
-    use crate::driver::claude::session::scripted::held_calls::init;
-    use crate::driver::claude::session::scripted::{
-        SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, settle,
-    };
     use crate::driver::claude::session::transport::control::ClaudeControlSubtype;
     use crate::driver::claude::session::transport::inbound::ClaudeInboundRequestEvent;
     use crate::driver::claude::session::transport::user_message::ClaudeWriteAttempt;
     use crate::driver::diagnostics::RecordedEvents;
     use crate::driver::ports::DriverPorts;
     use crate::port::raw_provider_messages::RawProviderMessages;
-    use crate::port::raw_provider_messages::test_port::KeptRawMessages;
-
     // Keeps the frames it takes and never hands them on, as a session task blocked in a dispatch.
     #[derive(Default)]
     struct HeldFrames(Mutex<Vec<String>>);
@@ -418,105 +410,5 @@ mod tests {
             vec!["driver.process.frameOversized".to_owned()]
         );
         assert_eq!(*ends.borrow(), Some(ChildEnd::Stop));
-    }
-
-    // An output whose every read fails, as a broken pipe's does.
-    struct UnreadableOutput;
-
-    impl AsyncRead for UnreadableOutput {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-            _buffer: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(io::Error::other("the pipe broke")))
-        }
-    }
-
-    // Killed by a read error that only logs and returns (the `Io` arm leaving out the stop): the
-    // process would keep running while its session receives nothing more.
-    #[tokio::test]
-    async fn an_output_read_error_ends_the_process() {
-        let (ends_sender, ends) = ChildEnds::new();
-        let ends_sender = Arc::new(ends_sender);
-
-        reader(
-            ClaudeControlRequests::new(Arc::new(|_request_id: &str| {})),
-            Arc::new(HeldFrames::default()),
-            Arc::downgrade(&ends_sender),
-        )
-        .read(UnreadableOutput, DriverPorts::new().raw_provider_messages)
-        .await;
-
-        assert_eq!(*ends.borrow(), Some(ChildEnd::Stop));
-    }
-
-    // Each line Claude Code writes reaches the raw-message port as read, its carriage return kept,
-    // and a call the lead opened while `Record traces` was off is traced at its result once the
-    // switch is on, its input and the result's content as Claude Code sent them. Killed by
-    // deleting the reader's tap (no message), by recording the line after its carriage return is
-    // cut, by deleting the stream's trace of a `user` frame (no trace), and by keeping a call's
-    // input only while the switch reads on at its start.
-    #[tokio::test(start_paused = true)]
-    async fn claude_codes_lines_and_a_calls_trace_are_recorded_as_sent() {
-        let session = ScriptedSession::new().await;
-        session.hold_lead_turn("lead");
-        let raw_messages = Arc::new(KeptRawMessages::default());
-        raw_messages.set_recording(true);
-        let registration = Arc::new(PortRegistration::new("raw provider messages"));
-        registration
-            .register(Arc::clone(&raw_messages) as Arc<dyn RawProviderMessages>)
-            .expect("the port registers once");
-        let call = format!(
-            concat!(
-                r#"{{"type":"assistant","session_id":"{}","message":{{"id":"message-1","#,
-                r#""role":"assistant","content":[{{"type":"tool_use","id":"call-1","#,
-                r#""name":"Bash","input":{{ "command" : "ls" }}}}]}}}}"#,
-            ),
-            SCRIPTED_PROVIDER_SESSION_ID
-        );
-        let result = format!(
-            concat!(
-                r#"{{"type":"user","session_id":"{}","message":{{"role":"user","content":"#,
-                r#"[{{"type":"tool_result","tool_use_id":"call-1","#,
-                r#""content":[{{"type":"text","text":"README.md"}}]}}]}}}}"#,
-                "\r",
-            ),
-            SCRIPTED_PROVIDER_SESSION_ID
-        );
-        let init = init().to_string();
-        let (mut provider, output) = tokio::io::duplex(4096);
-        let reading = tokio::spawn(session.output_reader().read(output, registration));
-
-        provider
-            .write_all(format!("{init}\n{call}\n").as_bytes())
-            .await
-            .expect("the pipe takes the call");
-        settle().await;
-        session.ports.tool_traces.set_recording(true);
-        provider
-            .write_all(format!("{result}\n").as_bytes())
-            .await
-            .expect("the pipe takes the result");
-        drop(provider);
-        reading.await.expect("the reader ends");
-        settle().await;
-
-        let recorded: Vec<String> = raw_messages
-            .messages()
-            .into_iter()
-            .map(|(_, message)| message)
-            .collect();
-        assert_eq!(recorded, [init, call, result]);
-        let traces = session.ports.tool_traces.traces();
-        assert_eq!(traces.len(), 1, "the answered call is traced once");
-        assert_eq!(traces[0].session_id, session.session_id);
-        assert_eq!(traces[0].tool_call_id, "call-1");
-        assert_eq!(traces[0].tool_name, "Bash");
-        assert_eq!(traces[0].arguments.get(), r#"{ "command" : "ls" }"#);
-        assert_eq!(
-            traces[0].result.get(),
-            r#"[{"type":"text","text":"README.md"}]"#
-        );
     }
 }

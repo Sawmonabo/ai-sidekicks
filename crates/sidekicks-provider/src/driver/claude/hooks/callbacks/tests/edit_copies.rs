@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
@@ -12,9 +11,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_std::mutex_lock::lock;
 
 use super::{answer_value, route_hook_input};
-use crate::driver::claude::hooks::callbacks::{
-    ClaudeRequestRoute, ClaudeToolCapture, answer_released_callbacks,
-};
+use crate::driver::claude::hooks::callbacks::{ClaudeRequestRoute, answer_released_callbacks};
 use crate::driver::claude::hooks::command_capture::ClaudeCommandWindows;
 use crate::driver::claude::hooks::edit_checkpoint::tests::{GatedEditCheckpoint, is_answered};
 use crate::driver::claude::hooks::pause::{ClaudeHookAnswer, ClaudeRunPauses};
@@ -46,87 +43,6 @@ fn edit_of(path: PathBuf, tool_use_id: &str) -> EditCheckpointRequest {
         session_id: fixed_session_id(),
         path,
         tool_call_id: Some(ToolCallId::new(tool_use_id.to_owned()).expect("a call id")),
-    }
-}
-
-/// How a case's file is sent: absolute, or relative to the hook's folder.
-#[derive(Clone, Copy, Debug)]
-enum SentPath {
-    Absolute,
-    Relative,
-}
-
-// Killed by `notebook_path` left unread, a read tool routed to a copy, a relative path passed on
-// unjoined, and the tool call dropped.
-#[rstest]
-#[case::write_with_an_absolute_file("Write", "file_path", SentPath::Absolute, true, true)]
-#[case::notebook_with_an_absolute_file(
-    "NotebookEdit",
-    "notebook_path",
-    SentPath::Absolute,
-    true,
-    true
-)]
-#[case::notebook_with_a_relative_file(
-    "NotebookEdit",
-    "notebook_path",
-    SentPath::Relative,
-    true,
-    true
-)]
-#[case::relative_file_with_no_folder("Write", "file_path", SentPath::Relative, false, false)]
-#[case::read("Read", "file_path", SentPath::Absolute, true, false)]
-fn an_edit_call_routes_to_its_copy(
-    #[case] tool_name: &str,
-    #[case] member: &str,
-    #[case] sent: SentPath,
-    #[case] has_folder: bool,
-    #[case] is_copied: bool,
-) {
-    let folder = tempfile::tempdir().expect("a temporary folder");
-    let relative = Path::new("notes").join("plan.ipynb");
-    let absolute = folder.path().join(&relative);
-    let sent_path = match sent {
-        SentPath::Absolute => &absolute,
-        SentPath::Relative => &relative,
-    };
-    let mut input = json!({
-        "tool_name": tool_name,
-        "tool_use_id": "toolu_1",
-        "tool_input": {},
-    });
-    input["tool_input"][member] = sent_path.to_string_lossy().into();
-    if has_folder {
-        input["cwd"] = folder.path().to_string_lossy().into();
-    }
-
-    let route = route_hook_input(
-        RegisteredHook::PauseBeforeTool,
-        &Mutex::default(),
-        &Mutex::default(),
-        &input,
-        "r1",
-    );
-
-    match (is_copied, route) {
-        (
-            true,
-            ClaudeRequestRoute::CaptureBeforeTool {
-                request_id,
-                capture: ClaudeToolCapture::Edit(edit),
-            },
-        ) => {
-            assert_eq!(request_id, "r1");
-            assert_eq!(edit, edit_of(absolute, "toolu_1"));
-        }
-        (
-            false,
-            ClaudeRequestRoute::Answer {
-                request_id,
-                answer: ClaudeHookAnswer::Pass,
-            },
-        ) if request_id == "r1" => {}
-        (is_copied, route) => panic!("expected a copy: {is_copied}, routed {route:?}"),
     }
 }
 

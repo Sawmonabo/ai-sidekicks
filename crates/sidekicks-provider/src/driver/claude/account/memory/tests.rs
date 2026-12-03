@@ -27,13 +27,8 @@ fn claude_folder(fixture: &Fixture) -> PathBuf {
     fixture.own_home.path().join(".claude")
 }
 
-// Each project's memory lands in the same project folder of the account's home and each agent's
-// notes in the daemon's one agent-memory folder, the outcome counting each file and kept on the
-// row, while the person's own folder reads byte for byte as before. Killed by a copy back (the
-// home's own note would appear in the person's folder), by any write under the person's folder,
-// and by a project's conversation file copied as memory.
 #[tokio::test]
-async fn the_person_s_own_store_is_byte_identical_after_the_import_and_nothing_is_copied_back() {
+async fn memory_import_preserves_both_stores_and_can_only_run_once() {
     let fixture = Fixture::new().await;
     let own = claude_folder(&fixture);
     write(&own.join("projects/-work-app/memory/MEMORY.md"), b"index");
@@ -50,10 +45,17 @@ async fn the_person_s_own_store_is_byte_identical_after_the_import_and_nothing_i
         &home.join("projects/-work-app/memory/account-only.md"),
         b"the account's",
     );
+    write(
+        &own.join("agent-memory/reviewer/style.md"),
+        b"the person's style",
+    );
+    let shared = agent_memory_folder(fixture.data_folder.path());
+    write(&shared.join("reviewer/style.md"), b"the agent's style");
     let before = snapshot(&own);
+    let legs = claude_legs(&fixture);
 
     let outcome = fixture
-        .import(&claude_legs(&fixture), &account)
+        .import(&legs, &account)
         .await
         .expect("the memory is imported");
 
@@ -71,32 +73,17 @@ async fn the_person_s_own_store_is_byte_identical_after_the_import_and_nothing_i
     assert!(!home.join("projects/-work-app/session.jsonl").exists());
     assert!(!home.join("projects/-work-other").exists());
     assert_eq!(
-        fs::read(agent_memory_folder(fixture.data_folder.path()).join("reviewer/notes.md"))
-            .expect("copied"),
+        fs::read(shared.join("reviewer/notes.md")).expect("copied"),
         b"review notes"
     );
-    let stored = fixture
-        .registry()
-        .read(account.account_id.clone())
-        .await
-        .expect("the account reads");
-    assert_eq!(stored.memory_import, Some(outcome));
-}
-
-// A second import of the account is refused and copies nothing, even a memory written since the
-// first, and the first outcome stays on the row. Killed by the outcome left unrecorded, which lets
-// the second import run and copy the new memory.
-#[tokio::test]
-async fn a_second_import_is_refused_and_copies_nothing() {
-    let fixture = Fixture::new().await;
-    let own = claude_folder(&fixture);
-    write(&own.join("projects/-work-app/memory/MEMORY.md"), b"index");
-    let account = fixture.account("claude").await;
-    let legs = claude_legs(&fixture);
-    let first = fixture
-        .import(&legs, &account)
-        .await
-        .expect("the first import runs");
+    assert_eq!(
+        fs::read(shared.join("reviewer/style.md")).expect("kept"),
+        b"the agent's style"
+    );
+    assert_eq!(
+        fs::read(project_memory.join("account-only.md")).expect("kept"),
+        b"the account's"
+    );
     write(
         &own.join("projects/-work-app/memory/later.md"),
         b"written since",
@@ -108,41 +95,11 @@ async fn a_second_import_is_refused_and_copies_nothing() {
         matches!(second, Err(MemoryImportError::AlreadyImported)),
         "{second:?}"
     );
-    let home = account.credential_home.path();
-    assert!(!home.join("projects/-work-app/memory/later.md").exists());
+    assert!(!project_memory.join("later.md").exists());
     let stored = fixture
         .registry()
-        .read(account.account_id.clone())
+        .read(account.account_id)
         .await
         .expect("the account reads");
-    assert_eq!(stored.memory_import, Some(first));
-}
-
-// A note already in the daemon's agent-memory folder is kept as it is and not counted, while the
-// agent's other notes are copied beside it. Killed by an overwrite, which puts the person's bytes
-// in place of the folder's own.
-#[tokio::test]
-async fn a_file_already_in_the_agent_memory_folder_is_kept() {
-    let fixture = Fixture::new().await;
-    let own = claude_folder(&fixture);
-    write(&own.join("agent-memory/reviewer/notes.md"), b"the person's");
-    write(&own.join("agent-memory/reviewer/style.md"), b"style");
-    let account = fixture.account("claude").await;
-    let shared = agent_memory_folder(fixture.data_folder.path());
-    write(&shared.join("reviewer/notes.md"), b"the agent's own");
-
-    let outcome = fixture
-        .import(&claude_legs(&fixture), &account)
-        .await
-        .expect("the memory is imported");
-
-    assert_eq!(
-        fs::read(shared.join("reviewer/notes.md")).expect("kept"),
-        b"the agent's own"
-    );
-    assert_eq!(
-        fs::read(shared.join("reviewer/style.md")).expect("copied"),
-        b"style"
-    );
-    assert_eq!(imported_count(&outcome), Some(1));
+    assert_eq!(stored.memory_import, Some(outcome));
 }

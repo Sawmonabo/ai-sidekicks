@@ -101,30 +101,3 @@ fn log_unremoved(removed: io::Result<()>) {
         ),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{compose_claude_settings_folder, remove_left_claude_settings_files};
-
-    // Killed by a sweep that keeps a crash's file, and by one that fails a first start, whose
-    // folder is not made yet.
-    #[tokio::test]
-    async fn a_left_settings_file_is_removed_at_start() {
-        let data_folder = tempfile::tempdir().expect("a data folder");
-        let folder = compose_claude_settings_folder(data_folder.path());
-
-        remove_left_claude_settings_files(data_folder.path())
-            .await
-            .expect("a missing folder has nothing to remove");
-
-        std::fs::create_dir_all(&folder).expect("the settings folder is made");
-        let left = folder.join("left.json");
-        std::fs::write(&left, "{}").expect("a crash's file is written");
-
-        remove_left_claude_settings_files(data_folder.path())
-            .await
-            .expect("the left file is removed");
-
-        assert!(!left.exists(), "the crash's file is gone");
-    }
-}

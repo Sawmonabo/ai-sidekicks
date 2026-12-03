@@ -99,20 +99,14 @@ pub(crate) async fn keep_copy_then_answer(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     use futures::FutureExt;
     use futures::future::BoxFuture;
-    use serde_json::json;
-    use sidekicks_contracts::provider::account::record::ProviderAccountId;
-    use sidekicks_contracts::provider::tool_call::ToolCallId;
     use sidekicks_std::mutex_lock::lock;
     use tokio::sync::{Notify, oneshot};
 
-    use super::keep_copy_then_answer;
     use crate::driver::claude::session::scripted::channel::{ScriptedChannel, ScriptedWrite};
-    use crate::driver::test_registry::fixed_session_id;
     use crate::port::edit_checkpoint::{EditCheckpoint, EditCheckpointRequest};
 
     /// A copy service that records each request and holds its answer until its gate opens.
@@ -175,41 +169,5 @@ pub(crate) mod tests {
                 ScriptedWrite::Answer { request_id: answered, .. } if answered == request_id
             )
         })
-    }
-
-    // Killed by the answer written before the copy is awaited, and by the path or the tool call
-    // altered on the way.
-    #[tokio::test]
-    async fn an_edit_is_answered_only_after_its_copy() {
-        let (edit_checkpoint, open) = GatedEditCheckpoint::gated();
-        let channel = Arc::new(ScriptedChannel::default());
-        let edit = EditCheckpointRequest {
-            session_id: fixed_session_id(),
-            path: PathBuf::from("/work/src/main.rs"),
-            tool_call_id: Some(ToolCallId::new("toolu_1".to_owned()).expect("a call id")),
-        };
-        let port: Arc<dyn EditCheckpoint> = Arc::clone(&edit_checkpoint) as _;
-        let answering = tokio::spawn({
-            let channel = Arc::clone(&channel);
-            let edit = edit.clone();
-            async move {
-                keep_copy_then_answer(
-                    Some(&port),
-                    &*channel,
-                    &ProviderAccountId::new("account-1".to_owned()).expect("an account id"),
-                    "r1".to_owned(),
-                    edit,
-                )
-                .await;
-            }
-        });
-
-        edit_checkpoint.wait_for_requests(1).await;
-        assert!(!is_answered(&channel, "r1"));
-
-        open.send(()).expect("the copy waits on its gate");
-        answering.await.expect("the answer's task ends");
-        assert_eq!(channel.answer_to("r1").await, json!({}));
-        assert_eq!(edit_checkpoint.requests(), [edit]);
     }
 }

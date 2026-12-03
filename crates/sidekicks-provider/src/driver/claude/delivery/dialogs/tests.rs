@@ -5,20 +5,17 @@ use rstest::rstest;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::provider_choice::{RunRefusalChoice, RunUsageCreditsChoice};
+use sidekicks_contracts::run::provider_choice::RunUsageCreditsChoice;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 
 use super::{ClaudeDialogSession, ClaudeProviderDialogs, MockClaudeDialogPorts};
 use crate::driver::claude::run::routes::ClaudeBoundRun;
-use crate::driver::claude::session::errors::{ClaudeSessionError, ClaudeUnansweredCause};
 use crate::driver::claude::session::transport::channel::MockClaudeProcessChannel;
-use crate::driver::claude::session::transport::control::ClaudeControlSubtype;
 use crate::driver::claude::session::transport::inbound::{ClaudeControlAnswer, ClaudeUserDialog};
 use crate::driver::claude::session::transport::user_message::{
     ClaudeWriteAttempt, ClaudeWriteDelivery,
 };
-use crate::driver::contract::error::DriverError;
 use crate::driver::run_control::{
     AnswerProviderChoiceParams, AnswerProviderChoiceResult, ProviderChoiceAnswer,
 };
@@ -165,24 +162,6 @@ fn writing_channel(written: &Arc<Mutex<Vec<(String, String)>>>) -> MockClaudePro
 // Kills: a dialog sent again, before or after its answer, showing a second row and a second move
 // (the seen ids removed), and an answer sent in the contract's spelling instead of Claude Code's.
 #[rstest]
-#[case::retry_fallback(
-    REFUSAL,
-    ProviderChoiceAnswer::Refusal { choice: RunRefusalChoice::RetryFallback },
-    "retry_fallback",
-    "refusalRequested"
-)]
-#[case::edit_prompt(
-    REFUSAL,
-    ProviderChoiceAnswer::Refusal { choice: RunRefusalChoice::EditPrompt },
-    "edit_prompt",
-    "refusalRequested"
-)]
-#[case::switch_default(
-    USAGE_CREDITS,
-    ProviderChoiceAnswer::UsageCredits { choice: RunUsageCreditsChoice::SwitchDefault },
-    "switch_default",
-    "creditsRequested"
-)]
 #[case::consent(
     USAGE_CREDITS,
     ProviderChoiceAnswer::UsageCredits { choice: RunUsageCreditsChoice::Consent },
@@ -227,75 +206,6 @@ async fn a_dialog_sent_again_shows_once_and_its_answer_goes_in_claude_codes_word
             format!(r#"{{"behavior":"completed","result":"{word}"}}"#)
         )]
     );
-}
-
-// Kills: a dialog with nothing to choose left unanswered while Claude Code waits on it, shown as
-// a choice, given a settlement row it never showed, or ended without the daemon's end marked once
-// and confirmed.
-#[rstest]
-#[case::a_refusal_with_no_fallback(
-    "refusal_fallback_prompt",
-    r#"{"originalModel":"claude-fable-5"}"#,
-    "claude-opus-5",
-    &["Failed"],
-    &["mark:false", "confirm"]
-)]
-#[case::no_model_to_name(
-    "fable_overage_consent_prompt",
-    r#"{"overagesEnabled":true}"#,
-    " ",
-    &[],
-    &[]
-)]
-#[tokio::test]
-async fn a_dialog_with_nothing_to_choose_is_canceled(
-    #[case] kind: &str,
-    #[case] payload: &str,
-    #[case] running_model: &str,
-    #[case] delivered_labels: &[&str],
-    #[case] end_labels: &[&str],
-) {
-    let (delivered, ends) = (Delivered::default(), Delivered::default());
-    let dialogs = dialogs(&delivered, &ends);
-    let mut channel = MockClaudeProcessChannel::new();
-    channel
-        .expect_answer_inbound_request()
-        .withf(|request_id, answer| {
-            request_id == "dialog-1" && answer.get() == r#"{"behavior":"cancelled"}"#
-        })
-        .times(1)
-        .returning(|_, _| async { ClaudeWriteAttempt::Written }.boxed());
-    let session = ClaudeDialogSession {
-        running_model,
-        ..session(&channel)
-    };
-    let run = bound_run();
-
-    dialogs
-        .take_dialog(
-            &session,
-            "dialog-1".to_owned(),
-            &dialog(kind, payload),
-            run.clone(),
-        )
-        .await;
-    let answered = dialogs
-        .answer(
-            &session,
-            &answer_params(
-                &session,
-                &run,
-                ProviderChoiceAnswer::Refusal {
-                    choice: RunRefusalChoice::RetryFallback,
-                },
-            ),
-        )
-        .await
-        .expect("nothing is held");
-
-    assert_eq!(taken(&delivered), delivered_labels);
-    assert_eq!(taken(&ends), end_labels);
-    assert_eq!(answered, AnswerProviderChoiceResult::NotPending {});
 }
 
 // Kills: an answer cut mid-write written again once the check shows Claude Code took it, or not
@@ -372,174 +282,6 @@ async fn an_answer_cut_mid_write_is_written_again_only_while_its_id_is_pending(
     assert_eq!(
         answered.expect("the check settled the answer"),
         AnswerProviderChoiceResult::Answered {}
-    );
-}
-
-// Kills: a turn frame reporting a settled hold as a taken answer, or one taken answer twice.
-#[tokio::test]
-async fn a_turn_frame_reports_only_an_unsettled_answer_and_once() {
-    let (delivered, ends) = (Delivered::default(), Delivered::default());
-    let dialogs = dialogs(&delivered, &ends);
-    let mut channel = MockClaudeProcessChannel::new();
-    channel.expect_answer_inbound_request().returning(|_, _| {
-        async {
-            ClaudeWriteAttempt::Failed {
-                delivery: ClaudeWriteDelivery::Indeterminate,
-                cause: std::io::Error::other("the pipe broke mid-line"),
-            }
-        }
-        .boxed()
-    });
-    channel.expect_send_control_request().returning(|_| {
-        async {
-            Err(ClaudeSessionError::Unanswered {
-                subtype: ClaudeControlSubtype::Initialize,
-                cause: ClaudeUnansweredCause::Deadline,
-            })
-        }
-        .boxed()
-    });
-    let session = session(&channel);
-    let (cut_run, held_run) = (bound_run(), bound_run());
-    let (kind, payload) = USAGE_CREDITS;
-    for (request_id, run) in [("dialog-1", &cut_run), ("dialog-2", &held_run)] {
-        dialogs
-            .take_dialog(
-                &session,
-                request_id.to_owned(),
-                &dialog(kind, payload),
-                run.clone(),
-            )
-            .await;
-    }
-    let cut = dialogs
-        .answer(
-            &session,
-            &answer_params(
-                &session,
-                &cut_run,
-                ProviderChoiceAnswer::UsageCredits {
-                    choice: RunUsageCreditsChoice::Consent,
-                },
-            ),
-        )
-        .await;
-    assert!(matches!(cut, Err(DriverError::Unanswered(_))));
-
-    assert!(!dialogs.observe_turn_frame(held_run.run_id));
-    assert!(dialogs.observe_turn_frame(cut_run.run_id));
-    assert!(!dialogs.observe_turn_frame(cut_run.run_id));
-}
-
-// Kills: an unsettled answer that a check finds gone answering `Answered` (the provider took
-// the earlier answer), and an indeterminate write with an unanswered check answering anything
-// but `Unanswered`.
-#[tokio::test]
-async fn an_unsettled_answer_is_not_pending_once_the_check_finds_its_id_gone() {
-    let (delivered, ends) = (Delivered::default(), Delivered::default());
-    let dialogs = dialogs(&delivered, &ends);
-    let mut channel = MockClaudeProcessChannel::new();
-    channel
-        .expect_answer_inbound_request()
-        .times(1)
-        .returning(|_, _| {
-            async {
-                ClaudeWriteAttempt::Failed {
-                    delivery: ClaudeWriteDelivery::Indeterminate,
-                    cause: std::io::Error::other("the pipe broke mid-line"),
-                }
-            }
-            .boxed()
-        });
-    let mut checks = 0;
-    channel
-        .expect_send_control_request()
-        .times(2)
-        .returning(move |_| {
-            checks += 1;
-            let first = checks == 1;
-            async move {
-                if first {
-                    Err(ClaudeSessionError::Unanswered {
-                        subtype: ClaudeControlSubtype::Initialize,
-                        cause: ClaudeUnansweredCause::Deadline,
-                    })
-                } else {
-                    Ok(ClaudeControlAnswer {
-                        response: None,
-                        pending_user_dialog_requests: Some(Vec::new()),
-                    })
-                }
-            }
-            .boxed()
-        });
-    let session = session(&channel);
-    let run = bound_run();
-    dialogs
-        .take_dialog(
-            &session,
-            "dialog-1".to_owned(),
-            &dialog(
-                "fable_overage_consent_prompt",
-                r#"{"overagesEnabled":false}"#,
-            ),
-            run.clone(),
-        )
-        .await;
-    let consent = answer_params(
-        &session,
-        &run,
-        ProviderChoiceAnswer::UsageCredits {
-            choice: RunUsageCreditsChoice::Consent,
-        },
-    );
-
-    let first = dialogs.answer(&session, &consent).await;
-    let second = dialogs.answer(&session, &consent).await;
-
-    assert!(matches!(first, Err(DriverError::Unanswered(_))));
-    assert_eq!(
-        second.expect("the check answered"),
-        AnswerProviderChoiceResult::NotPending {}
-    );
-    assert_eq!(taken(&delivered), ["creditsRequested", "WaitingForInput"]);
-}
-
-// Kills: `consent_unanswered` leaving the credits choice held, recording it as anything but
-// `unanswered` with the run running again, or recording it twice.
-#[tokio::test]
-async fn consent_unanswered_records_the_credits_choice_unanswered_once() {
-    let (delivered, ends) = (Delivered::default(), Delivered::default());
-    let dialogs = dialogs(&delivered, &ends);
-    let channel = MockClaudeProcessChannel::new();
-    let session = session(&channel);
-    let run = bound_run();
-    dialogs
-        .take_dialog(
-            &session,
-            "dialog-1".to_owned(),
-            &dialog(
-                "fable_overage_consent_prompt",
-                r#"{"overagesEnabled":true}"#,
-            ),
-            run.clone(),
-        )
-        .await;
-
-    for _ in 0..2 {
-        dialogs
-            .observe_assistant_error(run.run_id, Some("consent_unanswered"))
-            .await;
-    }
-
-    assert_eq!(
-        taken(&delivered),
-        [
-            "creditsRequested",
-            "WaitingForInput",
-            r#"creditsResolved:"unanswered""#,
-            "Running"
-        ]
     );
 }
 

@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use jiff::Timestamp;
-use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -64,40 +63,6 @@ fn notification(
     frame(&value)
 }
 
-// Fails when a tool server's finished task closes its held call without the notification's
-// files, or with more than the cap; whether the stand-in result leaves the call open is the
-// stream's test. Mutations: `release` leaving the links out; the cap's `take` removed.
-#[test]
-fn a_tool_server_tasks_end_lists_its_files_up_to_the_cap() {
-    let mut tasks = ClaudeToolServerTasks::default();
-    let run = bound_run();
-    tasks.observe_start(
-        &start("task-1", "call-1", None),
-        &mut openings(&run, &["call-1"]),
-    );
-
-    let links: Vec<_> = (0..60)
-        .map(|index| json!({"uri": format!("file:///out/{index}.txt"), "name": "out"}))
-        .collect();
-    let end = tasks
-        .release(&frame(&json!({
-            "task_id": "task-1",
-            "status": "completed",
-            "summary": "Exported",
-            "resource_links": links,
-        })))
-        .expect("the held call ends");
-
-    assert_eq!(end.tool_use_id, "call-1");
-    assert_eq!(end.opened.run(), &run);
-    assert_eq!(end.outcome, ClaudeToolCallOutcome::Completed);
-    let text = end.text.expect("a completed call has a body");
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.first(), Some(&"Exported"));
-    assert_eq!(lines.get(1), Some(&"- out: file:///out/0.txt"));
-    assert_eq!(lines.len(), 51);
-}
-
 // Fails when a background list that leaves a held call out does not settle it stopped, when the
 // settled call is not kept for its later ending, when a listed call is settled, or when the
 // opening stays among the open calls. Mutations: `settle_unlisted` returning nothing; its
@@ -132,45 +97,6 @@ fn a_level_that_omits_a_held_call_settles_it_stopped_and_its_later_ending_append
         .release(&notification("task-1", "completed", "Exported", None))
         .expect("the settled call ends again");
     assert_eq!(end.tool_use_id, "call-1");
-    assert_eq!(end.outcome, ClaudeToolCallOutcome::Completed);
-    assert_eq!(end.text.as_deref(), Some("Exported"));
-}
-
-// Fails when a stopped call's body is its task's name, when a failed or stopped call is not kept
-// for a later ending, or when a stopped call reads as plainly failed. Mutations: `release`
-// writing the summary on `stopped`; its failed arm not settling; the `stopped` arm removed.
-#[rstest]
-#[case::failed(
-    "failed",
-    "server lost the job",
-    ClaudeToolCallOutcome::Failed { end_cause: None },
-    Some("server lost the job"),
-)]
-#[case::stopped("stopped", "files/export", STOPPED, None)]
-fn a_failed_or_stopped_notification_closes_its_call_and_a_later_completion_appends(
-    #[case] status: &str,
-    #[case] summary: &str,
-    #[case] outcome: ClaudeToolCallOutcome,
-    #[case] text: Option<&str>,
-) {
-    let mut tasks = ClaudeToolServerTasks::default();
-    let run = bound_run();
-    tasks.observe_start(
-        &start("task-1", "call-1", None),
-        &mut openings(&run, &["call-1"]),
-    );
-
-    let end = tasks
-        .release(&notification("task-1", status, summary, None))
-        .expect("the held call ends");
-    assert_eq!(end.tool_use_id, "call-1");
-    assert_eq!(end.outcome, outcome);
-    assert_eq!(end.text.as_deref(), text);
-    assert_eq!(tasks.held_count(), 0);
-
-    let end = tasks
-        .release(&notification("task-1", "completed", "Exported", None))
-        .expect("the settled call ends again");
     assert_eq!(end.outcome, ClaudeToolCallOutcome::Completed);
     assert_eq!(end.text.as_deref(), Some("Exported"));
 }

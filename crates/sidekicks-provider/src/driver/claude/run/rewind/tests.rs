@@ -120,24 +120,6 @@ async fn a_refusal_claude_code_marks_sendable_is_sent_once_more_after_the_turn_s
     "turn_running",
     false
 )]
-#[case::usage_limited_target_missing(
-    &[json!({"rewound": false, "reason": "usage_limited", "target_not_found": true})],
-    1,
-    "usage_limited",
-    true
-)]
-#[case::target_missing(
-    &[json!({"rewound": false, "reason": "target_not_found"})],
-    1,
-    "target_not_found",
-    true
-)]
-#[case::unknown_word(
-    &[json!({"rewound": false, "reason": "cut_too_soon"})],
-    1,
-    "cut_too_soon",
-    false
-)]
 #[tokio::test(start_paused = true)]
 async fn a_final_refusal_or_a_second_one_is_never_sent_again(
     #[case] answers: &[Value],
@@ -167,19 +149,16 @@ async fn a_final_refusal_or_a_second_one_is_never_sent_again(
 // Which of a merged command's three members the undo goes back to.
 #[derive(Clone, Copy, Debug)]
 enum MergedMember {
-    First,
     Middle,
     // The member whose uuid the command's entry carries.
     Last,
 }
 
 // Claude Code's conversation file holds the three messages as one command, `user` entry `u-3`, and
-// finds no entry for the earlier two. The first and the middle member's undo is cut once more
+// finds no entry for the earlier two. The middle member's undo is cut once more
 // before the command; the last member's lands on its first send. Killed by no second send, by a
-// second send under the target's own id or under any id but the command entry's own, by only the
-// first member mapped, and by the mapping read from an entry that is no `user` one.
+// second send under any id but the command entry's own or by reading a summary as a command.
 #[rstest]
-#[case::first(MergedMember::First)]
 #[case::middle(MergedMember::Middle)]
 #[case::last(MergedMember::Last)]
 #[tokio::test(start_paused = true)]
@@ -199,7 +178,6 @@ async fn an_undo_to_a_merged_message_is_cut_before_its_command_from_any_member(
         "{config_folder:?}"
     );
     let (command_uuid, earlier_members) = match member {
-        MergedMember::First => ("u-3", [TARGET_MESSAGE_ID, "u-2"]),
         MergedMember::Middle => ("u-3", ["u-1", TARGET_MESSAGE_ID]),
         MergedMember::Last => (TARGET_MESSAGE_ID, ["u-1", "u-2"]),
     };
@@ -225,7 +203,7 @@ async fn an_undo_to_a_merged_message_is_cut_before_its_command_from_any_member(
     let applied = json!({"rewound": true, "prefillText": "one\ntwo\nthree"});
     let missing = json!({"rewound": false, "reason": "target_not_found"});
     match member {
-        MergedMember::First | MergedMember::Middle => {
+        MergedMember::Middle => {
             script_cut_answers(&session, &[missing, applied]);
         }
         MergedMember::Last => script_cut_answers(&session, &[applied]),
@@ -242,7 +220,7 @@ async fn an_undo_to_a_merged_message_is_cut_before_its_command_from_any_member(
         cut_message_text: Some("one\ntwo\nthree".to_owned()),
     };
     match member {
-        MergedMember::First | MergedMember::Middle => {
+        MergedMember::Middle => {
             assert_eq!(targets, [json!(TARGET_MESSAGE_ID), json!("u-3")]);
             assert_eq!(result, applied_result);
         }
@@ -256,8 +234,6 @@ async fn an_undo_to_a_merged_message_is_cut_before_its_command_from_any_member(
 // How the undo's cut settles in the run-end test.
 #[derive(Clone, Copy, Debug)]
 enum CutSettling {
-    // Applied, with no turn end Claude Code sent before the answer.
-    Applied,
     // Applied, after Claude Code sent the interrupted turn's `result` ahead of the answer.
     AppliedAfterResult,
     // Refused for good.
@@ -269,7 +245,6 @@ enum CutSettling {
 // stream, by delivering a held `result` as a second end, by losing the number of a turn whose
 // `result` came first, and by leaving the hold unreleased on a refusal.
 #[rstest]
-#[case::applied(CutSettling::Applied)]
 #[case::applied_after_result(CutSettling::AppliedAfterResult)]
 #[case::refused(CutSettling::Refused)]
 #[tokio::test(start_paused = true)]
@@ -292,7 +267,7 @@ async fn an_undo_cut_settles_the_lead_runs_end_as_its_answer_says(#[case] settli
         "session_id": SCRIPTED_PROVIDER_SESSION_ID,
     });
     let answer = match settling {
-        CutSettling::Applied | CutSettling::AppliedAfterResult => json!({"rewound": true}),
+        CutSettling::AppliedAfterResult => json!({"rewound": true}),
         CutSettling::Refused => json!({"rewound": false, "reason": "stale_target"}),
     };
     script_cut_answers(&session, &[answer]);

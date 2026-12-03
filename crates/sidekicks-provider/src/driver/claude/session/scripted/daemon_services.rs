@@ -127,24 +127,6 @@ impl RecordingPorts {
         lock(&self.message_readings).clone()
     }
 
-    /// Brings each daemon turn's session process up through `opener` before its binding opens.
-    pub(crate) fn open_processes_for_daemon_turns(&self, opener: ScriptedProcessOpener) {
-        *lock(&self.process_opener) = Some(opener);
-    }
-
-    /// Answers every live-only daemon turn's binding from now on as the queue does once the
-    /// session's process was let go: `NoProviderSession`, nothing opened.
-    pub(crate) fn let_processes_go(&self) {
-        self.has_let_processes_go.store(true, Ordering::SeqCst);
-    }
-
-    /// Refuses every daemon turn's binding from now on, as the queue refuses one on a session
-    /// closed meanwhile.
-    pub(crate) fn refuse_daemon_turn_bindings(&self) {
-        self.refuses_daemon_turn_bindings
-            .store(true, Ordering::SeqCst);
-    }
-
     fn record(&self, call: PortCall) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         lock(&self.calls).push(call);
         async { Ok(()) }.boxed()
@@ -271,11 +253,6 @@ pub(crate) struct RecordingUsage {
 }
 
 impl RecordingUsage {
-    /// Answers `reported` as the sums already reported under every thread.
-    pub(crate) fn report_prior(&self, reported: UsageAxisCounts) {
-        *lock(&self.reported) = reported;
-    }
-
     /// Every set of quota windows taken so far, a push or a whole set, with its account, in order.
     pub(crate) fn quota_windows(&self) -> Vec<(ProviderAccountId, Vec<ProviderQuotaWindow>)> {
         lock(&self.quota_windows).clone()
@@ -302,11 +279,6 @@ impl RecordingUsage {
             (request.cost_source, rows.collect())
         };
         lock(&self.priced).iter().map(shares).collect()
-    }
-
-    /// Charges every later row to `account`.
-    pub(crate) fn charge_to(&self, account: ProviderAccountId) {
-        *lock(&self.account) = Some(account);
     }
 }
 
@@ -602,17 +574,6 @@ impl TakenBindingWrites {
             .filter_map(|write| match write {
                 TakenBindingWrite::Move(binding_id, account) => Some((binding_id, account)),
                 TakenBindingWrite::RecoveryData(..) => None,
-            })
-            .collect()
-    }
-
-    /// Every recovery data kept so far: the binding, and the data it holds now.
-    pub(crate) fn recovery_data(&self) -> Vec<(RuntimeBindingId, Map<String, Value>)> {
-        self.writes()
-            .into_iter()
-            .filter_map(|write| match write {
-                TakenBindingWrite::RecoveryData(binding_id, data) => Some((binding_id, data)),
-                TakenBindingWrite::Move(..) => None,
             })
             .collect()
     }

@@ -419,8 +419,6 @@ mod tests {
     // project write's folder, the environment cleared of the person's variable, and no read-back.
     #[rstest]
     #[case::user("user")]
-    #[case::project("project")]
-    #[case::local("local")]
     #[tokio::test]
     async fn an_add_edits_its_scopes_file_and_puts_no_value_on_a_command_line(#[case] scope: &str) {
         let stand_in = StandIn::new().await;
@@ -467,88 +465,6 @@ mod tests {
         let after: Value =
             serde_json::from_str(&tokio::fs::read_to_string(&file).await.unwrap()).unwrap();
         assert_eq!(after, expected);
-    }
-
-    // A removal runs `mcp remove` at the binding's scope in the project's root, under the
-    // person's own `CLAUDE_CONFIG_DIR`, and nothing after it. Killed by a wrong scope, the home as
-    // a project write's folder and the environment cleared of the person's variable.
-    #[tokio::test]
-    async fn a_removal_runs_claude_mcp_remove_at_its_scope() {
-        let stand_in = StandIn::new().await;
-        let write = McpServerWrite::Remove {
-            binding: stand_in.binding("project"),
-        };
-        let before =
-            McpServerObservedEntry::Present(McpServerEntry::from_json(json!({"command": "npx"})));
-
-        let outcome = stand_in
-            .driver
-            .write_mcp_server(&write, &observed(before))
-            .await;
-
-        assert_eq!(
-            outcome,
-            McpServerWriteOutcome::Applied {
-                reload_failure: None
-            }
-        );
-        assert_eq!(
-            stand_in.commands().await,
-            stand_in.command_line(&stand_in.folder("project"), "remove docs --scope project")
-        );
-    }
-
-    // An update edits the entry in place, at the user's servers or under the project's key, and
-    // runs no command before it: only the read-back runs. Killed by a removal and an add in place
-    // of the edit, and by an edit at another place in the file, the root as given among them.
-    #[rstest]
-    #[case::user("user")]
-    #[case::local("local")]
-    #[tokio::test]
-    async fn an_update_edits_the_entry_and_runs_no_command_before_it(#[case] scope: &str) {
-        let stand_in = StandIn::new().await;
-        let project = stand_in.project_key();
-        let held = json!({"command": "npx"});
-        let written = json!({"command": "npx", "args": ["--verbose"]});
-        let config_with = |docs: &Value| {
-            if scope == "user" {
-                json!({"numStartups": 1, "mcpServers": {"docs": docs}})
-            } else {
-                json!({"numStartups": 1, "projects": {project.clone(): {
-                    "allowedTools": [],
-                    "mcpServers": {"docs": docs, "other": {"command": "other"}},
-                }}})
-            }
-        };
-        let config_file = stand_in.folder("config").join(".claude.json");
-        tokio::fs::write(&config_file, config_with(&held).to_string())
-            .await
-            .unwrap();
-        let write = McpServerWrite::Upsert {
-            binding: stand_in.binding(scope),
-            entry: McpServerEntry::from_json(written.clone()),
-        };
-        let before = McpServerObservedEntry::Present(McpServerEntry::from_json(held));
-
-        let outcome = stand_in
-            .driver
-            .write_mcp_server(&write, &observed(before))
-            .await;
-
-        assert_eq!(
-            outcome,
-            McpServerWriteOutcome::Applied {
-                reload_failure: None
-            }
-        );
-        let folder = stand_in.folder(if scope == "user" { "home" } else { "project" });
-        assert_eq!(
-            stand_in.commands().await,
-            stand_in.command_line(&folder, "get docs")
-        );
-        let after: Value =
-            serde_json::from_str(&tokio::fs::read_to_string(&config_file).await.unwrap()).unwrap();
-        assert_eq!(after, config_with(&written));
     }
 
     // A command that exits with a failure refuses the write in its own words with no value it

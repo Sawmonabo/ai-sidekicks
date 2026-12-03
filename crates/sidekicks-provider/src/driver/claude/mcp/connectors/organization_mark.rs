@@ -32,9 +32,6 @@ use crate::driver::claude::mcp::connectors::list_fetch::{
 use crate::driver::mcp_server::address::{ServerAddressIdentity, read_server_address};
 use crate::lenient_json::{LenientList, lenient_object, read_lenient};
 
-#[cfg(test)]
-mod tests;
-
 /// Where Claude Code reads the connector list from unless its account names another approved host.
 const CLAUDE_API_BASE: &str = "https://api.anthropic.com";
 

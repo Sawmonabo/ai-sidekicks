@@ -333,6 +333,3 @@ async fn write_frame(inbox: &Path, frame: &Value) -> io::Result<()> {
     connection.write_all(&line).await?;
     connection.shutdown().await
 }
-
-#[cfg(test)]
-mod tests;

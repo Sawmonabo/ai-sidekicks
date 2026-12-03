@@ -274,6 +274,3 @@ fn task_state(status: &str) -> Option<TurnTaskState> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests;

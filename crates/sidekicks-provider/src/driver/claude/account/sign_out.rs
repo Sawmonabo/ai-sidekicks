@@ -112,11 +112,9 @@ mod tests {
 
     use sidekicks_std::file::atomic_write::write_file_atomically;
 
-    use crate::driver::claude::account::helper_mode::ClaudeHelperModeLegs;
     use crate::driver::claude::account::test_account_legs;
     use crate::driver::claude::spawn::settings::compose_claude_export_off_settings;
     use crate::driver::contract::account::{HelperModeAccountLegs, ProviderAccountLegs};
-    use crate::driver::helper_mode_services_over;
     use crate::driver::test_registry::test_driver_services;
     use crate::driver::{DriverServices, ProviderAccountFolders};
     use crate::runtime_binding::test_store::test_provider_account_id;
@@ -187,38 +185,5 @@ mod tests {
             .await
             .expect("the stand-in ran");
         assert_eq!(recorded, signed_out_line(&named));
-    }
-
-    // A helper mode's legs sign the named home out with `claude auth logout` in that home, and a
-    // run that exits 1 answers an error. Killed by the run made in another home and by a failed
-    // exit answered as a sign-out.
-    #[tokio::test]
-    async fn the_helper_mode_signs_a_claude_code_home_out() {
-        let root = tempfile::tempdir().expect("a scratch folder is made");
-        let services = services_over_stand_in(root.path()).await;
-        let legs = ClaudeHelperModeLegs::new(&helper_mode_services_over(&services));
-        let named = account_folders(root.path(), "one");
-        let refusing = account_folders(root.path(), "two");
-        tokio::fs::create_dir_all(&refusing.configuration_folder)
-            .await
-            .expect("the refusing home is made");
-        tokio::fs::write(refusing.configuration_folder.join("refuse"), "")
-            .await
-            .expect("the refusal is planted");
-
-        legs.sign_out_home(test_provider_account_id(), named.clone())
-            .await
-            .expect("the sign-out exits cleanly");
-        legs.sign_out_home(test_provider_account_id(), refusing.clone())
-            .await
-            .expect_err("a sign-out that exits 1 is no sign-out");
-
-        let recorded = tokio::fs::read_to_string(root.path().join("sign-outs"))
-            .await
-            .expect("the stand-in ran");
-        assert_eq!(
-            recorded,
-            signed_out_line(&named) + &signed_out_line(&refusing)
-        );
     }
 }

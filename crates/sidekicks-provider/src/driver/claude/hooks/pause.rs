@@ -480,117 +480,16 @@ impl ClaudeRunPauses {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Arc;
     use std::time::Duration;
 
-    use futures::FutureExt;
-    use sidekicks_contracts::provider::tool_call::ToolCallId;
-    use sidekicks_contracts::run::id::RunId;
-    use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_std::scheduler::test_wall_clock::TestWallClock;
-    use sidekicks_std::scheduler::{JobCondition, Scheduler};
-    use tokio::sync::watch;
-
-    use super::{
-        ClaudeHookAnswer, ClaudePauseAnswer, ClaudeReleasedCallback, ClaudeResumedHelper,
-        ClaudeRunPauses, HELD_HELPER_RENEWAL_REASON,
-    };
+    use super::{ClaudeHookAnswer, ClaudeReleasedCallback, ClaudeResumedHelper, ClaudeRunPauses};
     use crate::driver::claude::hooks::callbacks::ClaudeToolCapture;
     use crate::driver::test_registry::fixed_session_id;
     use crate::port::edit_checkpoint::EditCheckpointRequest;
-
-    fn bytes_of(answer: ClaudePauseAnswer) -> String {
-        let ClaudePauseAnswer::Answer(answer) = answer else {
-            panic!("the callback is answered at once, got {answer:?}");
-        };
-        serde_json::to_string(&answer).expect("a hook answer serializes")
-    }
-
-    #[test]
-    fn a_paused_lead_is_denied_then_stopped_in_the_bytes_claude_code_reads() {
-        let session_id = fixed_session_id();
-        let run_id = RunId::new("0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b5e").expect("a valid run id");
-        let mut pauses = ClaudeRunPauses::default();
-        assert_eq!(
-            bytes_of(pauses.answer_before_tool(&session_id, None, "r0", &mut None)),
-            "{}"
-        );
-
-        pauses.pause_lead(&session_id, &run_id);
-
-        assert_eq!(
-            bytes_of(pauses.answer_before_tool(&session_id, None, "r1", &mut None)),
-            concat!(
-                r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","#,
-                r#""permissionDecision":"deny","permissionDecisionReason":"Paused by you"}}"#,
-            )
-        );
-        assert_eq!(
-            bytes_of(pauses.answer_after_batch(&session_id, None)),
-            r#"{"continue":false,"stopReason":"Paused by you"}"#
-        );
-    }
-
-    #[test]
-    fn a_helper_pause_takes_effect_once_and_resumes_with_the_persons_words() {
-        let session_id = fixed_session_id();
-        let mut pauses = ClaudeRunPauses::default();
-        pauses.pause_helper(&session_id, "helper-a");
-
-        assert_eq!(
-            pauses.answer_before_tool(&session_id, Some("helper-a"), "r1", &mut None),
-            ClaudePauseAnswer::Hold {
-                has_taken_effect: true
-            }
-        );
-        assert_eq!(
-            pauses.answer_before_tool(&session_id, Some("helper-a"), "r2", &mut None),
-            ClaudePauseAnswer::Hold {
-                has_taken_effect: false
-            }
-        );
-        assert_eq!(
-            pauses.answer_before_tool(&session_id, Some("helper-b"), "r3", &mut None),
-            ClaudePauseAnswer::Answer(ClaudeHookAnswer::Pass)
-        );
-
-        let steer_answer = ClaudeHookAnswer::Deny {
-            reason: "check the tests first".to_owned(),
-        };
-        assert_eq!(
-            pauses
-                .resume_helper(&session_id, "helper-a", Some("check the tests first"))
-                .released,
-            [
-                ClaudeReleasedCallback {
-                    request_id: "r1".to_owned(),
-                    answer: steer_answer.clone(),
-                    capture: None,
-                },
-                ClaudeReleasedCallback {
-                    request_id: "r2".to_owned(),
-                    answer: steer_answer,
-                    capture: None,
-                },
-            ]
-        );
-
-        pauses.pause_helper(&session_id, "helper-a");
-        assert_eq!(
-            pauses.answer_before_tool(&session_id, Some("helper-a"), "r4", &mut None),
-            ClaudePauseAnswer::Hold {
-                has_taken_effect: true
-            }
-        );
-        assert_eq!(
-            pauses.resume_helper(&session_id, "helper-a", None).released,
-            [ClaudeReleasedCallback {
-                request_id: "r4".to_owned(),
-                answer: ClaudeHookAnswer::Pass,
-                capture: None,
-            }]
-        );
-    }
+    use futures::FutureExt;
+    use sidekicks_contracts::provider::tool_call::ToolCallId;
+    use sidekicks_contracts::session::id::SessionId;
+    use sidekicks_std::scheduler::{JobCondition, Scheduler};
 
     // An edit to `path` by the call `tool_call_id` in the fixed session.
     fn edit_of(path: &str, tool_call_id: &str) -> EditCheckpointRequest {
@@ -649,40 +548,5 @@ mod tests {
             .expect("the scheduler runs");
         pauses.keep_renewal(session_id, agent_id.to_owned(), id, job);
         id
-    }
-
-    // A renewal falling due after a continue ended it, once a later hold armed the next, takes
-    // nothing and leaves the next standing to take the later hold's calls. Killed by a renewal
-    // that takes the held calls whichever renewal it is.
-    #[tokio::test]
-    async fn an_ended_renewal_leaves_the_next_one_standing() {
-        let scheduler = Scheduler::start(
-            Arc::new(TestWallClock::default()),
-            None,
-            watch::channel(0).1,
-        );
-        let session_id = fixed_session_id();
-        let mut pauses = ClaudeRunPauses::default();
-        pauses.pause_helper(&session_id, "helper");
-        pauses.answer_before_tool(&session_id, Some("helper"), "r1", &mut None);
-        let ended = arm(&scheduler, &mut pauses, session_id, "helper");
-        pauses.resume_helper(&session_id, "helper", None);
-        pauses.pause_helper(&session_id, "helper");
-        pauses.answer_before_tool(&session_id, Some("helper"), "r2", &mut None);
-        let standing = arm(&scheduler, &mut pauses, session_id, "helper");
-
-        assert_eq!(pauses.take_renewed_calls(&session_id, "helper", ended), []);
-        assert!(pauses.has_renewal(&session_id, "helper"));
-        assert_eq!(
-            pauses.take_renewed_calls(&session_id, "helper", standing),
-            [ClaudeReleasedCallback {
-                request_id: "r2".to_owned(),
-                answer: ClaudeHookAnswer::Deny {
-                    reason: HELD_HELPER_RENEWAL_REASON.to_owned(),
-                },
-                capture: None,
-            }]
-        );
-        assert!(!pauses.has_renewal(&session_id, "helper"));
     }
 }

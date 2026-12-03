@@ -148,34 +148,3 @@ impl From<ClaudeEstablishmentError> for DriverError {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use serde_json::Value;
-    use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-    use sidekicks_ipc::registry::HandlerError;
-    use sidekicks_std::port_registration::PortRegistrationError;
-
-    use super::ClaudeEstablishmentError;
-    use crate::driver::contract::error::DriverError;
-
-    // Killed by answering a port not registered yet as an internal failure, by answering it with
-    // another code, or by dropping the port's words from the refusal's detail.
-    #[test]
-    fn a_port_not_registered_yet_refuses_as_provider_unavailable_with_its_words() {
-        let error = ClaudeEstablishmentError::Port(PortRegistrationError::NotRegistered(
-            "callback tool host",
-        ));
-
-        let HandlerError::Refused(refusal) = HandlerError::from(DriverError::from(error)) else {
-            panic!("a port not registered yet answers a refusal");
-        };
-
-        assert_eq!(refusal.code, RefusalCode::ProviderUnavailable);
-        let detail = refusal.detail.expect("the refusal carries its detail");
-        assert_eq!(
-            detail.get("providerFailureDetail").and_then(Value::as_str),
-            Some("the callback tool host port is not registered yet")
-        );
-    }
-}

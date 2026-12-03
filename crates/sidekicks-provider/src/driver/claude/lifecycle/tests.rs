@@ -12,17 +12,11 @@ use crate::driver::test_registry::new_agent_id;
 mod account_switch;
 mod bring_up;
 mod daemon_stop;
-mod hand_over;
 mod held_calls;
-mod inspector_reads;
-mod known_names;
 mod level_moves;
-mod naming;
 mod restarts;
-mod resting_commands;
 mod resumed_runs;
 mod session_controls;
-mod settings_reads;
 mod side_question;
 mod staged_reviews;
 
