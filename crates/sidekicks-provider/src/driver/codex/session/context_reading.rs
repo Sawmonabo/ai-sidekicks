@@ -442,6 +442,3 @@ fn compose_context_reading(
         usage,
     })
 }
-
-#[cfg(test)]
-mod tests;

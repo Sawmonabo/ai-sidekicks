@@ -55,15 +55,18 @@ describe("browser — the window's drag regions", () => {
   it("cuts every control in the rail and the session header out of the drag region", async () => {
     const appWindow = await openSessionScreen();
 
+    const title = appWindow.document.querySelector(".meridian-session-header__identity");
+    if (title === null) {
+      throw new Error("the session header drew no title");
+    }
+    expect(appWindow.getComputedStyle(title).getPropertyValue("app-region")).toBe("no-drag");
+
     const sweep = sweepDragRegions(appWindow.document);
 
     expect(sweep.regionCount, "no element computes `app-region: drag`").toBeGreaterThanOrEqual(2);
     expect(sweep.controlCount, "the drag regions hold no control to check").toBeGreaterThan(0);
     expect(sweep.offenders, "these controls drag the window instead of taking a press").toEqual([]);
-  });
 
-  it("negative control: names a button in the rail and one drawn over the header", async () => {
-    const appWindow = await openSessionScreen();
     const windowDocument = appWindow.document;
     const rail = windowDocument.querySelector(".meridian-rail");
     const header = windowDocument.querySelector(".meridian-session-header");

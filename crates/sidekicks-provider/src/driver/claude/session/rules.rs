@@ -390,12 +390,9 @@ pub(crate) async fn remove_claude_project_rule(
 /// Removes every allow and block over a removed tool server's tools from the local settings of
 /// each of `folders`, both of each folder's files as [`remove_claude_project_rule`] reads them.
 /// The server is named as Claude Code names it in its tools, so only that server's rules go.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the removal of a tool server clears its rules through it"
-    )
+#[expect(
+    dead_code,
+    reason = "the removal of a tool server clears its rules through it"
 )]
 pub(crate) async fn remove_claude_tool_server_rules(
     folders: &[ClaudeProjectFolder<'_>],

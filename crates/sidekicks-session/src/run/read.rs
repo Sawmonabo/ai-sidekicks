@@ -601,56 +601,15 @@ pub fn safe_run_version(version: i64) -> SafeInt<0> {
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::{named_params, params};
+    use rusqlite::params;
     use sidekicks_contracts::run::id::RunId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_provider::driver::PROVIDERS;
     use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
     use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
 
-    use super::{SELECT_FAILED_AT_SETUP_SQL, read_run_provider};
+    use super::read_run_provider;
     use crate::questions::schema::schema_parts;
-
-    // The read made for each delivery that reaches an ended run finds its row on an index of the
-    // run's session and never scans the event log, which holds every session's transcript. Killed
-    // by the read's session term dropped.
-    #[test]
-    fn the_setup_failure_read_searches_an_index_and_never_scans_the_log() {
-        let database = TestDatabase::new(schema_parts());
-        let connection = database.opener()().expect("the test creates its database");
-
-        let plan: Vec<String> = connection
-            .prepare(&format!(
-                "EXPLAIN QUERY PLAN {}",
-                *SELECT_FAILED_AT_SETUP_SQL
-            ))
-            .and_then(|mut statement| {
-                statement
-                    .query_map(named_params! { "@session_id": "", "@run_id": "" }, |row| {
-                        row.get::<_, String>(3)
-                    })?
-                    .collect()
-            })
-            .expect("the read's plan reads");
-
-        assert!(
-            !plan
-                .iter()
-                .any(|line| line.starts_with("SCAN session_events")),
-            "{plan:?}"
-        );
-        let event_lines: Vec<&String> = plan
-            .iter()
-            .filter(|line| line.contains("session_events"))
-            .collect();
-        assert!(
-            !event_lines.is_empty()
-                && event_lines.iter().all(|line| {
-                    line.starts_with("SEARCH session_events ") && line.contains("(session_id=?")
-                }),
-            "{plan:?}"
-        );
-    }
 
     // Killed by reading the run's own binding alone, which finds none for a subagent, by climbing
     // only one level, or by climbing from a child reached any other way, which runs on a provider

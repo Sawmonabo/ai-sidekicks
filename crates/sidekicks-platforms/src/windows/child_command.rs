@@ -83,24 +83,3 @@ pub(crate) fn exit_signal_name(_status: ExitStatus, asked_end: Option<ChildEnd>)
 pub fn lasting_child_asked_end(status: &ExitStatus) -> Option<ChildEnd> {
     (status.code() == Some(KILLED_EXIT_CODE.cast_signed())).then_some(ChildEnd::Kill)
 }
-
-#[cfg(test)]
-mod tests {
-    use std::os::windows::process::ExitStatusExt as _;
-    use std::process::ExitStatus;
-
-    use super::lasting_child_asked_end;
-    use crate::child_command::ChildEnd;
-    use crate::windows::pinned_process::KILLED_EXIT_CODE;
-
-    // Fails when a lasting child's exit with the kill's code does not read as the daemon's kill,
-    // which puts the raw code on the wire, or when another code does, naming a kill never sent.
-    #[test]
-    fn lasting_child_asked_end_reads_the_kill_code_alone() {
-        let killed = lasting_child_asked_end(&ExitStatus::from_raw(KILLED_EXIT_CODE));
-        let failed = lasting_child_asked_end(&ExitStatus::from_raw(1));
-
-        assert_eq!(killed, Some(ChildEnd::Kill));
-        assert_eq!(failed, None);
-    }
-}

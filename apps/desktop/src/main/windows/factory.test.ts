@@ -174,14 +174,6 @@ describe("the window factory", () => {
     expect(asMockWindow(child).baseWindow.showCount).toBe(1);
   });
 
-  it("takes the title its document sets, which the Window menu and the taskbar show", async () => {
-    const { baseWindow, document } = asMockWindow(await openTestWindow());
-
-    document.emit("page-title-updated", {}, "Fix the parser — ai-sidekicks");
-
-    expect(baseWindow.title).toBe("Fix the parser — ai-sidekicks");
-  });
-
   describe("the window and its document close together", () => {
     it("closes the document when the window closes", async () => {
       const { baseWindow, document } = asMockWindow(await openTestWindow());

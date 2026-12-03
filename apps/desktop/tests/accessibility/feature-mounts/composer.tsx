@@ -1,28 +1,6 @@
-// The composer feature's views, mounted once for the accessibility tier.
-//
-// Not a test file. `helpers/app/harness.tsx` owns how the app is mounted; this owns what of this
-// feature is mounted into it.
-//
-// The composer states are addresses, not variants: `features/composer/target.ts` resolves the
-// address from the session store's own standing events and runs, so the composer has an address
-// to be read at, not a state to be put into. The three mounts are three prefixes of the same
-// scenario log, so they share one store builder:
-//
-//   • addressed at the session, before the lead has a run;
-//   • addressed at the lead's run while it is `running`;
-//   • addressed at the lead's run while it is `waitingForInput`.
-//
-// Every store opens with the fold the window composes ({@link COMPOSED_ENTITY_PROJECTORS}), never
-// a registrar this file picked, which would decide which partitions its view can read.
-//
-// Every view here reads, so every view settles its reads through {@link mountViewSettled}: each
-// composition arms a `RefreshScheduler` on the fixture's frozen clock and `renderSettled` moves no
-// clock, so without the advance the scheduled reads never perform and the tier audits an
-// in-flight phase. The settlement is asserted ({@link requireNoReadInFlight}) because an audit of
-// a skeleton is a green case.
+// Mount the working lead's composer on the app's event projection and settle its reads
+// before inspecting its controls.
 
-import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
-import { START_OF_LOG_POSITION } from "@ai-sidekicks/contracts/session/event-cursor";
 import type { ReactElement } from "react";
 
 import { renderSettled } from "../../helpers/app/harness.js";
@@ -43,24 +21,19 @@ import { MessageComposer } from "#renderer/features/composer/Composer.js";
 import { COMPOSED_ENTITY_PROJECTORS } from "./projector-composition.js";
 import { requireLabeledRegion, type MountedView } from "./queries.js";
 
-/**
- * A store holding the scenario's beats up to and including the named kind.
- *
- * A prefix rather than the whole log, because the three views differ only in how far the lead's
- * run has got.
- */
-function composerSessionStore(throughKind: SessionEventType): SessionStore {
+/** A session store holding the scenario's beats through the lead entering its running state. */
+function composerSessionStore(): SessionStore {
   const store = new SessionStore({
     sessionId: WAITING_FOR_INPUT_SCENARIO.sessionId,
     projectors: COMPOSED_ENTITY_PROJECTORS,
   });
   // The scenario numbers its beats from 0, so the store starts before the first.
-  store.initialize({ shape: "project", cursor: START_OF_LOG_POSITION, entities: [] });
+  store.initialize({ shape: "project", entities: [] });
   const lastIndex = WAITING_FOR_INPUT_SCENARIO.beats.findLastIndex(
-    (beat) => beat.event.kind === throughKind,
+    (beat) => beat.event.kind === "agent.run.running",
   );
   if (lastIndex < 0) {
-    throw new Error(`the composer scenario plays no \`${throughKind}\` beat`);
+    throw new Error("the composer scenario has no running beat");
   }
   store.applyBatch(
     WAITING_FOR_INPUT_SCENARIO.beats
@@ -110,14 +83,14 @@ function requireNoReadInFlight(container: HTMLElement): void {
   );
 }
 
-/** Mount the composer at one address, over a store fed to one point in the log. */
-async function mountComposerAt(throughKind: SessionEventType): Promise<MountedView> {
+/** Mount the composer addressed to a working lead and wait for its controls. */
+export async function mountComposerOnRunningLead(): Promise<MountedView> {
   const fixture = createFixtureBridge({ scenario: WAITING_FOR_INPUT_SCENARIO });
   const { bridge } = fixture;
   const container = await mountViewSettled(
     fixture,
     <MessageComposer
-      sessionStore={composerSessionStore(throughKind)}
+      sessionStore={composerSessionStore()}
       bridge={bridge}
       draftStore={new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT })}
       frameStore={new WindowStore()}
@@ -125,19 +98,4 @@ async function mountComposerAt(throughKind: SessionEventType): Promise<MountedVi
     />,
   );
   return { element: requireLabeledRegion(container, "Message composer"), bridge };
-}
-
-/** The composer addressed at the session, before the lead has a run. */
-export async function mountComposerOnSession(): Promise<MountedView> {
-  return mountComposerAt("session.created");
-}
-
-/** The composer addressed at the lead's run while it works. */
-export async function mountComposerOnRunningLead(): Promise<MountedView> {
-  return mountComposerAt("agent.run.running");
-}
-
-/** The composer addressed at the lead's run while it waits on a person. */
-export async function mountComposerOnWaitingLead(): Promise<MountedView> {
-  return mountComposerAt("agent.run.waitingForInput");
 }

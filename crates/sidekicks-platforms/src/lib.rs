@@ -147,8 +147,6 @@ mod system_locale;
 mod terminal;
 #[cfg(any(test, feature = "test-support"))]
 mod test_program;
-#[cfg(test)]
-mod thread_cpu_time;
 mod tool_memory_cap;
 #[cfg(not(target_os = "linux"))]
 mod user_namespace;
@@ -197,8 +195,10 @@ pub use credential_store::{
 pub use entry_identity::{EntryIdentity, IdentifiedEntry, NotAnEntryIdentity};
 pub use environment_value_limits::EnvironmentValueLimits;
 pub use executable_search::{find_executables, is_path_command, user_programs_folder};
-pub use file_facts::FileFacts;
-pub use file_watch::{DOES_WATCH_OUTLIVE_TREE_MOVE, WATCHES_TREES, inotify_watch_ceiling};
+pub use file_facts::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts};
+pub use file_watch::{
+    DOES_WATCH_OUTLIVE_TREE_MOVE, WATCHES_TREES, file_change_clock_now, inotify_watch_ceiling,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use footprint::ProcessFootprint;
 pub use held_file::{create_held_file, is_held, remove_unless_held};
@@ -398,7 +398,7 @@ pub use posix::file_system::{
 #[cfg(unix)]
 pub use posix::login_shell::{login_shell, name_as_login_shell};
 #[cfg(unix)]
-pub use posix::loopback_listener::bind_loopback_listener;
+pub use posix::loopback_listener::{NEEDS_LOOPBACK_HOLDER_PROBE, bind_loopback_listener};
 #[cfg(unix)]
 pub use posix::null_device::NULL_DEVICE_PATH;
 #[cfg(all(unix, any(test, feature = "test-support")))]
@@ -463,8 +463,8 @@ pub use posix::system_locale::{system_hour_field, system_locale};
 pub use posix::terminal::DOES_TERMINAL_OUTLIVE_ITS_LEADER;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use posix::terminal::test_programs::{
-    abnormal_exit, device_attribute_asker, echo_program, echoing_line_reader, input_recorder,
-    interruptible_sleeper, key_stopped_printer, launch_printer, waiting_printer,
+    abnormal_exit, echoing_line_reader, input_recorder, interruptible_sleeper, key_stopped_printer,
+    launch_printer, waiting_printer,
 };
 #[cfg(unix)]
 pub use posix::terminal::{
@@ -645,7 +645,7 @@ pub use windows::lasting_child::spawn_lasting_child;
 #[cfg(target_os = "windows")]
 pub use windows::login_shell::{login_shell, name_as_login_shell};
 #[cfg(target_os = "windows")]
-pub use windows::loopback_listener::bind_loopback_listener;
+pub use windows::loopback_listener::{NEEDS_LOOPBACK_HOLDER_PROBE, bind_loopback_listener};
 #[cfg(target_os = "windows")]
 pub use windows::machine_name::machine_name;
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
@@ -733,8 +733,8 @@ pub use windows::terminal::{
 };
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
 pub use windows::terminal::{
-    abnormal_exit, device_attribute_asker, echo_program, echoing_line_reader, input_recorder,
-    interruptible_sleeper, key_stopped_printer, launch_printer, waiting_printer,
+    abnormal_exit, echoing_line_reader, input_recorder, interruptible_sleeper, key_stopped_printer,
+    launch_printer, waiting_printer,
 };
 #[cfg(target_os = "windows")]
 pub use windows::thread_cpu_time::thread_cpu_time;

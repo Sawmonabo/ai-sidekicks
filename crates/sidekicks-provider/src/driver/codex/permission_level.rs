@@ -386,58 +386,6 @@ mod tests {
     }
 
     #[test]
-    fn worktrees_of_one_repository_share_a_profile_name() {
-        let checkout = folders(Path::new("/work/repo"), Vec::new());
-        let worktree = folders(Path::new("/work/worktrees/feature"), Vec::new());
-
-        assert_eq!(
-            compose_codex_profile_name(PermissionLevel::Ask, &checkout),
-            compose_codex_profile_name(PermissionLevel::Ask, &worktree)
-        );
-    }
-
-    #[test]
-    fn sandboxed_keeps_the_hook_paths_read_only_and_a_plain_checkouts_git_folder_writable() {
-        let git_common_folder = Path::new("/work/repo/.git");
-        let worktree_directory = Path::new("/work/worktrees/feature");
-        let linked = folders(worktree_directory, Vec::new());
-        let plain = folders(Path::new("/work/repo"), Vec::new());
-        let sandboxed = |profile_folders: &CodexProfileFolders| {
-            let name = compose_codex_profile_name(PermissionLevel::Sandboxed, profile_folders);
-            compose_codex_permission_config(PermissionLevel::Sandboxed, profile_folders)
-                .permissions
-                .remove(&name)
-                .unwrap()
-                .filesystem
-        };
-
-        let linked = sandboxed(&linked);
-        assert_eq!(
-            linked[&key(git_common_folder)],
-            CodexFilesystemAccess::Write
-        );
-        assert_eq!(
-            linked[&key(&git_common_folder.join("hooks"))],
-            CodexFilesystemAccess::Read
-        );
-        assert_eq!(
-            linked[&key(&git_common_folder.join("config"))],
-            CodexFilesystemAccess::Read
-        );
-        assert_eq!(
-            linked[&key(&worktree_directory.join(".git"))],
-            CodexFilesystemAccess::Read
-        );
-
-        let plain = sandboxed(&plain);
-        assert_eq!(plain[&key(git_common_folder)], CodexFilesystemAccess::Write);
-        assert_eq!(
-            plain[&key(&git_common_folder.join("hooks"))],
-            CodexFilesystemAccess::Read
-        );
-    }
-
-    #[test]
     fn every_daemon_profile_lets_commands_write_the_channel_and_denies_every_deny_path() {
         let git_common_folder = PathBuf::from("/work/repo/.git");
         let channel_folder = PathBuf::from(COMMAND_CHANNEL_FOLDER);
@@ -472,7 +420,8 @@ mod tests {
                 );
             }
         }
-        let without_denies = folders(Path::new("/work/worktrees/feature"), Vec::new());
+        let worktree_directory = Path::new("/work/worktrees/feature");
+        let without_denies = folders(worktree_directory, Vec::new());
         let config = compose_codex_permission_config(PermissionLevel::Readonly, &without_denies);
         for level in DAEMON_PROFILE_LEVELS {
             let filesystem =
@@ -481,6 +430,25 @@ mod tests {
                 filesystem[&key(&requests_folder)],
                 CodexFilesystemAccess::Read,
                 "{level:?} lets commands write the daemon's requests"
+            );
+        }
+
+        let name = compose_codex_profile_name(PermissionLevel::Sandboxed, &without_denies);
+        let filesystem = &config.permissions[&name].filesystem;
+        assert_eq!(
+            filesystem[&key(&git_common_folder)],
+            CodexFilesystemAccess::Write
+        );
+        for protected in [
+            git_common_folder.join("hooks"),
+            git_common_folder.join("config"),
+            worktree_directory.join(".git"),
+        ] {
+            assert_eq!(
+                filesystem[&key(&protected)],
+                CodexFilesystemAccess::Read,
+                "sandboxed commands can modify {}",
+                protected.display()
             );
         }
     }

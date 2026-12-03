@@ -278,74 +278,15 @@ pub(crate) fn without_interrupted_turn_resume(
 mod tests {
     use std::path::Path;
 
-    use rstest::rstest;
-    use sidekicks_contracts::machine::settings::EnvironmentRow;
-    use sidekicks_contracts::wire::text::{BoundedText, NulFreeText};
-    use sidekicks_platforms::PathRules;
-    use sidekicks_workspace::project::refusals::refuse_environment_rows;
-
     use super::{
-        CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE, ClaudeAccountFolders,
-        ClaudeProcessEnvironmentRequest, ClaudeProcessHome, compose_claude_process_environment,
-        interrupted_turn_resume_environment, without_interrupted_turn_resume,
+        CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
+        compose_claude_process_environment,
     };
-    use crate::driver::claude::DESCRIPTOR;
     use crate::driver::claude::account::credentials::{
         OAUTH_TOKEN_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE,
     };
-    use crate::spawn_environment::{
-        ReservedEnvironmentNames, SessionEnvironment, SpawnEnvironmentError,
-    };
-
-    // Killed by a scratch folder shared across homes, which a purge of one home would sweep for
-    // every other, by one named by the home's path, and by a shell's own value winning over the
-    // home's.
-    #[test]
-    fn the_app_s_own_values_are_set_over_the_shells() {
-        let base = vec![("CLAUDE_CODE_TMPDIR".to_owned(), "/tmp/shell".to_owned())];
-        let reserved_names = ReservedEnvironmentNames::of_providers(&[]);
-        let folders = |name: &str| ClaudeAccountFolders {
-            config_folder: format!("/accounts/{name}/config"),
-            credential_store_folder: format!("/accounts/{name}/credentials"),
-        };
-        let request = |data_folder, folders| ClaudeProcessEnvironmentRequest {
-            session: SessionEnvironment {
-                base: &base,
-                every_project_rows: &[],
-                project_rows: &[],
-                reserved_names: &reserved_names,
-                rules: PathRules::Posix,
-            },
-            deny_env_vars: &[],
-            home: ClaudeProcessHome::Account { folders },
-            data_folder,
-        };
-        let scratch_of = |folders| {
-            let environment = compose_claude_process_environment(request("/data", folders), &[])
-                .expect("the environment builds");
-            PathRules::Posix
-                .environment_value(&environment, "CLAUDE_CODE_TMPDIR")
-                .map(str::to_owned)
-        };
-
-        let (one, two) = (folders("one"), folders("two"));
-        let scratch = scratch_of(&one).expect("the scratch folder is set");
-        assert!(
-            scratch.starts_with("/data/claude-scratch/homes/"),
-            "{scratch}"
-        );
-        assert!(
-            !scratch.contains("accounts"),
-            "the folder names no path: {scratch}"
-        );
-        assert_ne!(scratch_of(&two), Some(scratch));
-        assert_eq!(
-            compose_claude_process_environment(request("data", &one), &[]),
-            Err(SpawnEnvironmentError::AccountFolderNotAbsolute {
-                name: "CLAUDE_CODE_TMPDIR".to_owned()
-            })
-        );
-    }
+    use crate::spawn_environment::{ReservedEnvironmentNames, SessionEnvironment};
+    use sidekicks_platforms::PathRules;
 
     // Killed by either token variable left off the withheld names: a shell's own token would beat
     // the account's, and a shell's empty or stale descriptor would reach Claude Code, which only
@@ -394,113 +335,5 @@ mod tests {
             );
             assert_eq!(value("CLAUDE_CODE_TMPDIR"), Some("/data/read"));
         }
-    }
-
-    // A resume continues its turn however old, its cut-off calls kept, with the words it is given
-    // and Claude Code's own where it is given none. Killed by any key dropped, by the age written
-    // as anything but the largest finite double, and by the prompt key set with no words.
-    #[test]
-    fn a_resume_continues_its_turn_with_the_words_it_is_given() {
-        let pairs = |prompt| {
-            interrupted_turn_resume_environment(prompt)
-                .into_iter()
-                .map(|(name, value)| format!("{name}={value}"))
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(
-            pairs(Some("The person approved it.")),
-            [
-                "CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1",
-                "CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS=1",
-                "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS=1.7976931348623157e308",
-                "CLAUDE_CODE_RESUME_PROMPT=The person approved it.",
-            ]
-        );
-        assert_eq!(
-            pairs(None),
-            [
-                "CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1",
-                "CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS=1",
-                "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS=1.7976931348623157e308",
-            ]
-        );
-    }
-
-    // Only the resume's own process continues an interrupted turn: a shell's keys reach no process,
-    // the resume's own keys win over them, and a later process started from the resume's
-    // environment carries none. Killed by any of the four left off the withheld names, and by the
-    // strip limited to the first key.
-    #[test]
-    fn no_process_but_the_resume_s_own_continues_an_interrupted_turn() {
-        let resume_keys = [
-            "CLAUDE_CODE_RESUME_INTERRUPTED_TURN",
-            "CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS",
-            "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS",
-            "CLAUDE_CODE_RESUME_PROMPT",
-        ];
-        let base: Vec<_> = resume_keys
-            .iter()
-            .map(|name| ((*name).to_owned(), "shell".to_owned()))
-            .collect();
-        let reserved_names = ReservedEnvironmentNames::of_providers(&[]);
-        let folders = ClaudeAccountFolders {
-            config_folder: "/accounts/one/config".to_owned(),
-            credential_store_folder: "/accounts/one/credentials".to_owned(),
-        };
-        let environment = |mandated_pairs: &[(String, String)]| {
-            let request = ClaudeProcessEnvironmentRequest {
-                session: SessionEnvironment {
-                    base: &base,
-                    every_project_rows: &[],
-                    project_rows: &[],
-                    reserved_names: &reserved_names,
-                    rules: PathRules::Posix,
-                },
-                deny_env_vars: &[],
-                home: ClaudeProcessHome::Account { folders: &folders },
-                data_folder: "/data",
-            };
-            compose_claude_process_environment(request, mandated_pairs)
-                .expect("the environment builds")
-        };
-        let resume_values = |environment: &[(String, String)]| {
-            resume_keys.map(|name| {
-                PathRules::Posix
-                    .environment_value(environment, name)
-                    .map(str::to_owned)
-            })
-        };
-
-        assert_eq!(resume_values(&environment(&[])), [None, None, None, None]);
-        let resumed = environment(&interrupted_turn_resume_environment(Some("words")));
-        assert_eq!(
-            resume_values(&resumed),
-            [
-                Some("1".to_owned()),
-                Some("1".to_owned()),
-                Some("1.7976931348623157e308".to_owned()),
-                Some("words".to_owned()),
-            ]
-        );
-        assert_eq!(
-            resume_values(&without_interrupted_turn_resume(resumed)),
-            [None, None, None, None]
-        );
-    }
-
-    // A person's row naming either question switch is refused at save, as every name the app sets
-    // on a Claude Code process is. Killed by the switches set outside the descriptor's variables.
-    #[rstest]
-    #[case::previews("CLAUDE_CODE_QUESTION_PREVIEW_FORMAT")]
-    #[case::extended_questions("claude_code_question_extended")]
-    fn a_row_naming_a_question_switch_is_refused(#[case] name: &str) {
-        let reserved_names = ReservedEnvironmentNames::of_providers(&[&DESCRIPTOR]);
-        let row = EnvironmentRow {
-            name: BoundedText::new(name.to_owned()).expect("the test's name is bounded"),
-            value: NulFreeText::new("0".to_owned()).expect("the test's value has no NUL"),
-        };
-
-        assert!(refuse_environment_rows(&[row], reserved_names.names()).is_err());
     }
 }

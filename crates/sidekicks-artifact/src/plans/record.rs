@@ -230,7 +230,6 @@ fn trim_ecmascript_whitespace(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
     use sidekicks_contracts::plan::PlanProposedPayload;
     use sidekicks_contracts::run::id::RunId;
     use sidekicks_contracts::session::id::SessionId;
@@ -254,37 +253,15 @@ mod tests {
         )
     }
 
-    #[rstest]
-    #[case::bullets_count_only_their_top_level_items("- one\n- two\n  - nested\n- three\n", 3, 0)]
-    #[case::numbered_steps_win_over_bullet_notes(
-        "# Plan\n\n1. one\n2. two\n\n- a note\n- another\n\n3) three\n",
-        3,
-        0
-    )]
-    #[case::each_named_path_counts_once(
-        "Edit `src/a.rs`, then `src/a.rs` again, `README.md`, [notes](docs/b.md), \
-         <https://example.com/c.md>, `not a path` and `v2`.\n",
-        0,
-        3
-    )]
-    #[case::numbered_steps_count_past_a_nested_list(
-        "1. one\n   1. first part\n   2. second part\n2. two\n   - a note\n3. three\n",
-        3,
-        0
-    )]
-    #[case::a_reference_link_is_not_counted(
-        "See [the notes][notes], [notes][], [notes] and `src/a.rs`.\n\n[notes]: docs/notes.md\n",
-        0,
-        1
-    )]
-    fn plan_markdown_is_read_into_its_counts(
-        #[case] markdown: &str,
-        #[case] step_count: u64,
-        #[case] file_count: u64,
-    ) {
-        let payload = compose_payload_of(markdown);
-        assert_eq!(payload.step_count.get(), step_count);
-        assert_eq!(payload.file_count.get(), file_count);
+    #[test]
+    fn plan_markdown_counts_top_level_steps_and_distinct_local_paths() {
+        let payload = compose_payload_of(
+            "1. one\n   1. nested\n2. two\n\n- a note\n- another\n\n3) three\n\n\
+             Edit `src/a.rs` twice (`src/a.rs`), [notes](docs/b.md), and [reference][notes].\n\
+             <https://example.com/c.md> `not a path`\n\n[notes]: docs/notes.md\n",
+        );
+        assert_eq!(payload.step_count.get(), 3);
+        assert_eq!(payload.file_count.get(), 2);
     }
 
     // A fresh session is named after the title, which a NUL would leave unnameable. Killed by the

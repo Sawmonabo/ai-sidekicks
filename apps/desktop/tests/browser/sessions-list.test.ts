@@ -8,18 +8,22 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { mountApp, SESSIONS_HASH, type MountedApp } from "../helpers/mount-app.js";
 import { crossMacrotaskBoundary } from "../helpers/macrotask-boundary.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 
 /** A screen other than Sessions, so a chord that navigated would move the window off it. */
 const WORKFLOWS_HASH = "#/workflows";
 
-/**
- * Press the platform modifier and B. Both modifiers are dispatched and exactly one can match,
- * since tinykeys resolves `$mod` to `Meta` on a Mac user agent and `Control` elsewhere.
- */
+/** Press the Sessions list chord on the current operating system. */
 async function pressSessionsListChord(ownerWindow: Window): Promise<void> {
+  const isMac = HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta";
   await act(async () => {
-    fireEvent.keyDown(ownerWindow, { key: "b", code: "KeyB", ctrlKey: true });
-    fireEvent.keyDown(ownerWindow, { key: "b", code: "KeyB", metaKey: true });
+    fireEvent.keyDown(ownerWindow, {
+      key: "b",
+      code: "KeyB",
+      metaKey: isMac,
+      ctrlKey: !isMac,
+      altKey: !isMac,
+    });
     await crossMacrotaskBoundary();
   });
 }
@@ -58,8 +62,6 @@ describe("the sessions list", () => {
     const mounted = await mountApp();
     const button = sessionsButtonOf(mounted);
     expect(button.getAttribute("aria-expanded")).toBe("false");
-    // The button advertises the chord that does what it does.
-    expect(button.getAttribute("aria-label")).toMatch(/^Sessions .*B$/u);
 
     await pressSessionsListChord(mounted.ownerWindow);
     expect(trackListName(mounted)).toBe("Sessions list");

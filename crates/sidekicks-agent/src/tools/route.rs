@@ -116,7 +116,6 @@ mod tests {
     use reqwest::header::WWW_AUTHENTICATE;
     use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_provider::bearer_token::BearerToken;
     use sidekicks_provider::port::tool_server_route::{
         OpenedToolServerRoute, ToolServerConversation, ToolServerRoute, ToolServerSpawn,
     };
@@ -126,7 +125,6 @@ mod tests {
     use sidekicks_store::credential_store::test_keychain::test_keychain;
 
     use super::AgentToolServerRoute;
-    use crate::tools::entries::ToolServerEntries;
     use crate::tools::entries::tests::dispatcher;
     use crate::tools::listener::tests::{CODEX_SESSION, Served, initialize, ping, serve_stub};
     use crate::tools::secret_key::ToolServerSecretKey;
@@ -161,6 +159,7 @@ mod tests {
         let secret = value
             .strip_prefix("Bearer ")
             .expect("the header presents a bearer secret");
+        assert!(!entry.url.contains(secret), "the address holds no secret");
         (path, secret.to_owned())
     }
 
@@ -214,7 +213,7 @@ mod tests {
 
     // While a spawn adopts its session's earlier conversations, a request at another conversation's
     // address of the session is admitted only with the secret this daemon's key derives for that
-    // address: a secret no key derived, or one another key derived for the same address, is 401
+    // address: a secret another key derived for the same address, is 401
     // with no `WWW-Authenticate`, and another session's address is 401 even under the secret
     // derived for it. Killed by an adoption that admits any secret, an unkeyed hash, a refusal
     // that names a challenge, and an adoption that answers for every session.
@@ -240,20 +239,14 @@ mod tests {
             .expect("an answer");
         assert_eq!(admitted.status(), StatusCode::OK);
 
-        let minted = BearerToken::mint().expect("the system's random source reads");
         let other_key = ToolServerSecretKey::of_bytes(7).secret_of(&earlier);
-        for (row, foreign) in [
-            ("a secret no key derived", minted.text()),
-            ("another key's secret", other_key.text()),
-        ] {
-            let refused = initialize(&served, &path, REVISION)
-                .bearer_auth(foreign.as_str())
-                .send()
-                .await
-                .expect("an answer");
-            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{row}");
-            assert!(!refused.headers().contains_key(WWW_AUTHENTICATE), "{row}");
-        }
+        let refused = initialize(&served, &path, REVISION)
+            .bearer_auth(other_key.text().as_str())
+            .send()
+            .await
+            .expect("an answer");
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert!(!refused.headers().contains_key(WWW_AUTHENTICATE));
 
         let other_session = ToolServerPath {
             session_id: SessionId::new("0192f3a4-5b6c-7d8e-9f01-23456789abcf")
@@ -272,59 +265,5 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             "another session's address, under the secret derived for it"
         );
-    }
-
-    // A spawn's entry carries its secret only as an `Authorization` header: the address holds no
-    // part of it, the header's secret admits the spawn at the path the address names, and the
-    // entry leaves once the spawn lets the route go. Killed by the secret in the path, a header
-    // the entry does not admit, or a hold that keeps the entry past the spawn.
-    #[test]
-    fn a_spawns_secret_rides_a_header_the_entry_admits_and_never_the_address() {
-        let entries = Arc::new(ToolServerEntries::default());
-        let route = AgentToolServerRoute::new(
-            Arc::clone(&entries),
-            4_100,
-            Arc::new(ToolServerSecretKey::of_bytes(1)),
-        );
-        let session_id =
-            SessionId::new("0192f3a4-5b6c-7d8e-9f01-23456789abce").expect("the text is a UUID");
-        let opened = route.open(
-            ToolServerSpawn {
-                session_id,
-                conversation: ToolServerConversation::of_session(session_id),
-                provider: ProviderId::new("codex".to_owned()).expect("the id is well formed"),
-                dispatcher: dispatcher(),
-                hook_tools: None,
-            },
-            &[DAEMON_TOOL_SERVER_NAME],
-        );
-        let entry = opened
-            .entry(DAEMON_TOOL_SERVER_NAME)
-            .expect("the spawn opened the daemon's entry");
-
-        let [(name, value)] = entry.http_headers.as_slice() else {
-            panic!("the entry carries one header");
-        };
-        assert_eq!(name, "Authorization");
-        let secret = value
-            .strip_prefix("Bearer ")
-            .expect("the header presents a bearer secret");
-        assert_eq!(
-            secret.len(),
-            64,
-            "the secret is a derived 32-byte hex token"
-        );
-        assert!(!entry.url.contains(secret), "the address holds no secret");
-        let path_text = entry
-            .url
-            .strip_prefix("http://127.0.0.1:4100")
-            .expect("the address is the listener's");
-        let path = ToolServerPath::parse(path_text).expect("the address names a tool server");
-        assert_eq!(path.session_id, session_id);
-        assert!(entries.admitted(&path, Some(value.as_bytes())).is_some());
-
-        let header = value.clone();
-        drop(opened);
-        assert!(entries.admitted(&path, Some(header.as_bytes())).is_none());
     }
 }

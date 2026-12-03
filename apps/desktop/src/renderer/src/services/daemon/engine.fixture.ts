@@ -140,8 +140,6 @@ export class ScenarioEngine {
     // The contiguous due prefix: stopping at the first beat not yet due keeps
     // `deliveredBeatCount` and the set actually delivered the same claim whatever order the
     // script is written in. A filter would skip an earlier beat and re-emit a later one.
-    // `tests/helpers/scenario/contract-check/beat/order.ts` holds shipped scripts to
-    // nondecreasing `atMs`; this makes a disordered script cost a late beat, not a duplicate.
     // The scan runs from the first undelivered beat to the first not yet due, so an advance never
     // copies the rest of the script.
     const beats = this.#scenario.beats;

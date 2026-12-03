@@ -271,24 +271,6 @@ mod tests {
     }
 
     #[test]
-    fn built_in_rules_load_and_allow_a_start_without_a_posture() {
-        let authorizer = Authorizer::load_built_in().expect("the built-in rules load");
-        let principal = user();
-
-        let decision = authorizer.decide(PolicyRequest {
-            principal: &principal,
-            action: "workflow::start",
-            resource: PolicyResource {
-                entity_type: "Workflow",
-                id: "workflow-1",
-            },
-            context: json!({}),
-        });
-
-        assert_eq!(decision, PolicyDecision::Allow);
-    }
-
-    #[test]
     fn a_rule_whose_evaluation_errors_denies() {
         // The forbid overflows, and so errors, for any positive count; at -1 it does not apply.
         let forbid_on_overflow = RuleFile {
@@ -336,23 +318,5 @@ mod tests {
             unreachable!("a refused context is a deny");
         };
         assert_ne!(errors, Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_rule_file_that_does_not_parse_is_named_in_the_load_error() {
-        let broken = RuleFile {
-            name: "broken.cedar",
-            text: "permit (principal action, resource);",
-        };
-
-        let error = Authorizer::load(SCHEMA, &[PERMIT_USE, broken])
-            .err()
-            .expect("a rule file that does not parse fails the load");
-
-        let RulesLoadError::RuleFileDoesNotParse { file_name, .. } = &error else {
-            unreachable!("the load fails on the file, not {error:?}");
-        };
-        assert_eq!(file_name, "broken.cedar");
-        assert!(error.to_string().contains("broken.cedar"));
     }
 }

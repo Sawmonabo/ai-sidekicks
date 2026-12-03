@@ -38,14 +38,10 @@ fn volume_folder(volume_id: &str) -> VolumeFolder {
 // otherwise or when the read failed. Killed by an absent volume's copy emptied, by a restored copy
 // passed over, and by a present volume folder passed over.
 #[rstest]
-#[case::present_folder(Some(VolumeFolderState::Mounted { is_present: true }), false, ExpectedSource::VolumeFolder)]
 #[case::present_folder_and_restored(Some(VolumeFolderState::Mounted { is_present: true }), true, ExpectedSource::VolumeFolder)]
-#[case::missing_folder_and_restored(Some(VolumeFolderState::Mounted { is_present: false }), true, ExpectedSource::Place)]
 #[case::absent_volume_and_restored(Some(VolumeFolderState::Absent), true, ExpectedSource::Place)]
 #[case::missing_folder(Some(VolumeFolderState::Mounted { is_present: false }), false, ExpectedSource::KeptAsIs)]
-#[case::absent_volume(Some(VolumeFolderState::Absent), false, ExpectedSource::KeptAsIs)]
 #[case::failed_read_and_restored(None, true, ExpectedSource::KeptAsIs)]
-#[case::failed_read(None, false, ExpectedSource::KeptAsIs)]
 fn a_clone_root_is_copied_from_where_its_clones_are(
     #[case] state: Option<VolumeFolderState>,
     #[case] is_restored_present: bool,

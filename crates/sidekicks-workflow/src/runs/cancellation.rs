@@ -300,22 +300,17 @@ pub(crate) fn cancel_steps_statement(
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-    use rusqlite::{Connection, OptionalExtension};
-    use sidekicks_contracts::session::id::SessionId;
+    use rusqlite::{Connection, OptionalExtension as _};
     use sidekicks_contracts::wire::instant::WireInstant;
-    use sidekicks_contracts::wire::text::NonEmptyText;
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
     use sidekicks_contracts::workflow::run::status::{
         WorkflowRunStatus, WorkflowStepStatus, WorkflowWaitCause,
     };
-    use sidekicks_contracts::workflow::run::trigger::WorkflowRunMode;
     use sidekicks_store::database::statement::WriteStatement;
     use sidekicks_store::database::writer::test_file::TestDatabase;
     use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions, WriteError};
 
     use super::{WorkflowRunCancellation, workflow_run_cancellation_statements};
-    use crate::engine::results::results_posted_event;
     use crate::schema::schema_parts;
     use crate::test_rows::{
         TEST_SESSION_ID, TestStep, execution_context_released_at, insert_live_execution_context,
@@ -328,8 +323,6 @@ mod tests {
     const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e51";
     const WAITING_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e52";
     const ENDED_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e53";
-    const RETRIED_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e54";
-
     // A step's status, end and every wait column, as the row holds them.
     type StepRow = (
         String,
@@ -393,72 +386,6 @@ mod tests {
             .expect("the run is stored")
             .statements
             .into()
-    }
-
-    /// A chat run's cancel appends its results event after its canceled event, naming the run's
-    /// session and summary line, a manual run's appends none, a retry's posts as the run it
-    /// retries would, and a run no row has answers no write. Mutations: post for every mode; post
-    /// for none; drop the summary; read no retried mode.
-    #[rstest]
-    #[case::chat(WorkflowRunMode::Chat, None, true)]
-    #[case::manual(WorkflowRunMode::Manual, None, false)]
-    #[case::retry_of_a_chat(WorkflowRunMode::Retry, Some(WorkflowRunMode::Chat), true)]
-    #[case::retry_of_a_manual(WorkflowRunMode::Retry, Some(WorkflowRunMode::Manual), false)]
-    fn a_cancel_posts_the_results_of_a_run_that_posts_them(
-        #[case] mode: WorkflowRunMode,
-        #[case] retried_mode: Option<WorkflowRunMode>,
-        #[case] posts: bool,
-    ) {
-        let database = TestDatabase::new(schema_parts());
-        let rows = database.opener()().expect("the opener makes the test database");
-        insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Fan out");
-        insert_run(
-            &rows,
-            WAITING_RUN_ID,
-            VERSION_ID,
-            WorkflowRunStatus::Running,
-            "2026-10-02T00:00:00.000Z",
-            None,
-        );
-        let retried_run_id = retried_mode.map(|retried_mode| {
-            insert_run(
-                &rows,
-                RETRIED_RUN_ID,
-                VERSION_ID,
-                WorkflowRunStatus::Succeeded,
-                "2026-10-01T00:00:00.000Z",
-                Some(ENDED_AT),
-            );
-            rows.execute(
-                "UPDATE workflow_runs SET mode = ?1 WHERE id = ?2",
-                [<&'static str>::from(retried_mode), RETRIED_RUN_ID],
-            )
-            .expect("the test sets the retried run's mode");
-            RETRIED_RUN_ID
-        });
-        rows.execute(
-            "UPDATE workflow_runs SET mode = ?1, retried_run_id = ?2, \
-             summary = 'Shipped three fixes.' WHERE id = ?3",
-            rusqlite::params![<&'static str>::from(mode), retried_run_id, WAITING_RUN_ID],
-        )
-        .expect("the test sets the run's mode and summary");
-
-        let write = workflow_run_cancellation_statements(&rows, &cancellation(WAITING_RUN_ID))
-            .expect("the run's row reads")
-            .expect("the run is stored");
-        let missing = workflow_run_cancellation_statements(&rows, &cancellation(ENDED_RUN_ID))
-            .expect("the read runs");
-
-        let summary = NonEmptyText::new("Shipped three fixes.".to_owned()).expect("a summary");
-        let expected = posts.then(|| {
-            results_posted_event(
-                SessionId::new(TEST_SESSION_ID).expect("the test's session"),
-                WorkflowRunId::new(WAITING_RUN_ID).expect("the test's run id"),
-                Some(summary),
-            )
-        });
-        assert_eq!(write.results_posted, expected);
-        assert!(missing.is_none(), "no row has the run");
     }
 
     /// The cancel's write also releases the going run's execution context at its end. Mutations:

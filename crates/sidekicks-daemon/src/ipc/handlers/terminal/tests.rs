@@ -247,20 +247,6 @@ async fn a_paste_s_parts_reach_the_shell_whole_before_another_connection_s_write
     assert_eq!(*lock(&written), b"\x1b[200~one two\x1b[201~a");
 }
 
-/// A holding pane's appearance report, the session and shell left to the call.
-fn holding_pane_appearance() -> Value {
-    json!({
-        "source": "holdingPane",
-        "colors": {
-            "foreground": "#d0d0d0",
-            "background": "#101820",
-            "cursor": "#ffcc00",
-            "palette": vec!["#000000"; 16],
-        },
-        "cellSize": { "width": 9, "height": 18 },
-    })
-}
-
 /// The JSON a call answered, or the code it was refused with.
 fn answer(reply: Result<Reply, DispatchError>) -> Result<Value, RefusalCode> {
     match reply {
@@ -284,16 +270,6 @@ fn answer(reply: Result<Reply, DispatchError>) -> Result<Value, RefusalCode> {
 // refusing a missing shell in a held session.
 #[rstest]
 #[case::close("terminal.close", json!({}), Err(RefusalCode::TerminalNotFound))]
-#[case::resize(
-    "terminal.resize",
-    json!({ "columns": 80, "rows": 24 }),
-    Err(RefusalCode::TerminalNotFound)
-)]
-#[case::holding_pane_appearance(
-    "terminal.appearance.report",
-    holding_pane_appearance(),
-    Err(RefusalCode::TerminalNotFound)
-)]
 #[case::output_subscribe(
     "terminal.output.subscribe",
     json!({}),

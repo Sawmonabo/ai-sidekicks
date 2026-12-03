@@ -11,8 +11,8 @@ import type { WorkspaceListResponse } from "@ai-sidekicks/contracts/repo/workspa
 /** The session both suites read for. */
 export const SESSION_ID = "019b7911-0000-7000-8000-000000000001";
 
-/** The machine every mount below is attached on, as the wire's `nodeId` names it. */
-const NODE_ID = "019b7911-0003-7000-8000-000000000001";
+/** The machine every mount below is attached on, as the wire's `machineId` names it. */
+const MACHINE_ID = "019b7911-0003-7000-8000-000000000001";
 
 /** The project every mount below belongs to. */
 export const PROJECT_ID = "019b7911-0005-7000-8000-000000000001";
@@ -40,7 +40,7 @@ export function workspaceListWith(mountIds: readonly string[]): WorkspaceListRes
     workspaces: mountIds.map((repoMountId, index) => ({
       id: workspaceIdAt(index),
       repoMountId: repoMountId as WorkspaceListResponse["workspaces"][number]["repoMountId"],
-      executionMode: "provisioned-worktree",
+      executionMode: "provisionedWorktree",
       state: "ready",
     })),
   };
@@ -57,7 +57,7 @@ export function mountReadFor(
 ): RepoMountReadResponse {
   return {
     id: repoMountId as RepoMountReadResponse["id"],
-    nodeId: NODE_ID as RepoMountReadResponse["nodeId"],
+    machineId: MACHINE_ID as RepoMountReadResponse["machineId"],
     localPath: `/repos/${repoMountId}`,
     canonicalRoot: `/repos/${repoMountId}`,
     vcsType: "git",

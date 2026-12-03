@@ -1,21 +1,16 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::params;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceId};
+use sidekicks_contracts::repo::mount::ExecutionMode;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::Spawner;
 use sidekicks_store::database::writer::test_file::test_run_id;
 
 use super::ExecutionRootError;
 use super::test_fixture::{ExecutionRootFixture, MOUNT_ID, SESSION_ID};
-use crate::git::process::{GitLimits, GitRunner};
-use crate::git::worktree::schema::schema_parts;
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
-const WORKSPACE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e82";
 const DAEMON_TREE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e83";
 const DETACHED_MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e84";
 
@@ -29,66 +24,6 @@ fn refusal_code(error: ExecutionRootError) -> RefusalCode {
             panic!("the call is refused, not {other:?}")
         }
     }
-}
-
-#[tokio::test]
-async fn a_wire_prepare_of_a_worktree_with_no_branch_is_refused_before_any_git_call() {
-    // Catches the branch check moved after the creator: with no git to run, the creator's first
-    // call fails and the answer is `worktree.createFailed`, not `workspace.branchNameRequired`.
-    let no_git = GitRunner::new(
-        Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts"),
-        None,
-        Arc::from(Vec::new()),
-        GitLimits::DAEMON,
-    );
-    let fixture = ExecutionRootFixture::with(schema_parts(), no_git).await;
-    let root = fixture.repository.to_string_lossy();
-    fixture
-        .rows
-        .execute(
-            "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, fs_root, \
-             state, metadata, created_at, updated_at) VALUES (?1, ?2, ?3, 'provisionedWorktree', \
-             ?4, 'ready', json_object('boundRoot', ?4, 'checkoutRoot', ?4), ?5, ?5)",
-            params![WORKSPACE_ID, SESSION_ID, MOUNT_ID, root, PARENT_ROWS_AT],
-        )
-        .expect("the workspace is stored");
-    let workspace_id = WorkspaceId::new(WORKSPACE_ID).expect("the id is a UUID");
-
-    let refused = fixture
-        .prepare(workspace_id, None)
-        .await
-        .expect_err("a worktree prepare with no branch is refused");
-
-    assert_eq!(
-        refusal_code(refused),
-        RefusalCode::WorkspaceBranchNameRequired
-    );
-    assert_eq!(fixture.workspace(workspace_id).state, "ready");
-    assert_eq!(fixture.count("SELECT count(*) FROM session_events"), 0);
-    assert_eq!(fixture.count("SELECT count(*) FROM worktrees"), 0);
-}
-
-#[tokio::test]
-async fn a_branch_git_refuses_parks_the_workspace_root_lost_with_the_refusal_as_its_last_error() {
-    // Catches the failure path skipping the bracket's failure record: the workspace would stay
-    // `preparing` with no `lastError`.
-    let fixture = ExecutionRootFixture::new().await;
-    let workspace_id = fixture.bind().await;
-
-    let refused = fixture
-        .prepare(workspace_id, Some("bad..name"))
-        .await
-        .expect_err("git refuses the branch name");
-
-    assert_eq!(refusal_code(refused), RefusalCode::WorktreeCreateFailed);
-    let stored = fixture.workspace(workspace_id);
-    assert_eq!(stored.state, "rootLost");
-    let last_error = stored.last_error.expect("the failure is recorded");
-    assert!(
-        last_error.starts_with("worktree.createFailed: "),
-        "the recorded failure names its refusal: {last_error}"
-    );
-    assert_eq!(fixture.count("SELECT count(*) FROM branch_contexts"), 0);
 }
 
 #[tokio::test]

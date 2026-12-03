@@ -5,6 +5,8 @@
 // asks for it has a first open that throws handled the same way. A stream the daemon refuses before
 // delivering reaches the owner as the daemon's refusal and is opened again at the returning edge.
 
+import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
+import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import { describe, expect, it, vi } from "vitest";
 
 import { ManualClock } from "#renderer/lib/clock.js";
@@ -14,10 +16,10 @@ import { REOPEN_SETTLED_MS, REOPEN_WAITS_MS } from "./reopen-backoff.js";
 import { openReopeningSubscription, type ReopenableStreamOpen } from "./reopening-subscription.js";
 
 /** The refusal the scripted daemon declines a stream with. */
-const NOT_ALLOWED = {
-  code: -32000,
+const NOT_ALLOWED: JsonRpcError = {
+  code: JsonRpcErrorCode.DomainRefusal,
   message: "Not allowed.",
-  data: { type: "connection.subscription.limitReached" },
+  data: { type: "connection.subscription.limitReached", category: "resourceExhausted" },
 };
 
 /** A daemon stream played by the test: each open it took, and how many next opens throw. */

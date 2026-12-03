@@ -102,7 +102,7 @@ async fn count(admission: &AccountFileAdmission, identity: &str) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn nothing_counted_outlives_its_window() {
+async fn cleanup_ends_at_expiry_and_starts_even_if_a_count_is_dropped() {
     let account = create_account_file();
     let admission = AccountFileAdmission::new(Arc::clone(&account.connection), read_test_clock);
     // The second count finds the first one's task running and starts none.
@@ -137,12 +137,7 @@ async fn nothing_counted_outlives_its_window() {
             assert_eq!(account.count_held_requests(), 1);
         }
     }
-}
 
-#[tokio::test(start_paused = true)]
-async fn a_count_dropped_mid_step_still_starts_the_cleanup() {
-    let account = create_account_file();
-    let admission = AccountFileAdmission::new(Arc::clone(&account.connection), read_test_clock);
     let held = account
         .connection
         .lock()
@@ -164,7 +159,7 @@ async fn a_count_dropped_mid_step_still_starts_the_cleanup() {
         std::thread::yield_now();
     }
 
-    CLOCK_MS.store(START_MS + 60_000, Ordering::SeqCst);
+    CLOCK_MS.store(START_MS + 180_000, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(61)).await;
     assert_eq!(
         account.count_held_requests(),

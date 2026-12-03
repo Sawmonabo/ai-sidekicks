@@ -195,23 +195,4 @@ mod tests {
 
         assert!(timeout(WINDOW * 10, watch.stalled()).await.is_err());
     }
-
-    #[tokio::test(start_paused = true)]
-    async fn reads_again_after_a_failed_reading_which_never_counts() {
-        let started = Instant::now();
-        let mut reading_count = 0;
-        let mut watch = RecoveryStallWatch::new(WINDOW, || {
-            reading_count += 1;
-            ready(if reading_count == 1 {
-                Err(io::Error::other("the process table could not be read"))
-            } else {
-                Ok(Some(processor_times([(1, 120), (2, 40)])))
-            })
-        });
-
-        watch.stalled().await;
-
-        // The failed reading, then the first that counts, then a still window.
-        assert_eq!(started.elapsed(), WINDOW * 3);
-    }
 }

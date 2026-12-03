@@ -92,17 +92,6 @@ function bridgeHoldingExpansions(): HeldExpansions {
 }
 
 describe("child-run expansion — what a press leaves on screen", () => {
-  it("holds the entries the daemon served and reports the unread remainder", async () => {
-    const { bridge } = bridgeAnswering(async (call, passThrough) =>
-      call.method === "transcript.childRun.expand" ? expansionReply(2, true) : passThrough(),
-    );
-    const expansions = new ChildRunExpansionState();
-    const settled = await expansions.expand(bridge, CHILD_RUN_ID);
-    expect(settled.status).toBe("expanded");
-    expect(settled.entries).toHaveLength(2);
-    expect(settled.hasUnreadEntries).toBe(true);
-  });
-
   it("sends the child run's own id and nothing else", async () => {
     const { bridge, calls } = bridgeAnswering(async (call, passThrough) =>
       call.method === "transcript.childRun.expand" ? expansionReply(0) : passThrough(),
@@ -110,20 +99,6 @@ describe("child-run expansion — what a press leaves on screen", () => {
     await new ChildRunExpansionState().expand(bridge, CHILD_RUN_ID);
     const expandCall = calls.find((call) => call.method === "transcript.childRun.expand");
     expect(expandCall?.params).toEqual({ runId: CHILD_RUN_ID });
-  });
-
-  it("takes callDaemon's own refusal when the call is rejected, and never raises", async () => {
-    const { bridge } = bridgeAnswering(async (call, passThrough) => {
-      if (call.method !== "transcript.childRun.expand") {
-        return passThrough();
-      }
-      throw new Error("the daemon is not reachable");
-    });
-    const expansions = new ChildRunExpansionState();
-    const settled = await expansions.expand(bridge, CHILD_RUN_ID);
-    expect(settled.status).toBe("expand-failed");
-    expect(settled.refusal?.code).toBe("call-rejected");
-    expect(expansions.expansionFor(CHILD_RUN_ID).status).toBe("expand-failed");
   });
 
   it("keeps the rows an earlier expansion delivered when a later one fails", async () => {

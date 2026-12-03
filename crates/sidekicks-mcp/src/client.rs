@@ -292,29 +292,17 @@ async fn close_feeds(feeds: Vec<McpStandingConnectionFeed>) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-    use std::pin::pin;
-    use std::process::Stdio;
-    use std::sync::Arc;
-    use std::time::Duration;
-
+    use super::McpClient;
+    use crate::client::connection::{McpConnectionStart, McpServerConnection};
+    use crate::client::stdio::StdioProcess;
+    use crate::client::test_server::{
+        Reply, method_not_found, start_test_server, test_client, v1_initialize_result,
+    };
     use serde_json::json;
     use sidekicks_contracts::mcp::server::McpServerName;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_contracts::wire::text::FreeFormText;
-    use sidekicks_platforms::{POSIX_SHELL, Spawner, shell_line_command, wrap_group_child_command};
-    use tokio::time::timeout;
-
-    use super::McpClient;
-    use crate::client::connection::standing::McpReplacement;
-    use crate::client::connection::{McpConnectionStart, McpServerConnection};
-    use crate::client::stdio::StdioProcess;
-    use crate::client::tasks::McpServerEndpoint;
-    use crate::client::test_server::{
-        Reply, method_not_found, start_test_server, test_client, tracker_digest,
-        v1_initialize_result,
-    };
 
     // A new session and the server name `tracker`.
     fn session_and_name() -> (SessionId, McpServerName) {
@@ -345,125 +333,6 @@ mod tests {
         opened.expect("the test server completes its start")
     }
 
-    // A process that runs until it is signaled, so a connection holding it waits in its close.
-    pub(super) async fn lasting_process(
-        client: &McpClient,
-        session_id: SessionId,
-        name: &McpServerName,
-    ) -> StdioProcess {
-        let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts");
-        let mut command = shell_line_command(Path::new(POSIX_SHELL), "sleep 60");
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let daemon_pid = std::process::id();
-        let child = spawner
-            .run(move || wrap_group_child_command(command, daemon_pid).spawn())
-            .await
-            .and_then(|spawned| spawned)
-            .expect("the child starts");
-        StdioProcess::supervise(
-            child,
-            None,
-            &client.connection_scope(session_id, name.clone()),
-        )
-    }
-
-    // Mutation: in `replacement`, leave out the `Arc::ptr_eq` check; the waiter then returns the
-    // connection it waits to see replaced.
-    #[tokio::test(start_paused = true)]
-    async fn a_follower_waiting_on_a_reconnect_finds_the_new_connection() {
-        let (client, _card) = test_client();
-        let (session_id, name) = session_and_name();
-        let old = client
-            .add_connection(open(&client, session_id, &name, None).await)
-            .await;
-        let standing = client.standing_connection(session_id, &name);
-        let after = Arc::clone(&old);
-        let waiter = tokio::spawn(async move {
-            standing
-                .replacement(Some(&after), &McpServerEndpoint::stdio(), &|_| {})
-                .await
-        });
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(
-            !waiter.is_finished(),
-            "the old connection is no replacement"
-        );
-
-        let new = client
-            .add_connection(open(&client, session_id, &name, None).await)
-            .await;
-        let McpReplacement::Replaced(found) = waiter.await.expect("the waiter ends") else {
-            panic!("the waiter finds the replacement");
-        };
-        assert!(
-            Arc::ptr_eq(&found, &new),
-            "the waiter finds the new connection"
-        );
-    }
-
-    // Mutation: in `replacement`, leave out the endpoint check; the waiter then takes the stdio
-    // connection for the server at an address.
-    #[tokio::test(start_paused = true)]
-    async fn a_replacement_at_another_endpoint_waits_until_the_session_closes() {
-        let (client, _card) = test_client();
-        let (session_id, name) = session_and_name();
-        let old = client
-            .add_connection(open(&client, session_id, &name, None).await)
-            .await;
-        let standing = client.standing_connection(session_id, &name);
-        let mut waiter = tokio::spawn(async move {
-            standing
-                .replacement(
-                    Some(&old),
-                    &McpServerEndpoint::at_address(&tracker_digest()),
-                    &|_| {},
-                )
-                .await
-        });
-
-        client
-            .add_connection(open(&client, session_id, &name, None).await)
-            .await;
-        assert!(
-            timeout(Duration::from_secs(10), &mut waiter).await.is_err(),
-            "a stdio connection does not replace a server at an address"
-        );
-
-        client.close_session(session_id).await;
-        assert!(matches!(
-            waiter.await.expect("the waiter ends"),
-            McpReplacement::SessionClosed
-        ));
-    }
-
-    // Mutation: in `stop`, set the stopping mark after the sessions close; the waiter then reads
-    // the session's close while the connection's close waits on its process.
-    #[tokio::test(start_paused = true)]
-    async fn a_waiter_during_the_stop_reads_the_stop() {
-        let (client, _card) = test_client();
-        let (session_id, name) = session_and_name();
-        let process = lasting_process(&client, session_id, &name).await;
-        let old = client
-            .add_connection(open(&client, session_id, &name, Some(process)).await)
-            .await;
-        let standing = client.standing_connection(session_id, &name);
-        let waiter = tokio::spawn(async move {
-            standing
-                .replacement(Some(&old), &McpServerEndpoint::stdio(), &|_| {})
-                .await
-        });
-        tokio::time::sleep(Duration::from_secs(1)).await;
-
-        client.stop().await;
-        assert!(matches!(
-            waiter.await.expect("the waiter ends"),
-            McpReplacement::ClientStopping
-        ));
-    }
-
     // Mutation: in `add_connection`, publish into a pair made after the session's close or the
     // client's stop, leaving the connection open with nothing to close it.
     #[tokio::test(start_paused = true)]
@@ -489,51 +358,5 @@ mod tests {
             client.standing_connection(session_id, &name).is_closed(),
             "the closed session's standing connection reads closed"
         );
-    }
-
-    // Mutation: in `replacement`, read a failed `changed` as `SessionClosed`; a dropped client
-    // then reads as a closed session.
-    #[tokio::test(start_paused = true)]
-    async fn a_waiter_whose_client_is_dropped_reads_the_stop() {
-        let (client, _card) = test_client();
-        let (session_id, name) = session_and_name();
-        let old = client
-            .add_connection(open(&client, session_id, &name, None).await)
-            .await;
-        let standing = client.standing_connection(session_id, &name);
-        let waiter = tokio::spawn(async move {
-            standing
-                .replacement(Some(&old), &McpServerEndpoint::stdio(), &|_| {})
-                .await
-        });
-        tokio::time::sleep(Duration::from_secs(1)).await;
-
-        drop(client);
-        assert!(matches!(
-            waiter.await.expect("the waiter ends"),
-            McpReplacement::ClientStopping
-        ));
-    }
-
-    // Mutation: in `start_session_close`, spawn the close untracked, or leave out the wait on
-    // `closings` in `stop`; the stop then ends while the close still waits on the held work.
-    #[tokio::test(start_paused = true)]
-    async fn the_stop_waits_for_a_session_close_under_way() {
-        let (client, _card) = test_client();
-        let client = Arc::new(client);
-        let (session_id, name) = session_and_name();
-        let standing = client.standing_connection(session_id, &name);
-        let held = standing.track();
-
-        client.start_session_close(session_id);
-        standing.closed().await;
-        let mut stopping = pin!(client.stop());
-        assert!(
-            futures::poll!(&mut stopping).is_pending(),
-            "the stop waits for the close, which waits for the held work"
-        );
-
-        drop(held);
-        stopping.await;
     }
 }

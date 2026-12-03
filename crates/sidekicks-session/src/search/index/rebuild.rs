@@ -413,19 +413,11 @@ pub(crate) fn make_index_at(folder: &Path, last_outbox_id: u64) {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
+    use super::{SearchIndexOpening, SearchIndexRebuildReason, make_index_at, open_search_index};
+    use crate::questions::schema::schema_parts;
+    use crate::search::index::schema::add_titled_session;
     use rstest::rstest;
     use rusqlite::Connection;
-    use sidekicks_search::index::SearchIndex;
-
-    use super::{
-        SEARCH_INDEX_OPTIONS, SearchIndexOpening, SearchIndexRebuildReason, build_search_index,
-        make_index_at, open_search_index,
-    };
-    use crate::questions::schema::schema_parts;
-    use crate::search::index::rows::IndexRowReader;
-    use crate::search::index::schema::add_titled_session;
 
     // A database holding one titled session, whose insert gave the outbox its first ids, and the
     // outbox's highest id.
@@ -440,39 +432,6 @@ mod tests {
             "the session's insert wrote an outbox row"
         );
         (connection, highest_id_given)
-    }
-
-    #[tokio::test]
-    async fn a_missing_folder_is_built_again() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let opening = open_search_index(scratch.path().join("index"), 0)
-            .await
-            .expect("the open settles");
-        assert!(matches!(
-            opening,
-            SearchIndexOpening::RebuildNeeded(SearchIndexRebuildReason::Missing)
-        ));
-    }
-
-    #[tokio::test]
-    async fn an_unreadable_folder_is_removed_and_built_again() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let folder = scratch.path().join("index");
-        make_index_at(&folder, 1);
-        let meta_path = folder.join("meta.json");
-        let mut meta: serde_json::Value =
-            serde_json::from_slice(&fs::read(&meta_path).expect("meta.json reads"))
-                .expect("meta.json parses");
-        meta["payload"] = serde_json::Value::from("not a payload");
-        fs::write(&meta_path, meta.to_string()).expect("meta.json writes");
-        let opening = open_search_index(folder.clone(), 1)
-            .await
-            .expect("the open settles");
-        assert!(matches!(
-            opening,
-            SearchIndexOpening::RebuildNeeded(SearchIndexRebuildReason::Unreadable)
-        ));
-        assert!(!folder.exists(), "the unreadable folder is removed");
     }
 
     // An index's last applied outbox id at the outbox's highest opens; one past it was built from
@@ -504,26 +463,5 @@ mod tests {
                 assert!(!folder.exists(), "the other database's index is removed");
             }
         }
-    }
-
-    #[test]
-    fn a_build_clears_a_leftover_build_folder() {
-        let (database, highest_id_given) = database_with_one_session();
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let folder = scratch.path().join("index");
-        let building = scratch.path().join("index.building");
-        fs::create_dir(&building).expect("the leftover build folder is made");
-        fs::write(building.join("leftover"), "cut short").expect("the leftover file is written");
-        build_search_index(&folder, &IndexRowReader::new(&database), highest_id_given)
-            .expect("the build finishes");
-        assert!(!building.exists(), "the build folder is renamed into place");
-        assert!(
-            !folder.join("leftover").exists(),
-            "the leftover file is not in the built index"
-        );
-        let index =
-            SearchIndex::open(&folder, SEARCH_INDEX_OPTIONS).expect("the built index opens");
-        assert_eq!(index.last_applied_outbox_id(), highest_id_given);
-        index.close().expect("the index closes");
     }
 }

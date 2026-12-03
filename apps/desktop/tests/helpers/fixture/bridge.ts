@@ -4,12 +4,7 @@
 
 import type { EventEnvelope } from "@ai-sidekicks/contracts/event/envelope";
 import type { SessionStreamFrame } from "@ai-sidekicks/contracts/session/methods";
-import type {
-  DaemonParams,
-  DaemonStreamMethod,
-  DaemonStreamRequest,
-  RegisteredDaemonMethod,
-} from "#shared/daemon/method-bindings.js";
+import type { DaemonStreamMethod, DaemonStreamRequest } from "#shared/daemon/method-bindings.js";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import type { ServedDaemonCall, Unsubscribe } from "#shared/preload-api.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -103,22 +98,6 @@ export function subscribeToSessionStream(fixture: FixtureUnderTest): SessionStre
         frame.kind === "changes" ? frame.changes.map((change) => change.event) : [],
       ),
   };
-}
-
-/**
- * Call a method on the fixture's bridge with no params. The suites using it test the fixture's
- * reply seam, which answers by method name, so a request that does not match the method's
- * contract is part of what they send; the casts live here once.
- */
-export async function callThroughBridge(
-  fixture: FixtureUnderTest,
-  method: string,
-): Promise<unknown> {
-  const served = await fixture.bridge.daemon.call(
-    method as RegisteredDaemonMethod,
-    undefined as unknown as DaemonParams<RegisteredDaemonMethod>,
-  );
-  return served.value;
 }
 
 /**

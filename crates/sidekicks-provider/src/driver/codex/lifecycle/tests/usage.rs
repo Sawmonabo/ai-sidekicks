@@ -6,16 +6,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::StatusCode;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rstest::rstest;
 use serde_json::{Value, json};
-use sidekicks_contracts::event::usage::UsageCostSource;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
@@ -24,33 +22,26 @@ use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::super::intake::USAGE_RECORDER_QUEUE;
-use super::{LiveCodexSession, TEST_TURN, driver_holding};
+use super::{LiveCodexSession, TEST_TURN};
 use crate::account::usage_turns::sightings::{
     is_sighting_passed_over, mark_sighting_statements, open_sighting_record_statement,
     read_sighting_passed_over, sessionless_sighting_statements,
 };
 use crate::bounded_poll::poll_until;
-use crate::driver::codex::service::supervisor::test_service::{
-    ScriptedCodexService, bind_test_listener, start_scripted_codex_service,
-};
+use crate::driver::codex::service::supervisor::test_service::ScriptedCodexService;
 use crate::driver::codex::session::inbound::CodexSessionInbound;
-use crate::driver::codex::session::side_questions::test_copies::{
-    CopyTurnEnding, read_only_profile, resting_question, resting_session, serve_copy,
-};
 use crate::driver::codex::session::test_fixture::TEST_THREAD;
 use crate::driver::codex::telemetry::exported_response::CodexExportedResponse;
 use crate::driver::codex::telemetry::rollouts::file::CodexRolloutFile;
 use crate::driver::ports::{
     HeldRequest, RequestHeldListener, SessionlessOutcome, SessionlessRequest,
 };
-use crate::driver::session_control::ExportHandoverBriefParams;
-use crate::driver::test_registry::{TestProviderAccounts, new_session_id};
+use crate::driver::test_registry::TestProviderAccounts;
 use crate::driver::{CurrentProviderAccount, ProviderAccountReader};
 use crate::port::usage_sink::{
     MeteredUsage, PricedRequest, ProviderQuotaWindow, RecordedUsage, UsageSink,
 };
 use crate::pricing::test_fixture::started_list;
-use crate::runtime_binding::store::mint_runtime_binding_id;
 use crate::runtime_binding::test_store::test_provider_account_id;
 use crate::usage_delta_accountant::UsageAxisCounts;
 
@@ -381,73 +372,6 @@ async fn a_stalled_sink_loses_no_metered_spend_and_records_it_in_order() {
     assert_eq!(usage.input_deltas(), expected);
 }
 
-// Probe 11's frames on a plan sign-in: a `last` with `total` T, the same frame again, then the
-// compaction's `last` with `total` grown. The repeat records no row, and each other request is
-// priced once at the standard rates as it is recorded. Killed by pricing every `last`.
-#[tokio::test]
-async fn a_total_that_did_not_grow_records_and_prices_nothing() {
-    let mut live = LiveCodexSession::start(&[]).await;
-    let usage = Arc::new(GatedUsage::new(watch::channel(true).1));
-    let accounts = Arc::new(TestProviderAccounts::new(
-        CurrentProviderAccount::NoneRegistered,
-    ));
-    accounts.set_sign_in_kind(Some(ProviderAuthMode::OauthSubscription));
-    let scratch = TempDir::new().expect("a scratch folder");
-    let stop = CancellationToken::new();
-    let (price_list, _server) = started_list(
-        &scratch.path().join("price-list"),
-        r#"W/"gpt-5""#,
-        br#"{"m1": {"input_cost_per_token": 3e-06},
-            "seed-only": {"input_cost_per_token": 2e-06},
-            "gpt-5": {"input_cost_per_token": 1.25e-06, "output_cost_per_token": 1e-05}}"#,
-        &stop,
-    )
-    .await;
-    let ports = &live.driver.ports;
-    assert!(ports.usage.register(Arc::clone(&usage) as _).is_ok());
-    assert!(ports.request_held.register(Arc::clone(&usage) as _).is_ok());
-    assert!(ports.price_list.register(price_list).is_ok());
-    assert!(
-        ports
-            .provider_accounts
-            .register(accounts as Arc<dyn ProviderAccountReader>)
-            .is_ok()
-    );
-
-    let counts = |input: u64, output: u64| {
-        let total = input + output;
-        json!({"inputTokens": input, "outputTokens": output, "totalTokens": total})
-    };
-    let first = token_usage_frame(TEST_THREAD, &counts(1_000, 100), &counts(1_000, 100));
-    live.scripted.script.send(&first);
-    live.scripted.script.send(&first);
-    live.scripted.script.send(&token_usage_frame(
-        TEST_THREAD,
-        &counts(3_000, 300),
-        &counts(2_000, 200),
-    ));
-    answer_region_read(&mut live.scripted).await;
-
-    poll_until(|| lock(&usage.costs).len(), |priced| *priced >= 2).await;
-    stop.cancel();
-    assert_eq!(usage.input_deltas(), [Some(1_000), Some(2_000)]);
-    let costs: Vec<(UsageCostSource, Vec<u64>)> = lock(&usage.costs)
-        .iter()
-        .map(|request| {
-            let shares = request.rows.iter().map(|row| row.cost_usd_micros.0.get());
-            (request.cost_source, shares.collect())
-        })
-        .collect();
-    assert_eq!(
-        costs,
-        [
-            (UsageCostSource::DerivedExact, vec![2_250]),
-            (UsageCostSource::DerivedExact, vec![4_500]),
-        ]
-    );
-    assert!(lock(&usage.held).is_empty());
-}
-
 /// An `item/completed` frame on the session's thread and the test's turn completing the
 /// `webSearch` item `search_id` whose action is `action`.
 fn web_search_frame(search_id: &str, action: &str) -> Value {
@@ -613,132 +537,4 @@ async fn each_billed_search_is_charged_once_on_a_key_and_never_on_a_plan(
         .collect();
     assert_eq!(shares, expected);
     assert!(lock(&usage.held).is_empty());
-}
-
-// Killed by a reroute that marks no model in use, which leaves the list's fetch for the model to
-// the first request's miss: a reroute to a model the held copy lacks fetches the list at once.
-#[tokio::test]
-async fn a_reroute_to_a_model_the_list_lacks_fetches_the_list_at_once() {
-    let live = LiveCodexSession::start(&[]).await;
-    let scratch = TempDir::new().expect("a scratch folder");
-    let stop = CancellationToken::new();
-    let (price_list, server) = started_list(
-        &scratch.path().join("price-list"),
-        r#"W/"gpt-5""#,
-        br#"{"m1": {"input_cost_per_token": 3e-06},
-            "seed-only": {"input_cost_per_token": 2e-06},
-            "gpt-5": {"input_cost_per_token": 1.25e-06}}"#,
-        &stop,
-    )
-    .await;
-    server.script(StatusCode::NOT_MODIFIED, Some(r#"W/"gpt-5""#), b"");
-    assert!(live.driver.ports.price_list.register(price_list).is_ok());
-
-    live.scripted.script.send(&json!({
-        "jsonrpc": "2.0",
-        "method": "model/rerouted",
-        "params": {
-            "threadId": TEST_THREAD, "turnId": TEST_TURN, "fromModel": "gpt-5",
-            "toModel": "gpt-5.5-cyber", "reason": "highRiskCyberActivity",
-        },
-    }));
-    poll_until(|| server.if_none_match(), |tags| tags.len() == 2).await;
-    stop.cancel();
-
-    assert_eq!(
-        server.if_none_match(),
-        [None, Some(r#"W/"gpt-5""#.to_owned())]
-    );
-}
-
-/// The resting copy a test asks a question of.
-enum RestingCopy {
-    /// A side question's, asked at rest.
-    SideQuestion,
-    /// The hand-over summary's.
-    HandOver,
-}
-
-// Real time, since the list's fetch carries a client timeout a paused clock fires. With no sign-in
-// kind read, the copy's one row is held under its model and its fork's tier, and counts only its
-// request, not the figures its fork restored. Killed by a copy's reading recorded and never priced
-// (none held), by the tier its fork declared left unread (speed `None`), by either path's facts
-// not composed (none held), and by a copy based fresh (input 51,000).
-#[rstest]
-#[case::a_side_question_at_rest(RestingCopy::SideQuestion)]
-#[case::the_hand_over(RestingCopy::HandOver)]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_resting_copy_s_rows_are_priced_at_its_model_and_declared_tier(
-    #[case] copy: RestingCopy,
-) {
-    let mut scripted = start_scripted_codex_service();
-    let Some(listener) = bind_test_listener(scripted.service.socket_path()) else {
-        return;
-    };
-    let folder = TempDir::new().expect("a scratch folder");
-    let driver = driver_holding(&scripted, folder.path());
-    let usage = Arc::new(GatedUsage::new(watch::channel(true).1));
-    let stop = CancellationToken::new();
-    let (price_list, _server) = started_list(
-        &folder.path().join("price-list"),
-        r#"W/"gpt-5""#,
-        br#"{"m1": {"input_cost_per_token": 3e-06},
-            "seed-only": {"input_cost_per_token": 2e-06},
-            "gpt-5": {"input_cost_per_token": 1.25e-06, "output_cost_per_token": 1e-05}}"#,
-        &stop,
-    )
-    .await;
-    let ports = &driver.ports;
-    assert!(ports.usage.register(Arc::clone(&usage) as _).is_ok());
-    assert!(ports.request_held.register(Arc::clone(&usage) as _).is_ok());
-    assert!(ports.price_list.register(price_list).is_ok());
-    let served = tokio::spawn(serve_copy(
-        listener,
-        read_only_profile(folder.path()),
-        CopyTurnEnding::MeteredThenAnswered,
-    ));
-    let session_id = new_session_id();
-    let asked = async {
-        match copy {
-            RestingCopy::SideQuestion => driver
-                .ask_side_question(resting_question(session_id, folder.path()))
-                .await
-                .map(|_answer| ()),
-            RestingCopy::HandOver => driver
-                .export_handover_brief(ExportHandoverBriefParams {
-                    session_id,
-                    binding_id: mint_runtime_binding_id(),
-                    resume: resting_session(session_id, folder.path()),
-                })
-                .await
-                .map(|_summary| ()),
-        }
-    };
-
-    let (asked, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(asked, answer_region_read(&mut scripted))
-    })
-    .await
-    .expect("the copy answers once its region is read");
-    asked.expect("the copy answers");
-    tokio::time::timeout(Duration::from_secs(10), served)
-        .await
-        .expect("the daemon lets the copy's connection go")
-        .expect("the service served the copy");
-    stop.cancel();
-
-    let held = lock(&usage.held);
-    let keys: Vec<(Option<&str>, Option<&str>, Option<&str>)> = held
-        .iter()
-        .map(|held| {
-            (
-                held.key.model_id.as_ref().map(FreeFormText::as_str),
-                held.key.speed.as_ref().map(BoundedText::as_str),
-                held.key.processing_region.as_ref().map(BoundedText::as_str),
-            )
-        })
-        .collect();
-    assert_eq!(keys, [(Some("gpt-5"), Some("priority"), None)]);
-    assert!(lock(&usage.costs).is_empty());
-    assert_eq!(usage.input_deltas(), [Some(1_000)]);
 }

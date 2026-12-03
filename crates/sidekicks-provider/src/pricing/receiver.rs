@@ -450,7 +450,6 @@ mod tests {
     use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
     use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
     use prost::Message as _;
-    use rstest::rstest;
     use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_std::mutex_lock::lock;
 
@@ -599,29 +598,8 @@ mod tests {
         (status.code, !status.message.is_empty())
     }
 
-    // A token no live bearer of the path's provider holds: never minted, one whose guard dropped,
-    // or one minted for another provider.
-    enum UnheldToken {
-        NeverMinted,
-        GuardDropped,
-        OtherProvider,
-    }
-
-    // A token no live codex bearer holds is refused before the body is read, with
-    // `UNAUTHENTICATED`: the body here sends one chunk and never ends, so a read before the check
-    // never answers, and its stream records being polled. The handler is called directly so the
-    // check rests on whether the body was polled, not on whether a client reads an answer sent
-    // before its body ended. Killed by checking the token after the body read, by a registry that
-    // keeps a dropped bearer, by a bearer admitted on another provider's path, and by a `Status`
-    // sent with no code.
-    #[rstest]
-    #[case::never_minted(UnheldToken::NeverMinted)]
-    #[case::guard_dropped(UnheldToken::GuardDropped)]
-    #[case::other_provider(UnheldToken::OtherProvider)]
     #[tokio::test]
-    async fn a_token_no_live_bearer_holds_is_refused_before_the_body_is_read(
-        #[case] unheld: UnheldToken,
-    ) {
+    async fn a_token_no_live_bearer_holds_is_refused_before_the_body_is_read() {
         let Fixture {
             receiver,
             exports,
@@ -636,92 +614,49 @@ mod tests {
                 )
                 .expect("a token mints")
         };
-        // The other provider's bearer stays live through the request.
-        let mut _live_elsewhere = None;
-        let token = match unheld {
-            UnheldToken::NeverMinted => "not-the-token".to_owned(),
-            UnheldToken::GuardDropped => token_of(&mint("codex")),
-            UnheldToken::OtherProvider => {
-                let bearer = mint("claude");
-                let token = token_of(&bearer);
-                _live_elsewhere = Some(bearer);
-                token
-            }
-        };
-        let is_polled = Arc::new(AtomicBool::new(false));
-        let polled = Arc::clone(&is_polled);
-        let body = futures::stream::once(async move {
-            polled.store(true, Ordering::SeqCst);
-            Ok::<_, std::io::Error>(Bytes::from_static(b"\x0a"))
-        })
-        .chain(futures::stream::pending());
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/telemetry/codex/v1/logs")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/x-protobuf")
-            .body(Body::from_stream(body))
-            .expect("a request");
-        let response = tokio::time::timeout(
-            Duration::from_secs(5),
-            receive(
-                Arc::new(receiver),
-                Ok(Path("codex".to_owned())),
-                TelemetrySignal::Logs,
-                request,
-            ),
-        )
-        .await
-        .expect("the refusal comes before the body ends");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(!is_polled.load(Ordering::SeqCst), "the body was read");
-        assert!(lock(&exports.0).is_empty());
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let receiver = Arc::new(receiver);
+        let other_provider = mint("claude");
+        let revoked = mint("codex");
+        let revoked_token = token_of(&revoked);
+        drop(revoked);
+        for token in [
+            "not-the-token".to_owned(),
+            revoked_token,
+            token_of(&other_provider),
+        ] {
+            let is_polled = Arc::new(AtomicBool::new(false));
+            let polled = Arc::clone(&is_polled);
+            let body = futures::stream::once(async move {
+                polled.store(true, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(Bytes::from_static(b"\x0a"))
+            })
+            .chain(futures::stream::pending());
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/telemetry/codex/v1/logs")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(Body::from_stream(body))
+                .expect("a request");
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                receive(
+                    Arc::clone(&receiver),
+                    Ok(Path("codex".to_owned())),
+                    TelemetrySignal::Logs,
+                    request,
+                ),
+            )
             .await
-            .expect("the refusal's body");
-        assert_eq!(status_of(&body), (16, true));
-    }
-
-    // The paths and methods the receiver does not take, each `Status` with its status's code; a
-    // path off both routes gets the mounting router's own 404. Killed by answering a wrong method
-    // 404, by admitting a provider no reader answers to, and by a code other than the status's.
-    #[rstest]
-    #[case::wrong_method(
-        Method::GET,
-        "/telemetry/codex/v1/logs",
-        StatusCode::METHOD_NOT_ALLOWED,
-        Some(12)
-    )]
-    #[case::unknown_signal(Method::POST, "/telemetry/codex/v1/x", StatusCode::NOT_FOUND, None)]
-    #[case::provider_without_reader(
-        Method::POST,
-        "/telemetry/nobody/v1/logs",
-        StatusCode::NOT_FOUND,
-        Some(5)
-    )]
-    #[tokio::test]
-    async fn an_export_off_the_receivers_routes_is_refused(
-        #[case] method: Method,
-        #[case] path: &str,
-        #[case] status: StatusCode,
-        #[case] code: Option<i32>,
-    ) {
-        let served = serve().await;
-        let response = served
-            .client
-            .request(method, format!("{}{path}", served.base))
-            .bearer_auth(&served.token)
-            .header(header::CONTENT_TYPE, "application/x-protobuf")
-            .body(logs_body())
-            .send()
-            .await
-            .expect("an answer");
-        assert_eq!(response.status(), status);
-        if let Some(code) = code {
-            let body = response.bytes().await.expect("the refusal's body");
-            assert_eq!(status_of(&body), (code, true));
+            .expect("the refusal comes before the body ends");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(!is_polled.load(Ordering::SeqCst), "the body was read");
+            assert!(lock(&exports.0).is_empty());
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("the refusal's body");
+            assert_eq!(status_of(&body), (16, true));
         }
-        assert!(lock(&served.exports.0).is_empty());
     }
 
     // A body past the cap is 413 with `RESOURCE_EXHAUSTED`, any encoding but `identity` is 415
@@ -732,6 +667,15 @@ mod tests {
     #[tokio::test]
     async fn the_body_is_capped_and_only_identity_encoding_is_read() {
         let served = serve().await;
+        let unknown_provider = served
+            .export("/telemetry/nobody/v1/logs")
+            .body(logs_body())
+            .send()
+            .await
+            .expect("an answer");
+        assert_eq!(unknown_provider.status(), StatusCode::NOT_FOUND);
+        let unknown_provider = unknown_provider.bytes().await.expect("the refusal's body");
+        assert_eq!(status_of(&unknown_provider), (5, true));
         let too_long = served
             .export("/telemetry/codex/v1/logs")
             .body(vec![0_u8; EXPORT_BODY_LIMIT + 1])

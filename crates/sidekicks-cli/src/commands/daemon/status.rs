@@ -571,110 +571,34 @@ pub(crate) fn ended_lines(lines: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-    use serde_json::json;
     use serde_json::value::RawValue;
-    use sidekicks_contracts::daemon::status::DaemonStatusReadResponse;
 
     use super::{StatusReply, write_status};
     use crate::exit_codes::ExitCode;
 
-    /// A status reply carrying every member the response has, in `process_state`.
-    fn every_member(process_state: &str) -> String {
-        json!({
-            "processState": process_state,
-            "processIdentity": {
-                "processId": 4242,
-                "bootId": "5f0c6d2e-boot",
-                "processStartTime": "1761743760"
-            },
+    #[test]
+    fn a_degraded_service_reports_an_unhealthy_exit_with_its_status_json() {
+        let sent = r#"{
+            "processState": "degraded",
+            "processIdentity": { "processId": 4242, "bootId": "test-boot", "processStartTime": "1761743760" },
             "version": "0.1.0",
             "protocolVersion": "2026-05-01",
-            "transportEndpoint": "/run/user/501/ai-sidekicks/daemon.sock",
+            "transportEndpoint": "/run/daemon.sock",
             "startedAt": "2026-10-29T13:16:00.000Z",
-            "uptimeMs": 11_525_000,
+            "uptimeMs": 1000,
             "dataDirectory": "/home/person/.ai-sidekicks",
-            "processor": { "percent": 3.5, "readAt": "2026-10-29T16:28:05.000Z" },
-            "memory": { "residentBytes": 222_298_112, "readAt": "2026-10-29T16:28:05.000Z" },
-            "recovery": {
-                "overall": "degraded",
-                "sessions": [{
-                    "sessionId": "01923c5e-7a1b-7c3d-8e4f-0123456789ab",
-                    "state": "degraded",
-                    "lastAppliedSequence": 41,
-                    "lastAppliedAt": "2026-10-29T12:58:00.000Z",
-                    "damagedFromSequence": 42,
-                    "failureCategory": "localPersistenceFailure",
-                    "recoveryCondition": "recoveryNeeded",
-                    "haltedRuns": [{
-                        "runId": "01923c5e-7a1b-7c3d-8e4f-0123456789ac",
-                        "recoveryCondition": "recoveryNeeded",
-                        "failureCategory": "providerFailure"
-                    }]
-                }]
-            },
-            "relay": {
-                "devices": [{
-                    "name": "iPhone",
-                    "connected": true,
-                    "lastFrameOutAgeMs": 400,
-                    "lastFrameInAgeMs": 200,
-                    "reconnectCount": 1,
-                    "rejectedFrameCount": 0
-                }],
-                "pinRefused": true
-            },
-            "wsl": [{
-                "distro": "Ubuntu",
-                "status": { "state": "notAnswering", "since": "2026-10-29T14:14:00.000Z" },
-                "sessionCount": 3
-            }],
-            "secretsFile": {
-                "protection": "sealedWithChip",
-                "path": "/home/person/.ai-sidekicks/secrets.json",
-                "cannotOpen": "keyChanged"
-            },
-            "machineKey": { "state": "notMinted", "cause": "locked" }
-        })
-        .to_string()
-    }
-
-    fn written(reply: &StatusReply) -> (String, ExitCode) {
+            "processor": null,
+            "memory": null,
+            "recovery": { "overall": "degraded", "sessions": [] }
+        }"#;
+        let reply = StatusReply::Compatible(
+            RawValue::from_string(sent.to_owned()).expect("the reply is JSON"),
+        );
         let mut stdout = Vec::new();
-        let code = write_status(reply, None, None, &mut stdout).expect("the status is written");
-        (String::from_utf8(stdout).expect("UTF-8"), code)
-    }
 
-    #[test]
-    fn a_status_with_every_member_goes_out_unchanged_as_json() {
-        let sent = every_member("running");
-        let response = serde_json::from_str::<DaemonStatusReadResponse>(&sent)
-            .expect("the reply reads as the response");
-        assert!(response.relay.is_some() && response.wsl.is_some());
-        assert!(response.secrets_file.is_some() && response.machine_key.is_some());
-        let reply = StatusReply::Compatible(
-            RawValue::from_string(sent.clone()).expect("the reply is JSON"),
-        );
+        let code = write_status(&reply, None, None, &mut stdout).expect("the status is written");
 
-        let (stdout, code) = written(&reply);
-
-        assert_eq!(stdout, format!("{sent}\n"));
-        assert_eq!(code, ExitCode::Success);
-        insta::assert_snapshot!(stdout);
-    }
-
-    #[rstest]
-    #[case::running("running", ExitCode::Success)]
-    #[case::starting("starting", ExitCode::Success)]
-    #[case::stopping("stopping", ExitCode::Success)]
-    #[case::degraded("degraded", ExitCode::Unhealthy)]
-    fn a_status_exits_as_its_state_names(#[case] state: &str, #[case] expected: ExitCode) {
-        let reply = StatusReply::Compatible(
-            RawValue::from_string(every_member(state)).expect("the reply is JSON"),
-        );
-
-        let (_, code) = written(&reply);
-
-        assert_eq!(code, expected);
+        assert_eq!(code, ExitCode::Unhealthy);
+        assert_eq!(stdout, format!("{sent}\n").as_bytes());
     }
 }

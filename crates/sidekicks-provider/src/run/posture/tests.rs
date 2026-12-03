@@ -25,7 +25,7 @@ fn ask_posture(credential_policy_ref: &str, root: FilesystemPath) -> ExecutionPo
 }
 
 #[tokio::test]
-async fn a_relative_or_missing_root_is_refused() {
+async fn a_writable_root_is_canonical_and_must_exist_and_be_absolute() {
     let folder = tempfile::tempdir().expect("a scratch folder");
     let relative = FilesystemPath::new("repos/app".to_owned()).expect("a valid path");
     let missing = filesystem_path(&folder.path().join("missing"));
@@ -45,11 +45,7 @@ async fn a_relative_or_missing_root_is_refused() {
         panic!("a missing root reads unresolvable");
     };
     assert_eq!(cause.kind(), io::ErrorKind::NotFound);
-}
 
-#[tokio::test]
-async fn a_root_resolves_to_its_canonical_path() {
-    let folder = tempfile::tempdir().expect("a scratch folder");
     std::fs::create_dir(folder.path().join("sub")).expect("the subfolder is made");
     let root = filesystem_path(&folder.path().join("sub").join(".."));
 
@@ -62,52 +58,17 @@ async fn a_root_resolves_to_its_canonical_path() {
 }
 
 #[tokio::test]
-async fn an_absent_deny_path_keeps_its_expanded_form() {
-    let scratch = tempfile::tempdir().expect("a scratch folder");
-    std::fs::create_dir(scratch.path().join("sub")).expect("the subfolder is made");
-    std::fs::create_dir(scratch.path().join(".ssh")).expect("the folder is made");
-    // Through `sub/..`, a deny path left unresolved differs from its resolved form everywhere.
-    let home = scratch.path().join("sub").join("..");
-    let token_path = home.join("run").join("daemon.token");
-    let service = ExecutionPostureService::new(&home, token_path.clone());
-
-    let policy = service
-        .resolve_credential_policy(CURATED_CREDENTIAL_POLICY_REF)
-        .await
-        .expect("the curated list resolves");
-
-    let canonical = real_path(scratch.path()).expect("the scratch folder resolves");
-    assert_eq!(
-        policy.deny_paths,
-        [
-            CredentialDenyPath {
-                path: canonical.join(".ssh"),
-                kind: CredentialDenyPathKind::Folder,
-            },
-            CredentialDenyPath {
-                path: home.join(".aws"),
-                kind: CredentialDenyPathKind::Folder,
-            },
-            CredentialDenyPath {
-                path: token_path,
-                kind: CredentialDenyPathKind::File,
-            },
-        ]
-    );
-}
-
-// Killed by a driver's private folder left off the curated list, which leaves a process's telemetry
-// token readable by another provider's agent, and by the folder denied only as a linked data
-// folder spells it, which leaves the real folder, where the files land, readable. The folder is
-// not made yet, as before a first launch.
-#[tokio::test]
-async fn a_private_folder_is_denied_as_spelled_and_at_its_real_path() {
+async fn deny_paths_include_uncreated_credentials_and_both_paths_to_linked_settings() {
     let scratch = tempfile::tempdir().expect("a scratch folder");
     let real = scratch.path().join("real");
     std::fs::create_dir(&real).expect("the data folder is made");
     let linked = scratch.path().join("linked");
     sidekicks_platforms::make_folder_link(&real, &linked).expect("the data folder is linked");
-    let service = ExecutionPostureService::new(scratch.path(), scratch.path().join("daemon.token"));
+    std::fs::create_dir(scratch.path().join("sub")).expect("the subfolder is made");
+    let home = scratch.path().join("sub").join("..");
+    std::fs::create_dir(home.join(".ssh")).expect("the folder is made");
+    let token = home.join("run").join("daemon.token");
+    let service = ExecutionPostureService::new(&home, token.clone());
     service
         .set_private_folders(vec![linked.join("provider").join("settings")])
         .expect("the folders are set once");
@@ -118,11 +79,27 @@ async fn a_private_folder_is_denied_as_spelled_and_at_its_real_path() {
         .expect("the curated list resolves");
 
     let real = real_path(&real).expect("the real folder resolves");
-    let folder = |data_folder: &Path| CredentialDenyPath {
-        path: data_folder.join("provider").join("settings"),
+    let folder = |path| CredentialDenyPath {
+        path,
         kind: CredentialDenyPathKind::Folder,
     };
-    assert_eq!(policy.deny_paths[3..], [folder(&linked), folder(&real)]);
+    assert_eq!(
+        policy.deny_paths,
+        [
+            folder(
+                real_path(scratch.path())
+                    .expect("the scratch folder resolves")
+                    .join(".ssh")
+            ),
+            folder(home.join(".aws")),
+            CredentialDenyPath {
+                path: token,
+                kind: CredentialDenyPathKind::File,
+            },
+            folder(linked.join("provider").join("settings")),
+            folder(real.join("provider").join("settings")),
+        ]
+    );
 }
 
 #[tokio::test]

@@ -28,7 +28,6 @@ writeable = { workspace = true, optional = true }
 [dev-dependencies]
 # The case fold the index's fold is held equal to.
 caseless.workspace = true
-rstest.workspace = true
 # The process's footprint and the `uptime` line the measurements read.
 sidekicks-platforms = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
@@ -52,8 +51,6 @@ index = [
 ]
 # The index's budget measurements, compiled into the tests only when asked for.
 measurements = ["index"]
-# What another crate's tests read of an index: the documents left under a row's key.
-test-support = ["index"]
 
 [lints]
 workspace = true

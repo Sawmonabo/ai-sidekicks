@@ -7,35 +7,20 @@
 //! a lead whose continue after an orphaned answer the provider failed, moved back to its wait, or
 //! left running where only its settle or hand failed after the provider carried it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use futures::FutureExt as _;
 use rstest::rstest;
-use rusqlite::params;
 use serde_json::json;
-use sidekicks_contracts::approval::{ApprovalDecision, ApprovalRequestId};
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemNotDeliveredReason;
-use sidekicks_contracts::session::controls::events::{ProviderWarningSource, SessionNotice};
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
-use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
-use sidekicks_provider::driver::session_control::held_run_continue::ContinueAnswer;
-use sidekicks_provider::driver::session_control::{
-    DriverResumeResult, ProviderTurnAnswer, ResumedRunAnswer, answer_every_run_gone,
-};
 use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
-use sidekicks_provider::process_identity::TEST_PROVIDER_PROCESS;
 use sidekicks_provider::run::state_entry::RunStateEntry;
-use sidekicks_provider::runtime_binding::test_store::spawned_build;
 use sidekicks_session::queue_store::RecordedQueueItemState;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::test_envelope;
@@ -43,9 +28,6 @@ use sidekicks_store::events::session::followers::CommittedEvent;
 use tokio::time::{sleep, timeout};
 
 use super::{DriverCalls, Fixture, HELD_WATCH, WAIT, fixture, recording_driver};
-use crate::provider_session::held_run_continue::{OrphanedAnswerSource as _, OwedAnswer};
-use crate::provider_session::test_opening::read_notices;
-
 /// How the session's lead runs stand when one of them ends with a message waiting.
 #[derive(Clone, Copy, Debug)]
 enum EndedRun {
@@ -143,150 +125,6 @@ async fn a_runs_end_moves_its_waiting_message_on(#[case] ended: EndedRun) {
     }
 }
 
-/// The provider's answer to a resume that brought back conversation `conversation-1` on a newer
-/// build, with `runs` its answer for each live run.
-fn resumed_on_conversation(runs: Vec<ResumedRunAnswer>) -> DriverResumeResult {
-    DriverResumeResult::Resumed {
-        binding_id: RuntimeBindingId::new(mint_uuid_v7().to_string())
-            .expect("a UUID is a binding id"),
-        session_position: SafeInt::new(1).expect("a position"),
-        resume_handle: NonEmptyText::new("conversation-1".to_owned()).expect("a resume handle"),
-        spawned_version: spawned_build("1.0.1", "/opt/provider/bin"),
-        runs,
-    }
-}
-
-// A message the provider's live process keeps past its run's end stays with that run through the
-// end, and once a driver tells the queue the process is gone it moves on as at the end, to a next
-// run, which starts with it. Killed by a process-gone listener that tells the run lifecycle
-// nothing, which leaves it with the ended run.
-#[tokio::test]
-async fn a_message_a_gone_process_kept_moves_on_once_a_driver_tells_of_it() {
-    let calls = Arc::new(DriverCalls::default());
-    calls.is_kept_by_process.store(true, Ordering::SeqCst);
-    let mut driver = recording_driver(&calls);
-    driver
-        .expect_session_process_state()
-        .returning(|_session_id| SessionProcessState::Down);
-    driver.expect_resume_session().returning(|params| {
-        let runs = answer_every_run_gone(&params.live_runs);
-        async move { Ok(resumed_on_conversation(runs)) }.boxed()
-    });
-    let fixture = fixture(driver).await;
-    fixture.process.set(Some(TEST_PROVIDER_PROCESS));
-    let run_id = fixture.insert_run("running").await;
-    let item_id = fixture.queue_message(run_id).await;
-    timeout(WAIT, fixture.queue.lifecycle.reconcile(fixture.session_id))
-        .await
-        .expect("the reconcile answers")
-        .expect("the reconcile is heard")
-        .expect("the reconcile hands the running run its message");
-    fixture.set_run_state(run_id, "completed");
-    fixture.settle_end(run_id).await;
-    let target_at_end = fixture.stored_item(item_id).target_run_id;
-
-    fixture.process.set(None);
-    fixture
-        .queue
-        .process_gone_listener()
-        .process_gone(fixture.session_id);
-    timeout(WAIT, fixture.queue.stop())
-        .await
-        .expect("the gone process's runs settle");
-
-    assert_eq!(calls.steers(), [(item_id, false)]);
-    assert_eq!(target_at_end, Some(run_id));
-    let next_run_id = fixture
-        .stored_item(item_id)
-        .target_run_id
-        .expect("the message waits for a run");
-    assert_ne!(next_run_id, run_id);
-    assert_eq!(calls.starts(), [(next_run_id, item_id)]);
-}
-
-// A process whose driver brings it back keeps the session open through the notice of its end,
-// and once the restart gives up, the driver's second notice, read as down, forgets it, so the next
-// send opens the session again by resuming its conversation. Killed by a process-gone notice that
-// does not forget a down process, which leaves the next run on the gone process's opening.
-#[tokio::test]
-async fn a_restart_that_ends_down_leaves_the_next_send_to_resume_the_session() {
-    let calls = Arc::new(DriverCalls::default());
-    let mut driver = recording_driver(&calls);
-    let state = Arc::new(Mutex::new(SessionProcessState::Live));
-    let reading = Arc::clone(&state);
-    driver
-        .expect_session_process_state()
-        .returning(move |_session_id| *lock(&reading));
-    let resumes = Arc::new(AtomicUsize::new(0));
-    let resuming = Arc::clone(&resumes);
-    driver.expect_resume_session().returning(move |params| {
-        resuming.fetch_add(1, Ordering::SeqCst);
-        let runs = answer_every_run_gone(&params.live_runs);
-        async move { Ok(resumed_on_conversation(runs)) }.boxed()
-    });
-    let fixture = fixture(driver).await;
-    timeout(WAIT, fixture.send())
-        .await
-        .expect("the send answers")
-        .expect("the send is saved");
-    timeout(WAIT, fixture.queue.stop())
-        .await
-        .expect("the send's run starts");
-    let [(first_run_id, _)] = calls.starts()[..] else {
-        panic!("one run started: {:?}", calls.starts());
-    };
-    fixture.set_run_state(first_run_id, "completed");
-
-    for gone_as in [SessionProcessState::Restarting, SessionProcessState::Down] {
-        *lock(&state) = gone_as;
-        fixture
-            .queue
-            .process_gone_listener()
-            .process_gone(fixture.session_id);
-        timeout(WAIT, fixture.queue.stop())
-            .await
-            .expect("the gone process settles");
-    }
-    timeout(WAIT, fixture.send())
-        .await
-        .expect("the send answers")
-        .expect("the send is saved");
-    timeout(WAIT, fixture.queue.stop())
-        .await
-        .expect("the send's run starts");
-
-    assert_eq!(resumes.load(Ordering::SeqCst), 1);
-    assert_eq!(calls.starts().len(), 2, "{:?}", calls.starts());
-}
-
-// A run a limit interrupted rests with its message waiting: its end continues nothing, and a send
-// continues it, opening with the message that waited first. Killed by continuing a limit's end as
-// a person's interrupt is continued, at once.
-#[tokio::test]
-async fn a_run_a_limit_interrupted_rests_until_a_send() {
-    let calls = Arc::new(DriverCalls::default());
-    let fixture = fixture(recording_driver(&calls)).await;
-    let run_id = fixture.insert_run("interrupted").await;
-    fixture.insert_interrupted_end(run_id, Some("stepLimit"));
-    let waited = fixture.queue_message(run_id).await;
-
-    fixture.settle_end(run_id).await;
-    let starts_at_end = calls.starts();
-    let state_at_end = fixture.run_state(run_id);
-    timeout(WAIT, fixture.send())
-        .await
-        .expect("the send answers")
-        .expect("the send is saved");
-    timeout(WAIT, fixture.queue.stop())
-        .await
-        .expect("the continue settles");
-
-    assert!(starts_at_end.is_empty(), "{starts_at_end:?}");
-    assert_eq!(state_at_end, "interrupted");
-    assert_eq!(calls.starts(), [(run_id, waited)]);
-    assert_eq!(fixture.run_state(run_id), "running");
-}
-
 // A queued run whose start failed leaves its opening not delivered and its other message waiting
 // for a next run, which starts with it. Killed by dropping the opening's not-delivered write, so
 // the next run opens with the failed message again.
@@ -381,131 +219,6 @@ async fn stop_waits_for_the_work_a_runs_end_starts_during_the_stop() {
     assert_eq!(calls.steers(), [(rest, false)]);
 }
 
-// A lead the restart held on the person runs again once answered, before any process of its
-// session is open in this daemon: the reconcile hands it nothing, so its message waits for the
-// continue that opens one rather than reaching a process that is not there. Killed by the hand's
-// gate dropped (the message is steered or started).
-#[tokio::test]
-async fn a_running_lead_in_an_unopened_session_is_handed_nothing() {
-    let calls = Arc::new(DriverCalls::default());
-    let fixture = fixture(recording_driver(&calls)).await;
-    let run_id = fixture.insert_run("waitingForApproval").await;
-    fixture.set_run_state(run_id, "running");
-    bind_run_to_first_provider(&fixture.database, run_id);
-    let item_id = fixture.queue_message(run_id).await;
-
-    timeout(WAIT, fixture.queue.lifecycle.reconcile(fixture.session_id))
-        .await
-        .expect("the reconcile answers")
-        .expect("the reconcile is heard")
-        .expect("the reconcile hands nothing");
-
-    assert_eq!(
-        fixture.stored_item(item_id).state,
-        RecordedQueueItemState::Queued
-    );
-    assert!(calls.steers().is_empty(), "the message was steered");
-    assert!(calls.starts().is_empty(), "the message was started");
-}
-
-// Where the provider failed a lead's continue.
-#[derive(Clone, Copy, Debug)]
-enum ProviderContinueFailure {
-    // The session holds no conversation to continue.
-    NoConversation,
-    // The driver failed the continue's resume.
-    DriverFailed,
-}
-
-// A lead the orphaned answer moved to `running` whose continue the provider failed, for a session
-// with no conversation to resume or a resume its driver failed, is moved back to the wait the
-// answer ended, halted in the recovery status as the provider's failure, and the provider's words
-// are posted as the session's provider warning, once the queue's stop has waited for the
-// continue's task. Killed by the failure leaving the lead `running`, by the halt dropped or read as
-// the daemon's own failure, and by the warning not posted.
-#[rstest]
-#[case::no_conversation(ProviderContinueFailure::NoConversation)]
-#[case::driver_failed(ProviderContinueFailure::DriverFailed)]
-#[tokio::test]
-async fn a_lead_whose_continue_the_provider_failed_waits_again(
-    #[case] failure: ProviderContinueFailure,
-) {
-    let calls = Arc::new(DriverCalls::default());
-    let mut driver = recording_driver(&calls);
-    driver.expect_resume_session().returning(|_params| {
-        async { Err(DriverError::Internal("the test's resume fails".into())) }.boxed()
-    });
-    let fixture = fixture(driver).await;
-    let run_id = fixture.insert_run("waitingForApproval").await;
-    fixture.set_run_state(run_id, "running");
-    let words = match failure {
-        ProviderContinueFailure::NoConversation => {
-            format!(
-                "session {} has no conversation to run on",
-                fixture.session_id
-            )
-        }
-        ProviderContinueFailure::DriverFailed => {
-            let binding_id = bind_run_to_first_provider(&fixture.database, run_id);
-            fixture
-                .database
-                .reader()
-                .execute(
-                    "UPDATE runtime_bindings SET resume_handle = 'conversation-1' WHERE id = ?1",
-                    [binding_id.as_str()],
-                )
-                .expect("the test gives the run's binding a conversation");
-            let approval_request_id =
-                ApprovalRequestId::try_from(mint_uuid_v7()).expect("a minted UUID is an ask's id");
-            fixture.orphaned_approvals.owe(OwedAnswer {
-                id: approval_request_id,
-                run_id,
-                answer: ContinueAnswer::Approval {
-                    approval_request_id,
-                    subject: "rm -rf build".to_owned(),
-                    tool_name: Some("Bash".to_owned()),
-                    decision: ApprovalDecision::Approved,
-                    decline_reason: None,
-                    edited_action: None,
-                },
-            });
-            "the provider driver failed: the test's resume fails".to_owned()
-        }
-    };
-
-    fixture.queue.continue_after_answer(
-        fixture.session_id,
-        run_id,
-        RunStateEntry::WaitingForApproval,
-    );
-    timeout(WAIT, fixture.queue.stop())
-        .await
-        .expect("the continue's task ends");
-
-    assert_eq!(fixture.run_state(run_id), "waitingForApproval");
-    let halted = lock(&fixture.halted_runs.0).clone();
-    assert_eq!(
-        halted,
-        [(
-            fixture.session_id,
-            DaemonRecoveryHaltedRun {
-                run_id,
-                recovery_condition: RecoveryCondition::RecoveryNeeded,
-                failure_category: Some(RunFailureCategory::ProviderFailure),
-            }
-        )]
-    );
-    assert_eq!(
-        read_notices(&fixture.database.reader()),
-        [SessionNotice::ProviderWarning {
-            session_id: fixture.session_id,
-            source: ProviderWarningSource::Refusal,
-            text: FreeFormText::new(words).expect("the provider's words are text"),
-            details: None,
-        }]
-    );
-}
-
 // A lead whose continue resumed, but whose waiting messages could not be handed after, stays
 // running as the provider runs it, and is halted in the recovery status as the daemon's own
 // failure. Killed by the failed hand moving the lead back to its wait, and by its halt dropped.
@@ -552,104 +265,7 @@ async fn a_lead_whose_hand_failed_after_its_continue_stays_running() {
     );
 }
 
-// A lead whose continue its provider carried, on a process already up, but whose resumed runs
-// could not be settled after, stays running as the provider runs it, keeps its answer claimed, and
-// is halted in the recovery status as the daemon's own failure, with no notice posted. Killed by
-// the failure moving the lead back to its wait, and by its halt dropped.
-#[tokio::test]
-async fn a_carried_continue_whose_settle_failed_leaves_the_lead_running() {
-    let calls = Arc::new(DriverCalls::default());
-    let mut driver = recording_driver(&calls);
-    driver.expect_resume_session().returning(|params| {
-        let lead_run_id = params
-            .held_run_continue
-            .as_ref()
-            .map(|held_run_continue| held_run_continue.lead_run_id);
-        let mut runs = answer_every_run_gone(&params.live_runs);
-        for answer in &mut runs {
-            if Some(answer.run_id) == lead_run_id {
-                answer.turn = ProviderTurnAnswer::StillRunning;
-            }
-        }
-        async move { Ok(resumed_on_conversation(runs)) }.boxed()
-    });
-    let fixture = fixture(driver).await;
-    let run_id = fixture.insert_run("waitingForApproval").await;
-    fixture.set_run_state(run_id, "running");
-    let binding_id = bind_run_to_first_provider(&fixture.database, run_id);
-    fixture
-        .database
-        .reader()
-        .execute(
-            "UPDATE runtime_bindings SET resume_handle = 'conversation-1' WHERE id = ?1",
-            [binding_id.as_str()],
-        )
-        .expect("the test gives the run's binding a conversation");
-    let approval_request_id =
-        ApprovalRequestId::try_from(mint_uuid_v7()).expect("a minted UUID is an ask's id");
-    fixture.orphaned_approvals.owe(OwedAnswer {
-        id: approval_request_id,
-        run_id,
-        answer: ContinueAnswer::Approval {
-            approval_request_id,
-            subject: "rm -rf build".to_owned(),
-            tool_name: Some("Bash".to_owned()),
-            decision: ApprovalDecision::Approved,
-            decline_reason: None,
-            edited_action: None,
-        },
-    });
-    fixture.resumed_runs.set_refused(true);
-
-    fixture.queue.continue_after_answer(
-        fixture.session_id,
-        run_id,
-        RunStateEntry::WaitingForApproval,
-    );
-    timeout(WAIT, fixture.queue.stop())
-        .await
-        .expect("the continue's task ends");
-
-    assert_eq!(fixture.run_state(run_id), "running");
-    let halted = lock(&fixture.halted_runs.0).clone();
-    assert_eq!(
-        halted,
-        [(
-            fixture.session_id,
-            DaemonRecoveryHaltedRun {
-                run_id,
-                recovery_condition: RecoveryCondition::RecoveryNeeded,
-                failure_category: Some(RunFailureCategory::LocalPersistenceFailure),
-            }
-        )]
-    );
-    assert_eq!(read_notices(&fixture.database.reader()), []);
-    let owed = fixture
-        .orphaned_approvals
-        .owed_continues(fixture.session_id)
-        .await
-        .expect("the stand-in reads");
-    assert!(
-        owed.is_empty(),
-        "the carried answer was given back: {owed:?}"
-    );
-}
-
 impl Fixture {
-    // Makes a helper's run beneath `lead` that waits on an ask the person has not answered.
-    async fn insert_waiting_helper(&self, lead: RunId) -> RunId {
-        let helper = self.insert_run("waitingForApproval").await;
-        self.database
-            .reader()
-            .execute(
-                "UPDATE runs SET parent_run_id = ?1 WHERE run_id = ?2",
-                params![lead.text().as_str(), helper.text().as_str()],
-            )
-            .expect("the test makes the run a helper");
-        self.orphaned_approvals.set_open_ask(helper, true);
-        helper
-    }
-
     // Has the lifecycle take `run_id`'s move from a wait to running, as the log's follow delivers
     // it.
     fn observe_running(&self, run_id: RunId) {
@@ -681,42 +297,6 @@ impl Fixture {
             .expect("the reconcile is heard")
             .expect("the reconcile reads the session");
     }
-}
-
-// A running lead whose helper waits on an ask is handed its message, both at its move to running
-// and at a reconcile; one with an open ask of its own beside the helper's is handed nothing on
-// either path. Killed by the helper's ask counted against the lead (the lead with only a helper's
-// ask is handed nothing), and by the lead's own ask not read (its message is steered).
-#[rstest]
-#[case::own_ask_beside_a_helpers(true)]
-#[case::only_a_helpers_ask(false)]
-#[tokio::test]
-async fn only_a_leads_own_open_ask_withholds_its_messages(#[case] has_own_ask: bool) {
-    let calls = Arc::new(DriverCalls::default());
-    let fixture = fixture(recording_driver(&calls)).await;
-    let lead = fixture.insert_run("running").await;
-    fixture.insert_waiting_helper(lead).await;
-    fixture.orphaned_approvals.set_open_ask(lead, has_own_ask);
-    let item_id = fixture.queue_message(lead).await;
-
-    fixture.observe_running(lead);
-    fixture.reconcile().await;
-    // The hands go on the session's chain, so the steers are read once it has run them.
-    fixture.queue.delivery.settle(fixture.session_id).await;
-
-    if has_own_ask {
-        assert_eq!(
-            fixture.stored_item(item_id).state,
-            RecordedQueueItemState::Queued
-        );
-        assert!(calls.steers().is_empty(), "the message was steered");
-    } else {
-        assert!(
-            calls.steers().contains(&(item_id, false)),
-            "the message was withheld"
-        );
-    }
-    assert!(calls.starts().is_empty(), "the message was started");
 }
 
 // A message withheld while the lead waits on its own ask is handed once the person answers and

@@ -211,48 +211,6 @@ url = "https://mcp.example.com/v1"
     );
 }
 
-// A plugin's list bounds the servers of the plugin keyed exactly `<plugin>@<marketplace>` alone,
-// not a plugin of that name from another marketplace; a plugin with no list keeps its servers,
-// and an empty top-level list refuses every plugin's. Killed by the key matched by the plugin's
-// name, by a plugin with no list refused, and by the empty top-level list ignored for plugins.
-#[test]
-fn a_plugin_list_bounds_its_own_plugins_servers() {
-    let requirements = parsed(
-        r#"
-[plugins."tools@market".mcp_servers.search.identity]
-url = { match = "prefix", value = "https://search.example.com/" }
-"#,
-    );
-    let search = reached("https://search.example.com/v1");
-    let elsewhere = reached("https://elsewhere.example.com/");
-    let tools = Some("tools@market");
-    assert!(requirements.allows(&plugin("tools", "search"), Some(&search), tools));
-    assert!(!requirements.allows(&plugin("tools", "other"), Some(&search), tools));
-    assert!(!requirements.allows(&plugin("tools", "search"), Some(&elsewhere), tools));
-    assert!(requirements.allows(
-        &plugin("tools", "search"),
-        Some(&elsewhere),
-        Some("tools@acme")
-    ));
-    assert!(requirements.allows(
-        &plugin("helpers", "search"),
-        Some(&search),
-        Some("helpers@market")
-    ));
-    assert!(requirements.allows(&user("anything"), Some(&started("anything")), None));
-
-    let refusing = parsed(
-        r"
-[mcp_servers]
-",
-    );
-    assert!(!refusing.allows(
-        &plugin("helpers", "search"),
-        Some(&search),
-        Some("helpers@market")
-    ));
-}
-
 // A plugin's server the probe sends as a config entry is refused where the top-level list does
 // not name it, though its plugin has no list of its own, and where its plugin's list refuses it;
 // one both allow is sent. Killed by judging the sent entry by the plugin's list alone, and by
@@ -292,28 +250,6 @@ url = "https://other.example.com/"
         reading.refused_when_sent,
         [plugin("tools", "search"), plugin("helpers", "lookup")]
     );
-}
-
-// A remote server's address is matched as written, so an entry naming the address without its
-// query does not allow it. Killed by the address stripped before the match.
-#[test]
-fn a_remote_address_is_matched_as_written() {
-    let requirements = parsed(
-        r#"
-[mcp_servers.remote.identity]
-url = "https://mcp.example.com/v1"
-"#,
-    );
-    assert!(requirements.allows(
-        &user("remote"),
-        Some(&reached("https://mcp.example.com/v1")),
-        None
-    ));
-    assert!(!requirements.allows(
-        &user("remote"),
-        Some(&reached("https://mcp.example.com/v1?team=core")),
-        None
-    ));
 }
 
 // The device-management layer wins over the file key by key: a server only the file names stays

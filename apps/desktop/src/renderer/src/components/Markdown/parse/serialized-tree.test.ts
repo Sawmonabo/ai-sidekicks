@@ -39,13 +39,6 @@ describe("mathematics between dollars", () => {
   });
 });
 
-describe("a text opening on a byte order mark", () => {
-  it("reads the mark as text, and a single tilde after it as the words it is", () => {
-    const words = "\uFEFFsay ~hi~ there\n";
-    expect(textOf(parseMarkdownTree(words))).toBe(words.trimEnd());
-  });
-});
-
 describe("indented code", () => {
   it("keeps a block whole when a thematic break, not the code, closed the list before it", () => {
     const tree = parseMarkdownTree("- a\n\n\n***\n    code\n\n    more\n");

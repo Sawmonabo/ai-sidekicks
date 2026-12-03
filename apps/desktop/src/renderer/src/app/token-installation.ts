@@ -17,7 +17,7 @@ import { type ColorScheme } from "#shared/color-scheme.js";
 import { generateTypefaceCss, TYPEFACE_FACES } from "#renderer/styles/typeface.js";
 
 /** The id the generated sheet is installed under. */
-export const MERIDIAN_STYLE_ELEMENT_ID = "meridian-tokens";
+const MERIDIAN_STYLE_ELEMENT_ID = "meridian-tokens";
 
 /**
  * Install the token sheet into a document. Returns true when it wrote the sheet, false when one

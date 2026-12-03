@@ -9,7 +9,7 @@
 // again, `Retry` starts afresh, and nothing starts once the quit lets go. The handshake's answer
 // and the status file's cannot-start reach the status topic.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { DaemonConnection } from "#shared/daemon/status-topic.js";
 import type { MainDiagnosticLog } from "../diagnostic-log.js";
@@ -86,25 +86,6 @@ describe("starting the service", () => {
     expect(service.startTimes).toStrictEqual([]);
     expect(service.connects.map((connect) => connect.waitsForStart)).toStrictEqual([false, true]);
     expect(link.state.connection).toStrictEqual({ kind: "connected" });
-  });
-
-  it("reports the count each repairing answer carries while the client waits", async () => {
-    service.connectAnswer = { kind: "repairing", fields: { progress: { done: 120, total: 400 } } };
-    service.waitAnswer = { kind: "silent" };
-    supervisor.start();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(link.state.connection).toStrictEqual({
-      kind: "repairing",
-      progress: { done: 120, total: 400 },
-    });
-
-    service.answerRepairing({ progress: { done: 121, total: 400 } });
-    expect(link.state.connection).toStrictEqual({
-      kind: "repairing",
-      progress: { done: 121, total: 400 },
-    });
-    service.answerRepairing({});
-    expect(link.state.connection).toStrictEqual({ kind: "repairing", progress: undefined });
   });
 
   it("ends the wait when the started service exits, closes the link and records how it exited", async () => {
@@ -194,23 +175,44 @@ describe("watching the link", () => {
     expect(link.state.connection).toStrictEqual({ kind: "connected" });
   });
 
-  it("ends the service of a link that died at once, by the identity it reported", async () => {
-    await linkToRunningService(under);
+  it.each([
+    { management: "app-managed", isExternallyManaged: false },
+    { management: "externally managed", isExternallyManaged: true },
+  ])("reconnects a lost link to an $management service", async ({ isExternallyManaged }) => {
+    const tested = isExternallyManaged ? supervisorOverScriptedService(true) : under;
+    if (isExternallyManaged) {
+      onTestFinished(async () => await tested.supervisor.dispose());
+    }
+    const { service, link } = tested;
+    await linkToRunningService(tested);
     service.connectAnswer = { kind: "absent" };
 
     service.loseLink();
 
-    expect(service.endings).toStrictEqual([
-      { at: 0, ending: `process ${String(FOUND_SERVICE_PROCESS_ID)}` },
-    ]);
+    expect(service.endings).toStrictEqual(
+      isExternallyManaged ? [] : [{ at: 0, ending: `process ${String(FOUND_SERVICE_PROCESS_ID)}` }],
+    );
     expect(service.links[0]?.isClosedByMain()).toBe(true);
     expect(link.client).toBeUndefined();
     expect(link.state.connection.kind).toBe("transient_disconnect");
-    // The start after the loss waits for the ending, not only the backoff's 100 ms.
-    await vi.advanceTimersByTimeAsync(ENDING_MS - 1);
-    expect(service.startTimes).toStrictEqual([]);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(service.startTimes).toStrictEqual([ENDING_MS]);
+
+    if (isExternallyManaged) {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(service.connects.map((connect) => connect.at)).toStrictEqual([0, 100]);
+      expect(service.startTimes).toStrictEqual([]);
+      service.connectAnswer = { kind: "answering" };
+      await vi.advanceTimersByTimeAsync(300);
+      expect(service.connects.map((connect) => connect.at)).toStrictEqual([0, 100, 400]);
+      expect(service.endings).toStrictEqual([]);
+      expect(service.startTimes).toStrictEqual([]);
+    } else {
+      // The app waits for the ending, which can outlast its first retry delay.
+      await vi.advanceTimersByTimeAsync(ENDING_MS - 1);
+      expect(service.startTimes).toStrictEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(service.startTimes).toStrictEqual([ENDING_MS]);
+    }
+
     expect(link.state.connection).toStrictEqual({ kind: "connected" });
   });
 

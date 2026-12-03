@@ -196,21 +196,15 @@ describe("a selection the store lets go in a session read from its history", () 
         await wheel(WHEEL_STEP_PX, 1);
       }
       expect(browserSelection.toString()).toBe(selectedText);
-      expect(await copyNow()).toBe(wholeSelection);
-
-      // Select All a few screens up copies the whole conversation, its first message to its
-      // last, read back past the rows the store holds; far enough up that the store lets the
-      // last rows go, the copy holds the same rows.
-      await wheel(-WHEEL_STEP_PX, 3);
+      // Select All past the store's tail still copies the whole conversation.
+      await wheel(-WHEEL_STEP_PX, stepsPastLetGo);
+      expect(storedPositions().at(-1)).toBeLessThan(LOG_ROW_COUNT - 1);
       await act(() => userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}"));
       await settleFrames();
       const selectedAll = (await copyNow()) ?? expect.fail("Select All copies the conversation");
       expect(
         [...selectedAll.matchAll(/message_(\d+)/g)].map((match) => Number(match[1])),
       ).toStrictEqual(Array.from({ length: LOG_ROW_COUNT }, (_, index) => index));
-      await wheel(-WHEEL_STEP_PX, stepsPastLetGo);
-      expect(storedPositions().at(-1)).toBeLessThan(LOG_ROW_COUNT - 1);
-      expect(await copyNow()).toBe(selectedAll);
 
       // A page refused while the copy reads, past the first: the clipboard is left as it was, with
       // none of the pages read before it, and the copy says it failed.

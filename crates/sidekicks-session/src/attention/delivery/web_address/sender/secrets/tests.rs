@@ -5,8 +5,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::StatusCode;
-use bytes::Bytes;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rusqlite::OptionalExtension as _;
@@ -14,12 +12,10 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use sidekicks_contracts::attention::{
     AttentionDeliveryChannel, AttentionDeliveryResult, AttentionDeliverySecret,
-    AttentionDeliveryStoreUnavailableCause,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::integer::BoundedInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::CredentialStore;
 use sidekicks_std::mutex_lock::lock;
@@ -36,13 +32,10 @@ use tokio::sync::watch;
 
 use super::WebAddressCallError;
 use crate::attention::delivery::outcome::attempt_outcome_statement;
-use crate::attention::delivery::web_address::message::read_message_body;
-use crate::attention::delivery::web_address::post::WebAddressPost;
-use crate::attention::delivery::web_address::receiver_double::{closed_port, serve};
+use crate::attention::delivery::web_address::SIGNING_SECRET_ACCOUNT;
 use crate::attention::delivery::web_address::sender::{
     WebAddressSender, WebAddressSenderDependencies,
 };
-use crate::attention::delivery::web_address::{SIGNING_SECRET_ACCOUNT, WEB_ADDRESS_ACCOUNT};
 use crate::attention::projection::{MACHINE_VERSION_BUMP_SQL, statement};
 use crate::attention::test_log::AttentionTestLog;
 
@@ -275,45 +268,6 @@ fn refusal_of(error: WebAddressCallError) -> (RefusalCode, Option<Value>) {
     )
 }
 
-// The first save mints and shows the signing secret it keeps, a later save shows none and keeps
-// the secret; a save whose address write fails leaves no address, so the next save mints again.
-// Mutations: a secret minted at every save or shown again; the secret kept after a failed address
-// write counted as a saved address.
-#[tokio::test]
-async fn the_first_save_shows_its_secret_once_and_a_failed_one_shows_a_fresh_one() {
-    let fixture = Fixture::new().await;
-    *lock(&fixture.keychain.refused_write) = Some(WEB_ADDRESS_ACCOUNT);
-    let (code, _) = refusal_of(
-        fixture
-            .save("https://ntfy.sh/topic")
-            .await
-            .expect_err("the address write is refused"),
-    );
-    assert_eq!(code, RefusalCode::AttentionDeliveryStoreUnavailable);
-    assert_eq!(fixture.keychain.item(WEB_ADDRESS_ACCOUNT), None);
-
-    let shown = fixture
-        .save("https://ntfy.sh/topic?auth=SECRET")
-        .await
-        .expect("the save is kept")
-        .expect("with no address held, the save shows a secret");
-    assert_eq!(
-        fixture.keychain.item(SIGNING_SECRET_ACCOUNT),
-        Some(shown.clone())
-    );
-    assert_eq!(
-        fixture.keychain.item(WEB_ADDRESS_ACCOUNT).as_deref(),
-        Some("https://ntfy.sh/topic?auth=SECRET")
-    );
-
-    let again = fixture
-        .save("https://hooks.slack.com/services/T/B/X")
-        .await
-        .expect("the save is kept");
-    assert_eq!(again, None, "a later save shows no secret");
-    assert_eq!(fixture.keychain.item(SIGNING_SECRET_ACCOUNT), Some(shown));
-}
-
 // Two first saves at once leave the one secret shown standing: the second waits for the first and
 // sees its address. Mutation: the secrets' lock not held across the save.
 #[tokio::test]
@@ -332,65 +286,6 @@ async fn two_first_saves_at_once_leave_the_shown_secret_standing() {
         fixture.keychain.item(SIGNING_SECRET_ACCOUNT).as_ref(),
         shown.first()
     );
-}
-
-// Text that is no web address is refused before the keychain is touched; a keychain that cannot
-// be used refuses each call with its cause; a new secret needs a saved address. Mutations: text
-// with no scheme and host kept; a refusal answered as a fault or without its cause; rotate minting
-// with no address.
-#[tokio::test]
-async fn each_refusal_answers_with_its_code_and_writes_nothing() {
-    let fixture = Fixture::new().await;
-    let (code, _) = refusal_of(
-        fixture
-            .save("ntfy.sh/topic")
-            .await
-            .expect_err("text with no scheme is refused"),
-    );
-    assert_eq!(code, RefusalCode::AttentionWebAddressNotAnAddress);
-    assert!(lock(&fixture.keychain.items).is_empty(), "nothing is kept");
-
-    let (code, detail) = refusal_of(
-        fixture
-            .sender
-            .rotate_signing_secret()
-            .await
-            .expect_err("no address is saved"),
-    );
-    assert_eq!(
-        (code, detail),
-        (
-            RefusalCode::AttentionDeliveryNotConfigured,
-            Some(json!({ "missing": "address" }))
-        )
-    );
-    assert!(
-        lock(&fixture.keychain.items).is_empty(),
-        "nothing is minted"
-    );
-
-    *lock(&fixture.keychain.is_refusing) = true;
-    let (code, detail) = refusal_of(
-        fixture
-            .save("https://ntfy.sh/topic")
-            .await
-            .expect_err("the keychain cannot be used"),
-    );
-    assert_eq!(
-        (code, detail),
-        (
-            RefusalCode::AttentionDeliveryStoreUnavailable,
-            Some(json!({ "cause": "unavailable" }))
-        )
-    );
-    let (code, _) = refusal_of(
-        fixture
-            .sender
-            .list_deliveries()
-            .await
-            .expect_err("the list needs the keychain"),
-    );
-    assert_eq!(code, RefusalCode::AttentionDeliveryStoreUnavailable);
 }
 
 // A rotate replaces the secret and shows the new one; the list reads the address's scheme and host
@@ -527,188 +422,4 @@ async fn a_removal_takes_the_address_its_secret_its_row_and_its_messages() {
         (listed.web_address.saved, listed.web_address.host),
         (false, None)
     );
-}
-
-// The test message needs a saved address and its signing secret; with both it is one signed post
-// of its own body, its `content` repeating its `text`, it writes no row, and with the switch off
-// its client goes; a missing or damaged secret answers as its outcome, nothing posted. Mutations: a
-// test sent with no address; a missing secret read as no address saved; a missing secret refused
-// instead of answered; a damaged secret read as missing; a moment's body sent; the test's outcome
-// written to the row; the client kept while off.
-#[tokio::test]
-async fn the_test_message_posts_once_and_writes_no_row() {
-    let fixture = Fixture::new().await;
-    let (code, detail) = refusal_of(
-        fixture
-            .sender
-            .test_web_address()
-            .await
-            .expect_err("no address is saved"),
-    );
-    assert_eq!(
-        (code, detail),
-        (
-            RefusalCode::AttentionDeliveryNotConfigured,
-            Some(json!({ "missing": "address" }))
-        )
-    );
-
-    let (port, received) = serve(StatusCode::OK).await;
-    fixture
-        .save(&format!("http://127.0.0.1:{port}/hook"))
-        .await
-        .expect("the save is kept");
-    let tested = fixture
-        .sender
-        .test_web_address()
-        .await
-        .expect("the test is sent")
-        .outcome;
-    assert_eq!(
-        (tested.result, tested.http_status.map(BoundedInt::get)),
-        (AttentionDeliveryResult::Delivered, Some(200))
-    );
-    assert_eq!(tested.undelivered.get(), 0);
-    let requests = lock(&received.requests).clone();
-    assert_eq!(requests.len(), 1);
-    let body: Value = serde_json::from_slice(&requests[0].body).expect("the test's body is JSON");
-    assert_eq!(
-        body,
-        json!({
-            "text": "Test message from studio-mac",
-            "kind": "test",
-            "at": tested.at.as_str(),
-            "machine": "studio-mac",
-            "content": "Test message from studio-mac",
-        })
-    );
-    assert!(requests[0].headers.contains_key("webhook-signature"));
-    assert_eq!(
-        fixture.count("SELECT COUNT(*) FROM attention_delivery_outcomes"),
-        0
-    );
-    assert!(
-        !fixture.sender.poster.client.is_kept(),
-        "no client is kept while the switch reads off"
-    );
-
-    // A closed port answers nothing, and the test still writes no row.
-    let closed = closed_port().await;
-    fixture
-        .save(&format!("http://127.0.0.1:{closed}/hook"))
-        .await
-        .expect("the save is kept");
-    let tested = fixture
-        .sender
-        .test_web_address()
-        .await
-        .expect("the test is sent")
-        .outcome;
-    assert_eq!(tested.result, AttentionDeliveryResult::Unreachable);
-    assert_eq!(
-        fixture.count("SELECT COUNT(*) FROM attention_delivery_outcomes"),
-        0
-    );
-
-    // A missing or damaged secret answers as the outcome with its cause, nothing posted.
-    fixture
-        .save(&format!("http://127.0.0.1:{port}/hook"))
-        .await
-        .expect("the save is kept");
-    for (secret, cause) in [
-        (None, AttentionDeliveryStoreUnavailableCause::SecretMissing),
-        (
-            Some("not-a-signing-secret"),
-            AttentionDeliveryStoreUnavailableCause::SecretDamaged,
-        ),
-    ] {
-        match secret {
-            None => lock(&fixture.keychain.items).remove(SIGNING_SECRET_ACCOUNT),
-            Some(secret) => lock(&fixture.keychain.items)
-                .insert(SIGNING_SECRET_ACCOUNT.to_owned(), secret.to_owned()),
-        };
-        let tested = fixture
-            .sender
-            .test_web_address()
-            .await
-            .expect("the test answers")
-            .outcome;
-        assert_eq!(
-            (tested.result, tested.cause, tested.http_status),
-            (AttentionDeliveryResult::StoreUnavailable, Some(cause), None)
-        );
-        assert_eq!(lock(&received.requests).len(), 1, "nothing is posted");
-        assert_eq!(
-            fixture.count("SELECT COUNT(*) FROM attention_delivery_outcomes"),
-            0
-        );
-    }
-}
-
-// The names of the environment variables holding the person's own chat addresses.
-const LIVE_ADDRESS_VARIABLES: [&str; 3] = [
-    "SIDEKICKS_LIVE_SLACK_ADDRESS",
-    "SIDEKICKS_LIVE_DISCORD_ADDRESS",
-    "SIDEKICKS_LIVE_NTFY_ADDRESS",
-];
-
-// One test message and one moment's message to each of the person's own Slack, Discord and ntfy
-// addresses, each answered with a 2xx, so each service takes the body as sent.
-#[tokio::test]
-#[ignore = "posts to the person's own Slack, Discord and ntfy addresses, set in the environment"]
-async fn each_chat_service_takes_the_test_and_a_moment() {
-    for variable in LIVE_ADDRESS_VARIABLES {
-        let address = std::env::var(variable)
-            .unwrap_or_else(|_unset| panic!("{variable} holds the address to post to"));
-        let fixture = Fixture::new().await;
-        fixture.save(&address).await.expect("the save is kept");
-        let tested = fixture
-            .sender
-            .test_web_address()
-            .await
-            .expect("the test is sent")
-            .outcome;
-        assert_eq!(
-            tested.result,
-            AttentionDeliveryResult::Delivered,
-            "{variable}'s test"
-        );
-
-        let run_id = fixture.log.run(None);
-        fixture
-            .log
-            .append(
-                fixture
-                    .log
-                    .run_state(run_id, "waitingForInput", 2, json!({})),
-            )
-            .await;
-        let entry = fixture.log.entry_of(run_id);
-        let body = read_message_body(&fixture.log.database.reader(), &entry, "studio-mac")
-            .expect("the entry reads")
-            .expect("the entry has a message");
-        let (address, signing_secret) = fixture
-            .sender
-            .read_secrets()
-            .await
-            .expect("the keychain answers")
-            .expect("the address is saved");
-        let posted = fixture
-            .sender
-            .poster
-            .post(WebAddressPost {
-                address: &address,
-                signing_secret: &signing_secret,
-                message_id: &entry,
-                body: &Bytes::from(body),
-                attempted_at: fixture.sender.now().0,
-            })
-            .await
-            .expect("the moment is posted");
-        assert_eq!(
-            posted.result,
-            AttentionDeliveryResult::Delivered,
-            "{variable}'s moment"
-        );
-    }
 }

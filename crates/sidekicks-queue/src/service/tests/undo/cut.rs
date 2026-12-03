@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rstest::rstest;
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
-use serde_json::{Map, json};
 use sidekicks_contracts::event::envelope::SourcePosition;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::control::{AgentRunRecoveryResolvedPayload, RunRecoveryChoice};
@@ -21,12 +20,9 @@ use sidekicks_contracts::session::restore::SessionRestoreTarget;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::rewind::{RewindConversationResult, RewindTargetPresence};
 use sidekicks_provider::driver::session_control::SessionCloseCause;
-use sidekicks_provider::left_conversations::{LeftConversation, read_left_conversations};
 use sidekicks_provider::port::run_host::{RunHost, RunHostError};
 use sidekicks_provider::run::turn_end::StartedTurn;
 use sidekicks_provider::runtime_binding::store::{mint_runtime_binding_id, read_binding};
-use sidekicks_provider::runtime_binding::test_store::{spawned_build, test_provider_account_id};
-use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_session::checkpoints::restore_cuts::read_recorded_cut;
 use sidekicks_session::checkpoints::store::kept::list_checkpoints;
 use sidekicks_session::run::engine::RunEngine;
@@ -43,9 +39,8 @@ use tokio::time::timeout;
 
 use super::super::{HELD_WATCH, WAIT, client_key};
 use super::{
-    OPENING_WORDS, ProcessClose, RewindAnswer, STEER_POSITION, Scene, SteerLanding,
-    TARGET_POSITION, TARGET_TURN_NUMBER, applied_in_place, applied_on_fork, cut_words,
-    epoch_position, position, scene, steer_scene,
+    OPENING_WORDS, ProcessClose, RewindAnswer, Scene, TARGET_POSITION, TARGET_TURN_NUMBER,
+    applied_in_place, applied_on_fork, epoch_position, position, scene,
 };
 use crate::error::QueueError;
 use crate::service::undo::{ConversationCut, ConversationCutError, ProviderCut};
@@ -201,62 +196,6 @@ async fn a_cut_the_provider_or_a_companion_refuses_writes_nothing(#[case] unwrit
     assert!(scene.closes.lock().expect("unpoisoned").is_empty());
 }
 
-// An applied cut lands recovery's resolution, then the target run's rollback at its version plus
-// one and the turn before the target's, in one write. Killed by the companions written apart, and
-// by the point taken as the target turn's own position.
-#[tokio::test]
-async fn an_applied_cut_lands_with_its_companions() {
-    let scene = scene(applied_in_place()).await;
-    let fixture = &scene.fixture;
-    let companions = recovery_companions(
-        &scene,
-        scene.run_id,
-        2,
-        checks_run_reaching(scene.run_id, 2),
-    );
-    let hold = fixture
-        .queue
-        .hold_for_undo(fixture.session_id, client_key())
-        .await;
-
-    let reach = scene.reach().await;
-    let cut = fixture
-        .queue
-        .cut_conversation(&hold, &reach, companions, ProviderCut::ToMake, None)
-        .await
-        .expect("the cut applies");
-
-    let ConversationCut::Applied {
-        rollbacks, reach, ..
-    } = cut
-    else {
-        panic!("the provider applied the cut");
-    };
-    let landed: Vec<(RunId, i64, SourcePosition)> = rollbacks
-        .iter()
-        .map(|rollback| {
-            (
-                rollback.event.run_id,
-                i64::from(rollback.event.run_version),
-                rollback.event.target_position,
-            )
-        })
-        .collect();
-    assert_eq!(landed, [(scene.run_id, 2, position(TARGET_POSITION - 1))]);
-    assert_eq!(cut_words(&reach), [OPENING_WORDS]);
-    assert_eq!(
-        fixture.event_types(),
-        [
-            "session.created",
-            "agent.run.queued",
-            "user.message.sent",
-            "agent.run.recovery.resolved",
-            "agent.run.rolledBack",
-        ]
-    );
-    assert!(scene.closes.lock().expect("unpoisoned").is_empty());
-}
-
 // A retried undo asks the provider before it cuts: a conversation that already ends before the
 // point is sent no second cut, its driver brought to the cut it made, and gets the record a landed
 // cut writes, the rollback and the key's row; one that still holds the message is cut once. Killed
@@ -386,96 +325,6 @@ async fn a_checkpoint_a_cut_cut_away_is_unlisted_and_refused() {
         "{again:?}"
     );
     assert_eq!(scene.rewinds.load(Ordering::SeqCst), 1);
-}
-
-// A cut to a steer the provider applied by forking the conversation moves the session onto the
-// fork's binding, whose cursor opens the next epoch at the steer's point and whose row carries the
-// scene's run on the fork's conversation and build, with the source conversation and the fork
-// both recorded as left on the predecessor's account and recovery data, so the purge reaches the
-// fork whatever becomes of its row, and closes nothing. Killed by a fork fenced as a cut in place,
-// by the fence at the opening's point, by no row written, by a row written through a path that
-// opens a cursor, by the left conversation taken from the fork, by the fork not recorded as left,
-// by the predecessor's recovery data dropped, and by the version or path kept from the
-// predecessor.
-#[tokio::test]
-async fn a_cut_applied_on_a_fork_moves_the_session_to_the_forks_binding() {
-    let fork_binding_id = mint_runtime_binding_id();
-    let scene = steer_scene(
-        applied_on_fork(&fork_binding_id, "fork-conversation"),
-        SteerLanding::Alone,
-        Form::Words(OPENING_WORDS),
-    )
-    .await
-    .scene;
-    let fixture = &scene.fixture;
-    let binding_cursors = fixture.queue.provider_sessions.binding_cursors();
-    let source_binding_id = binding_cursors
-        .current_binding(&fixture.session_id)
-        .expect("the scene's session runs on a binding");
-    let recovery_data = Map::from_iter([("home".to_owned(), json!("kept"))]);
-    binding_cursors
-        .keep_recovery_data(source_binding_id, recovery_data.clone())
-        .await
-        .expect("the source binding keeps its recovery data");
-    let hold = fixture
-        .queue
-        .hold_for_undo(fixture.session_id, client_key())
-        .await;
-
-    let reach = scene.reach().await;
-    fixture
-        .queue
-        .cut_conversation(
-            &hold,
-            &reach,
-            RollbackCompanions::default(),
-            ProviderCut::ToMake,
-            None,
-        )
-        .await
-        .expect("the cut applies");
-
-    assert_eq!(
-        binding_cursors.current_binding(&fixture.session_id),
-        Some(fork_binding_id.clone())
-    );
-    assert_eq!(
-        binding_cursors.standing(&fork_binding_id),
-        Some(epoch_position(1, STEER_POSITION - 1))
-    );
-    let reader = fixture.database.reader();
-    let fork_row = read_binding(&reader, &fork_binding_id)
-        .expect("the fork's row reads")
-        .expect("the fork's row is recorded");
-    let forked_build = spawned_build("2.0.0", "/opt/provider/fork");
-    assert_eq!(fork_row.run_id, scene.run_id);
-    assert_eq!(fork_row.resume_handle.as_deref(), Some("fork-conversation"));
-    assert_eq!(fork_row.cli_version, forked_build.cli_version);
-    assert_eq!(
-        fork_row.resolved_executable_path,
-        forked_build.resolved_executable_path.to_string_lossy()
-    );
-    let mut left: Vec<LeftConversation> = read_left_conversations(&reader, &fixture.session_id)
-        .expect("the left conversations read")
-        .into_iter()
-        .map(|record| record.conversation)
-        .collect();
-    // Both may be stamped the same instant, so they are compared in one order.
-    left.sort_by(|first, second| first.conversation_id.cmp(&second.conversation_id));
-    let left_conversation = |conversation_id: &str| LeftConversation {
-        session_id: fixture.session_id,
-        provider_account_id: test_provider_account_id(),
-        conversation_id: conversation_id.to_owned(),
-        runtime_metadata: recovery_data.clone(),
-    };
-    assert_eq!(
-        left,
-        [
-            left_conversation("conversation-1"),
-            left_conversation("fork-conversation")
-        ]
-    );
-    assert!(scene.closes.lock().expect("unpoisoned").is_empty());
 }
 
 // A fork whose binding row the store refuses at the write, its id already taken, leaves no

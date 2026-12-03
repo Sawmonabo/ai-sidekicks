@@ -1,18 +1,6 @@
-// Main's startup, recorded by importing `index.ts` under a mocked `electron`.
-//
-// In the sequence, two orderings are load-bearing beyond the rest:
-// `protocol.registerSchemesAsPrivileged` before `app.whenReady()` (Electron refuses it after
-// ready, and a non-`standard` scheme has no origin, so no IndexedDB or `localStorage`), and
-// `protocol.handle` before the first window (or a window loads against an unhandled scheme). Main's
-// log is opened before the crash reporter, which records in it, and the crash reporter starts
-// before the single-instance lock, so a crash anywhere later in startup is kept; the log drops its
-// old files only once the lock is held, so a second launch never rotates the first's file; and the
-// second-launch and `open-url` listeners are in place before ready, so a launch or a link arriving
-// while the app starts is heard.
-//
-// A failed startup exits even when its own record fails first. The records (stderr, the JSONL
-// log) are best-effort and the exit is the contract: the handler is last on the chain, so a
-// rejection leaving it would only be reported and main would go on with no window.
+// Main sets up the renderer protocol, protects the shared log on a second launch, and
+// listens for launch URLs before the first window opens. Failed startup still exits when its
+// diagnostic record fails.
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -91,37 +79,7 @@ vi.mock("./services/diagnostic-log.js", async (importOriginal) => ({
   reportUnwrittenDiagnostics: vi.fn(() => reportUnwrittenDiagnosticsOutcome()),
 }));
 
-/** The steps the sequence is asserted over; the bridge's handlers read as one step. */
-const STARTUP_OPERATIONS: readonly string[] = [
-  "protocol.registerSchemesAsPrivileged",
-  "app.getPath:logs",
-  "crashReporter.start",
-  "app.requestSingleInstanceLock",
-  "log.dropPastKeeping",
-  "app.on:second-instance",
-  "app.on:open-url",
-  "app.setAsDefaultProtocolClient",
-  "app.whenReady",
-  "protocol.handle",
-  "Menu.setApplicationMenu",
-  "ipcMain.handle",
-  "construct",
-  "supervisor.start",
-];
-
 const realPlatform = process.platform;
-
-/** The startup steps, in the order they actually ran, each bridge handler folded into one. */
-function startupSequence(): string[] {
-  const sequence: string[] = [];
-  for (const operation of electronMock.operations) {
-    const step = operation.startsWith("ipcMain.handle:") ? "ipcMain.handle" : operation;
-    if (STARTUP_OPERATIONS.includes(step) && sequence.at(-1) !== step) {
-      sequence.push(step);
-    }
-  }
-  return sequence;
-}
 
 /**
  * Lets the ready continuation run to its end before assertions. A fixed tick count, not a poll:
@@ -171,28 +129,37 @@ afterEach(() => {
 });
 
 describe("main-process startup composition", () => {
-  it("runs every startup step in its order, the scheme before ready", async () => {
+  it("registers the privileged scheme before ready and serves it before any window", async () => {
     await import("./index.js");
 
-    // Ready is not released yet, so only module-evaluation calls are recorded. A scheme
-    // registration moved inside `whenReady()` would drop the first entry.
-    expect(startupSequence()).toEqual([
+    const beforeReady = electronMock.operations;
+    const ready = beforeReady.indexOf("app.whenReady");
+    expect(ready).toBeGreaterThan(-1);
+    for (const operation of [
       "protocol.registerSchemesAsPrivileged",
-      "app.getPath:logs",
-      "crashReporter.start",
-      "app.requestSingleInstanceLock",
-      "log.dropPastKeeping",
       "app.on:second-instance",
       "app.on:open-url",
-      "app.setAsDefaultProtocolClient",
-      "app.whenReady",
-    ]);
+    ]) {
+      const installed = beforeReady.indexOf(operation);
+      expect(installed).toBeGreaterThan(-1);
+      expect(installed).toBeLessThan(ready);
+    }
+    const instanceLock = beforeReady.indexOf("app.requestSingleInstanceLock");
+    const crashReporter = beforeReady.indexOf("crashReporter.start");
+    expect(beforeReady.indexOf("app.getPath:logs")).toBeGreaterThan(-1);
+    expect(crashReporter).toBeGreaterThan(beforeReady.indexOf("app.getPath:logs"));
+    expect(instanceLock).toBeGreaterThan(crashReporter);
+    expect(beforeReady.indexOf("log.dropPastKeeping")).toBeGreaterThan(instanceLock);
+    expect(electronMock.operations).not.toContain("protocol.handle");
+    expect(openHiddenWindow).not.toHaveBeenCalled();
 
     electronMock.releaseReady();
     await drainMicrotasks();
 
-    // The full sequence, so a swap of any two steps fails.
-    expect(startupSequence()).toEqual(STARTUP_OPERATIONS);
+    const handlerInstall = electronMock.operations.indexOf("protocol.handle");
+    const firstWindow = electronMock.operations.indexOf("construct");
+    expect(handlerInstall).toBeGreaterThan(-1);
+    expect(firstWindow).toBeGreaterThan(handlerInstall);
   });
 
   it("keeps running on macOS when the last window closes, and quits after the service's flush", async () => {

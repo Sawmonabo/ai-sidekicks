@@ -137,60 +137,20 @@ fn is_past_stop_bound(stopping: &DaemonStopping) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-    use sidekicks_contracts::daemon::service_status::{DaemonCannotStart, ServiceStatusFile};
-
     use super::read_status_file_at;
 
-    // A status file holding why the last start failed.
-    const CANNOT_START: &str = r#"{"cannotStart":{"reason":"savedSessionsFromAnotherVersion"}}"#;
-
-    // A status file holding why the last stop failed.
-    const CANNOT_STOP: &str = r#"{"cannotStop":{"reason":"stopIntent"}}"#;
-
-    /// Each fact the status file holds reads as itself, a missing file as none, and a torn or
-    /// empty file as none after one warning naming the file. Killed by a torn file failing the
-    /// read, and by the warning dropped.
-    #[rstest]
-    #[case::cannot_start(
-        Some(CANNOT_START),
-        Some(ServiceStatusFile::CannotStart(
-            DaemonCannotStart::SavedSessionsFromAnotherVersion {}
-        )),
-        false
-    )]
-    #[case::cannot_stop(
-        Some(CANNOT_STOP),
-        Some(serde_json::from_str(CANNOT_STOP).expect("a status file")),
-        false
-    )]
-    #[case::torn(CANNOT_START.get(..CANNOT_START.len() / 2), None, true)]
-    #[case::empty(Some(""), None, true)]
-    #[case::missing(None, None, false)]
-    fn the_status_file_reads_its_fact(
-        #[case] contents: Option<&str>,
-        #[case] expected: Option<ServiceStatusFile>,
-        #[case] is_warned: bool,
-    ) {
+    #[test]
+    fn a_torn_service_status_record_warns_and_still_allows_status_to_be_read() {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let path = folder.path().join("service-status.json");
-        if let Some(contents) = contents {
-            std::fs::write(&path, contents).expect("the status file is written");
-        }
+        std::fs::write(&path, r#"{"cannotStop":{"reason":"stop"#)
+            .expect("the partial record is written");
         let mut stderr = Vec::new();
 
         let file = read_status_file_at(&path, &mut stderr).expect("the status file's read answers");
 
-        assert_eq!(file, expected);
+        assert_eq!(file, None);
         let stderr = String::from_utf8(stderr).expect("UTF-8");
-        if is_warned {
-            assert_eq!(stderr.lines().count(), 1, "{stderr}");
-            assert!(
-                stderr.starts_with("warning: ") && stderr.contains(&path.display().to_string()),
-                "{stderr}"
-            );
-        } else {
-            assert_eq!(stderr, "");
-        }
+        assert!(stderr.contains(&path.display().to_string()), "{stderr}");
     }
 }

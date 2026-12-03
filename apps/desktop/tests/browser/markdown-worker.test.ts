@@ -213,26 +213,21 @@ it("parses a block on the page, from the worker's module, into the same tree the
 });
 
 it("packs and unpacks a chunk on the page with the worker's compression module", async () => {
-  const textCompression = new TextCompression(window);
-  const connection = new MarkdownWorkerConnection(
-    endWorkersWithTest(startMarkdownWorker),
-    window,
-    new PageParser(loadMarkdownParserCalls),
-    textCompression,
-    new PageModuleLoad(fuzzyMatcherHolder(new FuzzyMatcher()), "fuzzy-matcher-not-started"),
-    new PageModuleLoad(WORKFLOW_CHECKS_HOLDER, "workflow-checks-not-started"),
-  );
+  const { connection } = workerOnly();
+  const textCompression = connection.textCompression;
   connection.wake();
-  await vi.waitFor(() => {
-    expect(textCompression.state).toBe("provided");
-  });
+  await vi.waitFor(
+    () => {
+      expect(textCompression.state).not.toBe("waiting");
+    },
+    { timeout: 10_000 },
+  );
 
   // A full chunk of whole multibyte characters, cut where the next one would not fit.
   const plain = new Uint8Array(PACKED_CHUNK_MAX_BYTES);
   const { written } = new TextEncoder().encodeInto(MULTIBYTE_TEXT, plain);
   const chunk = plain.slice(0, written);
   const packed = textCompression.pack(chunk) ?? expect.fail("the chunk packs smaller");
-  expect(textCompression.state).toBe("running");
   expect(packed.byteLength).toBeLessThan(chunk.byteLength);
   expect(textCompression.decode(packed, chunk.byteLength, true)).toBe(
     new TextDecoder().decode(chunk),

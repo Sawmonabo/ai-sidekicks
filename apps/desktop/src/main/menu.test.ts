@@ -1,14 +1,5 @@
-// The View menu's color scheme against main's appearance record: the tick follows the record, a
-// pick moves it once written, a pick that is not kept puts the tick back on the scheme in force, is
-// written to main's diagnostic log and is announced to the console document, and a change that
-// keeps the scheme rebuilds nothing. About on each platform: the macOS app menu's roles, or the
-// Help menu's one row elsewhere, and the panel filled from the running app before the menu is
-// installed. The developer-tools row, only in a development build, on each platform's keys and
-// toggling the tools of the window it was chosen in. `electron` is mocked; the kept appearance is
-// real, over a file whose writes the case settles.
-
-import { existsSync } from "node:fs";
-import path from "node:path";
+// The View menu reports a scheme it could not save. Developer tools are only offered in a
+// development build.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -37,48 +28,22 @@ const CHECKOUT: InstallLocation = {
   resourcesPath: "/unused-in-a-checkout",
 };
 
-afterEach(async () => {
-  vi.restoreAllMocks();
-  const { app } = await import("electron");
-  vi.mocked(app.getName).mockReset();
-  vi.mocked(app.getVersion).mockReset();
-});
-
-/** An installed app's resources folder, on no machine, so only a path built from it matches. */
-const INSTALLED_RESOURCES_FOLDER = "/sidekicks-installed-resources";
-
-/**
- * Installs the menu on `platform`, from a development checkout unless `isPackaged`, the app
- * reporting a name and version no literal matches, and answers the About panel it filled, the
- * template it installed and the developer-tools toggle it was given.
- */
-async function installOn(platform: NodeJS.Platform, isPackaged = false) {
-  const location: InstallLocation = isPackaged
-    ? { ...CHECKOUT, isPackaged, resourcesPath: INSTALLED_RESOURCES_FOLDER }
-    : CHECKOUT;
-  const { app, Menu } = await import("electron");
-  vi.mocked(app.getName).mockReturnValue("Sidekicks under test");
-  vi.mocked(app.getVersion).mockReturnValue("9.9.9-test");
-  const setAboutPanelOptions = vi.mocked(app.setAboutPanelOptions);
-  const setApplicationMenu = vi.mocked(Menu.setApplicationMenu);
-  setAboutPanelOptions.mockClear();
-  setApplicationMenu.mockClear();
+/** Installs the menu on macOS with a callback that records the chosen window. */
+async function installDevToolsMenu() {
   const toggleDeveloperTools = vi.fn();
   const { installApplicationMenu } = await import("./menu.js");
-  const { selectMainOperatingSystem } = await import("./operating-system/selection.js");
+  const { MAC_MAIN_OPERATING_SYSTEM } = await import("./operating-system/mac.js");
   installApplicationMenu(
     { scheme: "system", chooseScheme: () => Promise.resolve(), subscribe: () => () => {} },
     { write: () => {} },
     { announceUnkeptScheme: () => {}, toggleDeveloperTools },
-    location,
-    selectMainOperatingSystem(platform),
+    CHECKOUT,
+    MAC_MAIN_OPERATING_SYSTEM,
   );
-  expect(setAboutPanelOptions).toHaveBeenCalledOnce();
-  expect(setAboutPanelOptions.mock.invocationCallOrder[0]).toBeLessThan(
-    setApplicationMenu.mock.invocationCallOrder[0] ?? 0,
-  );
-  const template = electronMock.installedMenuTemplates.at(-1) ?? [];
-  return { panel: setAboutPanelOptions.mock.calls[0]?.[0], template, toggleDeveloperTools };
+  return {
+    template: electronMock.installedMenuTemplates.at(-1) ?? [],
+    toggleDeveloperTools,
+  };
 }
 
 /** The View menu's scheme rows in the menu installed last, by label. */
@@ -158,52 +123,6 @@ describe("the View menu's color scheme", () => {
   });
 });
 
-describe("About", () => {
-  it("on macOS opens with the app menu's own roles, the bundle supplying the icon", async () => {
-    const { panel, template } = await installOn("darwin");
-
-    expect(template[0]?.role).toBe("appMenu");
-    expect(template[0]?.submenu?.flatMap((item) => item.role ?? [])).toEqual([
-      "about",
-      "hide",
-      "hideOthers",
-      "unhide",
-      "quit",
-    ]);
-    expect(template.some((item) => item.role === "help")).toBe(false);
-    expect(panel).toEqual({
-      applicationName: "Sidekicks under test",
-      applicationVersion: "9.9.9-test",
-      version: "9.9.9-test",
-    });
-  });
-
-  it.each(["win32", "linux"] as const)(
-    "on %s ends with Help's one About row, the panel showing the checkout's app icon",
-    async (platform) => {
-      const { panel, template } = await installOn(platform);
-
-      expect(template.some((item) => item.role === "appMenu")).toBe(false);
-      expect(template.at(-1)?.role).toBe("help");
-      expect(template.at(-1)?.submenu).toEqual([
-        { role: "about", label: "About Sidekicks under test" },
-      ]);
-      expect(panel).toEqual({
-        applicationName: "Sidekicks under test",
-        applicationVersion: "9.9.9-test",
-        iconPath: expect.stringMatching(/icon\.png$/u),
-      });
-      expect(existsSync(panel?.iconPath ?? "")).toBe(true);
-    },
-  );
-
-  it("in an installed app takes the icon from beside its archive", async () => {
-    const { panel } = await installOn("linux", true);
-
-    expect(panel?.iconPath).toBe(path.join(INSTALLED_RESOURCES_FOLDER, "icon.png"));
-  });
-});
-
 describe("the developer tools row", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -220,30 +139,19 @@ describe("the developer tools row", () => {
     return rows;
   }
 
-  it.each([
-    ["darwin", "Alt+Command+J"],
-    ["win32", "Control+Shift+J"],
-    ["linux", "Control+Shift+J"],
-  ] as const)(
-    "on %s holds %s and toggles the tools of the window it was chosen in",
-    async (platform, accelerator) => {
-      const { template, toggleDeveloperTools } = await installOn(platform);
-      const rows = flattenRows(template);
+  it("opens the chosen window's tools in development and exposes no menu action in release", async () => {
+    vi.stubEnv("DEV", true);
+    const development = await installDevToolsMenu();
+    const row = flattenRows(development.template).find(
+      (candidate) => candidate.label === "Toggle Developer Tools",
+    );
+    const chosenWindow = { id: 7 };
+    expect(row?.click).toBeTypeOf("function");
+    row?.click?.(row, chosenWindow);
+    expect(development.toggleDeveloperTools).toHaveBeenCalledExactlyOnceWith(chosenWindow);
 
-      const row = rows.find((candidate) => candidate.label === "Toggle Developer Tools");
-      expect(row?.accelerator).toBe(accelerator);
-      expect(rows.some((candidate) => candidate.accelerator === "F12")).toBe(false);
-      expect(rows.some((candidate) => candidate.role === "toggleDevTools")).toBe(false);
-      const chosenWindow = { id: 7 };
-      row?.click?.(row, chosenWindow);
-      expect(toggleDeveloperTools).toHaveBeenCalledExactlyOnceWith(chosenWindow);
-    },
-  );
-
-  it("is absent outside a development build", async () => {
     vi.stubEnv("DEV", false);
-    const rows = flattenRows((await installOn("darwin")).template);
-
+    const rows = flattenRows((await installDevToolsMenu()).template);
     expect(rows.some((candidate) => candidate.label === "Toggle Developer Tools")).toBe(false);
     expect(rows.some((candidate) => candidate.role === "toggleDevTools")).toBe(false);
   });

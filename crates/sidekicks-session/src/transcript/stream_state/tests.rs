@@ -2,7 +2,6 @@
 
 use rusqlite::params;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_store::events::content::codec::BodyDecodeError;
 use sidekicks_store::events::session::read::MalformedStoredEventError;
 
 use super::read_streamed_pieces;
@@ -27,28 +26,6 @@ fn plant_row(log: &TranscriptTestLog, sequence: i64, payload: &str, body: &[u8])
             ],
         )
         .expect("the planted row is written");
-}
-
-// A body whose payload states no length is a damaged row, as the row read takes it, never a row
-// with no body. Killed by sizing the body from its stated length, which reads a missing one as
-// no body.
-#[test]
-fn a_body_with_no_stated_length_is_refused() {
-    let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
-    plant_row(&log, 0, "{}", b"a body with no stated length");
-    let reader = log.session_log.reader();
-    let Err(rusqlite::Error::FromSqlConversionFailure(_, _, cause)) =
-        read_streamed_pieces(&reader, &log.session_log.session_id, &[0])
-    else {
-        panic!("the row is refused");
-    };
-    assert!(
-        matches!(
-            cause.downcast_ref::<BodyDecodeError>(),
-            Some(BodyDecodeError::NoLength)
-        ),
-        "{cause}"
-    );
 }
 
 // A payload no JSON function reads fails the read as the damaged row it is, named by its

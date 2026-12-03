@@ -19,7 +19,8 @@ use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use sidekicks_platforms::{
-    AtomicWriteError, LeftoverSweep, bind_loopback_listener, replace_file_atomically,
+    AtomicWriteError, LeftoverSweep, NEEDS_LOOPBACK_HOLDER_PROBE, bind_loopback_listener,
+    replace_file_atomically,
 };
 use sidekicks_provider::pricing::receiver::refuse_unknown_telemetry_path;
 use tokio::net::{TcpListener, TcpStream};
@@ -190,17 +191,16 @@ async fn read_kept_port(port_file: &Path) -> Result<Option<u16>, ToolServerListe
 }
 
 // The listener at the kept `port`, `None` where another program holds it. The first bind is
-// refused wherever any socket holds the port, a wildcard holder among them. Only where that bind
-// was refused and nothing answers a connect, which leaves the closing connections of the port's
-// last listener, does a second bind try to pass them. Fails as loopback refuses a bind for another
-// cause.
+// refused wherever any socket holds the port, a wildcard holder among them. A second bind can pass
+// closing connections. On platforms that need a probe, skip the retry if a listener answers. On Linux,
+// the bind decides ownership even when WSL forwards a connect after the listener closed.
 async fn bind_kept_port(port: u16) -> Result<Option<TcpListener>, ToolServerListenerError> {
     match bind_loopback_listener(port, false) {
         Ok(listener) => return Ok(Some(listener)),
         Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
         Err(error) => return Err(ToolServerListenerError::Bind(error)),
     }
-    if is_held(port).await {
+    if NEEDS_LOOPBACK_HOLDER_PROBE && is_held(port).await {
         return Ok(None);
     }
     match bind_loopback_listener(port, true) {
@@ -261,14 +261,16 @@ pub(super) mod tests {
     use rmcp::transport::common::http_header::{HEADER_MCP_PROTOCOL_VERSION, HEADER_SESSION_ID};
     use serde_json::{Value, json};
     use sidekicks_contracts::session::id::SessionId;
+    use sidekicks_platforms::NEEDS_LOOPBACK_HOLDER_PROBE;
     use sidekicks_provider::bearer_token::BearerToken;
     use sidekicks_provider::port::tool_server_route::ToolServerConversation;
     use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
     use tempfile::TempDir;
+    use tokio::net::TcpSocket;
     use tokio::time::timeout;
     use tokio_util::sync::{CancellationToken, DropGuard};
 
-    use super::{PORT_FILE_NAME, ToolServerListener};
+    use super::ToolServerListener;
     use crate::tools::entries::tests::spawn_at;
     use crate::tools::entries::{ToolServerEntries, ToolServerEntryGuard};
     use crate::tools::server::ToolServerPath;
@@ -487,11 +489,8 @@ pub(super) mod tests {
     }
 
     // The kept port is bound again at the next start, though the last start's connections are still
-    // closing on it; while another program listens there, on loopback or on the wildcard address,
-    // the listener moves, says from where, and keeps the new port for the start after. Killed by
-    // binding a fresh port each start, by a bind without `SO_REUSEADDR`, on Linux by a listener
-    // whose connections do not carry it, by failing on a held port, by sharing a wildcard holder's
-    // port, and by not keeping a new port.
+    // closing on it. A live holder makes the listener move and remember the new port. On Linux a
+    // wildcard socket can already hold the port before it starts listening.
     #[tokio::test]
     async fn a_restart_keeps_its_port_and_a_held_one_moves_and_is_kept() {
         let data_folder = tempfile::tempdir().expect("a scratch folder");
@@ -536,30 +535,17 @@ pub(super) mod tests {
         assert_eq!((after.port(), after.moved_from()), (moved_to, None));
         drop(after);
 
-        let wildcard = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, moved_to))
-            .expect("a stand-in program listens on the wildcard address");
-        let beside = bind().await.expect("a wildcard-held port moves");
-        assert_ne!(beside.port(), moved_to);
-        assert_eq!(beside.moved_from(), Some(moved_to));
-        drop(wildcard);
-    }
-
-    // A port file that holds no port is no kept port: the listener binds a port the system picks
-    // and keeps it. Killed by failing the start on the file, or by binding without keeping.
-    #[tokio::test]
-    async fn a_port_file_holding_no_port_is_replaced_by_the_bound_port() {
-        let data_folder = tempfile::tempdir().expect("a scratch folder");
-        let port_file = data_folder.path().join(PORT_FILE_NAME);
-        for garbled in [b"0".as_slice(), b"not a port", &[0xff, 0xfe]] {
-            std::fs::write(&port_file, garbled).expect("the port file is written");
-
-            let listener = ToolServerListener::bind(data_folder.path(), CancellationToken::new())
-                .await
-                .expect("a bad port file does not stop the start");
-
-            let kept = std::fs::read_to_string(&port_file).expect("the port file reads");
-            assert_eq!(kept.trim(), listener.port().to_string());
-            assert_eq!(listener.moved_from(), None);
+        if !NEEDS_LOOPBACK_HOLDER_PROBE {
+            let wildcard = TcpSocket::new_v4().expect("a stand-in opens a socket");
+            wildcard
+                .set_reuseaddr(true)
+                .expect("a stand-in can request reuse");
+            wildcard
+                .bind((Ipv4Addr::UNSPECIFIED, moved_to).into())
+                .expect("a stand-in binds the wildcard without listening");
+            let beside = bind().await.expect("a wildcard-bound port moves");
+            assert_ne!(beside.port(), moved_to);
+            assert_eq!(beside.moved_from(), Some(moved_to));
         }
     }
 }

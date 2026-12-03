@@ -22,11 +22,6 @@ export function noExpansion(): DiffGapExpansion {
   return new Map();
 }
 
-/** The row count the diff's table reports for the whole diff. */
-export function reportedRowCount(container: HTMLElement): number {
-  return Number(container.querySelector(".meridian-diff__content")?.getAttribute("aria-rowcount"));
-}
-
 /** The renderer's props for a case, with whatever that case cares about replaced. */
 export function diffRendererProps(
   overrides: Partial<React.ComponentProps<typeof DiffRenderer>> = {},

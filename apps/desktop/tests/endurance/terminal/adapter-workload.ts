@@ -57,11 +57,12 @@ export class TerminalAdapterWorkload {
 
   /** Drive `lines` rows of the measurement width through the real parser. */
   public async writeLines(adapter: XtermTerminalAdapter, lines: number): Promise<void> {
+    const encoder = new TextEncoder();
     const line = `${"W".repeat(TERMINAL_BUDGET_MEASUREMENT_COLUMNS)}\n`;
     for (let written = 0; written < lines; written += WRITE_BATCH_LINES) {
       const batchLines = Math.min(WRITE_BATCH_LINES, lines - written);
       await new Promise<void>((resolve) => {
-        adapter.write(line.repeat(batchLines), resolve);
+        adapter.write(encoder.encode(line.repeat(batchLines)), resolve);
       });
     }
   }

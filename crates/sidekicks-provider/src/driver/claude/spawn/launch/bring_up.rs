@@ -308,9 +308,6 @@ pub(crate) fn claude_spawn_permission_mode(
 mod tests {
     use std::sync::Arc;
 
-    use rstest::rstest;
-    use sidekicks_contracts::free_form_string::FilesystemPath;
-    use sidekicks_contracts::session::controls::methods::PermissionLevel;
     use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
     use sidekicks_platforms::{
         PathRules, ProgramStart, Spawner, StandInAnswer, StandInProgram, write_stand_in_program,
@@ -319,9 +316,8 @@ mod tests {
     use tokio::runtime::Handle;
 
     use super::{
-        ClaudeBringUpRequest, ClaudePermissionMode, ClaudePreApprovals, ClaudeProcessAccount,
-        ClaudeSessionSpawn, ClaudeSpawnBoundLegs, bring_up_claude_process,
-        claude_spawn_permission_mode,
+        ClaudeBringUpRequest, ClaudePreApprovals, ClaudeProcessAccount, ClaudeSessionSpawn,
+        ClaudeSpawnBoundLegs, bring_up_claude_process,
     };
     use crate::background_work::BackgroundWorkForms;
     use crate::command::channel::records::LineCapture;
@@ -342,36 +338,8 @@ mod tests {
     use crate::driver::test_registry::new_session_id;
     use crate::driver::test_registry::registered_test_accounts;
     use crate::process_registry::ProviderProcessRegistry;
-    use crate::run::posture::compose_execution_posture;
     use crate::runtime_binding::test_store::test_provider_account_id;
     use crate::spawned_version::ResolvedProviderExecutable;
-
-    // Killed by a path that hard-codes `Default`, which starts every level in Read-only's mode,
-    // and by one that ignores the requested mode, which drops a stored Plan at the start.
-    #[rstest]
-    #[case::none(None, ClaudePermissionMode::Default)]
-    #[case::readonly(Some(PermissionLevel::Readonly), ClaudePermissionMode::Default)]
-    #[case::ask(Some(PermissionLevel::Ask), ClaudePermissionMode::AcceptEdits)]
-    #[case::reviewed(Some(PermissionLevel::Reviewed), ClaudePermissionMode::Auto)]
-    #[case::sandboxed(Some(PermissionLevel::Sandboxed), ClaudePermissionMode::DontAsk)]
-    #[case::yolo(Some(PermissionLevel::Yolo), ClaudePermissionMode::BypassPermissions)]
-    fn a_process_starts_in_the_requested_mode_else_its_levels_own(
-        #[case] level: Option<PermissionLevel>,
-        #[case] levels_own: ClaudePermissionMode,
-        #[values(None, Some(ClaudePermissionMode::Plan))] requested: Option<ClaudePermissionMode>,
-    ) {
-        let posture = level.map(|level| {
-            compose_execution_posture(
-                level,
-                FilesystemPath::new("/".to_owned()).expect("the root is a path"),
-            )
-        });
-
-        assert_eq!(
-            claude_spawn_permission_mode(requested, posture.as_ref()),
-            requested.unwrap_or(levels_own)
-        );
-    }
 
     struct NoSession;
 

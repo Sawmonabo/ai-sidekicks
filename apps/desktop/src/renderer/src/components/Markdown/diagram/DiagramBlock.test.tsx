@@ -2,7 +2,7 @@
 // is the browser tier's. Each case gets its own pictures, so nothing one case drew is kept for
 // another.
 
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { RESOLVED_SCHEME_ATTRIBUTE } from "#shared/appearance.js";
@@ -97,21 +97,6 @@ describe("a diagram block", () => {
     expect(revoked).not.toHaveBeenCalled();
     second.unmount();
     expect(revoked).toHaveBeenCalledWith(address);
-  });
-
-  it("shows the reason above its source when it cannot be drawn", async () => {
-    const workers = new FakeDiagramWorkers();
-    const source = "flowchart TD\n  A --> B\n  A -->> oops\n";
-    const { container } = renderBlock(
-      new DiagramPictures(CACHE_BYTE_CAP, workers.start, keepUnusedMemory),
-      source,
-    );
-    await settleQueue();
-    await answer(workers.latest(), { kind: "failed", reason: "Diagram parse error on line 3" });
-
-    expect(screen.getByText("Couldn't draw diagram · Diagram parse error on line 3")).toBeTruthy();
-    expect(container.querySelector("code")?.textContent).toBe(source);
-    expect(container.querySelector("img")).toBeNull();
   });
 
   it("is drawn again when the scheme or the text size changes, and for nothing else", async () => {

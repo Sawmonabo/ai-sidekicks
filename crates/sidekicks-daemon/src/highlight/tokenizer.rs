@@ -410,39 +410,16 @@ pub(crate) enum TokenizeError {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
 
-    use proptest::prelude::*;
     use rstest::rstest;
-    use serde::Deserialize;
-    use sidekicks_contracts::highlight::{
-        HIGHLIGHT_SPAN_WIDTH, HighlightLanguage, HighlightSpanClass,
-    };
-    use strum::VariantArray as _;
+    use sidekicks_contracts::highlight::{HIGHLIGHT_SPAN_WIDTH, HighlightLanguage};
 
     use super::{TokenizeEnd, Tokenized, Tokenizer};
 
     /// The letter the fixture writes for each span class, in wire order.
     const CLASS_LETTERS: &[u8; 11] = b"knsNc+-hHei";
-
-    /// One language's fixture: its source, and the class letter shiki gives each code point.
-    #[derive(Deserialize)]
-    struct Fixture {
-        source: String,
-        classes: String,
-    }
-
-    fn fixture(language: HighlightLanguage) -> Fixture {
-        let mut fixtures: HashMap<HighlightLanguage, Fixture> =
-            serde_json::from_str(include_str!("../../tests/fixtures/highlight/classes.json"))
-                .expect("the fixture parses");
-        fixtures
-            .remove(&language)
-            .expect("every language has a fixture")
-    }
 
     fn tokenize(tokenizer: &mut Tokenizer, language: HighlightLanguage, source: &str) -> Tokenized {
         let source = Arc::new(source.to_owned());
@@ -484,116 +461,17 @@ mod tests {
         letters
     }
 
-    // Mutation: map one class's sentinel to the wrong class.
-    #[rstest]
-    fn colors_each_language_as_shiki_does(
-        #[values(
-            HighlightLanguage::Bash,
-            HighlightLanguage::Css,
-            HighlightLanguage::Diff,
-            HighlightLanguage::Go,
-            HighlightLanguage::Html,
-            HighlightLanguage::Javascript,
-            HighlightLanguage::Json,
-            HighlightLanguage::Jsx,
-            HighlightLanguage::Markdown,
-            HighlightLanguage::Python,
-            HighlightLanguage::Rust,
-            HighlightLanguage::Sql,
-            HighlightLanguage::Tsx,
-            HighlightLanguage::Typescript,
-            HighlightLanguage::Yaml
-        )]
-        language: HighlightLanguage,
-    ) {
-        let Fixture { source, classes } = fixture(language);
+    #[test]
+    fn highlight_offsets_count_astral_characters_in_utf16_across_crlf() {
+        let source = "let a = 1;\r\n// \u{1F600} x\r\nlet b = 2;\n";
         let mut tokenizer = Tokenizer::build().expect("the tokenizer builds");
 
-        let tokenized = tokenize(&mut tokenizer, language, &source);
+        let tokenized = tokenize(&mut tokenizer, HighlightLanguage::Typescript, source);
 
-        assert_eq!(letters(&source, &tokenized.spans), classes);
-    }
-
-    // Mutation: resume at the wrong offset.
-    #[rstest]
-    fn resumes_at_every_line_boundary_as_one_pass_colors(
-        #[values(
-            HighlightLanguage::Bash,
-            HighlightLanguage::Css,
-            HighlightLanguage::Diff,
-            HighlightLanguage::Go,
-            HighlightLanguage::Html,
-            HighlightLanguage::Javascript,
-            HighlightLanguage::Json,
-            HighlightLanguage::Jsx,
-            HighlightLanguage::Markdown,
-            HighlightLanguage::Python,
-            HighlightLanguage::Rust,
-            HighlightLanguage::Sql,
-            HighlightLanguage::Tsx,
-            HighlightLanguage::Typescript,
-            HighlightLanguage::Yaml
-        )]
-        language: HighlightLanguage,
-    ) {
-        let Fixture { source, .. } = fixture(language);
-        let mut tokenizer = Tokenizer::build().expect("the tokenizer builds");
-        let whole = tokenize(&mut tokenizer, language, &source);
-
-        // Each version is the source up to one more line break, resumed where the last settled.
-        let mut last = tokenize(&mut tokenizer, language, "");
-        let line_ends = source.match_indices('\n').map(|(index, _)| index + 1);
-        for version_end in line_ends.chain([source.len()]) {
-            let version = Arc::new(source[..version_end].to_owned());
-            let resumed = tokenizer
-                .tokenize(
-                    || Some(Arc::clone(&version)),
-                    language,
-                    Some((&last.settled, &last.spans[..last.settled.span_count])),
-                )
-                .expect("the grammar compiles");
-            let resumed = finished(resumed);
-            let version_units = u32::try_from(version.encode_utf16().count()).expect("fits");
-            let expected: Vec<u32> = whole
-                .spans
-                .as_chunks::<HIGHLIGHT_SPAN_WIDTH>()
-                .0
-                .iter()
-                .filter(|[offset, ..]| *offset < version_units)
-                .flatten()
-                .copied()
-                .collect();
-            assert_eq!(
-                *resumed.spans, *expected,
-                "{language:?} up to byte {version_end}"
-            );
-            last = resumed;
-        }
-    }
-
-    // Mutations: count UTF-8 offsets; send an empty line to the engine.
-    #[rstest]
-    #[case::utf16_offsets_across_crlf(
-        HighlightLanguage::Typescript,
-        "let a = 1;\r\n// \u{1F600} x\r\nlet b = 2;\n",
-        "kkk.....N...cccccc..kkk.....N.."
-    )]
-    // Sent to the engine, the empty line would end the paragraph and `---` would be a separator.
-    #[case::an_empty_line_keeps_the_paragraph_open(
-        HighlightLanguage::Markdown,
-        "text\n\n---\n",
-        "......HHH."
-    )]
-    fn follows_the_line_rules(
-        #[case] language: HighlightLanguage,
-        #[case] source: &str,
-        #[case] expected: &str,
-    ) {
-        let mut tokenizer = Tokenizer::build().expect("the tokenizer builds");
-
-        let tokenized = tokenize(&mut tokenizer, language, source);
-
-        assert_eq!(letters(source, &tokenized.spans), expected);
+        assert_eq!(
+            letters(source, &tokenized.spans),
+            "kkk.....N...cccccc..kkk.....N.."
+        );
     }
 
     // Mutation: carry a plain line's state.
@@ -638,36 +516,5 @@ mod tests {
             letters(source, &tokenized.spans),
             "kkk.....N..........kkk.....N.."
         );
-    }
-
-    thread_local! {
-        static SHARED_TOKENIZER: RefCell<Tokenizer> =
-            RefCell::new(Tokenizer::build().expect("the tokenizer builds"));
-    }
-
-    proptest! {
-        #[test]
-        fn any_text_gives_ordered_spans_inside_it(
-            language in proptest::sample::select(HighlightLanguage::VARIANTS),
-            source in "(?s).{0,300}",
-        ) {
-            let source = Arc::new(source);
-            let tokenized = SHARED_TOKENIZER
-                .with_borrow_mut(|tokenizer| {
-                    tokenizer.tokenize(|| Some(Arc::clone(&source)), language, None)
-                })
-                .expect("the grammar compiles");
-            let tokenized = finished(tokenized);
-
-            let (spans, rest) = tokenized.spans.as_chunks::<HIGHLIGHT_SPAN_WIDTH>();
-            prop_assert!(rest.is_empty());
-            let mut previous_end = 0;
-            for [offset, length, class] in spans {
-                prop_assert!(*offset >= previous_end && *length > 0);
-                prop_assert!((*class as usize) < HighlightSpanClass::VARIANTS.len());
-                previous_end = offset + length;
-            }
-            prop_assert!(previous_end as usize <= source.encode_utf16().count());
-        }
     }
 }

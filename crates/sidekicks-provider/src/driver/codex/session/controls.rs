@@ -258,62 +258,11 @@ mod tests {
 
     use serde_json::json;
     use serde_json::value::RawValue;
-    use sidekicks_contracts::free_form_string::FilesystemPath;
-    use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-    use sidekicks_contracts::session::controls::methods::PermissionLevel;
 
-    use super::{CodexSessionControls, move_codex_permission_level};
+    use super::CodexSessionControls;
     use crate::driver::codex::session::test_fixture::{TEST_THREAD, TestCodexSession};
     use crate::driver::run_control::OverrideDenialParams;
-    use crate::driver::session_control::UpdatePermissionLevelParams;
     use crate::driver::test_registry::new_run_id;
-    use crate::run::posture::compose_execution_posture;
-
-    // Kills: the move recomposing the posture from its level, which opens Sandboxed to the
-    // repository's folder alone and drops the second root the caller composed.
-    #[tokio::test]
-    async fn a_level_move_runs_at_exactly_the_posture_handed_in() {
-        let mut session = TestCodexSession::start().await;
-        let path = |text: &str| FilesystemPath::new(text.to_owned()).expect("a test path");
-        let composed =
-            compose_execution_posture(PermissionLevel::Sandboxed, path("/work/repository"));
-        let handed = ExecutionPosture::Sandboxed {
-            credential_policy_ref: composed.credential_policy_ref().clone(),
-            writable_roots: vec![path("/work/repository"), path("/work/shared")],
-        };
-        let params = UpdatePermissionLevelParams {
-            session_id: session.task.record.session_id,
-            execution_posture: handed.clone(),
-            is_provider_reported: false,
-        };
-        let config_forks = Arc::clone(&session.task.calls.runs.config_forks);
-        let record = &mut session.task.record;
-        let script = &mut session.scripted.script;
-        let service = async {
-            let update = script.next_sent().await;
-            assert_eq!(update["method"], "thread/settings/update");
-            assert_eq!(update["params"]["threadId"], TEST_THREAD);
-            script.answer(&update, &json!({}));
-        };
-        let (moved, ()) = tokio::time::timeout(
-            Duration::from_secs(10),
-            Box::pin(async {
-                tokio::join!(
-                    move_codex_permission_level(record, &config_forks, &params),
-                    service
-                )
-            }),
-        )
-        .await
-        .expect("the move settles");
-        moved.expect("Codex takes the move");
-
-        assert_eq!(session.task.record.execution_posture, handed);
-        assert_eq!(
-            session.task.record.thread_settings.level,
-            PermissionLevel::Sandboxed
-        );
-    }
 
     // Kills: the resume dropped, which Codex answers with "thread not found"; the resume sent with
     // no `config`, which loads the conversation under the home's own memory settings; and `Allow

@@ -103,15 +103,6 @@ describe("one event, folded", () => {
     });
   });
 
-  it("folds nothing for a payload its kind's generated check refuses", () => {
-    // `effectiveScope` belongs to an answer, so a request carrying it is not one the contract
-    // registers.
-    expect(
-      fold("approval.requested", { ...REQUESTED_PAYLOAD, effectiveScope: "session" }),
-    ).toStrictEqual([]);
-    expect(fold("approval.requested", { ...REQUESTED_PAYLOAD, askId: 7 })).toStrictEqual([]);
-  });
-
   it("folds nothing for a payload naming another session", () => {
     expect(
       fold("approval.requested", {

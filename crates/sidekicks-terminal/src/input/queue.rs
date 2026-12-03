@@ -409,7 +409,6 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use rstest::rstest;
     use tokio::sync::mpsc;
     use tokio::sync::oneshot::{self, error::TryRecvError};
 
@@ -470,20 +469,14 @@ pub(crate) mod tests {
 
     type Stop = (fn(&mut WriteQueue), fn(&TerminalWriteError) -> bool);
 
-    #[rstest]
-    // A full terminal leaves the rest of the head write waiting, and writes answer in order.
-    #[case::waits_while_full_in_order(None)]
-    // After a close no byte is written: the partly written head, the queued write and a later one
-    // are all refused.
-    #[case::never_after_close(Some((
-        WriteQueue::close as fn(&mut WriteQueue),
-        is_closed as fn(&TerminalWriteError) -> bool,
-    )))]
-    #[case::never_after_end(Some((
-        WriteQueue::end as fn(&mut WriteQueue),
-        is_ended as fn(&TerminalWriteError) -> bool,
-    )))]
-    fn writes_go_in_order_and_never_after_the_terminal_stops(#[case] stop: Option<Stop>) {
+    #[test]
+    fn writes_go_in_order_and_never_after_the_terminal_stops() {
+        assert_queued_writes(None);
+        assert_queued_writes(Some((WriteQueue::close, is_closed)));
+        assert_queued_writes(Some((WriteQueue::end, is_ended)));
+    }
+
+    fn assert_queued_writes(stop: Option<Stop>) {
         let mut queue = WriteQueue::new();
         let mut first = push(&mut queue, b"abcd");
         let mut second = push(&mut queue, b"ef");

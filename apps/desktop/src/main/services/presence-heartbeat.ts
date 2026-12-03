@@ -40,8 +40,8 @@ export class PresenceHeartbeat {
 
   public constructor(dependencies: PresenceHeartbeatDependencies) {
     this.#dependencies = dependencies;
-    // A lock taken before the app started sends no event, so the idle state seeds it.
-    this.#isScreenLocked = dependencies.powerMonitor.getSystemIdleState(0) === "locked";
+    // Electron requires a positive idle threshold even when only the locked state matters.
+    this.#isScreenLocked = dependencies.powerMonitor.getSystemIdleState(1) === "locked";
     const onChange = (): void => {
       this.#sendIfChanged();
     };

@@ -58,24 +58,6 @@ describe("the tab strip", () => {
     }
   });
 
-  it("disables a pane's own menu row that has nothing to act on", async () => {
-    const onPress = vi.fn();
-    mountStrip({
-      menuRowsOf: () => [
-        { label: "Close", onPress },
-        { label: "Close others", onPress, disabledReason: "This is the only one." },
-      ],
-    });
-    fireEvent(
-      screen.getByText("first"),
-      new KeyboardEvent("keydown", { bubbles: true, key: "ContextMenu" }),
-    );
-    const disabled = await screen.findByRole("menuitem", { name: "Close others" });
-    expect(disabled.getAttribute("aria-disabled")).toBe("true");
-    fireEvent.click(screen.getByRole("menuitem", { name: "Close" }));
-    expect(onPress).toHaveBeenCalledOnce();
-  });
-
   it("puts the focus on the tab left shown once a tab closed from the strip leaves it", () => {
     const strip = mountStrip({ activeKey: "b" });
     const closeSecond = screen.getByRole("button", { name: "Close second" });

@@ -174,12 +174,12 @@
       // Its launches play no scenario, so each starts a background service of its own from the
       // service's build (`tests/helpers/isolated-service.ts`), except the one that asks for a
       // scenario to see the smoke bundle refuse it.
-      "dependsOn": ["build:smoke", "@ai-sidekicks/runtime-daemon#build"],
+      "dependsOn": ["build:smoke", "sidekicks-daemon#build"],
       // Not `tests/**`: the tiers under `tests/<tier>/**` are not this project's inputs, and a tier
       // test edit must not invalidate the smoke build.
       // `scripts/materialize-electron.ts` is named because this task runs it; `scripts/**` would
-      // pull every other script in with it. The two sources named after `vitest/**` are the ones
-      // the Vitest config imports.
+      // pull every other script in with it. Include the modules imported by the launch harness
+      // and the Vitest config.
       "inputs": [
         "tests/*.test.ts",
         "tests/helpers/**",
@@ -188,6 +188,7 @@
         "$TURBO_ROOT$/vitest.shared.ts",
         "vitest/**",
         "src/shared/failure-message.ts",
+        "src/main/services/daemon/service/program.ts",
         "src/renderer/src/styles/glyphs.ts",
         "tsconfig*.json",
         "package.json",
@@ -265,10 +266,11 @@
       "cache": false
     },
     "test:bundle": {
+      // The release process is launched through the same isolated service harness as smoke.
       // The tier that checks the release build's output. The `build` edge is
       // load-bearing: the tier fails loudly when a build output under `out/` is absent rather than
       // skipping, and the edge makes the output present by construction.
-      "dependsOn": ["build"],
+      "dependsOn": ["build", "sidekicks-daemon#build"],
       "inputs": [
         "tests/budget/**",
         "tests/helpers/**",
@@ -293,10 +295,8 @@
       // against the fixture implementations, which the release define folds out. The edge makes
       // that bundle present by construction, so the tier's skip-with-a-message path stays a
       // developer convenience rather than something CI can silently fall into. A launch playing no
-      // scenario starts a background service of its own from the service's build. The real-click
-      // test's opt-in variable is handed through, since Turbo passes a task only what it names.
-      "dependsOn": ["build:fixtures", "@ai-sidekicks/runtime-daemon#build"],
-      "passThroughEnv": ["SIDEKICKS_RUN_REAL_CLICKS"],
+      // scenario starts a background service of its own from the service's build.
+      "dependsOn": ["build:fixtures", "sidekicks-daemon#build"],
       "inputs": [
         "src/renderer/src/**",
         "src/main/**",
@@ -338,19 +338,11 @@
       "cache": false
     },
     "test": {
-      // Every tier `.github/workflows/ci.yml` runs for the desktop, in the order the three build
-      // flavors allow, so a developer's `pnpm test` and CI answer the same question. Its `desktop`
-      // job gates every desktop PR on all of them but `test:e2e`, which its `desktop-slow` job runs
-      // on the nightly run, on pull requests into `main` and on a manual run. Nothing checks that
-      // the two sets agree; a PR that adds or removes a tier edits both lists in the same diff.
+      // scripts/test.ts runs the headless tiers everywhere and the Electron tiers on Linux.
       //
-      // The order is load-bearing and is why the script is a chain of `turbo run` invocations
-      // rather than one. `build`, `build:smoke` and `build:fixtures` all write `out/**` and differ
-      // in the `define` that decides what the renderer talks to, so one invocation would schedule
-      // them concurrently and hand a tier the wrong bundle: the bundle tier's release-absence
-      // assertions would read a fixture tree that legitimately contains what they refuse. The
-      // chain runs the source-only tiers first, then the browser tier (which builds nothing), then
-      // release, smoke and fixtures, each with its own consumers.
+      // The script runs release, smoke and fixtures in separate `turbo run` invocations because
+      // their builds share `out/**`. Each tier finishes with its own build before the next task
+      // writes to that directory.
       //
       // No `dependsOn` of its own: every enumerated task declares the build edge it needs, and an
       // aggregate-level edge would run a build outside the sequence above rather than inside it.

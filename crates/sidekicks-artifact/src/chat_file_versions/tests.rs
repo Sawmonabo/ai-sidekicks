@@ -263,14 +263,15 @@ impl Fixture {
     }
 }
 
-/// A chat that writes one file three times lists it once with three versions; a read by the
-/// first version's id with no version answers the third of three, written at the third write,
-/// and a read of version 1 by the third's id answers the bytes first written. Each write
-/// appends one `artifact.published`.
+/// Repeated watch reports leave one version per change, and old versions keep their bytes.
 #[tokio::test]
-async fn each_write_of_a_path_is_its_next_version_and_never_changes_an_earlier_one() {
+async fn each_changed_write_gets_a_version_and_earlier_bytes_stay() {
     let fixture = fixture().await;
-    for bytes in ["one", "two", "three"] {
+    std::fs::create_dir(fixture.workspace.join("drafts")).expect("the test makes a folder");
+    for bytes in ["one", "one", "two", "three"] {
+        fixture
+            .report("drafts", ManagedWorkspaceWriteKind::Folder)
+            .await;
         fixture.write_file("notes.txt", bytes);
         fixture
             .report("notes.txt", ManagedWorkspaceWriteKind::File)
@@ -279,11 +280,6 @@ async fn each_write_of_a_path_is_its_next_version_and_never_changes_an_earlier_o
 
     let ids = fixture.store.read_rows(
         "SELECT id FROM artifact_manifests WHERE workspace_path = ?1 ORDER BY version_number",
-        "notes.txt",
-    );
-    let third_written_at = fixture.store.read_rows(
-        "SELECT created_at FROM artifact_manifests \
-         WHERE workspace_path = ?1 AND version_number = 3",
         "notes.txt",
     );
     let ArtifactReadResponse::Inline(newest) = read(&fixture.store, &ids[0], None).await else {
@@ -295,54 +291,49 @@ async fn each_write_of_a_path_is_its_next_version_and_never_changes_an_earlier_o
 
     assert_eq!(
         fixture.file_entries().await,
-        [("notes.txt".to_owned(), "text/plain".into(), 3)]
+        [
+            ("drafts".to_owned(), "inode/directory".into(), 1),
+            ("notes.txt".to_owned(), "text/plain".into(), 3),
+        ]
     );
     assert_eq!(
         (newest.version_number.get(), newest.version_count.get()),
         (3, 3)
     );
-    assert_eq!(newest.manifest.created_at.as_str(), third_written_at[0]);
+    assert_eq!(
+        fixture.store.read_rows(
+            "SELECT CAST(size_bytes AS TEXT) FROM artifact_manifests WHERE workspace_path = ?1",
+            "drafts",
+        ),
+        ["0"]
+    );
     assert_eq!(newest.payload.as_bytes(), b"three");
     assert_eq!(first.payload.as_bytes(), b"one");
-    assert_eq!(fixture.store.count_events("artifact.published"), 3);
+    assert_eq!(fixture.store.count_events("artifact.published"), 4);
 }
 
-/// The walk's caught-up instant is stored only once the writes the watch sent ahead of it are
-/// recorded, so a crash before then has the next start walk for them again; killed by storing
-/// it before the reader reaches it, or never.
+/// A watermark advances only after earlier writes are recorded, even when a tool delays them.
 #[tokio::test]
-async fn a_caught_up_instant_is_stored_once_the_writes_ahead_of_it_are_recorded() {
+async fn a_caught_up_instant_waits_for_an_unrecorded_write() {
     let fixture = fixture().await;
-    fixture.write_file("notes.txt", "kept");
+    let observed = ManagedWorkspaceReport::Write(ManagedWorkspaceWrite {
+        session_id: fixture.store.session_id,
+        relative_path: PathBuf::from("notes.txt"),
+        kind: ManagedWorkspaceWriteKind::File,
+    });
     let caught_up = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-
+    fixture.write_file("notes.txt", "original");
     fixture
-        .record_reports([
-            ManagedWorkspaceReport::Write(ManagedWorkspaceWrite {
-                session_id: fixture.store.session_id,
-                relative_path: PathBuf::from("notes.txt"),
-                kind: ManagedWorkspaceWriteKind::File,
-            }),
-            ManagedWorkspaceReport::CaughtUp(caught_up),
-        ])
+        .record_reports([observed, ManagedWorkspaceReport::CaughtUp(caught_up)])
         .await;
-
     assert_eq!(fixture.stored_instants(), [(caught_up, 1)]);
-}
 
-/// A caught-up instant that meets a report held behind an open file tool call is stored only once
-/// the call settles and that report is recorded, and the instant stored is the latest one seen;
-/// killed by storing it when the reader reaches it, never storing it, or storing the older one.
-#[tokio::test]
-async fn a_caught_up_instant_behind_a_held_report_is_stored_once_the_call_settles() {
-    let fixture = fixture().await;
     fixture
         .open_call(fixture.store.session_id, "edit", "notes.txt")
         .await;
-    fixture.write_file("notes.txt", "on disk");
-    let earlier = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-    let latest = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000);
-
+    fixture.write_file("notes.txt", "changed");
+    let earlier = caught_up + Duration::from_secs(1_000);
+    let latest = earlier + Duration::from_secs(1_000);
     fixture
         .record_reports([
             ManagedWorkspaceReport::Write(ManagedWorkspaceWrite {
@@ -354,51 +345,17 @@ async fn a_caught_up_instant_behind_a_held_report_is_stored_once_the_call_settle
             ManagedWorkspaceReport::CaughtUp(latest),
         ])
         .await;
-    let stored_while_held = fixture.stored_instants();
+    assert_eq!(fixture.stored_instants(), [(caught_up, 1)]);
     fixture
         .settle_call(
             fixture.store.session_id,
             "edit",
             "notes.txt",
-            text_claim("on disk"),
+            text_claim("changed"),
         )
         .await;
 
-    assert_eq!(stored_while_held, []);
-    assert_eq!(fixture.stored_instants(), [(latest, 1)]);
-}
-
-/// A folder is one entry over the empty payload, and a second report of it, or of a file whose
-/// bytes equal its newest version's, writes no version and no event.
-#[tokio::test]
-async fn a_folder_and_an_unchanged_file_write_no_second_version() {
-    let fixture = fixture().await;
-    std::fs::create_dir(fixture.workspace.join("drafts")).expect("the test makes a folder");
-    fixture.write_file("notes.txt", "same");
-    for _ in 0..2 {
-        fixture
-            .report("drafts", ManagedWorkspaceWriteKind::Folder)
-            .await;
-        fixture
-            .report("notes.txt", ManagedWorkspaceWriteKind::File)
-            .await;
-    }
-
-    assert_eq!(
-        fixture.file_entries().await,
-        [
-            ("drafts".to_owned(), "inode/directory".into(), 1),
-            ("notes.txt".to_owned(), "text/plain".into(), 1),
-        ]
-    );
-    assert_eq!(
-        fixture.store.read_rows(
-            "SELECT CAST(size_bytes AS TEXT) FROM artifact_manifests WHERE workspace_path = ?1",
-            "drafts",
-        ),
-        ["0"]
-    );
-    assert_eq!(fixture.store.count_events("artifact.published"), 2);
+    assert_eq!(fixture.stored_instants(), [(caught_up, 1), (latest, 2)]);
 }
 
 /// Two file tool writes the watch merged into one report still land two versions, in the order

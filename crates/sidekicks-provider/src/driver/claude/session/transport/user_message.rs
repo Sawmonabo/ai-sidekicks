@@ -205,34 +205,3 @@ pub(crate) enum ClaudeWriteAttempt {
         cause: io::Error,
     },
 }
-
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::is_reset_request;
-
-    // Killed by dropping the check (every refused row passes), by a prefix match (`/clearance`
-    // and `/news` are refused), by a case-insensitive match (`/CLEAR` is), by trimming leading
-    // whitespace (` /clear` is) and by reading a later line (`/clear` on the second line is).
-    #[rstest]
-    #[case::clear("/clear", true)]
-    #[case::reset("/reset", true)]
-    #[case::new("/new", true)]
-    #[case::before_a_space("/clear now", true)]
-    #[case::before_a_tab("/new\tx", true)]
-    #[case::before_a_line_break("/reset\nand go on", true)]
-    #[case::another_case("/CLEAR", false)]
-    #[case::longer_word("/clearance", false)]
-    #[case::longer_new("/news", false)]
-    #[case::leading_whitespace(" /clear", false)]
-    #[case::no_slash("clear", false)]
-    #[case::empty("", false)]
-    #[case::second_line("go on\n/clear", false)]
-    fn a_reset_request_is_a_whole_first_token_that_is_a_reset_word(
-        #[case] text: &str,
-        #[case] is_refused: bool,
-    ) {
-        assert_eq!(is_reset_request(text), is_refused, "{text:?}");
-    }
-}

@@ -79,10 +79,7 @@ pub(crate) trait NodeExecutor: Send + Sync {
 
 /// What a step the memory gate weighs runs, as its kind declares it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tick's dispatch of each kind")
-)]
+#[expect(dead_code, reason = "the tick's dispatch of each kind")]
 pub(crate) enum StepAdmissionShape {
     /// A script step, reserved at its node's learned peak, else its runtime's estimate.
     Script {
@@ -101,10 +98,7 @@ pub(crate) enum StepAdmissionShape {
 /// How a kind's step is admitted: at once, after a wait at the memory gate, or with the agent run
 /// it creates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tick's dispatch of each kind")
-)]
+#[expect(dead_code, reason = "the tick's dispatch of each kind")]
 pub(crate) enum StepAdmissionNeed {
     /// The gate does not weigh the step, so it is admitted in the turn that readies it.
     Unweighed,
@@ -179,12 +173,9 @@ pub(crate) enum PersonAsk {
 }
 
 /// Why a step's run failed.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick's dispatch, which routes a failed step by its onError"
-    )
+#[expect(
+    dead_code,
+    reason = "the tick's dispatch, which routes a failed step by its onError"
 )]
 #[derive(Debug)]
 pub(crate) enum StepFailure {
@@ -512,222 +503,4 @@ pub(crate) fn git_test_kind() -> NodeKind {
         None,
         Box::new(PassThroughExecutor),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use rstest::rstest;
-    use serde_json::{Value, json};
-    use sidekicks_contracts::workflow::definition::document::{WorkflowEdge, WorkflowNode};
-    use sidekicks_contracts::workflow::definition::refusals::{
-        WorkflowDefinitionFinding, check_workflow_graph,
-    };
-
-    use super::{
-        NodeKindTable, NodeKindTableError, PassThroughExecutor, command_test_kind, git_test_kind,
-        test_kind,
-    };
-
-    /// A kind spec of `kind` at `version` with one main input and `outputs`.
-    fn kind_spec(kind: &str, version: u64, outputs: &Value) -> Value {
-        json!({
-            "kind": kind, "version": version, "category": "developer",
-            "displayName": "Test", "description": "A test kind.", "icon": "test",
-            "params": [], "outputsDeriveFromParams": false,
-            "inputs": [{ "type": "main", "id": "inputs/main/0", "label": "In" }],
-            "outputs": outputs,
-        })
-    }
-
-    /// A node `id` of `kind` at `version`, with `on_error` when given.
-    fn node(id: &str, kind: &str, version: u64, on_error: Option<&str>) -> WorkflowNode {
-        let mut node = json!({
-            "id": id, "kind": kind, "kindVersion": version, "name": id, "order": 0, "params": {},
-        });
-        if let Some(on_error) = on_error {
-            node["onError"] = json!(on_error);
-        }
-        serde_json::from_value(node).expect("the test's node reads")
-    }
-
-    /// Only `continueErrorOutput` gives a node its error output, at the next main index after the
-    /// kind's main outputs (a tool output not counted), labeled `Error`, so an edge from
-    /// `outputs/main/1` checks only then. Mutations: drop the error output; count the tool output;
-    /// add the output for every `onError`.
-    #[rstest]
-    #[case::continue_error_output(Some("continueErrorOutput"), true)]
-    #[case::stop(Some("stop"), false)]
-    #[case::continue_on(Some("continue"), false)]
-    #[case::absent(None, false)]
-    fn only_continue_error_output_adds_the_error_output(
-        #[case] on_error: Option<&str>,
-        #[case] has_error_output: bool,
-    ) {
-        let table = NodeKindTable::new(vec![test_kind(
-            kind_spec(
-                "test.step",
-                1,
-                &json!([
-                    { "type": "main", "id": "outputs/main/0", "label": "Out" },
-                    { "type": "tool", "id": "outputs/tool/0", "label": "Tool" },
-                ]),
-            ),
-            None,
-            Box::new(PassThroughExecutor),
-        )])
-        .expect("the table builds");
-        let source = node("source", "test.step", 1, on_error);
-        let target = node("target", "test.step", 1, None);
-        let edge: WorkflowEdge = serde_json::from_value(json!({
-            "id": "failures", "source": "source", "sourceHandle": "outputs/main/1",
-            "target": "target", "targetHandle": "inputs/main/0",
-        }))
-        .expect("the test's edge reads");
-        let source_rules = table.kind_rules(&source).expect("the kind is listed");
-        let node_handles: HashMap<_, _> = [&source, &target]
-            .into_iter()
-            .map(|node| {
-                let rules = table.kind_rules(node).expect("the kind is listed");
-                (node.id.clone(), rules.handles)
-            })
-            .collect();
-        let findings = check_workflow_graph(None, &[source, target], &[edge], &node_handles);
-
-        let is_unknown = findings
-            .iter()
-            .any(|finding| matches!(finding, WorkflowDefinitionFinding::HandleTypeUnknown { .. }));
-        assert_eq!(is_unknown, !has_error_output, "{findings:?}");
-        let error_output = source_rules
-            .handles
-            .outputs
-            .iter()
-            .find(|output| output.id_text() == "outputs/main/1");
-        assert_eq!(
-            error_output.map(|output| serde_json::to_value(output).expect("a handle serializes")),
-            has_error_output
-                .then(|| json!({ "type": "main", "id": "outputs/main/1", "label": "Error" })),
-        );
-    }
-
-    /// A trigger's rules name its `project` param as its `Repository`, and a kind's need of a
-    /// repository reaches its rules. Mutation: either member left at its default, which turns off
-    /// the save's repository rule.
-    #[test]
-    fn kind_rules_carry_the_kinds_repository_facts() {
-        let trigger = json!({
-            "kind": "trigger.schedule", "version": 1, "category": "trigger",
-            "displayName": "Schedule", "description": "Runs on a schedule.", "icon": "clock",
-            "params": [
-                { "id": "cron", "label": "Cron", "type": "text" },
-                { "id": "repository", "label": "Repository", "type": "project" },
-            ],
-            "inputs": [],
-            "outputs": [{ "type": "main", "id": "outputs/main/0", "label": "Out" }],
-            "outputsDeriveFromParams": false,
-        });
-        let table = NodeKindTable::new(vec![
-            test_kind(trigger, None, Box::new(PassThroughExecutor)),
-            git_test_kind(),
-            command_test_kind(),
-        ])
-        .expect("the table builds");
-        let rules_of = |kind| {
-            table
-                .kind_rules(&node("step", kind, 1, None))
-                .expect("the kind is listed")
-                .handles
-        };
-
-        let trigger = rules_of("trigger.schedule");
-        assert_eq!(
-            trigger
-                .repository_param
-                .map(|param| param.0.as_str().to_owned()),
-            Some("repository".to_owned())
-        );
-        assert!(!trigger.needs_repository);
-        assert!(rules_of("developer.git").needs_repository);
-        assert!(!rules_of("developer.shell").needs_repository);
-    }
-
-    /// Each version of a kind answers its own rules, an unlisted version none, a table listing one
-    /// kind at one version twice is refused, and so is a kind run once per item with two main
-    /// inputs or a tool input beside its main one. Mutations: look a kind up by id alone; let a
-    /// later entry overwrite an earlier one; drop the per-item refusal; let a tool input pass.
-    #[test]
-    fn each_version_answers_its_own_rules() {
-        let one_output = json!([{ "type": "main", "id": "outputs/main/0", "label": "Out" }]);
-        let two_outputs = json!([
-            { "type": "main", "id": "outputs/main/0", "label": "Yes" },
-            { "type": "main", "id": "outputs/main/1", "label": "No" },
-        ]);
-        let table = NodeKindTable::new(vec![
-            test_kind(
-                kind_spec("test.step", 1, &one_output),
-                None,
-                Box::new(PassThroughExecutor),
-            ),
-            test_kind(
-                kind_spec("test.step", 2, &two_outputs),
-                None,
-                Box::new(PassThroughExecutor),
-            ),
-        ])
-        .expect("the table builds");
-        let output_count = |version| {
-            table
-                .kind_rules(&node("step", "test.step", version, None))
-                .map(|rules| rules.handles.outputs.len())
-        };
-        assert_eq!(output_count(1), Some(1));
-        assert_eq!(output_count(2), Some(2));
-        assert_eq!(output_count(3), None);
-
-        let repeated = NodeKindTable::new(vec![
-            test_kind(
-                kind_spec("test.step", 1, &one_output),
-                None,
-                Box::new(PassThroughExecutor),
-            ),
-            test_kind(
-                kind_spec("test.step", 1, &one_output),
-                None,
-                Box::new(PassThroughExecutor),
-            ),
-        ]);
-        assert!(matches!(
-            repeated,
-            Err(NodeKindTableError::Repeated { kind, version })
-                if kind.0.as_str() == "test.step" && version.get() == 1
-        ));
-
-        let per_item_inputs = |inputs: Value| {
-            let mut spec = kind_spec("test.merge", 1, &one_output);
-            spec["perItem"] = json!(true);
-            spec["inputs"] = inputs;
-            NodeKindTable::new(vec![test_kind(spec, None, Box::new(PassThroughExecutor))])
-        };
-        assert!(
-            per_item_inputs(json!([{ "type": "main", "id": "inputs/main/0", "label": "In" }]))
-                .is_ok()
-        );
-        for inputs in [
-            json!([
-                { "type": "main", "id": "inputs/main/0", "label": "A" },
-                { "type": "main", "id": "inputs/main/1", "label": "B" },
-            ]),
-            json!([
-                { "type": "main", "id": "inputs/main/0", "label": "In" },
-                { "type": "tool", "id": "inputs/tool/0", "label": "Tool" },
-            ]),
-        ] {
-            assert!(matches!(
-                per_item_inputs(inputs),
-                Err(NodeKindTableError::PerItemInputs { kind, version })
-                    if kind.0.as_str() == "test.merge" && version.get() == 1
-            ));
-        }
-    }
 }

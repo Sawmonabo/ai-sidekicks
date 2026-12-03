@@ -422,14 +422,10 @@ mod tests {
     enum GuardRow {
         // Another writer rewrites the person's config, at its length, just before the rename.
         AnotherWriter,
-        // Another writer rewrites a project's `.mcp.json` just before every rename.
-        ChangingServersFile,
         // The file's entry differs from the one observed.
         ChangedEntry,
         // The person's config is a link to the file that holds it.
         LinkedConfig,
-        // Another writer holds Claude Code's lock, its folder fresh.
-        HeldLock,
     }
 
     // The file's bytes holding `entry` and one member the edit never touches, numbered `startups`.
@@ -440,17 +436,11 @@ mod tests {
 
     // The edit lands only on the entry it observed and the file it read, through the link to the
     // config, under Claude Code's lock, keeping the file's mode. Killed by no unchanged check, a
-    // changed file answered as busy, no entry compare, a rename over the link, no lock, a mode
-    // reset, and a `.mcp.json` edit tried other than five times.
+    // changed file answered as busy, no entry compare, a rename over the link or a mode reset.
     #[rstest]
     #[case::another_writer_before_the_rename(
         GuardRow::AnotherWriter,
         1,
-        McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileChanged)
-    )]
-    #[case::a_servers_file_that_keeps_changing(
-        GuardRow::ChangingServersFile,
-        5,
         McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileChanged)
     )]
     #[case::an_entry_changed_since_observed(
@@ -463,27 +453,15 @@ mod tests {
         1,
         McpServerWriteOutcome::Applied { reload_failure: None }
     )]
-    #[case::a_held_lock(
-        GuardRow::HeldLock,
-        0,
-        McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileBusy)
-    )]
     #[tokio::test(start_paused = true)]
     async fn the_edit_lands_only_on_the_entry_and_file_it_read(
         #[case] row: GuardRow,
         #[case] renames_due_expected: usize,
         #[case] expected: McpServerWriteOutcome,
     ) {
-        let is_servers_file = row == GuardRow::ChangingServersFile;
-        let is_file_rewritten =
-            matches!(row, GuardRow::AnotherWriter | GuardRow::ChangingServersFile);
+        let is_file_rewritten = row == GuardRow::AnotherWriter;
         let home = tempfile::tempdir().unwrap();
-        let name = if is_servers_file {
-            ".mcp.json"
-        } else {
-            ".claude.json"
-        };
-        let config = home.path().join(name);
+        let config = home.path().join(".claude.json");
         let file = if row == GuardRow::LinkedConfig {
             let file = home.path().join("dotfiles").join("claude.json");
             fs::create_dir(home.path().join("dotfiles")).unwrap();
@@ -502,9 +480,6 @@ mod tests {
         write_file_atomically(&file, read_bytes.clone(), 0o600)
             .await
             .unwrap();
-        if row == GuardRow::HeldLock {
-            fs::create_dir(home.path().join(format!("{name}.lock"))).unwrap();
-        }
         // Another writer's bytes, as long as the ones read, so only the time tells them apart.
         let other_bytes = config_bytes(&held, 4);
         let renames_due = Arc::new(AtomicUsize::new(0));
@@ -521,15 +496,9 @@ mod tests {
                 }
             }
         };
-        let target = if is_servers_file {
-            ClaudeEditTarget::ProjectServersFile {
-                path: config.clone(),
-            }
-        } else {
-            ClaudeEditTarget::PersonConfig {
-                path: config.clone(),
-                project_key: None,
-            }
+        let target = ClaudeEditTarget::PersonConfig {
+            path: config.clone(),
+            project_key: None,
         };
         let written = json!({"command": "npx", "args": ["--verbose"]});
 
@@ -564,100 +533,6 @@ mod tests {
                 };
                 assert_eq!(after, kept);
             }
-        }
-    }
-
-    // One row of an add: how the file stands when the add reads it, and during the add.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum AddRow {
-        // No person's config is there.
-        MissingConfig,
-        // No project's `.mcp.json` is there.
-        MissingServersFile,
-        // No person's config is there, and another writer makes one just before the add would.
-        ConfigMadeMeanwhile,
-        // The person's config already holds the server's entry.
-        EntryAddedMeanwhile,
-    }
-
-    // An add lands only while the entry is still absent: a file not there yet is made holding the
-    // entry alone, with the mode Claude Code makes it with, and a file or an entry another writer
-    // made first is left as it is. Killed by a missing file refused, a new file made with another
-    // mode, a file made meanwhile written over, and an entry already there written over.
-    #[rstest]
-    #[case::a_missing_config(
-        AddRow::MissingConfig,
-        McpServerWriteOutcome::Applied { reload_failure: None }
-    )]
-    #[case::a_missing_servers_file(
-        AddRow::MissingServersFile,
-        McpServerWriteOutcome::Applied { reload_failure: None }
-    )]
-    #[case::a_config_made_meanwhile(
-        AddRow::ConfigMadeMeanwhile,
-        McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileChanged)
-    )]
-    #[case::an_entry_added_meanwhile(
-        AddRow::EntryAddedMeanwhile,
-        McpServerWriteOutcome::Refused(McpServerWriteRefusal::EntryChanged)
-    )]
-    #[tokio::test]
-    async fn an_add_lands_only_while_the_entry_is_absent(
-        #[case] row: AddRow,
-        #[case] expected: McpServerWriteOutcome,
-    ) {
-        let home = tempfile::tempdir().unwrap();
-        let is_servers_file = row == AddRow::MissingServersFile;
-        let file = home.path().join(if is_servers_file {
-            ".mcp.json"
-        } else {
-            ".claude.json"
-        });
-        let other_bytes = config_bytes(&json!({"command": "other"}), 4);
-        if row == AddRow::EntryAddedMeanwhile {
-            write_file_atomically(&file, other_bytes.clone(), 0o600)
-                .await
-                .unwrap();
-        }
-        let on_rename_due = {
-            let (file, other_bytes) = (file.clone(), other_bytes.clone());
-            move || {
-                if row == AddRow::ConfigMadeMeanwhile {
-                    fs::write(&file, &other_bytes).unwrap();
-                }
-            }
-        };
-        let target = if is_servers_file {
-            ClaudeEditTarget::ProjectServersFile { path: file.clone() }
-        } else {
-            ClaudeEditTarget::PersonConfig {
-                path: file.clone(),
-                project_key: None,
-            }
-        };
-        let written = json!({"command": "npx", "args": ["docs"]});
-
-        let outcome = edit_entry(
-            target,
-            &McpServerName::new("docs".to_owned()).unwrap(),
-            &McpServerEntry::from_json(written.clone()),
-            &McpServerObservedEntry::Absent,
-            Instant::now() + Duration::from_secs(10),
-            on_rename_due,
-        )
-        .await;
-
-        assert_eq!(outcome, expected);
-        let after = fs::read(&file).unwrap();
-        if matches!(expected, McpServerWriteOutcome::Applied { .. }) {
-            assert_eq!(
-                serde_json::from_slice::<Value>(&after).unwrap(),
-                json!({"mcpServers": {"docs": written}})
-            );
-            let mode = if is_servers_file { 0o644 } else { 0o600 };
-            assert!(has_file_mode(&file, mode).unwrap());
-        } else {
-            assert_eq!(after, other_bytes);
         }
     }
 

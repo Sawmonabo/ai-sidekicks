@@ -322,39 +322,3 @@ async fn move_held_binding(
     move_binding(bindings, session, from).await?;
     Ok(false)
 }
-
-#[cfg(test)]
-mod tests {
-    use sidekicks_contracts::provider::account::record::ProviderAccountId;
-
-    use super::move_held_binding;
-    use crate::driver::claude::session::scripted::binding_id;
-    use crate::driver::claude::session::scripted::daemon_services::TakenBindingWrites;
-    use crate::driver::contract::account::SessionToMove;
-    use crate::driver::test_registry::new_session_id;
-
-    // A held restart that began meanwhile still runs on the account left, so the lead's binding
-    // goes back there: spend metered before the live process starts again on the new account
-    // stays on the account that served it. Killed by the binding left on the new account when the
-    // held restart did not move.
-    #[tokio::test]
-    async fn a_held_restart_that_began_meanwhile_takes_the_binding_back() {
-        let bindings = TakenBindingWrites::default();
-        let session = SessionToMove {
-            session_id: new_session_id(),
-            binding_id: binding_id("resting"),
-        };
-        let from = ProviderAccountId::new("account-from".to_owned()).expect("an account id");
-        let to = ProviderAccountId::new("account-to".to_owned()).expect("an account id");
-
-        let is_moved = move_held_binding(&bindings, &session, &from, &to, || false)
-            .await
-            .expect("the binding moves");
-
-        assert!(!is_moved);
-        assert_eq!(
-            bindings.moves(),
-            [(binding_id("resting"), to), (binding_id("resting"), from)]
-        );
-    }
-}

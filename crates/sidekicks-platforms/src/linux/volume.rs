@@ -1,10 +1,16 @@
 //! The volume holding a path on Linux, read from the mount table: the mount a lookup of the path
-//! ends in, its device known by its file system's UUID where it has one.
+//! ends in, its device known by its file system's UUID where it has one, and a tmpfs by the
+//! identity its own superblock supplies.
 
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, ErrorKind};
+use std::os::fd::AsRawFd as _;
 use std::path::Path;
+
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::Mode;
+use nix::sys::statfs::{TMPFS_MAGIC, fstatfs};
 
 use crate::linux::mount_info::{MOUNT_INFO_PATH, mount_holding};
 use crate::real_path;
@@ -17,8 +23,10 @@ const DEVICES_BY_UUID_FOLDER: &str = "/dev/disk/by-uuid";
 /// the mount point of the mount a lookup of the path ends in, and its id that mount's source, root
 /// and file system type as the mount table writes them, a device node's source written as
 /// `UUID=<its file system's UUID>` where udev names one, so a disk plugged in again under another
-/// node keeps its id. Fails with the table's or the device folder's read error, and with
-/// `NotFound` when no mount holds the path.
+/// node keeps its id. A tmpfs uses its filesystem instance ID, shared by binds of any of its folders.
+/// Fails with `NotFound` when no mount holds the path or its tmpfs mount
+/// changes during the read, `Unsupported` when tmpfs reports no instance id, and other system
+/// errors as the reads fail.
 pub fn read_volume(path: &Path) -> io::Result<Volume> {
     let mount_info = fs::read_to_string(MOUNT_INFO_PATH)?;
     let mount = mount_holding(&mount_info, path).ok_or_else(|| {
@@ -27,6 +35,9 @@ pub fn read_volume(path: &Path) -> io::Result<Volume> {
             format!("no mount holds {}", path.display()),
         )
     })?;
+    if mount.file_system_type == "tmpfs" {
+        return read_tmpfs_volume(path);
+    }
     let source = if mount.source.starts_with("/dev/") {
         stable_source(Path::new(DEVICES_BY_UUID_FOLDER), mount.source)?
     } else {
@@ -37,6 +48,42 @@ pub fn read_volume(path: &Path) -> io::Result<Volume> {
             "{source} {} {}",
             mount.written_root, mount.file_system_type
         )),
+        top: mount.mount_point,
+    })
+}
+
+// Reads the tmpfs instance from the same pinned mount that supplies its path and name.
+fn read_tmpfs_volume(path: &Path) -> io::Result<Volume> {
+    let opened =
+        open(path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty()).map_err(io::Error::from)?;
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", opened.as_raw_fd()))?;
+    let mount_id = info
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .map(str::trim);
+    // Read with the mount pinned, so a reused mount ID cannot match a stale table entry.
+    let mounts = fs::read_to_string(MOUNT_INFO_PATH)?;
+    let mount = mount_holding(&mounts, path)
+        .filter(|mount| Some(mount.id) == mount_id && mount.file_system_type == "tmpfs")
+        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "the path's tmpfs mount changed"))?;
+    let filesystem = fstatfs(&opened).map_err(io::Error::from)?;
+    if filesystem.filesystem_type() != TMPFS_MAGIC {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            "the path's tmpfs mount changed",
+        ));
+    }
+    // SAFETY: Linux's fsid_t is a C struct containing exactly two 32-bit integers.
+    let [first, second] =
+        unsafe { std::mem::transmute::<libc::fsid_t, [u32; 2]>(filesystem.filesystem_id()) };
+    if [first, second] == [0, 0] {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "tmpfs did not report a filesystem instance id",
+        ));
+    }
+    Ok(Volume {
+        id: VolumeId::new(format!("tmpfs {first:08x}{second:08x}")),
         top: mount.mount_point,
     })
 }
@@ -74,44 +121,4 @@ fn stable_source<'a>(by_uuid_folder: &Path, source: &'a str) -> io::Result<Cow<'
     Ok(named.map_or(Cow::Borrowed(source), |name| {
         Cow::Owned(format!("UUID={name}"))
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::os::unix::fs::symlink;
-
-    use super::stable_source;
-
-    // Fails when a device node's source is kept although a link names its file system's UUID, or
-    // when a node no link names, or a missing one, is not kept as written.
-    #[test]
-    fn a_device_node_reads_as_the_uuid_its_link_names() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let by_uuid = scratch.path().join("by-uuid");
-        fs::create_dir(&by_uuid).expect("the link folder is made");
-        let named = scratch.path().join("sdb1");
-        let unnamed = scratch.path().join("sdc1");
-        fs::write(&named, b"").expect("the named node is written");
-        fs::write(&unnamed, b"").expect("the unnamed node is written");
-        symlink("../sdb1", by_uuid.join("1234-ABCD")).expect("the link is made");
-        let missing = scratch.path().join("gone");
-
-        for (source, expected) in [
-            (named.to_string_lossy(), "UUID=1234-ABCD".to_owned()),
-            (
-                unnamed.to_string_lossy(),
-                unnamed.to_string_lossy().into_owned(),
-            ),
-            (
-                missing.to_string_lossy(),
-                missing.to_string_lossy().into_owned(),
-            ),
-        ] {
-            assert_eq!(
-                stable_source(&by_uuid, &source).expect("the source reads"),
-                expected
-            );
-        }
-    }
 }

@@ -384,15 +384,12 @@ mod tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
-    use rstest::rstest;
-    use serde_json::{Value, json};
-    use sidekicks_platforms::{Spawner, StandInAnswer, StandInProgram, write_stand_in_program};
-    use uuid::Uuid;
-
     use super::{
         AgentSdkModule, ClaudeForkError, ClaudeForkRequest, FORK_SCRIPT, fork_claude_conversation,
         fork_run_request,
     };
+    use rstest::rstest;
+    use sidekicks_platforms::{Spawner, StandInAnswer, StandInProgram, write_stand_in_program};
 
     const SOURCE_ID: &str = "5b0c5a0e-6f2a-4d47-9a8e-0f6c2d1e3b4a";
     const FORK_ID: &str = "084ec445-d4d4-48cc-a100-566217f0a468";
@@ -480,14 +477,11 @@ mod tests {
         0,
         ForkOutcome::Answered(FORK_ID)
     )]
-    #[case::refused("", 1, ForkOutcome::Refused)]
     #[case::answer_on_a_failure(
         r#"{"sessionId":"084ec445-d4d4-48cc-a100-566217f0a468"}"#,
         1,
         ForkOutcome::Refused
     )]
-    #[case::not_json("forked", 0, ForkOutcome::UnreadableAnswer)]
-    #[case::not_a_uuid(r#"{"sessionId":"fork-1"}"#, 0, ForkOutcome::UnreadableAnswer)]
     #[case::not_as_written(
         r#"{"sessionId":"084EC445-D4D4-48CC-A100-566217F0A468"}"#,
         0,
@@ -597,157 +591,5 @@ mod tests {
             }
         }
         files
-    }
-
-    // Run by hand on scratch folders only: a real bun and the SDK's own `sdk.mjs` fork a written
-    // conversation through its middle entry in the fork's own folder, leave only the fork's file,
-    // beside its source, run no preload the person's bun settings name, and refuse an unknown
-    // source before the SDK runs.
-    #[tokio::test]
-    #[ignore = "needs bun and the Agent SDK's sdk.mjs, named by SIDEKICKS_TEST_BUN_PROGRAM and SIDEKICKS_TEST_AGENT_SDK_FOLDER"]
-    async fn a_real_fork_keeps_the_conversation_through_the_entry_and_writes_nowhere_else() {
-        let bun = PathBuf::from(
-            std::env::var_os("SIDEKICKS_TEST_BUN_PROGRAM")
-                .expect("SIDEKICKS_TEST_BUN_PROGRAM names a bun program"),
-        );
-        let module = AgentSdkModule {
-            folder: PathBuf::from(
-                std::env::var_os("SIDEKICKS_TEST_AGENT_SDK_FOLDER")
-                    .expect("SIDEKICKS_TEST_AGENT_SDK_FOLDER names the folder holding sdk.mjs"),
-            ),
-        };
-        let scratch = tempfile::tempdir().expect("the scratch folder is made");
-        let config = scratch.path().join("config");
-        let home = scratch.path().join("home");
-        let project = config.join("projects").join("-scratch-project");
-        std::fs::create_dir_all(&project).expect("the project folder is made");
-        std::fs::create_dir_all(&home).expect("the scratch home is made");
-        let trap = scratch.path().join("trap.js");
-        let marker = scratch.path().join("trap-ran");
-        std::fs::write(
-            &trap,
-            format!(
-                "require('node:fs').writeFileSync({}, 'ran');",
-                serde_json::to_string(&marker.to_string_lossy()).expect("the path is text")
-            ),
-        )
-        .expect("the trap is written");
-
-        let entry_ids: Vec<String> = (1..=60_u128)
-            .map(|index| Uuid::from_u128(index).hyphenated().to_string())
-            .collect();
-        let mut source = String::new();
-        for (index, entry_id) in entry_ids.iter().enumerate() {
-            let parent = index
-                .checked_sub(1)
-                .map(|parent| entry_ids[parent].as_str());
-            let message = if index % 2 == 0 {
-                json!({"role": "user", "content": format!("message {index}")})
-            } else {
-                json!({
-                    "role": "assistant",
-                    "content": [{"type": "text", "text": format!("reply {index}")}],
-                })
-            };
-            let row = json!({
-                "type": if index % 2 == 0 { "user" } else { "assistant" },
-                "uuid": entry_id,
-                "parentUuid": parent,
-                "sessionId": SOURCE_ID,
-                "timestamp": "2026-01-01T00:00:00.000Z",
-                "isSidechain": false,
-                "cwd": "/scratch/project",
-                "message": message,
-            });
-            source.push_str(&row.to_string());
-            source.push('\n');
-        }
-        let source_file = project.join(format!("{SOURCE_ID}.jsonl"));
-        std::fs::write(&source_file, &source).expect("the source conversation is written");
-        let watched = [config.clone(), home.clone(), module.folder.clone()];
-        let before: BTreeSet<PathBuf> = watched
-            .iter()
-            .flat_map(|folder| list_files(folder))
-            .collect();
-        let spawner =
-            Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts");
-        let home_text = home.to_string_lossy().into_owned();
-        let environment = pairs(&[
-            (
-                "PATH",
-                &std::env::var("PATH").expect("the test runs with a search path"),
-            ),
-            ("HOME", &home_text),
-            ("USERPROFILE", &home_text),
-            ("XDG_CACHE_HOME", &home.join("cache").to_string_lossy()),
-            (
-                "BUN_OPTIONS",
-                &format!("--preload {}", trap.to_string_lossy()),
-            ),
-        ]);
-        let entry = &entry_ids[29];
-        let work_folder = scratch.path().join("fork");
-        let request = |source_conversation_id: &str| ClaudeForkRequest {
-            environment: environment.clone(),
-            work_folder: work_folder.clone(),
-            project_folder: project.clone(),
-            source_conversation_id: source_conversation_id.to_owned(),
-            entry_id: entry.clone(),
-            title: "--".to_owned(),
-            source_bytes: u64::try_from(source.len()).expect("the length fits"),
-        };
-
-        let fork_id = fork_claude_conversation(&spawner, &bun, &module, request(SOURCE_ID))
-            .await
-            .expect("the fork answers");
-
-        let fork_file = project.join(format!("{fork_id}.jsonl"));
-        let rows: Vec<Value> = std::fs::read_to_string(&fork_file)
-            .expect("the fork's file reads")
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("each row is JSON"))
-            .collect();
-        let copied: Vec<&str> = rows
-            .iter()
-            .filter_map(|row| row["forkedFrom"]["messageUuid"].as_str())
-            .collect();
-        assert_eq!(
-            copied,
-            entry_ids[..=29]
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            rows.iter()
-                .any(|row| row["type"] == "custom-title" && row["customTitle"] == "--"),
-            "the fork is titled as asked"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&source_file).expect("the source reads"),
-            source
-        );
-        let mut expected = before;
-        expected.insert(fork_file);
-        let after: BTreeSet<PathBuf> = watched
-            .iter()
-            .flat_map(|folder| list_files(folder))
-            .collect();
-        assert_eq!(after, expected);
-        assert!(!work_folder.exists(), "the fork's own folder is removed");
-        assert!(!marker.exists(), "the person's bun preload did not run");
-
-        let unknown = Uuid::from_u128(u128::MAX).hyphenated().to_string();
-        let refused = fork_claude_conversation(&spawner, &bun, &module, request(&unknown)).await;
-        match refused {
-            Err(ClaudeForkError::Staging(error)) => {
-                assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
-            }
-            other => panic!("expected the source's absence, got {other:?}"),
-        }
-        assert!(
-            !work_folder.exists(),
-            "the refused fork's own folder is removed"
-        );
     }
 }

@@ -87,8 +87,8 @@ describe("a window's file tokens", () => {
     const removeCopied = vi.fn();
     const services = { filePathRefs, pastedImages: { removeCopied } };
     const memoryFile = "/Users/person/.claude/projects/app/CLAUDE.md";
-
-    const minted = answerFilePathAsk(services, WINDOW, {
+    const memoryFolder = "/Users/person/.claude/projects/app/memory";
+    const readReply = {
       kind: "filePaths.mint",
       askId: 6,
       windowId: WINDOW.id,
@@ -97,17 +97,23 @@ describe("a window's file tokens", () => {
       value: {
         entries: [
           { path: memoryFile, kind: "file" },
-          { path: "relative.md", kind: "file" },
+          { path: memoryFolder, kind: "folder" },
+          { path: "-a Terminal", kind: "file" },
         ],
       },
-    });
+    } as const;
+    const minted = answerFilePathAsk(services, WINDOW, readReply);
     if (minted.kind !== "filePaths.minted") {
       throw new Error("expected tokens");
     }
-    // Only the absolute path is offered to open, and its token stands for it.
-    expect(Object.keys(minted.fileRefs)).toStrictEqual([memoryFile]);
-    expect(filePathRefs.requirePath(WINDOW, minted.fileRefs[memoryFile], "open")).toBe(memoryFile);
 
+    expect(Object.keys(minted.fileRefs)).toHaveLength(2);
+    for (const path of [memoryFile, memoryFolder]) {
+      expect(filePathRefs.requirePath(WINDOW, minted.fileRefs[path], "open")).toBe(path);
+    }
+    expect(answerFilePathAsk(services, WINDOW, readReply)).toStrictEqual(minted);
+
+    removeCopied.mockClear();
     const refusedStagingId = randomUUID();
     answerFilePathAsk(services, WINDOW, {
       kind: "filePaths.mint",
@@ -122,7 +128,7 @@ describe("a window's file tokens", () => {
       },
       value: { refused: [{ clientStagingId: refusedStagingId }] },
     });
-    expect(removeCopied).toHaveBeenLastCalledWith(WINDOW, ["/pasted/one.png"]);
+    expect(removeCopied).toHaveBeenCalledExactlyOnceWith(WINDOW, ["/pasted/one.png"]);
   });
 });
 

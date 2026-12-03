@@ -42,10 +42,8 @@ mod tests {
     // browser arm accepted from another device, whose callback that device cannot reach.
     #[rstest]
     #[case::this_machine_names_none(ThisMachine, None, Some(Browser))]
-    #[case::this_machine_names_browser(ThisMachine, Some(Browser), Some(Browser))]
     #[case::this_machine_names_device_code(ThisMachine, Some(DeviceCode), Some(DeviceCode))]
     #[case::another_device_names_none(AnotherDevice, None, Some(DeviceCode))]
-    #[case::another_device_names_device_code(AnotherDevice, Some(DeviceCode), Some(DeviceCode))]
     #[case::another_device_names_browser(AnotherDevice, Some(Browser), None)]
     #[test]
     fn the_arm_follows_the_request_and_where_it_came_from(

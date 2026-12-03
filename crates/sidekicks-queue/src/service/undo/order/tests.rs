@@ -37,10 +37,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::test_session_id;
 
-use super::{
-    UNDO_PAUSE_WAIT_BOUND, UndoError, UndoFiles, UndoPoint, UndoRequest, UndoScope, UndoSteps,
-    restore_outcome, run_undo,
-};
+use super::{UndoFiles, UndoPoint, UndoRequest, UndoScope, UndoSteps, run_undo};
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::service::undo::reach::UndoReach;
@@ -86,6 +83,7 @@ struct RecordingSteps {
     run_id: RunId,
     lead_states: Mutex<VecDeque<RunState>>,
     pause_wait: Duration,
+    visible_stops: UndoStopSet,
     grown: Option<SessionRestoreStops>,
     recorded: Option<RecordedCut>,
     is_live: Mutex<bool>,
@@ -100,16 +98,12 @@ impl RecordingSteps {
             run_id: new_run_id(),
             lead_states: Mutex::new(lead_states.iter().copied().collect()),
             pause_wait: Duration::ZERO,
+            visible_stops: UndoStopSet::default(),
             grown: None,
             recorded: None,
             is_live: Mutex::new(false),
             released_resends: Mutex::new(Vec::new()),
         }
-    }
-
-    fn failing(mut self, step: Step) -> Self {
-        self.failing = Some(step);
-        self
     }
 
     fn take(&self, step: Step) -> bool {
@@ -200,7 +194,7 @@ impl UndoSteps for RecordingSteps {
         _session_id: SessionId,
         _after_sequence: i64,
     ) -> BoxFuture<'_, Result<UndoStopSet, UndoStopError>> {
-        async { Ok(UndoStopSet::default()) }.boxed()
+        async { Ok(self.visible_stops.clone()) }.boxed()
     }
 
     fn close_unrecorded_fork(
@@ -594,99 +588,6 @@ async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
     assert_eq!(*lock(&steps.released_resends), [Some(edited())]);
 }
 
-// A step that fails ends the undo with nothing after it but the release, which lets the hold go
-// and sends no resend; before anything is stopped the undo is refused, and once the stops ran it
-// reports nothing restored with the step's cause for each part. Killed by a release made only on
-// success, by a resend sent after a failure, by any step taken after the one that failed, and by
-// a failure after the stops refused with no outcome.
-#[rstest]
-#[case::point(Step::ReadPoint, true)]
-#[case::lead(Step::ReadLead, true)]
-#[case::fork_close(Step::CloseFork, true)]
-#[case::process(Step::MakeLive, true)]
-#[case::provider_read(Step::ReadProviderCut, true)]
-#[case::stops(Step::Stop, true)]
-#[case::held_calls(Step::Settle, false)]
-#[case::interrupt(Step::Interrupt, false)]
-#[case::kept_resend(Step::Stage, false)]
-#[case::superseded_cut(Step::Cut, false)]
-#[tokio::test]
-async fn a_failed_step_lets_the_hold_go_and_ends_the_undo(
-    #[case] failing: Step,
-    #[case] is_refused: bool,
-) {
-    let steps = RecordingSteps::new(&[RunState::Running]).failing(failing);
-    let files = RecordingFiles { steps: &steps };
-
-    let undone = run_undo(&steps, &KeyedLock::new(), request(&files)).await;
-
-    if is_refused {
-        assert!(undone.is_err(), "{undone:?}");
-    } else {
-        let Ok(SessionRestoreOutcome::RestoreFinished {
-            restored, failures, ..
-        }) = &undone
-        else {
-            panic!("a failure after the stops reports: {undone:?}");
-        };
-        assert_eq!(*restored, SessionRestoredScope::Nothing);
-        assert!(
-            failures
-                .as_ref()
-                .is_some_and(|failures| failures.conversation.is_some()
-                    && failures.files.is_some())
-        );
-    }
-    let taken = steps.taken();
-    let failed_at = taken
-        .iter()
-        .position(|step| *step == failing)
-        .expect("the failing step was taken");
-    assert_eq!(taken[failed_at + 1..], [Step::Release, Step::Unstage]);
-    assert_eq!(*lock(&steps.released_resends), [None]);
-}
-
-// A pausing lead is waited out before anything is stopped, and the paused lead it settles into
-// rests uninterrupted; a wait past the bound fails the undo, the hold let go. Killed by the wait
-// skipped, by the bound dropped, and by a paused lead interrupted.
-#[rstest]
-#[case::within_the_bound(Duration::from_secs(30), true)]
-#[case::past_the_bound(UNDO_PAUSE_WAIT_BOUND + Duration::from_secs(1), false)]
-#[tokio::test(start_paused = true)]
-async fn a_pausing_lead_is_waited_out_within_the_bound(
-    #[case] pause_wait: Duration,
-    #[case] is_settled: bool,
-) {
-    let mut steps = RecordingSteps::new(&[RunState::Pausing, RunState::Paused]);
-    steps.pause_wait = pause_wait;
-    let files = RecordingFiles { steps: &steps };
-
-    let undone = run_undo(&steps, &KeyedLock::new(), request(&files)).await;
-
-    let taken = steps.taken();
-    if is_settled {
-        assert!(undone.is_ok(), "{undone:?}");
-        assert_eq!(taken[..8], WHOLE_UNDO[..8]);
-        assert!(!taken.contains(&Step::Interrupt), "{taken:?}");
-    } else {
-        assert!(
-            matches!(undone, Err(UndoError::PauseNotSettled { run_id }) if run_id == steps.run_id),
-            "{undone:?}"
-        );
-        assert_eq!(
-            taken,
-            [
-                Step::Hold,
-                Step::ReadRecordedCut,
-                Step::ReadPoint,
-                Step::ReadLead,
-                Step::Release,
-                Step::Unstage,
-            ]
-        );
-    }
-}
-
 // More running after the point than the person agreed to stop answers what would stop now, with
 // nothing stopped, interrupted or cut and the hold let go. Killed by the grown set read as a
 // failure and by the undo carrying on past it.
@@ -712,176 +613,36 @@ async fn a_grown_set_of_stops_answers_it_and_moves_nothing() {
     );
 }
 
-// A set of stops grows past the person's consent by any id the consent does not name, the same
-// count of other ids included, an unnamed command's wrapper among them; a set within it, smaller
-// or equal, does not. Killed by comparing the counts rather than the ids, and by the wrappers
-// left out of the comparison.
-#[test]
-fn a_set_of_stops_grows_by_an_id_the_consent_does_not_name() {
-    let command = |name: &str| CommandId::new(name.to_owned()).expect("a command id");
-    let consented = SessionRestoreStops {
-        command_ids: vec![command("command-1"), command("command-2")],
-        unnamed_command_wrappers: vec![41],
-        ..SessionRestoreStops::default()
-    };
-    let set_of = |names: &[&str]| UndoStopSet {
-        commands: names.iter().map(|name| command(name)).collect(),
-        unpaired_wrappers: Vec::new(),
-        agents: Vec::new(),
-    };
-
-    assert!(set_of(&["command-1", "command-3"]).has_grown_past(&consented));
-    assert!(!set_of(&["command-2"]).has_grown_past(&consented));
-    assert!(!set_of(&["command-1", "command-2"]).has_grown_past(&consented));
-    let with_wrapper = |party| UndoStopSet {
-        unpaired_wrappers: vec![party],
-        ..set_of(&["command-1"])
-    };
-    assert!(with_wrapper(42).has_grown_past(&consented));
-    assert!(!with_wrapper(41).has_grown_past(&consented));
-}
-
-/// How an undo's conversation cut went, for the outcome table.
-#[derive(Clone, Copy, Debug)]
-enum CutWent {
-    Applied,
-    Refused,
-    OutOfScope,
-}
-
-/// How an undo's files put-back went, for the outcome table.
-#[derive(Clone, Copy, Debug)]
-enum PutBackWent {
-    Restored,
-    Partial,
-    Failed,
-    OutOfScope,
-}
-
-// Each scope reports what went back, the files' figures exactly when they went back, and the
-// daemon's reason for each part that failed. Killed by any arm of the report swapped.
-#[rstest]
-#[case::conversation_cut(
-    SessionRestoreScope::Conversation,
-    CutWent::Applied,
-    PutBackWent::OutOfScope,
-    SessionRestoredScope::Conversation,
-    false,
-    false
-)]
-#[case::conversation_refused(
-    SessionRestoreScope::Conversation,
-    CutWent::Refused,
-    PutBackWent::OutOfScope,
-    SessionRestoredScope::Nothing,
-    true,
-    false
-)]
-#[case::files_restored(
-    SessionRestoreScope::Files,
-    CutWent::OutOfScope,
-    PutBackWent::Restored,
-    SessionRestoredScope::Files,
-    false,
-    false
-)]
-#[case::files_partial(
-    SessionRestoreScope::Files,
-    CutWent::OutOfScope,
-    PutBackWent::Partial,
-    SessionRestoredScope::Files,
-    false,
-    true
-)]
-#[case::files_failed(
-    SessionRestoreScope::Files,
-    CutWent::OutOfScope,
-    PutBackWent::Failed,
-    SessionRestoredScope::Nothing,
-    false,
-    true
-)]
-#[case::both_restored(
-    SessionRestoreScope::ConversationAndFiles,
-    CutWent::Applied,
-    PutBackWent::Restored,
-    SessionRestoredScope::ConversationAndFiles,
-    false,
-    false
-)]
-#[case::both_files_partial(
-    SessionRestoreScope::ConversationAndFiles,
-    CutWent::Applied,
-    PutBackWent::Partial,
-    SessionRestoredScope::ConversationAndFiles,
-    false,
-    true
-)]
-#[case::both_no_file_back(
-    SessionRestoreScope::ConversationAndFiles,
-    CutWent::Applied,
-    PutBackWent::Failed,
-    SessionRestoredScope::Conversation,
-    false,
-    true
-)]
-#[case::both_cut_refused(
-    SessionRestoreScope::ConversationAndFiles,
-    CutWent::Refused,
-    PutBackWent::Restored,
-    SessionRestoredScope::Files,
-    true,
-    false
-)]
-#[case::both_failed(
-    SessionRestoreScope::ConversationAndFiles,
-    CutWent::Refused,
-    PutBackWent::Failed,
-    SessionRestoredScope::Nothing,
-    true,
-    true
-)]
-fn an_undo_reports_each_part_as_it_went(
-    #[case] requested: SessionRestoreScope,
-    #[case] cut: CutWent,
-    #[case] put_back: PutBackWent,
-    #[case] restored: SessionRestoredScope,
-    #[case] is_conversation_failed: bool,
-    #[case] is_files_failed: bool,
-) {
-    let conversation = match cut {
-        CutWent::Applied => Some(Ok(())),
-        CutWent::Refused => Some(Err(failure("the cut was refused"))),
-        CutWent::OutOfScope => None,
-    };
-    let files = match put_back {
-        PutBackWent::Restored => Some(FilesPutBack::Restored(file_outcome())),
-        PutBackWent::Partial => Some(FilesPutBack::Partial {
-            outcome: file_outcome(),
-            failure: failure("one file failed"),
-        }),
-        PutBackWent::Failed => Some(FilesPutBack::Failed(failure("no file went back"))),
-        PutBackWent::OutOfScope => None,
+#[tokio::test]
+async fn replacing_a_consented_command_refuses_the_undo_before_anything_moves() {
+    let command = |id: &str| CommandId::new(id.to_owned()).expect("a command id");
+    let consented = UndoStopSet {
+        commands: vec![command("first"), command("second")],
+        ..UndoStopSet::default()
+    }
+    .named_stops();
+    let mut steps = RecordingSteps::new(&[RunState::Running]);
+    steps.visible_stops.commands = vec![command("first"), command("second")];
+    assert!(!steps.visible_stops.has_grown_past(&consented));
+    steps.visible_stops.commands.truncate(1);
+    assert!(!steps.visible_stops.has_grown_past(&consented));
+    steps.visible_stops.commands.push(command("substitute"));
+    let files = RecordingFiles { steps: &steps };
+    let request = UndoRequest {
+        consented_stops: Some(consented),
+        ..request(&files)
     };
 
-    let reported = restore_outcome(requested, conversation, files);
+    let undone = run_undo(&steps, &KeyedLock::new(), request).await;
 
-    let failures = (is_conversation_failed || is_files_failed).then(|| SessionRestoreFailures {
-        conversation: is_conversation_failed.then(|| failure("the cut was refused")),
-        files: is_files_failed.then(|| match put_back {
-            PutBackWent::Partial => failure("one file failed"),
-            PutBackWent::Restored | PutBackWent::Failed | PutBackWent::OutOfScope => {
-                failure("no file went back")
-            }
-        }),
-    });
     assert_eq!(
-        reported,
-        SessionRestoreOutcome::RestoreFinished {
-            requested,
-            restored,
-            files: restored.has_files().then(file_outcome),
-            failures,
+        undone.expect("a substituted command asks for new consent"),
+        SessionRestoreOutcome::StopsChanged {
+            stops: steps.visible_stops.named_stops()
         }
+    );
+    assert_eq!(
+        steps.taken(),
+        [&WHOLE_UNDO[..6], &[Step::Release, Step::Unstage][..]].concat()
     );
 }

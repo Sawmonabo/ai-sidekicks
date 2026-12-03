@@ -27,7 +27,11 @@ type OptionalColumnKey<TRecord> = {
   [Key in keyof TRecord]-?: object extends Pick<TRecord, Key> ? Key : never;
 }[keyof TRecord];
 
-/** Every worktree column's label; total over the text columns, so none reaches a card unlabeled. */
+/**
+ * Every worktree column's label; total over the text columns, so none reaches a card unlabeled.
+ *
+ * @consumedBy the worktree card's column labels
+ */
 export const WORKTREE_COLUMN_LABELS: Readonly<Record<WorktreeColumnKey, string>> = {
   worktreeId: "Worktree id",
   repoMountId: "Repo mount",
@@ -49,10 +53,16 @@ export type WorktreeSummaryColumnKey = Extract<WorktreeColumnKey, "path" | "crea
  * The rows the card lists under its heading without being asked: the root, and the age, which
  * is `createdAt` read relatively by the card. The branch names the card and the state is its
  * chip, so neither is a row here.
+ *
+ * @consumedBy the worktree card's checkout root and age rows
  */
 export const WORKTREE_SUMMARY_COLUMNS: readonly WorktreeSummaryColumnKey[] = ["path", "createdAt"];
 
-/** The rest, behind the row disclosure: the tree's name, its base and its provenance. */
+/**
+ * The rest, behind the row disclosure: the tree's name, its base and its provenance.
+ *
+ * @consumedBy the worktree card's provenance disclosure
+ */
 export const WORKTREE_DETAIL_COLUMNS: readonly WorktreeColumnKey[] = [
   "name",
   "baseBranchName",
@@ -96,6 +106,8 @@ const WORKTREE_ABSENT_COPY_BY_COLUMN: Readonly<Partial<Record<WorktreeColumnKey,
 /**
  * One worktree column as a cell. Every column is a string on the wire, so the accessor needs no
  * per-column branch and a card can iterate a column list.
+ *
+ * @consumedBy the worktree card's provenance and root rows
  */
 export function worktreeColumnCell(record: AppMadeWorktree, column: WorktreeColumnKey): ColumnCell {
   const value = record[column];

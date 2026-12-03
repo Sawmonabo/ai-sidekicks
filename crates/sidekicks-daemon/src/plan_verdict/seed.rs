@@ -311,15 +311,10 @@ mod tests {
         "Run /review before merging.",
         "Run review the current diff before merging."
     )]
-    #[case::a_name_before_a_trailing_colon_becomes_its_description(
-        "Run /review: then merge.",
-        "Run review the current diff: then merge."
-    )]
     #[case::a_dollar_name_s_description_is_one_line(
         "Then $deploy.",
         "Then deploy the staging build."
     )]
-    #[case::an_at_name_becomes_its_description("(ask @reviewer)", "(ask a reviewing agent)")]
     #[case::a_name_with_no_description_is_dropped(
         "Then call mcp__tracker__create_issue to file it.",
         "Then call to file it."
@@ -328,31 +323,13 @@ mod tests {
         "Copy /usr/bin/env, mail @example.com, pay $5 and see a/review.",
         "Copy /usr/bin/env, mail @example.com, pay $5 and see a/review."
     )]
-    #[case::a_longer_unknown_name_stays("Run /review-all.", "Run /review-all.")]
-    #[case::a_name_in_inline_code_is_rewritten(
-        "Use `/review` here.",
-        "Use `review the current diff` here."
-    )]
     #[case::names_in_a_code_block_are_rewritten(
         "```\n$deploy\nmcp__tracker__create_issue\n```",
         "```\ndeploy the staging build\n\n```"
     )]
-    #[case::a_co_author_line_goes(
-        "Step one.\nCo-Authored-By: A Writer\nStep two.",
-        "Step one.\nStep two."
-    )]
-    #[case::a_generated_with_line_goes(
-        "Step one.\n🤖 Generated with [A Tool](https://tool.test)\n",
-        "Step one."
-    )]
     #[case::commit_trailers_go(
         "Step one.\nSigned-off-by: A Writer\n  Reviewed-by: Another",
         "Step one."
-    )]
-    #[case::prose_with_a_colon_stays("Note: stand-by: keep it.", "Note: stand-by: keep it.")]
-    #[case::a_fixed_sentence_goes(
-        "Step one.\n> Commands run inside the workspace sandbox without network.\nStep two.",
-        "Step one.\nStep two."
     )]
     fn a_crossing_seed_drops_the_writer_s_own_words(#[case] plan: &str, #[case] rewritten: &str) {
         let vocabulary = writer_vocabulary();

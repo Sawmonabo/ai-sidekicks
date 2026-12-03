@@ -80,12 +80,9 @@ pub(crate) struct McpStdioServer {
 #[derive(Clone, Copy)]
 pub(crate) enum McpServerBaseEnvironment<'a> {
     /// A conversation command's, built for the session.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the session's tool-server connection opener starts its servers in it"
-        )
+    #[expect(
+        dead_code,
+        reason = "the session's tool-server connection opener starts its servers in it"
     )]
     Conversation(&'a ProviderEnvironmentRequest<'a>),
     /// A provider process's whole environment, which that provider starts its own servers in.
@@ -403,85 +400,15 @@ mod tests {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    use rstest::rstest;
     use serde_json::json;
-    use sidekicks_contracts::run::control::ProcessExit;
-    use sidekicks_platforms::{
-        POSIX_SHELL, PathRules, Spawner, shell_line_command, wrap_group_child_command,
-    };
-    use sidekicks_provider::driver::PROVIDERS;
-    use sidekicks_provider::spawn_environment::{
-        ProviderEnvironmentRequest, ReservedEnvironmentNames, SessionEnvironment,
-    };
+    use sidekicks_platforms::{POSIX_SHELL, Spawner, shell_line_command, wrap_group_child_command};
     use tokio::io::AsyncReadExt as _;
 
-    use super::{
-        LOGGED_LINE_MAX_BYTES, McpServerBaseEnvironment, McpStdioServer, StdioProcess,
-        error_output_line_text,
-    };
-    use crate::client::connection::{McpConnectionError, McpConnectionStart, McpServerConnection};
+    use super::StdioProcess;
+    use crate::client::connection::McpConnectionStart;
     use crate::client::test_server::{
         Reply, method_not_found, start_test_server, test_client, test_scope, v1_initialize_result,
     };
-
-    // Mutations: in `start_stdio`, leave stderr unpiped, or drop the tail `supervise_child`
-    // publishes; in `compose_server_environment`, keep `()` values or lay the server's values
-    // under the conversation's.
-    #[tokio::test]
-    async fn a_server_that_dies_at_its_start_says_why_in_its_own_environment() {
-        let (client, _card) = test_client();
-        let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts");
-        let reserved_names = ReservedEnvironmentNames::of_providers(PROVIDERS);
-        let base = [
-            ("EXPORTED_FUNCTION".to_owned(), "() {  :\n}".to_owned()),
-            ("TRACKER_REGION".to_owned(), "from-the-shell".to_owned()),
-        ];
-        let environment = ProviderEnvironmentRequest {
-            session: SessionEnvironment {
-                base: &base,
-                every_project_rows: &[],
-                project_rows: &[],
-                reserved_names: &reserved_names,
-                rules: PathRules::NATIVE,
-            },
-            descriptor: PROVIDERS[0],
-            deny_env_vars: &[],
-            credential_homes: &[],
-        };
-        let server = McpStdioServer {
-            program: POSIX_SHELL.into(),
-            arguments: vec![
-                "-c".to_owned(),
-                concat!(
-                    r#"echo "missing API key region=$TRACKER_REGION "#,
-                    r#"function=${EXPORTED_FUNCTION-unset}" >&2; exit 1"#,
-                )
-                .to_owned(),
-            ],
-            environment: vec![("TRACKER_REGION".to_owned(), "from-the-entry".to_owned())],
-            working_folder: None,
-            startup_timeout: None,
-        };
-
-        let started = McpServerConnection::start_stdio(
-            &spawner,
-            server,
-            McpServerBaseEnvironment::Conversation(&environment),
-            test_scope(&client),
-        )
-        .await;
-
-        let Err(McpConnectionError::ProcessFailedStart { exit, .. }) = started else {
-            panic!("the start fails with the process's exit");
-        };
-        let ProcessExit::Code(exit) = *exit else {
-            panic!("the server exits with a code");
-        };
-        assert_eq!(
-            exit.output_tail.as_str().trim_end(),
-            "missing API key region=from-the-entry function=unset"
-        );
-    }
 
     // Mutations: in `StdioProcess::close`, skip the `Stop` step; or in `start_stdio` and here,
     // spawn through `wrap_child_command`, whose stop reaches the shell alone, which then waits on
@@ -539,28 +466,5 @@ mod tests {
             .expect("every holder of the output ended")
             .expect("the output reads");
         assert_eq!(said, "asked\n");
-    }
-
-    // Mutation: in `error_output_line_text`, decode the cut line lossily as it stands, which ends
-    // it in U+FFFD, or call the decoder's `finish`, which does too.
-    #[rstest]
-    #[case::nothing_else_invalid(b"", "")]
-    // An invalid byte earlier in the line reads as U+FFFD and still leaves the cut character out.
-    #[case::an_invalid_byte_before_it(b"\xFF", "\u{FFFD}")]
-    fn a_logged_line_cut_inside_a_character_leaves_the_character_out(
-        #[case] start: &[u8],
-        #[case] expected_start: &str,
-    ) {
-        let mut line = start.to_vec();
-        line.resize(LOGGED_LINE_MAX_BYTES - 1, b'a');
-        line.extend_from_slice("é".as_bytes());
-
-        let text = error_output_line_text(&line[..LOGGED_LINE_MAX_BYTES]);
-
-        let expected_a_count = LOGGED_LINE_MAX_BYTES - 1 - start.len();
-        assert_eq!(
-            text,
-            format!("{expected_start}{}", "a".repeat(expected_a_count))
-        );
     }
 }

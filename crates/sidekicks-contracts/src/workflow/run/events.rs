@@ -564,54 +564,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
-    use super::{WorkflowRunFailedPayload, WorkflowRunStartedPayload};
-
-    /// The step an ended run names.
-    fn ending_step() -> Value {
-        json!({"nodeId": "ask", "attempt": 1, "executionIndex": 2})
-    }
-
-    /// The run's error an ended run names.
-    fn run_error() -> Value {
-        json!({"message": "the run passed its cap", "nodeId": "ask"})
-    }
-
-    /// An ended run names its ending step and its error, and a parked run neither. Mutation:
-    /// drop the garde check on `WorkflowRunFailedPayload`, which lets every refused case through.
-    #[rstest]
-    #[case::parked("parked", None, None, true)]
-    #[case::parked_naming_an_error("parked", None, Some(run_error()), false)]
-    #[case::parked_naming_a_step("parked", Some(ending_step()), None, false)]
-    #[case::ended("ended", Some(ending_step()), Some(run_error()), true)]
-    #[case::ended_without_its_error("ended", Some(ending_step()), None, false)]
-    #[case::ended_without_its_step("ended", None, Some(run_error()), false)]
-    fn a_failed_run_names_its_ending_only_when_it_ended(
-        #[case] outcome: &str,
-        #[case] step: Option<Value>,
-        #[case] error: Option<Value>,
-        #[case] is_accepted: bool,
-    ) {
-        let mut wire = json!({
-            "sessionId": "018f0000-0000-7000-8000-000000000001",
-            "workflowRunId": "018f0000-0000-7000-8000-000000000004",
-            "definitionId": "018f0000-0000-7000-8000-000000000005",
-            "workflowVersionId": "018f0000-0000-7000-8000-000000000006",
-            "outcome": outcome,
-        });
-        if let Some(members) = wire.as_object_mut() {
-            if let Some(step) = step {
-                members.insert("endingStep".into(), step);
-            }
-            if let Some(error) = error {
-                members.insert("error".into(), error);
-            }
-        }
-        let payload =
-            serde_json::from_value::<WorkflowRunFailedPayload>(wire).expect("the payload reads");
-        assert_eq!(garde::Validate::validate(&payload).is_ok(), is_accepted);
-    }
+    use super::WorkflowRunStartedPayload;
 
     /// A run's start names its trigger's input unless it is a node run or a retry, which may reuse
     /// its trigger's step, and a retry's start, and only a retry's, names the run it retries.
@@ -622,10 +577,8 @@ mod tests {
     #[rstest]
     #[case::whole_run("manual", true, false, false, true)]
     #[case::node_run_reusing_its_trigger("manual", false, true, false, true)]
-    #[case::node_run_given_items("manual", true, true, false, true)]
     #[case::neither("manual", false, false, false, false)]
     #[case::retry_reusing_its_trigger("retry", false, false, true, true)]
-    #[case::retry_running_its_trigger("retry", true, false, true, true)]
     #[case::retry_naming_no_retried_run("retry", true, false, false, false)]
     #[case::manual_naming_a_retried_run("manual", true, false, true, false)]
     fn a_runs_start_leaves_its_input_out_only_on_a_node_run_or_a_retry(

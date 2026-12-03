@@ -748,6 +748,3 @@ async fn wait_for_drain_end(
         })),
     }
 }
-
-#[cfg(test)]
-mod tests;

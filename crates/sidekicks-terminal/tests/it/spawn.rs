@@ -14,31 +14,6 @@ use crate::helpers::{
 const BLOCKING_THREAD_IDLE_LIFE: Duration = Duration::from_secs(10);
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_shell_delivers_its_output_then_its_exit_code() {
-    let terminals = terminals();
-    let program = sidekicks_platforms::echo_program("hello");
-    let mut spawned = terminals
-        .spawn(request(program), no_listener, KeepAllOutput)
-        .await
-        .expect("the shell starts");
-
-    let (text, exit) = read_to_exit(&mut spawned.output).await;
-
-    assert!(text.contains("hello"), "the output was {text:?}");
-    assert_eq!(
-        exit,
-        TerminalExit {
-            exit_code: 0,
-            signal_code: None
-        }
-    );
-    terminals
-        .close(spawned.handle)
-        .await
-        .expect("an exited shell closes");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn an_abnormal_end_reports_the_code_and_signal_the_system_gave() {
     let terminals = terminals();
     let abnormal = sidekicks_platforms::abnormal_exit();
@@ -87,7 +62,18 @@ async fn a_shell_starts_in_its_launch_s_folder_with_exactly_its_environment() {
         !text.contains(sidekicks_platforms::SHELL_START_CONFIRMATION),
         "{text:?}"
     );
-    assert_eq!(exit.exit_code, 0, "{text:?}");
+    assert_eq!(
+        exit,
+        TerminalExit {
+            exit_code: 0,
+            signal_code: None,
+        },
+        "{text:?}"
+    );
+    terminals
+        .close(spawned.handle)
+        .await
+        .expect("an exited shell closes");
 }
 
 // A shell outlives a quiet spell longer than tokio's blocking threads live, since the thread that

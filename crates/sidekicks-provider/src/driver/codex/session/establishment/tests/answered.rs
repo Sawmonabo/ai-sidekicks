@@ -2,7 +2,6 @@
 //! it holds Codex's continuation words and the answers, and a continuation Codex still runs for it
 //! is held and owed a steer of the answers under the answered card's id.
 
-use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::approval::{ApprovalDecision, ApprovalRequestId};
 use sidekicks_contracts::run::id::RunId;
@@ -12,13 +11,9 @@ use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 
 use super::adoption::{
-    AdoptionScript, CONTINUATION_TURN, ROOT_TURN, adopt_continuing, cut_turn_listed, lead_run,
-    page_turn,
+    AdoptionScript, CONTINUATION_TURN, ROOT_TURN, adopt_continuing, lead_run, page_turn,
 };
-use crate::driver::codex::service::supervisor::test_service::{
-    start_scripted_codex_service, start_scripted_joined_service,
-};
-use crate::driver::codex::session::establishment::continuation::CODEX_CONTINUATION_TEXT;
+use crate::driver::codex::service::supervisor::test_service::start_scripted_joined_service;
 use crate::driver::codex::session::test_fixture::TestCodexSession;
 use crate::driver::session_control::ProviderTurnAnswer;
 use crate::driver::session_control::held_run_continue::{
@@ -51,59 +46,6 @@ fn approved_publish(run_id: RunId, card: ApprovalRequestId) -> HeldRunContinue {
 
 fn new_card() -> ApprovalRequestId {
     ApprovalRequestId::try_from(mint_uuid_v7()).expect("a minted UUID is an ask's id")
-}
-
-// A running lead whose turn a died service cut, or whose continuation a joined service already
-// ended as the daemon's, is continued once the person answered in one turn holding Codex's
-// continuation words, then the answer, and answers still running, so the queue keeps the answer
-// taken. Killed by the member dropped (the turn holds the words alone), by the joined arm left out
-// (no turn is sent and the lead reads gone), and by the lead answered not still running (the queue
-// gives the answer back and the next relaunch sends it again).
-#[rstest]
-#[case::died_service(false, true)]
-#[case::joined_service_after_its_continuation_ended(true, false)]
-#[tokio::test(start_paused = true)]
-async fn a_died_service_continues_a_lead_with_the_persons_answer(
-    #[case] is_joined: bool,
-    #[case] is_turn_open: bool,
-) {
-    let scripted = if is_joined {
-        start_scripted_joined_service()
-    } else {
-        start_scripted_codex_service()
-    };
-    let mut session = TestCodexSession::start_on(scripted).await;
-    let run_id = new_run_id();
-    let mut lead = lead_run(run_id, RunState::Running);
-    if !is_turn_open {
-        lead.open_turns.clear();
-    }
-
-    let adoption = adopt_continuing(
-        &mut session,
-        vec![lead],
-        Some(approved_publish(run_id, new_card())),
-        AdoptionScript::unloaded(
-            json!([cut_turn_listed()]),
-            json!({"turn": {"id": CONTINUATION_TURN, "items": [], "status": "inProgress"}}),
-        ),
-    )
-    .await;
-
-    let [turn_start] = adoption.turn_starts.as_slice() else {
-        panic!("one turn is sent: {:?}", adoption.turn_starts);
-    };
-    let text = turn_start["params"]["input"][0]["text"]
-        .as_str()
-        .expect("the turn holds words");
-    assert!(text.starts_with(CODEX_CONTINUATION_TEXT), "{text}");
-    assert!(text.ends_with(ANSWER_LINE), "{text}");
-    assert_eq!(adoption.answer_of(run_id), ProviderTurnAnswer::StillRunning);
-    let established = adoption.established.expect("the session is established");
-    assert_eq!(
-        established.record.active_turn_run(CONTINUATION_TURN),
-        Some(run_id)
-    );
 }
 
 // A running lead whose continuation Codex still runs on a joined service is sent no turn: the

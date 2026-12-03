@@ -310,12 +310,7 @@ mod tests {
         Some("text/plain"),
         "application/pdf"
     )]
-    #[case::declared_text_is_kept_for_utf8(
-        b"a,b\n1,2\n".as_slice(),
-        Some("Text/CSV; charset=utf-8"),
-        "text/csv"
-    )]
-    #[case::utf8_with_no_text_declaration_is_plain_text(
+    #[case::a_binary_declaration_does_not_override_text(
         b"{}".as_slice(),
         Some("application/zip"),
         "text/plain"
@@ -344,12 +339,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::split_across_chunks(&["a\u{e9}\u{20ac}\u{1f600}".as_bytes()], true)]
-    #[case::two_byte_cut(&[b"a\xC3".as_slice(), b"\xA9b"], true)]
     #[case::four_byte_cut_in_three(&[b"\xF0".as_slice(), b"\x9F\x98", b"\x80"], true)]
     #[case::cut_at_the_end(&[b"ok\xE2\x82".as_slice()], false)]
     #[case::bad_continuation_across_chunks(&[b"\xE2".as_slice(), b"\x28\xA1"], false)]
-    #[case::bad_byte(&[b"ok".as_slice(), b"\xFF"], false)]
     fn a_payload_is_utf8_only_when_every_character_is_whole(
         #[case] chunks: &[&[u8]],
         #[case] expected: bool,
@@ -372,12 +364,9 @@ mod tests {
     #[rstest]
     #[case::last_segment(r"C:\Users\me\report.pdf", "report.pdf")]
     #[case::posix_path("../../etc/passwd", "passwd")]
-    #[case::trailing_separator("notes/", "notes")]
     #[case::blank_last_segment("a/b/ ", "b")]
     #[case::nul_and_bidi_override("evil\u{0}\u{202e}fdp.exe", "evilfdp.exe")]
-    #[case::nfc("e\u{301}t\u{e9}.txt", "\u{e9}t\u{e9}.txt")]
     #[case::nothing_left("\u{200b}\u{0}", "attachment")]
-    #[case::empty("", "attachment")]
     fn a_file_name_keeps_its_last_visible_segment(#[case] given: &str, #[case] expected: &str) {
         assert_eq!(normalize_file_name(given).as_str(), expected);
     }

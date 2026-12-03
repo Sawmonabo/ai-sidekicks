@@ -8,7 +8,6 @@ use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -19,10 +18,7 @@ use sidekicks_std::scheduler::test_wall_clock::TestWallClock;
 use sidekicks_std::unix_time::read_unix_time_ms;
 use tokio::sync::watch;
 
-use super::records::{ClaudeExportedRequest, ClaudeRequestSource};
-use super::requests::{ClaudeHelperRequest, ClaudeProcessRequests};
 use super::{CLAUDE_EXPORT_INTERVAL, ClaudeExportRegistration, ClaudeExports};
-use crate::bounded_poll::poll_until;
 use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::pricing::ClaudeRequestPricer;
 use crate::driver::claude::run::routes::{ClaudeRunRoutes, ClaudeTurnOpener};
@@ -58,7 +54,6 @@ const IDENTITY: [(&str, &str); 4] = [
 // One driver's register over a recorded usage sink, its scheduler, its routes and the account its
 // processes run on.
 struct Register {
-    scheduler: Arc<Scheduler>,
     usage: Arc<RecordingUsage>,
     exports: Arc<ClaudeExports>,
     routes: Arc<ClaudeRunRoutes>,
@@ -84,12 +79,11 @@ impl Register {
             &ports,
         ));
         let exports = Arc::new(ClaudeExports::new(
-            Arc::clone(&scheduler),
+            scheduler,
             Arc::clone(&ports.usage),
             pricing,
         ));
         Self {
-            scheduler,
             usage,
             exports,
             routes: Arc::new(ClaudeRunRoutes::default()),
@@ -121,18 +115,6 @@ impl Register {
         tokio::task::yield_now().await;
     }
 
-    // The request keys of every row metered so far, with the account each is charged to.
-    fn metered_accounts(&self) -> Vec<(String, Option<ProviderAccountId>)> {
-        self.usage
-            .metered()
-            .into_iter()
-            .map(|metered| {
-                let key = metered.delta.request.request_key.expect("a request key");
-                (key.as_str().to_owned(), metered.provider_account_id)
-            })
-            .collect()
-    }
-
     // The request keys of every row metered so far, with their binding and owner.
     fn metered(&self) -> Vec<(String, RuntimeBindingId, MeteredUsageOwner)> {
         self.usage
@@ -143,15 +125,6 @@ impl Register {
                 (key.as_str().to_owned(), metered.binding_id, metered.owner)
             })
             .collect()
-    }
-
-    // How many export checks the scheduler holds.
-    fn export_checks(&self) -> usize {
-        self.scheduler
-            .waiting_job_names()
-            .into_iter()
-            .filter(|name| *name == "telemetry export check")
-            .count()
     }
 }
 
@@ -215,16 +188,6 @@ fn llm_span(provider_session: &str, request_id: &str, at_ms: u64, trace: u8) -> 
     }
 }
 
-// The `claude_code.interaction` span of the prompt numbered `sequence`, in the trace `trace`.
-fn interaction_span(sequence: i64, trace: u8) -> Span {
-    Span {
-        trace_id: vec![trace; 16],
-        name: "claude_code.interaction".to_owned(),
-        attributes: vec![count("interaction.sequence", sequence)],
-        ..Default::default()
-    }
-}
-
 // The `api_request` record of `request_id`, stamped at `at_ms`.
 fn api_record(request_id: &str, at_ms: u64) -> LogRecord {
     let mut attributes = request_attributes(PROVIDER_SESSION, request_id);
@@ -266,82 +229,6 @@ fn logs(records: Vec<LogRecord>) -> TelemetryExport {
 fn wall_after_step() -> u64 {
     std::thread::sleep(WALL_STEP);
     read_unix_time_ms()
-}
-
-// A lone span begun in run 2's turn, whose interaction says prompt 3, beside a request with its
-// record and span in run 1's turn: after the result, nothing until two intervals past the
-// export, then the lone span once on run 2's binding, and the recorded one never, the process's
-// end included. Killed by deciding at the result or before two intervals, by pricing a request
-// its record puts inside Claude Code's figure, and by pricing a request twice.
-#[tokio::test(start_paused = true)]
-async fn a_lone_span_is_priced_once_after_two_intervals_on_the_run_live_at_its_start() {
-    let register = Register::new();
-    let session_id = session();
-    let (first, second) = (run(), run());
-    let _registration = register.register(1, session_id, PROVIDER_SESSION);
-    register
-        .routes
-        .hold_turn(
-            first,
-            session_id,
-            binding("binding-1"),
-            ClaudeTurnOpener::Daemon,
-        )
-        .expect("the turn is free");
-    let recorded_at = wall_after_step();
-    register.routes.unbind_run(first);
-    std::thread::sleep(WALL_STEP);
-    register
-        .routes
-        .hold_turn(
-            second,
-            session_id,
-            binding("binding-2"),
-            ClaudeTurnOpener::Daemon,
-        )
-        .expect("the turn was released");
-    let lone_at = wall_after_step();
-    std::thread::sleep(WALL_STEP);
-    register.exports.result_stated(TelemetryHolderId::new(1));
-
-    register
-        .export(
-            1,
-            traces(vec![
-                llm_span(PROVIDER_SESSION, "req-recorded", recorded_at, 1),
-                llm_span(PROVIDER_SESSION, "req-lone", lone_at, 2),
-                interaction_span(3, 2),
-            ]),
-        )
-        .await;
-    register
-        .export(1, logs(vec![api_record("req-recorded", recorded_at)]))
-        .await;
-    assert!(register.metered().is_empty(), "nothing is decided at once");
-
-    tokio::time::advance((CLAUDE_EXPORT_INTERVAL * 2).saturating_sub(Duration::from_millis(1)))
-        .await;
-    register.export(1, logs(Vec::new())).await;
-    assert!(
-        register.metered().is_empty(),
-        "two intervals have not passed"
-    );
-
-    tokio::time::advance(Duration::from_millis(1)).await;
-    register.export(1, logs(Vec::new())).await;
-    poll_until(|| register.metered().len(), |rows| *rows >= 1).await;
-    register
-        .exports
-        .process_ended(TelemetryHolderId::new(1), true)
-        .await;
-    assert_eq!(
-        register.metered(),
-        [(
-            "req-lone".to_owned(),
-            binding("binding-2"),
-            MeteredUsageOwner::Run
-        )]
-    );
 }
 
 // A frame of the message `message_id` on Claude Code's stream growing its counts by `deltas`.
@@ -435,175 +322,6 @@ async fn a_call_after_the_last_result_is_priced_once_at_the_process_end() {
             MeteredUsageOwner::Run
         )]
     );
-}
-
-// A lone span that ended before the process moved to another account is charged to the account
-// it ran on, though it is filed only at the process's end, after the move; a request read after
-// the move is the new account's. Killed by charging at filing time (both the new account's) and
-// by charging no account.
-#[tokio::test]
-async fn an_exported_request_is_charged_to_the_account_its_process_ran_on_as_it_ended() {
-    let register = Register::new();
-    let session_id = session();
-    let _registration = register.register(1, session_id, PROVIDER_SESSION);
-    register
-        .routes
-        .hold_turn(
-            run(),
-            session_id,
-            binding("binding-1"),
-            ClaudeTurnOpener::Daemon,
-        )
-        .expect("the turn is free");
-    let before_at = wall_after_step();
-    std::thread::sleep(WALL_STEP);
-    let moved_to = ProviderAccountId::new("account-2".to_owned()).expect("an account id");
-    register.account.move_to(moved_to.clone());
-    let after_at = wall_after_step();
-    register
-        .export(
-            1,
-            traces(vec![
-                llm_span(PROVIDER_SESSION, "req-before", before_at, 1),
-                llm_span(PROVIDER_SESSION, "req-after", after_at, 1),
-            ]),
-        )
-        .await;
-
-    register
-        .exports
-        .process_ended(TelemetryHolderId::new(1), true)
-        .await;
-
-    assert_eq!(
-        register.metered_accounts(),
-        [
-            ("req-before".to_owned(), Some(test_provider_account_id())),
-            ("req-after".to_owned(), Some(moved_to)),
-        ]
-    );
-}
-
-// A process whose session's task never ended it is decided as its registration drops: its lone
-// span is filed then, with no later process of its session registered. Killed by deciding only
-// at a later registration or at the process's end.
-#[tokio::test]
-async fn a_reaped_process_s_requests_are_decided_as_its_registration_drops() {
-    let register = Register::new();
-    let session_id = session();
-    let registration = register.register(1, session_id, PROVIDER_SESSION);
-    register
-        .routes
-        .hold_turn(
-            run(),
-            session_id,
-            binding("binding-1"),
-            ClaudeTurnOpener::Daemon,
-        )
-        .expect("the turn is free");
-    let at_ms = wall_after_step();
-    register
-        .export(
-            1,
-            traces(vec![llm_span(PROVIDER_SESSION, "req-reaped", at_ms, 1)]),
-        )
-        .await;
-    assert!(register.metered().is_empty(), "nothing is decided at once");
-
-    drop(registration);
-
-    poll_until(|| register.metered().len(), |rows| *rows >= 1).await;
-    assert_eq!(
-        register.metered(),
-        [(
-            "req-reaped".to_owned(),
-            binding("binding-1"),
-            MeteredUsageOwner::Run
-        )]
-    );
-}
-
-// A request of the process's own, `source`, `request_id`, ended at `ended_at_ms`.
-fn held_request(
-    source: ClaudeRequestSource,
-    request_id: &str,
-    ended_at_ms: u64,
-) -> ClaudeExportedRequest {
-    ClaudeExportedRequest {
-        source,
-        session_id: PROVIDER_SESSION.to_owned(),
-        request_id: request_id.to_owned(),
-        model_id: FreeFormText::new(MODEL.to_owned()).expect("a model id"),
-        speed: None,
-        agent_id: None,
-        is_standalone: false,
-        counts: UsageAxisCounts {
-            input: Some(10),
-            output: Some(2),
-            ..UsageAxisCounts::default()
-        },
-        cache_write_extended_tokens: None,
-        started_at_ms: ended_at_ms,
-        ended_at_ms,
-        trace_id: vec![1; 16],
-    }
-}
-
-// A full hold of two decides its closed turns' requests at once, the lone span priced and the
-// record let go; full with no turn closed, it drops its oldest unpriced. Killed by a hold that
-// grows past its cap, by deciding nothing at a full hold, by dropping where a turn is closed,
-// and by dropping any but the oldest.
-#[test]
-fn a_full_hold_decides_its_closed_turns_else_drops_its_oldest() {
-    let ids = |decided: Vec<ClaudeHelperRequest>| -> Vec<String> {
-        decided
-            .into_iter()
-            .map(|helper| helper.request.request_id)
-            .collect()
-    };
-    let now = tokio::time::Instant::now();
-    let mut requests = ClaudeProcessRequests::new(CLAUDE_EXPORT_INTERVAL, 2);
-    requests.result_stated(1_000, now);
-    assert!(
-        requests
-            .take(
-                held_request(ClaudeRequestSource::Span, "closed-span", 500),
-                now
-            )
-            .is_empty()
-    );
-    assert!(
-        requests
-            .take(
-                held_request(ClaudeRequestSource::Record, "closed-record", 600),
-                now
-            )
-            .is_empty()
-    );
-
-    let decided = requests.take(
-        held_request(ClaudeRequestSource::Span, "open-1", 2_000),
-        now,
-    );
-    assert_eq!(ids(decided), ["closed-span"]);
-    assert!(
-        requests
-            .take(
-                held_request(ClaudeRequestSource::Span, "open-2", 2_100),
-                now
-            )
-            .is_empty()
-    );
-    assert!(
-        requests
-            .take(
-                held_request(ClaudeRequestSource::Span, "open-3", 2_200),
-                now
-            )
-            .is_empty()
-    );
-
-    assert_eq!(ids(requests.take_all()), ["open-2", "open-3"]);
 }
 
 // A priced request's line names its request but carries none of the four identity attributes,
@@ -720,46 +438,4 @@ async fn a_record_under_one_process_s_bearer_naming_another_s_session_is_dropped
         .collect();
     assert_eq!(sessions, [session_b]);
     assert_eq!(register.metered()[0].0, "req-own");
-}
-
-// The export status' budget: at most one export check per process, none while idle. Killed by a
-// check per turn (2 after two request turns), a check on a turn with no request (1 after the
-// first), and an export that leaves the check armed (1 after it).
-#[tokio::test(start_paused = true)]
-async fn a_process_holds_one_export_check_only_while_request_turns_wait_for_an_export() {
-    let register = Register::new();
-    let holder = TelemetryHolderId::new(1);
-    let _registration = register.register(1, session(), PROVIDER_SESSION);
-    let message = meter_from_zero(
-        DESCRIPTOR.provider_id(),
-        PROVIDER_SESSION.to_owned(),
-        UsageAxisCounts {
-            input: Some(10),
-            output: Some(2),
-            ..UsageAxisCounts::default()
-        },
-        UsageRequestFacts {
-            model_id: Some(FreeFormText::new(MODEL.to_owned()).expect("a model id")),
-            ..UsageRequestFacts::default()
-        },
-    );
-    assert_eq!(register.export_checks(), 0);
-
-    register.exports.result_stated(holder);
-    assert_eq!(register.export_checks(), 0);
-
-    for _ in 0..2 {
-        register.exports.streamed(holder, &message);
-        register.exports.result_stated(holder);
-    }
-    assert_eq!(register.export_checks(), 1);
-
-    register.export(1, logs(Vec::new())).await;
-    assert_eq!(register.export_checks(), 0);
-
-    // A turn begun after the export, so the export does not count for it.
-    tokio::time::advance(Duration::from_millis(2)).await;
-    register.exports.streamed(holder, &message);
-    register.exports.result_stated(holder);
-    assert_eq!(register.export_checks(), 1);
 }

@@ -258,7 +258,7 @@ impl ClaudeSignInReader {
             return Ok(None);
         };
         let read = keychain
-            .call(environment, |items, service, account| async move {
+            .call(environment, |service, account, items| async move {
                 let bound = items.turn.call_timeout();
                 items
                     .tool
@@ -283,7 +283,7 @@ impl ClaudeSignInReader {
             return Ok(false);
         };
         keychain
-            .call(environment, |items, service, account| async move {
+            .call(environment, |service, account, items| async move {
                 let bound = items.turn.call_timeout();
                 items
                     .tool
@@ -300,7 +300,7 @@ impl ClaudeKeychainItems {
     async fn call<Answer, Call>(
         &self,
         environment: &[(String, String)],
-        call: impl FnOnce(Self, String, String) -> Call,
+        call: impl FnOnce(String, String, Self) -> Call,
     ) -> Result<Answer, ClaudeCredentialReadError>
     where
         Answer: Send + 'static,
@@ -308,7 +308,7 @@ impl ClaudeKeychainItems {
     {
         let service = claude_keychain_service(environment);
         let account = claude_keychain_account(environment);
-        let work = call(self.clone(), service.clone(), account);
+        let work = call(service.clone(), account, self.clone());
         match self.turn.run(&service, work, Result::is_ok).await {
             Ok(Ok(answer)) => Ok(answer),
             Ok(Err(refusal)) => Err(ClaudeCredentialReadError::KeychainRefused(refusal)),

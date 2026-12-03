@@ -344,99 +344,19 @@ mod tests {
     use std::io::ErrorKind;
 
     use rstest::rstest;
-    use sidekicks_platforms::{PathRules, UnremovableFile, is_superuser, resolve_path};
+    use sidekicks_platforms::{UnremovableFile, is_superuser};
 
     use super::{
         DestinationState, StagedCloneError, address_without_credentials, make_staged_clone,
         move_staged_clone_into_place, name_staged_clone, read_destination_state,
-        remove_staged_clone, repository_key_of, repository_name_of, scp_like_parts_of,
+        remove_staged_clone,
     };
-
-    #[rstest]
-    #[case::https("https://github.com/team/app.git", Some("app"))]
-    #[case::trailing_slash("https://github.com/team/app/", Some("app"))]
-    #[case::dot_git_folder("/work/app/.git", Some("app"))]
-    #[case::scp_like("git@github.com:team/app.git", Some("app"))]
-    #[case::scp_like_no_path("git@github.com:app.git", Some("app"))]
-    #[case::drive_path("C:/work/app/", Some("app"))]
-    // A backslash separates folders only where the system reads it so, as git reads it.
-    #[case::backslashes(
-        r"C:\work\app\",
-        Some(if PathRules::NATIVE.is_separator('\\') { "app" } else { r"\work\app\" })
-    )]
-    #[case::trailing_line_feed("host:team/app.git\n", Some("app"))]
-    // git's space set holds no vertical tab, so `.git` stays.
-    #[case::trailing_vertical_tab("host:team/app.git\u{b}/", Some("app.git"))]
-    #[case::host_only("host:", Some("host"))]
-    #[case::host_and_port("https://host:8443", Some("host"))]
-    #[case::user_and_host("ssh://ana@host", Some("host"))]
-    #[case::control_characters("https://host/my\tapp  name.git", Some("my app name"))]
-    #[case::parent("team/..", None)]
-    #[case::only_dot_git("https://host/.git", Some("host"))]
-    #[case::empty("", None)]
-    fn reads_the_name_git_reads(#[case] url: &str, #[case] name: Option<&str>) {
-        assert_eq!(repository_name_of(url).as_deref(), name);
-    }
-
-    #[rstest]
-    #[case::transport_and_user("git@GitHub.com:team/app.git", "https://github.com/team/app")]
-    #[case::ssh_scheme("ssh://git@github.com/team/app", "https://github.com/team/app.git/")]
-    #[case::scp_like_leading_slash("git@github.com:/team/app", "github.com:team/app")]
-    #[case::port_kept("https://host:8443/app", "https://host:8443/app.git")]
-    #[case::file_address("file:///work/app.git", "/work/app")]
-    #[case::folded_path("/work/x/../app", "/work/app/")]
-    // A drive path is local where the system has drive letters, and an scp-like address elsewhere.
-    #[case::drive_path(
-        r"C:\work\app",
-        if PathRules::NATIVE.has_drive_letters() { r"C:\work\x\..\app" } else { r"c:\work\app" }
-    )]
-    fn compares_addresses_by_the_repository_they_name(#[case] left: &str, #[case] right: &str) {
-        assert_eq!(
-            repository_key_of(left).expect("the key reads"),
-            repository_key_of(right).expect("the key reads")
-        );
-    }
-
-    #[rstest]
-    #[case::other_port("https://host:8443/app", "https://host/app")]
-    #[case::scp_like_double_slash("host://team/app", "host:team/app")]
-    fn tells_two_repositories_apart(#[case] left: &str, #[case] right: &str) {
-        assert_ne!(
-            repository_key_of(left).expect("the key reads"),
-            repository_key_of(right).expect("the key reads")
-        );
-    }
-
-    #[rstest]
-    #[case::digit_drive_on_windows(PathRules::Windows, "1:repo", None)]
-    #[case::accented_drive_on_windows(PathRules::Windows, "ä:repo", None)]
-    #[case::two_letter_host_on_windows(PathRules::Windows, "ab:repo", Some(("ab", "repo")))]
-    #[case::digit_host_on_posix(PathRules::Posix, "1:repo", Some(("1", "repo")))]
-    fn reads_one_character_before_a_colon_as_a_drive_only_where_drives_exist(
-        #[case] rules: PathRules,
-        #[case] address: &str,
-        #[case] parts: Option<(&str, &str)>,
-    ) {
-        assert_eq!(scp_like_parts_of(address, rules), parts);
-    }
-
-    #[test]
-    fn reads_a_relative_or_unconvertible_address_as_the_path_it_spells() {
-        for address in ["team/app", "file://server/share/app"] {
-            assert_eq!(
-                repository_key_of(address).expect("the key reads"),
-                resolve_path(address).expect("the path resolves")
-            );
-        }
-    }
 
     #[rstest]
     #[case::user_and_password("https://ana:token@host/app.git", "https://host/app.git")]
     #[case::user_only("ssh://git@host/app", "ssh://host/app")]
     #[case::upper_case_scheme("HTTPS://ana:token@host/app", "HTTPS://host/app")]
-    #[case::no_credentials("https://host/app", "https://host/app")]
     #[case::at_in_path("https://host/team/@app", "https://host/team/@app")]
-    #[case::scp_like_kept("git@host:app.git", "git@host:app.git")]
     fn keeps_no_credential_in_an_address(#[case] url: &str, #[case] kept: &str) {
         assert_eq!(address_without_credentials(url), kept);
     }

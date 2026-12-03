@@ -18,11 +18,6 @@
 // a timeout with no error. So every launch gets its own `--user-data-dir` under the system
 // temporary directory (`tests/helpers/launch/profile.ts`), removed as part of the close.
 //
-// Headless Linux needs an X server. `_electron.launch` takes an executable path, not a shell
-// command, so a per-spawn `xvfb-run` wrapper is not available; the CI job stands one Xvfb up for
-// the whole run and exports `$DISPLAY`, which every launch inherits through `process.env`. A hosted
-// runner has no GPU, so the software graphics switches are in `launch/args.ts`.
-
 import process from "node:process";
 
 import { _electron as electron } from "playwright";
@@ -38,6 +33,7 @@ import {
   withCleanupOutcome,
   withProfileRemoval,
 } from "../cleanup/disposition.js";
+import { electronTestEnvironment } from "../display/launch.js";
 import { MAIN_ENTRY_PATH } from "../fixture/bundle.js";
 import { startIsolatedService } from "../isolated-service.js";
 import { composeLaunchArgs } from "../launch/args.js";
@@ -87,7 +83,7 @@ export interface AppUnderTest extends LaunchedApp {
 /** What a tier states about the app it launches. */
 export interface LaunchAppOptions {
   /**
-   * Extra environment for the Electron process, merged over `process.env`.
+   * Extra environment for the Electron process. The isolated service's environment takes priority.
    *
    * Nothing reaches the renderer except through the main process, the boundary the shipped
    * application enforces.
@@ -121,18 +117,12 @@ export interface LaunchAppOptions {
    */
   readonly isPreciseHeapReadingRequired?: boolean;
   /**
-   * Whether the window is put on screen and brought forward, for a test that presses it with the
-   * system's own pointer. Off by default: an automated launch asks for an unobtrusive window,
-   * which on macOS is never shown and never takes focus.
+   * Whether to show and activate the window for native transitions such as macOS fullscreen.
+   * By default, the harness requests an unobtrusive window.
    */
   readonly isWindowOnScreen?: boolean;
   /** A `sidekicks://` link on the command line, as a link that launches the app hands it over. */
   readonly appLink?: string;
-  /**
-   * macOS user defaults this launch alone reads, standing it on a machine setting
-   * (`launch/args.ts`).
-   */
-  readonly macUserDefaults?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -148,9 +138,8 @@ async function launchApp(options: LaunchAppOptions): Promise<LaunchedApp> {
   // readiness wait reserves the two later slices off it. Cleanup takes its slice as a ceiling, so
   // it is not handed this clock (`cleanup/bounded.ts`).
   const deadline = new LaunchDeadline(LAUNCH_BUDGET_MS);
-  // A launch that plays no scenario runs main's supervisor, which looks for the service; it
-  // finds the test's own and starts none on the person's account. A scenario launch reaches no
-  // service. The wait draws on the readiness slice, since the launch cannot be ready without it.
+  // A live launch's supervisor connects to the harness-owned service. That service must be ready
+  // before Electron starts, so the wait draws on the readiness slice.
   const serviceEnvironment =
     options.scenarioId === undefined
       ? (await startIsolatedService(deadline.remainingMs(POST_READINESS_RESERVE_MS))).environment
@@ -168,20 +157,14 @@ async function launchApp(options: LaunchAppOptions): Promise<LaunchedApp> {
         platform: process.platform,
         ...(options.scenarioId === undefined ? {} : { fixtureScenarioId: options.scenarioId }),
         ...(options.appLink === undefined ? {} : { appLink: options.appLink }),
-        ...(options.macUserDefaults === undefined
-          ? {}
-          : { macUserDefaults: options.macUserDefaults }),
       }),
-      env: {
-        ...process.env,
-        ...serviceEnvironment,
-        ...options.env,
-        // An automated launch asks for an unobtrusive window: an ordinary macOS reveal activates
-        // the application, steals focus and switches Space. A fixture build honors this; a
-        // release build cannot (`src/main/windows/reveal.ts`). A launch whose test presses the
-        // window with the system's pointer needs it on screen and forward, so it asks for none.
-        [UNOBTRUSIVE_WINDOWS_ENV]: options.isWindowOnScreen === true ? "0" : "1",
-      } as Record<string, string>,
+      env: electronTestEnvironment(
+        {
+          ...options.env,
+          [UNOBTRUSIVE_WINDOWS_ENV]: options.isWindowOnScreen === true ? "0" : "1",
+        },
+        { serviceEnvironment, wantsShownWindow: options.isWindowOnScreen },
+      ),
       timeout: deadline.remainingMs(POST_READINESS_RESERVE_MS),
     });
   } catch (error: unknown) {

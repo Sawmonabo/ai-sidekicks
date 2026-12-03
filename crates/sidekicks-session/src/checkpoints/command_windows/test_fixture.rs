@@ -17,7 +17,6 @@ use sidekicks_provider::port::command_capture::{
     CommandCapture as _, CommandWindowEnd, CommandWindowId as PortWindowId, CommandWindowStart,
 };
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
@@ -30,8 +29,7 @@ use sidekicks_workspace::git::worktree::test_rows::{RunContextRow, insert_worktr
 use tempfile::TempDir;
 
 use super::{COMMAND_WINDOWS_STATEMENT_CAPACITY, CommandWindows, CommandWindowsDeps};
-use crate::checkpoints::copies::CopyStore;
-use crate::checkpoints::schema::{CheckpointVersionContent, schema_parts};
+use crate::checkpoints::schema::schema_parts;
 use crate::checkpoints::store::kept::read_kept_checkpoint;
 use crate::checkpoints::store::{
     Checkpoint, CheckpointVersion, UncoveredCommand, insert_checkpoint_statement,
@@ -194,10 +192,11 @@ impl Fixture {
         }
     }
 
-    /// Closes `window` as `end` says and waits for every close under way to be written.
+    /// Closes `window` as `end` says and waits for every close under way before the next open.
     pub(crate) async fn close(&self, window: PortWindowId, end: CommandWindowEnd) {
         self.windows.close_window(window, end).await;
         self.windows.stop().await;
+        self.windows.recorder.tasks.reopen();
     }
 
     /// `relative` under the checkout's real path, as the rows record it.
@@ -256,21 +255,6 @@ impl Fixture {
         };
         uncovered_commands(&self.database.reader(), self.session_id, &point, &[])
             .expect("the uncovered commands read")
-    }
-
-    /// How many of the session's commands are recorded uncovered.
-    pub(crate) fn uncovered_count(&self) -> usize {
-        self.uncovered().len()
-    }
-
-    /// The bytes the copy named `hash` keeps.
-    pub(crate) fn copy_bytes(&self, content: &CheckpointVersionContent) -> Vec<u8> {
-        let CheckpointVersionContent::Copy { hash, .. } = content else {
-            panic!("a copy, not {content:?}");
-        };
-        let store = CopyStore::open(&session_storage_folder(&self.data_folder, &self.session_id))
-            .expect("the copies folder opens");
-        std::fs::read(store.copy_path(hash)).expect("the copy reads")
     }
 
     /// Every shadow row of `relative`: its id, its clone, and whether it is current.

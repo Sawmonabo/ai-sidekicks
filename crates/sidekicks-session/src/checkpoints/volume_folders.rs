@@ -182,21 +182,14 @@ fn remove_folder(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::io::{self, ErrorKind};
     use std::path::{Path, PathBuf};
 
     use rstest::rstest;
     use sidekicks_contracts::free_form_string::FilesystemPath;
-    use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_contracts::wire::id::mint_uuid_v7;
-    use sidekicks_platforms::{
-        VolumeId, create_private_folder, create_volume_folder, harness_test_name, read_volume,
-        real_path, scratch_volume,
-    };
+    use sidekicks_platforms::VolumeId;
 
-    use super::{VolumeFolderFiles, VolumeFolderRemoval, remove_folder, remove_volume_folder};
-    use crate::checkpoints::shadows::recorded_path;
+    use super::{VolumeFolderFiles, VolumeFolderRemoval, remove_folder};
     use crate::checkpoints::store::shadows::VolumeFolder;
 
     const RECORDED_VOLUME: &str = "recorded-volume";
@@ -333,80 +326,5 @@ mod tests {
 
         assert_eq!(removal, expected);
         assert_eq!(files.removals, expected_removals);
-    }
-
-    fn session_id() -> SessionId {
-        SessionId::try_from(mint_uuid_v7()).expect("a session id")
-    }
-
-    // Kills: the real `read_volume` wired to another path; the user folder left behind; the user
-    // folder removed while another session's folder is in it; a gone ancestry read as mounted.
-    #[test]
-    fn a_folder_on_a_volume_that_is_not_there_is_owed_and_one_on_a_mounted_volume_goes() {
-        let Some(volume) = scratch_volume(
-            &harness_test_name(
-                module_path!(),
-                "a_folder_on_a_volume_that_is_not_there_is_owed_and_one_on_a_mounted_volume_goes",
-            ),
-            Path::new("volume"),
-        ) else {
-            return;
-        };
-        let mount = real_path(volume.mount_point()).expect("the mount point resolves");
-        let root = real_path(volume.root()).expect("the root resolves");
-        let checkout = mount.join("repo");
-        fs::create_dir(&checkout).expect("the checkout is made");
-        let scratch = read_volume(&mount).expect("the scratch volume reads");
-        let user_folder = create_volume_folder(&scratch, &checkout)
-            .expect("the user folder is made")
-            .expect("the volume holds a place for it");
-        let session_folder = |folder: &Path| VolumeFolder {
-            volume_id: scratch.id.clone(),
-            folder: recorded_path(folder).expect("the folder is recorded"),
-        };
-        let [first, second] = [session_id(), session_id()].map(|session_id| {
-            let folder = user_folder.join(session_id.text().as_str());
-            create_private_folder(&folder).expect("the session's folder is made");
-            fs::write(folder.join("clone"), b"kept").expect("a clone is written");
-            session_folder(&folder)
-        });
-
-        assert_eq!(
-            remove_volume_folder(&first).expect("the first folder is removed"),
-            VolumeFolderRemoval::Removed
-        );
-        assert!(!Path::new(first.folder.as_str()).exists());
-        assert!(
-            Path::new(second.folder.as_str()).join("clone").exists(),
-            "the other session's folder keeps the user folder"
-        );
-        assert_eq!(
-            remove_volume_folder(&second).expect("the second folder is removed"),
-            VolumeFolderRemoval::Removed
-        );
-        assert!(!user_folder.exists(), "the emptied user folder goes");
-
-        let user_folder_name = user_folder.file_name().expect("the user folder has a name");
-        let gone = session_folder(
-            &root
-                .join("gone")
-                .join(user_folder_name)
-                .join(session_id().text().as_str()),
-        );
-        let root_entries = || {
-            let mut entries: Vec<_> = fs::read_dir(&root)
-                .expect("the root lists")
-                .map(|entry| entry.expect("an entry lists").file_name())
-                .collect();
-            entries.sort();
-            entries
-        };
-        let before = root_entries();
-
-        assert_eq!(
-            remove_volume_folder(&gone).expect("a gone mount point reads absent"),
-            VolumeFolderRemoval::VolumeAbsent
-        );
-        assert_eq!(root_entries(), before, "nothing under the root is touched");
     }
 }

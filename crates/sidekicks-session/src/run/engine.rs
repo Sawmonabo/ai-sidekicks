@@ -206,9 +206,6 @@ pub struct RunEngine {
     // still open.
     #[cfg(test)]
     cut_pause: PausePoint,
-    // Where a test holds a resume's read of its run, once the run is held as being resumed.
-    #[cfg(test)]
-    resume_read_pause: PausePoint,
     // Where a test holds a restart's settle of a run between its facts' read and its write.
     #[cfg(any(test, feature = "test-support"))]
     restart_facts_pause: PausePoint,
@@ -254,8 +251,6 @@ impl RunEngine {
             interrupt_hands_stop: CancellationToken::new(),
             #[cfg(test)]
             cut_pause: PausePoint::default(),
-            #[cfg(test)]
-            resume_read_pause: PausePoint::default(),
             #[cfg(any(test, feature = "test-support"))]
             restart_facts_pause: PausePoint::default(),
             this,
@@ -267,12 +262,6 @@ impl RunEngine {
         self.this
             .upgrade()
             .expect("the engine lives in its allocation while a call runs on it")
-    }
-
-    /// Where a test holds a resume's read of its run, once the run is held as being resumed.
-    #[cfg(test)]
-    pub(crate) fn resume_read_pause(&self) -> &PausePoint {
-        &self.resume_read_pause
     }
 
     /// Where a test holds a restart's settle of a run between its facts' read and its write.

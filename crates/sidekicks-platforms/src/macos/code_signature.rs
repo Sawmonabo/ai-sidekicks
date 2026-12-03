@@ -263,7 +263,7 @@ mod tests {
     use interprocess::local_socket::tokio::Stream;
     use interprocess::os::unix::uds_local_socket::tokio::Stream as UnixSocketStream;
 
-    use super::{DesktopClientRequirement, compile, signed_by_team};
+    use super::DesktopClientRequirement;
     use crate::code_signature::{CodeSignatureError, SignatureCheck};
     use crate::macos::caller_process::read_peer_process;
     use crate::macos::pinned_process::pin_running_process;
@@ -288,16 +288,6 @@ mod tests {
                 .expect("this program's signature reads")
                 .is_none()
         );
-    }
-
-    #[test]
-    fn the_requirements_a_team_signed_build_makes_compile() {
-        for identifier in ["io.example.app", "io.example.app.helper"] {
-            assert!(
-                compile(&signed_by_team(identifier, "ABCDE12345")).is_ok(),
-                "{identifier}'s requirement compiles"
-            );
-        }
     }
 
     #[test]

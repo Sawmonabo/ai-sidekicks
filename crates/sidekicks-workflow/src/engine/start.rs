@@ -117,10 +117,7 @@ static SESSION_PROJECT_SQL: LazyLock<String> =
 
 /// How a start reached the engine, which decides whether the workflow start rule judges it here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
+#[expect(dead_code, reason = "the engine's run start handlers")]
 pub(crate) enum WorkflowStartArrival {
     /// The person's own start, from any of their devices, which no rule judges.
     Person,

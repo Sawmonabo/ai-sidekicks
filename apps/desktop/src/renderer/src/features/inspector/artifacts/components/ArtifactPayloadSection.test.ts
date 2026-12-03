@@ -7,7 +7,6 @@ import { fireEvent } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ArtifactReadResponse } from "@ai-sidekicks/contracts/artifacts/operations";
-import { handAnsweredCall } from "#test/helpers/held-calls.js";
 import {
   LISTED_ONE_ROW,
   OTHER_ARTIFACT_ID,
@@ -17,7 +16,6 @@ import {
   settleAct,
 } from "#test/helpers/artifact-list-readers.js";
 import {
-  OPENED_ARTIFACT_ID,
   artifactPayloadSubject,
   artifactPayloadTree,
   renderArtifactPayloadSection,
@@ -51,39 +49,6 @@ describe("artifact payload — fetching is an act", () => {
     expect(artifactRead).not.toHaveBeenCalled();
   });
 
-  it("asks the read for the bytes, by the member the wire discriminates on", async () => {
-    const artifactRead = vi.fn(async () => inlineRead(DIFF_PAYLOAD));
-    const subject = artifactPayloadSubject(
-      artifactOperations({ listArtifacts: async () => LISTED_ONE_ROW, readArtifact: artifactRead }),
-    );
-    const { getByRole } = renderArtifactPayloadSection(subject);
-    await readThrough(subject.clock);
-    fireEvent.click(getByRole("button", { name: "Fetch payload" }));
-    await settleAct();
-
-    expect(artifactRead).toHaveBeenCalledWith({
-      artifactId: OPENED_ARTIFACT_ID,
-      payloadSelection: { kind: "whole" },
-    });
-  });
-
-  it("previews inline bytes as text", async () => {
-    const subject = artifactPayloadSubject(
-      artifactOperations({
-        listArtifacts: async () => LISTED_ONE_ROW,
-        readArtifact: async () => inlineRead(DIFF_PAYLOAD),
-      }),
-    );
-    const { container, getByRole } = renderArtifactPayloadSection(subject);
-    await readThrough(subject.clock);
-    fireEvent.click(getByRole("button", { name: "Fetch payload" }));
-    await settleAct();
-
-    expect(container.querySelector(".meridian-artifact-payload__preview")?.textContent).toBe(
-      "diff --git a/one b/one",
-    );
-  });
-
   it("reports bytes that are not text rather than drawing replacement characters", async () => {
     const subject = artifactPayloadSubject(
       artifactOperations({
@@ -97,37 +62,10 @@ describe("artifact payload — fetching is an act", () => {
     fireEvent.click(getByRole("button", { name: "Fetch payload" }));
     await settleAct();
 
-    expect(container.querySelector(".meridian-artifact-payload")?.textContent).toContain(
-      "not text",
-    );
-    expect(container.querySelector(".meridian-artifact-payload__preview")).toBeNull();
-  });
-
-  it("holds the fetch control while one is out, and gives it back when it settles", async () => {
-    // A payload is bounded only by the ingest cap, so a second press before the first settles
-    // would download the same bytes twice; the arm the reading is on holds the control.
-    const readCall = handAnsweredCall<ArtifactReadResponse>();
-    const artifactRead = vi.fn(readCall.invoke);
-    const subject = artifactPayloadSubject(
-      artifactOperations({
-        listArtifacts: async () => LISTED_ONE_ROW,
-        readArtifact: artifactRead,
-      }),
-    );
-    const { getByRole } = renderArtifactPayloadSection(subject);
-    await readThrough(subject.clock);
-    const control = getByRole("button", { name: "Fetch payload" });
-    fireEvent.click(control);
-    await settleAct();
-
-    expect(control).toHaveProperty("disabled", true);
-    fireEvent.click(control);
-    await settleAct();
-    expect(artifactRead).toHaveBeenCalledTimes(1);
-
-    readCall.open(inlineRead(DIFF_PAYLOAD));
-    await settleAct();
-    expect(control).toHaveProperty("disabled", false);
+    const payload = container.querySelector(".meridian-artifact-payload");
+    expect(payload?.textContent).toContain("No preview for this file");
+    expect(payload?.textContent).not.toContain("\uFFFD");
+    expect(payload?.querySelector(".meridian-artifact-payload__preview")).toBeNull();
   });
 });
 

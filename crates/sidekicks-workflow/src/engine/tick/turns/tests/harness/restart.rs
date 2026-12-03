@@ -82,11 +82,10 @@ impl DaemonLife {
             limits,
             runs_under_way,
         } = *parts;
-        let gate = Arc::new(ScriptedGate::new(None));
-        let agents = Arc::new(ScriptedAgentRunner::new(
-            Some(StepAdmissionOutcome::Admitted),
-            false,
-        ));
+        let gate = Arc::new(ScriptedGate::new());
+        let agents = Arc::new(ScriptedAgentRunner::new(Some(
+            StepAdmissionOutcome::Admitted,
+        )));
         let ports = EnginePorts {
             admission: Arc::clone(&gate) as Arc<dyn StepAdmission>,
             agent_steps: Arc::clone(&agents) as Arc<dyn AgentStepRunner>,

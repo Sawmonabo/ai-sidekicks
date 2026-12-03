@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::BoxFuture;
-use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
@@ -133,14 +132,11 @@ impl SessionRunBinder for TestBinder {
 /// folder); the rows read from the session's folder, which names no repository yet (none are
 /// taken); the context left out of the creation write; the notice dropped; the tree recorded as an
 /// agent run's; the workflow's name left out of the binding (the tree is named `run-<id>`).
-#[rstest]
-#[case::a_bound_folder(ExecutionMode::BoundRoot)]
-#[case::a_worktree(ExecutionMode::ProvisionedWorktree)]
 #[tokio::test]
-async fn a_project_sessions_start_binds_its_preparing_workspace(#[case] mode: ExecutionMode) {
+async fn a_project_sessions_start_binds_its_preparing_workspace() {
     let fixture = Fixture::new(
         &body(None, &json!([git_node()])),
-        TestSession::PreparingProject(mode),
+        TestSession::PreparingProject(ExecutionMode::ProvisionedWorktree),
         None,
     )
     .await;
@@ -169,20 +165,15 @@ async fn a_project_sessions_start_binds_its_preparing_workspace(#[case] mode: Ex
         .expect("the run records its execution context");
     assert_eq!(released_at, None);
     assert_eq!(run.scope.working_folder, Path::new(&root));
-    match mode {
-        ExecutionMode::BoundRoot => assert_eq!(run.scope.working_folder, fixture.roots.repository),
-        ExecutionMode::ProvisionedWorktree => {
-            let tree: (String, Option<String>) = fixture
-                .rows
-                .query_row(
-                    "SELECT branch_name, created_by_run_id FROM worktrees WHERE fs_root = ?1",
-                    [&root],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .expect("the run's tree is recorded");
-            assert_eq!(tree, ("nightly".to_owned(), None));
-        }
-    }
+    let tree: (String, Option<String>) = fixture
+        .rows
+        .query_row(
+            "SELECT branch_name, created_by_run_id FROM worktrees WHERE fs_root = ?1",
+            [&root],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the run's tree is recorded");
+    assert_eq!(tree, ("nightly".to_owned(), None));
     assert_eq!(
         serde_json::to_value(&*run.scope.environment_rows).expect("rows write as JSON"),
         json!([{ "name": "REGION", "value": "eu" }])

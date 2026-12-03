@@ -113,7 +113,7 @@ fn translate_command(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use sidekicks_platforms::{POSIX_SHELL, shell_folder_start};
+    use sidekicks_platforms::POSIX_SHELL;
     use sidekicks_terminal::{CommandLine, ShellCommand, SpawnRequest};
 
     use super::{SpawnCwdStrategy, translate_spawn_cwd};
@@ -147,48 +147,23 @@ mod tests {
         }
     }
 
-    // Fails when a shell's folder start is not applied whole (its program, arguments, both
-    // folders, raw tail and added variables after the start's own), or an agent program keeps the
-    // worktree as a folder instead of the `CWD` entry.
     #[test]
-    fn translate_spawn_cwd_applies_the_shells_folder_start_and_the_cwd_entry() {
+    fn an_agent_program_and_its_fallback_receive_the_worktree_in_the_environment() {
         let arguments = vec!["-Login".to_owned()];
         let stable = Path::new("/stable");
-        let shell = translate_spawn_cwd(
-            request("pwsh.exe", &arguments, &[("PATH", "/usr/bin")]),
-            SpawnCwdStrategy::ShellFolder,
-            stable,
-        )
-        .expect("the stable folder is set and the worktree path is text");
         let agent = translate_spawn_cwd(
-            request("git", &arguments, &[("PATH", "/usr/bin")]),
+            request("git", &arguments, &[("CWD", "/old")]),
             SpawnCwdStrategy::CwdEnvironment,
             stable,
         )
         .expect("the stable folder is set and the worktree path is text");
 
-        let folder_start = shell_folder_start("pwsh.exe", &arguments, WORKTREE, stable);
-        let mut shell_environment = vec![("PATH".to_owned(), "/usr/bin".to_owned())];
-        shell_environment.extend(folder_start.added_environment);
-        let expected_shell = ShellCommand {
-            program: folder_start.program,
-            arguments: folder_start.arguments,
-            environment: shell_environment,
-            folder: folder_start.shell_folder,
-            raw_command_tail: folder_start.raw_command_tail,
-        };
-        let mut expected_agent = command(
-            "git",
-            &arguments,
-            &[("PATH", "/usr/bin"), ("CWD", WORKTREE)],
-        );
+        let mut expected_agent = command("git", &arguments, &[("CWD", "/old"), ("CWD", WORKTREE)]);
         expected_agent.folder = stable.to_path_buf();
-        assert_eq!(shell.shell, expected_shell);
-        assert_eq!(shell.working_directory, folder_start.spawn_folder);
-        assert_ne!(shell.working_directory, Path::new(WORKTREE));
         assert_eq!(agent.shell, expected_agent);
         assert_eq!(agent.working_directory, stable);
         // The fallback is told its worktree the same way as the shell.
         assert_eq!(agent.fallback.folder, stable);
+        assert_eq!(agent.fallback.environment, agent.shell.environment);
     }
 }

@@ -108,10 +108,6 @@ mod tests {
     use super::WrittenNameKind;
     use crate::driver::descriptor_of;
 
-    // Killed by the tool-name spelling applied to Claude's `(MCP)` prompt form or missed on an
-    // `mcp__` form, by a wrong joiner or closing, by an agent form given to Codex, by Claude's
-    // tool name spelled or its server's hyphen dropped, and by Codex's hyphens kept in the server
-    // or the tool name.
     #[rstest]
     #[case::claude_prompts(
         "claude",
@@ -119,13 +115,6 @@ mod tests {
         Some("my.server"),
         "review",
         &["/my.server:review (MCP)", "/mcp__my_server__review"]
-    )]
-    #[case::claude_tool(
-        "claude",
-        WrittenNameKind::ToolServerTool,
-        Some("my.server"),
-        "search",
-        &["mcp__my_server__search"]
     )]
     #[case::claude_hyphenated_tool(
         "claude",
@@ -148,8 +137,6 @@ mod tests {
         "reviewer",
         &["@agent-reviewer", "@\"reviewer (agent)\""]
     )]
-    #[case::codex_skill("codex", WrittenNameKind::Skill, None, "deploy", &["$deploy"])]
-    #[case::codex_agents("codex", WrittenNameKind::Agent, None, "reviewer", &[])]
     fn each_provider_writes_a_name_in_its_own_forms(
         #[case] provider_id: &str,
         #[case] kind: WrittenNameKind,

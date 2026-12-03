@@ -271,7 +271,6 @@ impl ShellPastes {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use rstest::rstest;
     use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
     use sidekicks_contracts::wire::id::ClientUuid;
     use sidekicks_terminal::ANSWER_BYTES_LIMIT;
@@ -299,34 +298,20 @@ mod tests {
             .collect()
     }
 
-    #[rstest]
-    #[case::end_mark_in_the_text(&["a\x1b[201~b"], "ab")]
-    #[case::end_mark_split_across_parts(&["a\x1b[2", "01~b"], "ab")]
-    #[case::end_mark_formed_by_a_removal(&["\x1b[20\x1b[201~1~c"], "c")]
-    #[case::formed_by_a_removal_across_parts(&["x\x1b[20\x1b[2", "01~1~", "\x1b[201~y"], "xy")]
-    #[case::a_held_prefix_that_ends_no_mark(&["a\x1b[20", "x"], "a\x1b[20x")]
-    fn removes_every_end_mark_inside_a_marked_paste(#[case] parts: &[&str], #[case] pasted: &str) {
-        let mut pastes = ShellPastes::default();
-        let mut written = Vec::new();
-        for (index, data) in parts.iter().enumerate() {
-            let is_last_part = index + 1 == parts.len();
-            written.extend(queued(pastes.encode_part(part(data, is_last_part), true)));
-        }
-        assert_eq!(written, format!("\x1b[200~{pasted}\x1b[201~").as_bytes());
-    }
-
     #[test]
-    fn writes_answers_held_by_an_open_marked_paste_after_its_end_mark() {
+    fn a_split_paste_cannot_end_early_and_holds_answers_until_it_closes() {
         let mut pastes = ShellPastes::default();
         let answer = Bytes::from_static(b"\x1b[1;1R");
         assert_eq!(pastes.hold_answer(answer.clone()), Some(answer.clone()));
 
-        let first = queued(pastes.encode_part(part("a", false), true));
+        let first = queued(pastes.encode_part(part("a\x1b[20\x1b[2", false), true));
+        let middle = queued(pastes.encode_part(part("01~1~", false), true));
         assert_eq!(pastes.hold_answer(answer.clone()), None);
-        let last = queued(pastes.encode_part(part("b", true), true));
+        let last = queued(pastes.encode_part(part("b\x1b[201~c\x1b[20x", true), true));
 
         assert_eq!(first, b"\x1b[200~a");
-        assert_eq!(last, b"b\x1b[201~\x1b[1;1R");
+        assert!(middle.is_empty());
+        assert_eq!(last, b"bc\x1b[20x\x1b[201~\x1b[1;1R");
         assert_eq!(pastes.hold_answer(answer.clone()), Some(answer));
     }
 

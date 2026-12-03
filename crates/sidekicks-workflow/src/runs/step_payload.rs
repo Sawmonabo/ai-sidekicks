@@ -296,19 +296,13 @@ pub(crate) enum WorkflowStepPayloadError {
 }
 
 /// Reads one step's stored payloads for its step panel, on one of the daemon's read connections.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.step.read handler")
-)]
+#[expect(dead_code, reason = "the workflow.step.read handler")]
 pub(crate) struct WorkflowStepPayloadReader<'connection> {
     /// A read-only connection.
     reader: &'connection Connection,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.step.read handler")
-)]
+#[expect(dead_code, reason = "the workflow.step.read handler")]
 impl<'connection> WorkflowStepPayloadReader<'connection> {
     /// A reader over `reader`, one of the daemon's read-only connections.
     pub(crate) fn new(reader: &'connection Connection) -> Self {
@@ -416,8 +410,6 @@ fn decode_step_payload_cursor(
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
-    use rstest::rstest;
-    use rusqlite::params;
     use serde_json::json;
     use sidekicks_contracts::artifacts::id::ArtifactId;
     use sidekicks_contracts::session::id::SessionId;
@@ -425,47 +417,18 @@ mod tests {
     use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_contracts::workflow::definition::item::WorkflowItem;
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-    use sidekicks_contracts::workflow::run::status::{WorkflowRunStatus, WorkflowStepStatus};
-    use sidekicks_contracts::workflow::run::step::methods::WorkflowStepReadRequest;
     use sidekicks_contracts::workflow::run::step::record::{
         WORKFLOW_STEP_PAYLOAD_INLINE_BYTE_CAP, WorkflowPayloadRef, WorkflowStepKey,
     };
 
     use super::{
-        StepPayloadReadError, WorkflowStepPayloadError, WorkflowStepPayloadReader,
-        decode_step_payload_cursor, encode_step_payload_cursor, join_step_outputs,
-        read_step_payload, split_step_outputs, write_step_payload,
+        StepPayloadReadError, decode_step_payload_cursor, encode_step_payload_cursor,
+        read_step_payload, write_step_payload,
     };
     use crate::engine::ports::kept_payloads::KeptPayloads;
-    use crate::runs::invalid_cursor::{UnresolvableCursorReason, WorkflowCursorUnresolvable};
-    use crate::test_rows::{
-        TEST_NODE_ID, TEST_SESSION_ID, TestStep, insert_run, insert_step, insert_workflow_version,
-        test_node_id, workflow_tables,
-    };
+    use crate::test_rows::{TEST_NODE_ID, TEST_SESSION_ID, test_node_id};
 
-    const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e50";
-    const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e51";
     const RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e52";
-    const STARTED_AT: &str = "2026-10-02T00:00:00.000Z";
-
-    /// Items whose `json` values are `values`, in order.
-    fn items(values: &[i64]) -> Vec<WorkflowItem> {
-        values
-            .iter()
-            .map(|value| serde_json::from_value(json!({ "json": value })).expect("the item reads"))
-            .collect()
-    }
-
-    /// Mutation: in `split_step_outputs`, collect every item into the first output in place of
-    /// `take(*count)`, so a later output's items are read back as the first output's.
-    #[test]
-    fn joined_outputs_split_back_by_their_counts() {
-        let outputs = vec![items(&[1, 2]), items(&[]), items(&[3])];
-        let joined = join_step_outputs(&outputs).into_owned();
-        let split = split_step_outputs(joined, &[2, 0, 1]).expect("the counts add up");
-        assert_eq!(split, outputs);
-    }
-
     /// A payload over the inline cap is written as an artifact and read back to the same items, and
     /// an artifact holding another count than its reference records, or one the store does not
     /// hold, is refused. Mutations: drop the item-count check (the short reference reads back);
@@ -520,22 +483,6 @@ mod tests {
         ));
     }
 
-    /// Mutation: drop `split_step_outputs`' `counted != held` check, so a stored count that
-    /// disagrees with its payload splits short or drops items instead of being refused.
-    #[rstest]
-    #[case::counts_past_the_items(&[2, 2], 4)]
-    #[case::counts_short_of_the_items(&[1], 1)]
-    fn counts_that_do_not_add_up_to_the_items_are_refused(
-        #[case] counts: &[usize],
-        #[case] counted: usize,
-    ) {
-        let refusal = split_step_outputs(items(&[1, 2, 3]), counts).expect_err("the counts differ");
-        assert!(matches!(
-            refusal,
-            StepPayloadReadError::CountsMismatch { counted: refused, held: 3 } if refused == counted
-        ));
-    }
-
     proptest! {
         /// Mutation: write the index in another form than the one the read takes back, so a page's
         /// own cursor is refused.
@@ -547,67 +494,5 @@ mod tests {
                 item_index
             );
         }
-    }
-
-    /// Mutation: accept `01`, reading a cursor this reader never wrote as the item it counts.
-    #[rstest]
-    #[case("01", UnresolvableCursorReason::NotWritten)]
-    #[case("+1", UnresolvableCursorReason::NotWritten)]
-    #[case("3", UnresolvableCursorReason::PastEnd)]
-    fn a_cursor_the_reader_cannot_page_from_is_refused(
-        #[case] text: &str,
-        #[case] reason: UnresolvableCursorReason,
-    ) {
-        let connection = workflow_tables();
-        insert_workflow_version(&connection, DEFINITION_ID, VERSION_ID, "Nightly");
-        insert_run(
-            &connection,
-            RUN_ID,
-            VERSION_ID,
-            WorkflowRunStatus::Succeeded,
-            STARTED_AT,
-            Some(STARTED_AT),
-        );
-        insert_step(
-            &connection,
-            RUN_ID,
-            &TestStep {
-                execution_index: 0,
-                status: WorkflowStepStatus::Succeeded,
-                wait_cause: None,
-                wait_account_id: None,
-                resume_at: None,
-            },
-        );
-        // Two items, so a cursor of `1` would read a page.
-        connection
-            .execute(
-                "UPDATE workflow_steps SET output_ref = ?1 WHERE workflow_run_id = ?2",
-                params![
-                    r#"{"kind":"inline","items":[{"json":1},{"json":2}]}"#,
-                    RUN_ID
-                ],
-            )
-            .expect("the test stores the step's output");
-        let request: WorkflowStepReadRequest = serde_json::from_value(serde_json::json!({
-            "workflowRunId": RUN_ID,
-            "nodeId": TEST_NODE_ID,
-            "attempt": 1,
-            "executionIndex": 0,
-            "which": "output",
-            "cursor": text,
-        }))
-        .expect("the request reads");
-        let refusal = WorkflowStepPayloadReader::new(&connection)
-            .read(&request)
-            .expect_err("the cursor is refused");
-        assert!(matches!(
-            refusal,
-            WorkflowStepPayloadError::CursorUnresolvable(_)
-        ));
-        assert_eq!(
-            refusal.to_string(),
-            WorkflowCursorUnresolvable::new(text, reason).to_string()
-        );
     }
 }

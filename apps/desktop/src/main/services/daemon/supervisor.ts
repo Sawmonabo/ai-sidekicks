@@ -76,8 +76,8 @@ export interface DaemonSupervisorOptions {
     | "endDaemonProcess"
     | "readProcessIdentity"
   >;
-  /** Starts the service detached; rejects when it cannot start. */
-  readonly startService: () => Promise<StartedService>;
+  /** Starts the service detached and rejects on failure. External management leaves it undefined. */
+  readonly startService: (() => Promise<StartedService>) | undefined;
   /** The fact the service's status file holds; `undefined` when it wrote none. */
   readonly readServiceStatus: () => Promise<ServiceStatusFile | undefined>;
   readonly log: Pick<MainDiagnosticLog, "write">;
@@ -138,7 +138,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     this.#log = options.log;
   }
 
-  /** Look for the service, starting it when none answers. Called once, at startup. */
+  /** Look for the service, starting it when allowed and none answers. Called once at startup. */
   public start(): void {
     if (this.#phase !== "idle") {
       return;
@@ -165,9 +165,9 @@ export class DaemonSupervisor implements ClientHelperListener {
   }
 
   /**
-   * The service stopped answering or the link is down: the service is ended as one that stopped
-   * answering, unless an ending is already under way, and main brings it back through its own
-   * start. A link the client is bringing back after its socket dropped is left to the client.
+   * After the service falls silent or its link goes down, main reconnects. It ends the service
+   * first when main manages its starts and no ending is under way. The client handles a dropped
+   * socket's initial reconnection.
    */
   public linkStateChanged(state: ClientHelperLinkState): void {
     if (this.#phase !== "linked" || (state !== "silent" && state !== "down")) {
@@ -175,7 +175,11 @@ export class DaemonSupervisor implements ClientHelperListener {
     }
     const identity = this.#current?.identity;
     this.#helper.closeLink();
-    if (identity !== undefined && this.#ending === undefined) {
+    if (
+      this.#options.startService !== undefined &&
+      identity !== undefined &&
+      this.#ending === undefined
+    ) {
       this.#endProcess(identity);
     }
     this.#linkLost(`the link reported ${state}`);
@@ -359,10 +363,14 @@ export class DaemonSupervisor implements ClientHelperListener {
     if (this.#isLettingGo()) {
       throw new Error("The app is quitting.");
     }
+    const { startService } = this.#options;
+    if (startService === undefined) {
+      return this.#linkedOrThrow(probe);
+    }
     if (!this.#isBringingBack) {
       this.#reportUnlinked({ kind: "starting" });
     }
-    const started = await this.#options.startService();
+    const started = await startService();
     this.#startedService = started;
     const exitedFirst = started.whenExited().then((exit) => {
       throw new Error(

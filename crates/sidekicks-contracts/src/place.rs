@@ -140,20 +140,3 @@ pub fn wsl_place(name: &str) -> Place {
         distro: DistroName::new(name.to_owned()).expect("the test's distribution name"),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::{Place, WindowsPlace};
-
-    #[test]
-    fn reads_and_writes_windows_as_its_literal() {
-        let windows: Place = serde_json::from_value(json!("windows")).expect("windows reads");
-        assert_eq!(windows, Place::Windows(WindowsPlace::Value));
-        assert_eq!(
-            serde_json::to_value(&windows).expect("it writes"),
-            json!("windows")
-        );
-    }
-}

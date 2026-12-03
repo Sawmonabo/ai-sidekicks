@@ -24,7 +24,10 @@ import { openStore } from "#renderer/store/persistence/ui-state-store.test-suppo
 import { PaneLayoutStore } from "#renderer/features/sessions/pane-layout/store.js";
 import { ManualClock } from "#renderer/lib/clock.js";
 import { XtermMountPoint } from "#renderer/features/terminal/emulator/components/XtermMountPoint.js";
-import { reclaimComponentHolds } from "#renderer/features/terminal/emulator/components/XtermMountPoint.test-support.js";
+import {
+  reclaimComponentHolds,
+  settleEmulatorLoad,
+} from "#renderer/features/terminal/emulator/components/XtermMountPoint.test-support.js";
 import { publishCommandWindow } from "#renderer/registries/commands/command-window.js";
 import { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import { CommandRegistry } from "#renderer/registries/commands/registry.js";
@@ -140,10 +143,7 @@ describe("browser — the pane moves' chords", () => {
         </LiveAnnouncerProvider>
       </FixtureBridgeProvider>,
     );
-    await waitFor(() => {
-      const box = container.querySelector(".meridian-terminal-mount-point");
-      expect(box?.getAttribute("data-renderer") ?? "pending").not.toBe("pending");
-    });
+    await settleEmulatorLoad();
     const shellInput = container.querySelector(".meridian-pane--terminal textarea");
     const terminalFrame = container.querySelector<HTMLElement>(".meridian-pane--terminal");
     if (!(shellInput instanceof HTMLTextAreaElement) || terminalFrame === null) {

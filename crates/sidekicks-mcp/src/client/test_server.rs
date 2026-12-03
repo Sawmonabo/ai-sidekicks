@@ -40,8 +40,6 @@ pub(super) enum Reply {
     Answer(Value),
     /// Never answers.
     Silent,
-    /// Writes this line as it stands, `{id}` replaced by the request's id.
-    Raw(String),
     /// Sends `request` of its own first, and answers with `then` once the client answered it.
     AskFirst {
         /// The server's request, its `id` set by the server.
@@ -245,7 +243,6 @@ pub(super) async fn start_test_server(
                     match responder(method, &message["params"]) {
                         Reply::Answer(reply) => vec![reply_line(reply, &id)],
                         Reply::Silent => continue,
-                        Reply::Raw(line) => vec![line.replace("{id}", &id.to_string())],
                         Reply::AskFirst { mut request, then } => {
                             next_request += 1;
                             let request_id = format!("server-{next_request}");

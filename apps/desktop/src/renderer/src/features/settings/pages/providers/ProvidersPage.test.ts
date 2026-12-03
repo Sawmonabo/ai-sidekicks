@@ -6,7 +6,7 @@ import type {
   ProviderAccountId,
   ProviderReadiness,
 } from "@ai-sidekicks/contracts/provider/account/record";
-import { act, cleanup, fireEvent, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
@@ -29,12 +29,18 @@ afterEach(() => {
 });
 
 describe("ProvidersPage", () => {
-  // Three of the selected account's limits share one window length, so each keeps its own row.
-  // A limit identifier never reaches the screen; a row is named by the provider's label, or by
-  // its window length where it gave none.
-  it("renders one quota row per limit and draws no limit identifier", () => {
+  it("keeps quota readings with their account and marks a superseded credential", () => {
     const { container } = mountAccountsPage({ registry: ACCOUNT_REGISTRY });
-    expect(container.querySelectorAll(".meridian-accounts__quota tbody tr")).toHaveLength(3);
+    const table = (): HTMLElement => screen.getByRole("table");
+    const priorCredential = "Behind this account’s credential";
+
+    expect(within(table()).getByText("Weekly, Opus")).not.toBeNull();
+    expect(within(table()).queryByText(priorCredential)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /batch@example\.com/u }));
+    expect(within(table()).getByText("Weekly, all models")).not.toBeNull();
+    expect(within(table()).queryByText("Weekly, Opus")).toBeNull();
+    expect(within(table()).getByText(priorCredential)).not.toBeNull();
     for (const limitId of WIRE_LIMIT_IDS) {
       expect(container.textContent).not.toContain(limitId);
     }
@@ -47,6 +53,7 @@ describe("ProvidersPage", () => {
       registry: ACCOUNT_REGISTRY,
       operations: accountPlaneCalls({ signIn: PROVIDER_SIGN_IN_ATTEMPT }),
     });
+    expect(startControls(container).some((control) => !control.disabled)).toBe(true);
     await act(async () => {
       pressFirstStartControl(container);
       await crossMacrotaskBoundary();
@@ -60,16 +67,6 @@ describe("ProvidersPage", () => {
       expect(control.disabled).toBe(true);
     }
     expect(container.textContent).toContain("already running");
-  });
-
-  // Negative control: before anything is started the same controls are pressable, so the
-  // assertion is about the flow and not a page that never offered a sign-in.
-  it("offers a pressable start before anything is running", () => {
-    const { container } = mountAccountsPage({ registry: ACCOUNT_REGISTRY });
-    expect(startControls(container).length).toBeGreaterThan(0);
-    for (const control of startControls(container)) {
-      expect(control.disabled).toBe(false);
-    }
   });
 
   // An expired code is a dead end unless the card offers the way back: ending the old flow and

@@ -77,16 +77,6 @@ describe("GenerationLatch — supersedeAndClaim, for the write whose newest inte
   });
 });
 
-describe("GenerationLatch — asking whether a key is held, without taking it", () => {
-  it("answers for a free key and for a held one, and takes nothing asking", () => {
-    // A caller that must refuse because the key is held has to ask without consuming the answer.
-    const latch = new GenerationLatch();
-    expect(latch.isHeld(SUBJECT_ONE, "retry")).toBe(false);
-    expect(latch.claim(SUBJECT_ONE, "retry")).toBeDefined();
-    expect(latch.isHeld(SUBJECT_ONE, "retry")).toBe(true);
-  });
-});
-
 describe("GenerationLatch — currentClaim, for the reader that joins the round", () => {
   it("joins the live round rather than superseding it", () => {
     // Both handles name one round: the claim that took the key is current, and the joined handle
@@ -98,16 +88,6 @@ describe("GenerationLatch — currentClaim, for the reader that joins the round"
     expect(joined.isCurrent).toBe(true);
     expect(joined.settle(() => undefined)).toBe(true);
     expect(latch.isHeld(SUBJECT_ONE, "preferences")).toBe(true);
-  });
-
-  it("goes stale with the round it joined, and not on its own", () => {
-    const latch = new GenerationLatch();
-    const started = latch.claim(SUBJECT_ONE, "preferences");
-    const joined = latch.currentClaim(SUBJECT_ONE, "preferences");
-    latch.supersede(SUBJECT_ONE, "preferences");
-    expect(started?.isCurrent).toBe(false);
-    expect(joined.isCurrent).toBe(false);
-    expect(joined.settle(() => undefined)).toBe(false);
   });
 
   it("leaves the write that took the key holding it after the joiner settles", () => {

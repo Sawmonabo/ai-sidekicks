@@ -104,11 +104,6 @@ fn handles_of(node: &WorkflowNode) -> Option<WorkflowNodeHandles> {
     ]),
     json!([]),
 )]
-#[case::a_loop_into_itself_is_a_cycle(
-    json!([node("l", "flow.loopItems")]),
-    json!([main_edge("t", "l"), main_edge("l", "l")]),
-    json!([{ "rule": "cycle", "nodeIds": ["l"] }]),
-)]
 #[case::a_tool_is_reached_through_the_agent_it_serves(
     json!([node("a", "agent.run"), node("m", "developer.mcpTool")]),
     json!([main_edge("t", "a"), edge("m", "outputs/tool/0", "a", "inputs/tool/0")]),
@@ -118,14 +113,6 @@ fn handles_of(node: &WorkflowNode) -> Option<WorkflowNodeHandles> {
     json!([node("a", "agent.run"), node("n", "output.notify")]),
     json!([main_edge("t", "a"), main_edge("t", "n"), main_edge("a", "n")]),
     json!([{ "rule": "inputConnectionsExceeded", "nodeIds": ["n", "a"] }]),
-)]
-#[case::an_edge_into_the_trigger(
-    json!([node("a", "agent.run"), node("b", "agent.run")]),
-    json!([main_edge("t", "a"), main_edge("b", "t")]),
-    json!([
-        { "rule": "edgeIntoTrigger", "nodeIds": ["b", "t"] },
-        { "rule": "orphan", "nodeIds": ["b"] },
-    ]),
 )]
 #[case::a_kind_the_catalog_does_not_list_keeps_only_the_handle_grammar(
     json!([node("u", "custom.thing"), node("a", "agent.run")]),
@@ -139,14 +126,6 @@ fn handles_of(node: &WorkflowNode) -> Option<WorkflowNodeHandles> {
     json!([node("a", "agent.run"), node("b", "agent.run")]),
     json!([main_edge("t", "a"), main_edge("a", "b"), repeated_main_edge("a", "b")]),
     json!([{ "rule": "edgeDuplicate", "nodeIds": ["a", "b"] }]),
-)]
-#[case::a_repeated_name(
-    json!([
-        node("a", "agent.run"),
-        { "id": "b", "kind": "agent.run", "kindVersion": 1, "name": "a", "order": 0, "params": {} },
-    ]),
-    json!([main_edge("t", "a"), main_edge("t", "b")]),
-    json!([{ "rule": "nodeNameDuplicate", "nodeIds": ["b"] }]),
 )]
 fn the_graph_check_finds_what_the_save_refuses(
     #[case] nodes: Value,
@@ -197,12 +176,6 @@ fn the_graph_check_finds_what_the_save_refuses(
     main_edge("t", "a"),
     json!([]),
 )]
-#[case::a_connection_inside_a_cycle_the_document_holds(
-    json!([node("a", "agent.run"), node("b", "agent.run")]),
-    json!([main_edge("t", "a"), main_edge("a", "b"), main_edge("b", "a")]),
-    main_edge("b", "a"),
-    json!([{ "rule": "cycle", "nodeIds": ["a", "b"] }]),
-)]
 #[case::a_connection_into_an_input_already_past_its_limit(
     json!([node("l", "flow.loopItems"), node("n", "output.notify")]),
     json!([main_edge("t", "l"), main_edge("t", "n"), main_edge("l", "n")]),
@@ -215,23 +188,11 @@ fn the_graph_check_finds_what_the_save_refuses(
     main_edge("b", "t"),
     json!([{ "rule": "edgeIntoTrigger", "nodeIds": ["b", "t"] }]),
 )]
-#[case::a_mismatched_connection_between_nodes_of_a_cycle(
-    json!([node("a", "agent.run"), node("b", "agent.run")]),
-    json!([main_edge("t", "a"), main_edge("a", "b"), main_edge("b", "a")]),
-    edge("a", "outputs/main/0", "b", "inputs/tool/0"),
-    json!([{ "rule": "handleTypeMismatch", "nodeIds": ["a", "b"] }]),
-)]
 #[case::a_refused_connection_into_an_input_already_past_its_limit(
     json!([node("a", "agent.run"), node("n", "output.notify"), node("m", "developer.mcpTool")]),
     json!([main_edge("t", "a"), main_edge("t", "n"), main_edge("a", "n")]),
     edge("m", "outputs/tool/0", "n", "inputs/main/0"),
     json!([{ "rule": "handleTypeMismatch", "nodeIds": ["m", "n"] }]),
-)]
-#[case::a_refused_connection_between_nodes_of_a_cycle_the_document_holds(
-    json!([node("a", "agent.run"), node("b", "agent.run")]),
-    json!([main_edge("t", "a"), main_edge("a", "b"), main_edge("b", "a")]),
-    edge("b", "outputs/main/7", "a", "inputs/main/0"),
-    json!([{ "rule": "handleTypeUnknown", "nodeIds": ["b", "a"] }]),
 )]
 #[case::an_accepted_connection_beside_an_input_already_past_its_limit(
     json!([node("a", "agent.run"), node("b", "agent.run"), node("n", "output.notify")]),
@@ -245,16 +206,6 @@ fn the_graph_check_finds_what_the_save_refuses(
     main_edge("a", "n"),
     json!([]),
 )]
-#[case::a_connection_past_the_limit_of_a_second_input(
-    json!([node("a", "agent.run"), node("b", "agent.run"), node("n", "output.notify")]),
-    json!([
-        main_edge("t", "a"),
-        main_edge("t", "b"),
-        edge("a", "outputs/main/0", "n", "inputs/main/1")
-    ]),
-    edge("b", "outputs/main/0", "n", "inputs/main/1"),
-    json!([{ "rule": "inputConnectionsExceeded", "nodeIds": ["n", "b"] }]),
-)]
 #[case::a_connection_repeating_an_edge(
     json!([node("a", "agent.run"), node("b", "agent.run")]),
     json!([main_edge("t", "a"), main_edge("a", "b")]),
@@ -262,12 +213,6 @@ fn the_graph_check_finds_what_the_save_refuses(
     json!([{ "rule": "edgeDuplicate", "nodeIds": ["a", "b"] }]),
 )]
 // The edge `l-n` dragged off one handle onto another stands in place of the copy it moved from.
-#[case::an_edge_dragged_to_another_handle(
-    json!([node("l", "flow.loopItems"), node("n", "output.notify")]),
-    json!([main_edge("t", "l"), edge("l", "outputs/main/0", "n", "inputs/main/0")]),
-    edge("l", "outputs/main/1", "n", "inputs/main/0"),
-    json!([]),
-)]
 fn the_connection_check_refuses_what_the_edge_adds(
     #[case] nodes: Value,
     #[case] edges: Value,

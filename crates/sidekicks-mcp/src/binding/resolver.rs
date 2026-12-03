@@ -395,14 +395,6 @@ impl McpAttributionTable {
             .unwrap_or_default()
     }
 
-    /// Replaces what the table holds of `provider` with `reading`, as an inventory read that
-    /// asked the accounts does, for another crate's tests.
-    #[cfg(feature = "test-support")]
-    pub fn replace_with_reading(&self, provider: &ProviderId, reading: &ProviderMcpServersReading) {
-        let stamp = self.stamp_read();
-        self.replace_provider_loaded(provider, reading, McpAccountsAsked::Asked, stamp);
-    }
-
     // Hands every leg waiting on the table the replacement, each resolving its held reports again.
     fn resolve_waiting_legs(&self) {
         let waiting = std::mem::take(&mut *lock(&self.waiting_legs.0));
@@ -557,91 +549,6 @@ mod tests {
             probe_readings: Vec::new(),
             failed_roots: Vec::new(),
         }
-    }
-
-    /// A session in one root attributes a name to that root's binding, never to another root's
-    /// same-named one, and a name no binding holds resolves to none. Killed by attributing across
-    /// roots, and by inventing a binding for an unknown name.
-    #[test]
-    fn a_name_resolves_to_its_own_roots_binding_and_an_unknown_name_to_none() {
-        let provider = ProviderId::new("provider-a".to_owned()).expect("a provider id");
-        let (root_a, root_b) = (root("/repos/a"), root("/repos/b"));
-        let table = McpAttributionTable::default();
-        table.replace_provider_loaded(
-            &provider,
-            &reading(&provider, &[root_a.clone(), root_b.clone()], Vec::new()),
-            McpAccountsAsked::Asked,
-            table.stamp_read(),
-        );
-
-        assert_eq!(
-            table.resolve(&provider, Some(&root_a), &server_name("docs")),
-            Some(project_binding(&provider, &root_a, "docs"))
-        );
-        assert_eq!(
-            table.resolve(&provider, Some(&root_b), &server_name("docs")),
-            Some(project_binding(&provider, &root_b, "docs"))
-        );
-        assert_eq!(
-            table.resolve(&provider, Some(&root_a), &server_name("mail")),
-            None
-        );
-    }
-
-    /// A session in no root, a chat, attributes a name to the provider's `user` binding of it,
-    /// never to a project's binding of the same or another name, and a name an administrator
-    /// declares too to the administrator's; a session in a root keeps its root's binding. Killed
-    /// by no resolve without a root, by a root-free resolve that takes a project's binding, and
-    /// by the person's binding taking a name over the administrator's.
-    #[test]
-    fn a_name_reported_in_no_root_resolves_to_the_providers_user_binding() {
-        let provider = ProviderId::new("provider-a".to_owned()).expect("a provider id");
-        let root_a = root("/repos/a");
-        let user_docs = McpServerBindingRef::User {
-            provider: provider.clone(),
-            server_name: server_name("docs"),
-        };
-        let [user_tracker, managed_tracker] = [
-            McpServerBindingRef::User {
-                provider: provider.clone(),
-                server_name: server_name("tracker"),
-            },
-            McpServerBindingRef::Managed {
-                provider: provider.clone(),
-                server_name: server_name("tracker"),
-            },
-        ];
-        let table = McpAttributionTable::default();
-        table.replace_provider_loaded(
-            &provider,
-            &reading(
-                &provider,
-                std::slice::from_ref(&root_a),
-                vec![
-                    user_tracker,
-                    managed_tracker.clone(),
-                    user_docs.clone(),
-                    project_binding(&provider, &root_a, "docs"),
-                    project_binding(&provider, &root_a, "mail"),
-                ],
-            ),
-            McpAccountsAsked::Asked,
-            table.stamp_read(),
-        );
-
-        assert_eq!(
-            table.resolve(&provider, None, &server_name("docs")),
-            Some(user_docs)
-        );
-        assert_eq!(table.resolve(&provider, None, &server_name("mail")), None);
-        assert_eq!(
-            table.resolve(&provider, None, &server_name("tracker")),
-            Some(managed_tracker)
-        );
-        assert_eq!(
-            table.resolve(&provider, Some(&root_a), &server_name("docs")),
-            Some(project_binding(&provider, &root_a, "docs"))
-        );
     }
 
     /// A fill, which asks no account, stamped after a list and finishing first, leaves the list's

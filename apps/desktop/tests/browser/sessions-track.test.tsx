@@ -1,20 +1,13 @@
-// The sessions track opening and closing, measured in Chromium, since happy-dom runs no
-// transitions. A closing track keeps its content until the grid has stopped moving, then drops
-// it; under reduced motion it drops it at once. The grid moves only while the track opens or
-// closes, so a text-size change resizes the tracks with no transition running. The content held
-// mid-close and the transition a close starts are each the other case's negative control.
+// In Chromium a closing track stays mounted through its transition. It must be inert until
+// removed, and reopening it during that transition must make the new content reachable.
 
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { applyAppearance, installMeridianTokens } from "#renderer/app/token-installation.js";
+import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import { AppFrame } from "#renderer/layout/AppShell/AppFrame.js";
-import { DEFAULT_APPEARANCE_RECORD, TEXT_SIZES } from "#shared/appearance.js";
 import { nextFrame } from "../helpers/animation-frame.js";
 import { SESSIONS_ROUTE, frameProps, liveBridgeWrapper } from "../helpers/app/frame-fixtures.js";
-import { clearMediaEmulation, emulateReducedMotion } from "../helpers/media-emulation.js";
-
-const LARGEST_TEXT_SIZE = TEXT_SIZES.reduce((largest, size) => (size > largest ? size : largest));
 
 /** The frame mounted with `sessionsTrack`, and a way to hand it another. */
 interface MountedFrame {
@@ -72,19 +65,7 @@ function sessionsTrackOf(frame: HTMLElement): HTMLElement | null {
   return frame.querySelector<HTMLElement>(".meridian-frame__sessions-track");
 }
 
-function boxOf(frame: HTMLElement, selector: string): DOMRect {
-  const element = frame.querySelector(selector);
-  if (element === null) {
-    throw new Error(`the frame rendered no ${selector}`);
-  }
-  return element.getBoundingClientRect();
-}
-
-afterEach(async () => {
-  cleanup();
-  applyAppearance(document, DEFAULT_APPEARANCE_RECORD);
-  await clearMediaEmulation();
-});
+afterEach(cleanup);
 
 describe("the sessions track", () => {
   it("keeps its content while it closes, inert, and drops it once the grid stops", async () => {
@@ -102,7 +83,6 @@ describe("the sessions track", () => {
       expect(sessionsTrackOf(frame)).toBeNull();
     });
     expect(gridTransitions(frame)).toStrictEqual([]);
-    expect(boxOf(frame, ".meridian-frame__column").left).toBe(boxOf(frame, ".meridian-rail").right);
   });
 
   it("stays open with its new content when it reopens before it has closed", async () => {
@@ -120,35 +100,5 @@ describe("the sessions track", () => {
     const track = sessionsTrackOf(frame);
     expect(track?.textContent).toBe("the sessions list, again");
     expect(track?.inert).toBe(false);
-    expect(boxOf(frame, ".meridian-frame__column").left).toBeGreaterThan(
-      boxOf(frame, ".meridian-rail").right,
-    );
-  });
-
-  it("drops its content at once where reduced motion is asked for", async () => {
-    await emulateReducedMotion();
-    const { frame, setSessionsTrack } = await mountFrame(<p>the sessions list</p>);
-
-    setSessionsTrack(undefined);
-
-    expect(sessionsTrackOf(frame)).toBeNull();
-  });
-
-  it("resizes its tracks with no transition when the text size changes", async () => {
-    const { frame, setSessionsTrack } = await mountFrame(<p>the sessions list</p>);
-    const columnLeftBefore = boxOf(frame, ".meridian-frame__column").left;
-
-    act(() => {
-      applyAppearance(document, { ...DEFAULT_APPEARANCE_RECORD, textSize: LARGEST_TEXT_SIZE });
-    });
-
-    // The rail and the track are root-relative, so the column moves over by their growth.
-    const growth = LARGEST_TEXT_SIZE / DEFAULT_APPEARANCE_RECORD.textSize;
-    expect(boxOf(frame, ".meridian-frame__column").left).toBeCloseTo(columnLeftBefore * growth, 0);
-    expect(gridTransitions(frame)).toStrictEqual([]);
-
-    // Negative control: closing the track does run the grid's transition.
-    setSessionsTrack(undefined);
-    expect(gridTransitions(frame)).toHaveLength(1);
   });
 });

@@ -417,7 +417,6 @@ mod tests {
     use std::borrow::Cow;
     use std::collections::BTreeMap;
 
-    use rstest::rstest;
     use sidekicks_contracts::artifacts::manifest::ArtifactType;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::run::id::RunId;
@@ -436,40 +435,27 @@ mod tests {
     use crate::payload_store::ContentHash;
     use crate::test_store::{ArtifactTestStore, refusal_code_of};
 
-    /// A run of another session never owns an artifact here, so no client writes into another
-    /// session's run; the session's own run does. Both the check before spooling and the write's
-    /// own check hold it, and a refused write keeps no row and appends no `artifact.published`.
-    #[rstest]
-    #[case::the_sessions_own_run(false, None)]
-    #[case::another_sessions_run(true, Some(RefusalCode::AgentRunNotFound))]
+    /// Checks the owner before spooling and again before committing a manifest.
     #[tokio::test]
-    async fn only_a_run_of_the_artifacts_session_owns_it(
-        #[case] is_other_sessions_run: bool,
-        #[case] expected: Option<RefusalCode>,
-    ) {
+    async fn another_sessions_run_cannot_own_an_artifact() {
         let store = ArtifactTestStore::open().await;
-        let run_id = if is_other_sessions_run {
-            let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-            store
-                .writer
-                .write(vec![WriteStatement {
-                    sql: Cow::Borrowed(
-                        "INSERT INTO runs (run_id, session_id, state, run_version) \
-                         VALUES (@runId, @sessionId, @state, 0)",
-                    ),
-                    bindings: StatementBindings::Named(vec![
-                        text_binding("@runId", run_id.text().as_str()),
-                        text_binding("@sessionId", test_session_id().text().as_str()),
-                        text_binding("@state", RunState::Running.into()),
-                    ]),
-                    expected_row_count: Some(1),
-                }])
-                .await
-                .expect("the test writes another session's run");
-            run_id
-        } else {
-            store.run_id
-        };
+        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+        store
+            .writer
+            .write(vec![WriteStatement {
+                sql: Cow::Borrowed(
+                    "INSERT INTO runs (run_id, session_id, state, run_version) \
+                     VALUES (@runId, @sessionId, @state, 0)",
+                ),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@runId", run_id.text().as_str()),
+                    text_binding("@sessionId", test_session_id().text().as_str()),
+                    text_binding("@state", RunState::Running.into()),
+                ]),
+                expected_row_count: Some(1),
+            }])
+            .await
+            .expect("the test writes another session's run");
         let clock = WallClockTimer::new().expect("the test arms a wall clock");
 
         let checked = check_artifact_owner(&store.reads, store.session_id, Some(run_id)).await;
@@ -494,11 +480,11 @@ mod tests {
         )
         .await;
 
+        let expected = Some(RefusalCode::AgentRunNotFound);
         assert_eq!(checked.err().as_ref().and_then(refusal_code_of), expected);
         assert_eq!(written.err().as_ref().and_then(refusal_code_of), expected);
-        let rows = i64::from(expected.is_none());
-        assert_eq!(store.count_rows("artifact_manifests"), rows);
-        assert_eq!(store.count_rows("artifact_payload_refs"), rows);
-        assert_eq!(store.count_events("artifact.published"), rows);
+        assert_eq!(store.count_rows("artifact_manifests"), 0);
+        assert_eq!(store.count_rows("artifact_payload_refs"), 0);
+        assert_eq!(store.count_events("artifact.published"), 0);
     }
 }

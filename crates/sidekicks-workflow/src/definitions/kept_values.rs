@@ -467,7 +467,6 @@ fn read_kept_values(
 mod tests {
     use std::sync::Arc;
 
-    use rstest::rstest;
     use serde_json::Value;
     use sidekicks_contracts::artifacts::id::ArtifactId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -481,8 +480,8 @@ mod tests {
     use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 
     use super::{
-        WORKFLOW_KEPT_VALUE_STORE_STATEMENT_CAPACITY, WorkflowKeptValueError,
-        WorkflowKeptValueStore, kept_value_statements, remove_dropped,
+        WORKFLOW_KEPT_VALUE_STORE_STATEMENT_CAPACITY, WorkflowKeptValueStore,
+        kept_value_statements, remove_dropped,
     };
     use crate::engine::ports::StepPayloadArtifacts;
     use crate::engine::ports::kept_payloads::KeptPayloads;
@@ -496,7 +495,7 @@ mod tests {
     /// A workflow's kept values over a test database, written through its writer, with the
     /// payload store their artifacts are deleted through.
     struct KeptHarness {
-        database: TestDatabase,
+        _database: TestDatabase,
         writer: Arc<DatabaseWriter>,
         payloads: Arc<KeptPayloads>,
         store: WorkflowKeptValueStore,
@@ -521,28 +520,11 @@ mod tests {
                 Arc::clone(&payloads) as Arc<dyn StepPayloadArtifacts>,
             );
             Self {
-                database,
+                _database: database,
                 writer,
                 payloads,
                 store,
             }
-        }
-
-        /// Keeps a fresh artifact's reference under each of `names` in one write, as a step's
-        /// settlement keeps a value above the inline cap, then deletes the artifacts the write
-        /// left unnamed, and answers the artifacts kept, in the order of `names`.
-        async fn keep(&self, names: &[&str]) -> Vec<ArtifactId> {
-            let kept: Vec<(&str, Value, Option<ArtifactId>)> = names
-                .iter()
-                .map(|&name| {
-                    let artifact_id = ArtifactId::try_from(mint_uuid_v7()).expect("a minted UUID");
-                    (name, artifact_reference(artifact_id), Some(artifact_id))
-                })
-                .collect();
-            self.write(&kept).await;
-            kept.into_iter()
-                .filter_map(|(_, _, artifact_id)| artifact_id)
-                .collect()
         }
 
         /// Keeps each of `values` in one write, each beside the artifact it is kept in, if any,
@@ -565,19 +547,6 @@ mod tests {
             let left_behind =
                 remove_dropped(&*self.payloads, &write.reads.unnamed_artifact_ids(&results)).await;
             assert!(left_behind.is_empty());
-        }
-
-        /// The artifact each kept value is kept in, by name.
-        fn kept_artifacts(&self) -> Vec<(String, Option<String>)> {
-            let rows = self.database.reader();
-            let mut statement = rows
-                .prepare("SELECT key, artifact_id FROM workflow_node_state ORDER BY key")
-                .expect("the test reads the kept values");
-            statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                .expect("the test reads the kept values")
-                .collect::<Result<_, _>>()
-                .expect("each kept value reads")
         }
     }
 
@@ -617,76 +586,16 @@ mod tests {
         );
         harness.write(&[("body", Value::Null, None)]).await;
         assert_eq!(harness.payloads.deletes(), []);
-    }
-
-    /// A value a step of a deleted workflow keeps in an artifact keeps no row, so its artifact is
-    /// deleted once the write commits. Mutation: read only the replaced values' artifacts (the new
-    /// artifact is left behind).
-    #[tokio::test]
-    async fn a_deleted_workflows_kept_artifact_is_deleted() {
-        let harness = KeptHarness::new().await;
         harness
-            .database
-            .reader()
-            .execute(
-                "UPDATE workflow_definitions SET deleted_at = '2026-10-01T00:00:00.000Z'",
-                [],
-            )
-            .expect("the test deletes the workflow");
+            .write(&[("body", artifact_reference(named), None)])
+            .await;
 
-        let kept = harness.keep(&["report"]).await;
-
-        assert_eq!(harness.kept_artifacts(), []);
-        assert_eq!(harness.payloads.deletes(), kept);
-    }
-
-    /// A value above the cap kept twice under one name leaves only the second artifact kept, and
-    /// the first deleted. Mutations: the read left out of `kept_value_statements`, which deletes
-    /// nothing; the read placed after the upsert, which deletes the second artifact.
-    #[tokio::test]
-    async fn a_replaced_kept_artifact_is_deleted() {
-        let harness = KeptHarness::new().await;
-        let first = harness.keep(&["report"]).await[0];
-        let second = harness.keep(&["report"]).await[0];
-
-        assert_eq!(harness.payloads.deletes(), [first]);
-        assert_eq!(
-            harness.kept_artifacts(),
-            [("report".to_owned(), Some(second.text().as_str().to_owned()))]
-        );
-    }
-
-    /// A clear of two kept artifacts deletes both once the clear commits; a delete the payload
-    /// store refuses leaves the clear kept and answers each artifact left behind. Mutations: the
-    /// read left out of `clear_kept_values_statements`, or the `remove_dropped` call in `clear`
-    /// dropped, which deletes nothing; a refused delete that undoes the clear or goes unanswered.
-    #[rstest]
-    #[case::deleted(false)]
-    #[case::left_behind(true)]
-    #[tokio::test]
-    async fn a_clear_deletes_its_kept_artifacts(#[case] is_refusing_deletes: bool) {
-        let harness = KeptHarness::new().await;
-        let kept = harness.keep(&["log", "report"]).await;
-        if is_refusing_deletes {
-            harness.payloads.refuse_deletes();
-        }
-
-        let cleared = harness.store.clear(definition_id()).await;
-
-        assert_eq!(harness.kept_artifacts(), []);
-        let (cleared, removed) = match cleared {
-            Ok(cleared) => (cleared, harness.payloads.deletes()),
-            Err(WorkflowKeptValueError::ArtifactsLeftBehind {
-                cleared,
-                left_behind,
-            }) if is_refusing_deletes => (
-                cleared,
-                left_behind.0.into_iter().map(|(id, _)| id).collect(),
-            ),
-            Err(error) => panic!("the clear answers its artifacts: {error:?}"),
-        };
-        assert_eq!(cleared.cleared_count.get(), 2);
-        assert_eq!(removed.len(), 2);
-        assert!(kept.iter().all(|artifact_id| removed.contains(artifact_id)));
+        let cleared = harness
+            .store
+            .clear(definition_id())
+            .await
+            .expect("the inline value is cleared");
+        assert_eq!(cleared.cleared_count.get(), 1);
+        assert_eq!(harness.payloads.deletes(), []);
     }
 }

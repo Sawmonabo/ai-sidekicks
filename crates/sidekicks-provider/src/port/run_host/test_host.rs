@@ -215,17 +215,6 @@ impl RecordingRunEngine {
         hold_next(&self.ask_holds)
     }
 
-    /// Holds the next turn's opening until the returned sender fires or drops.
-    pub(crate) fn hold_next_turn_start(&self) -> oneshot::Sender<()> {
-        hold_next(&self.turn_start_holds)
-    }
-
-    /// Holds the next daemon turn's start, before its run's turn opens, until the returned sender
-    /// fires or drops.
-    pub(crate) fn hold_next_daemon_turn_start(&self) -> oneshot::Sender<()> {
-        hold_next(&self.daemon_turn_start_holds)
-    }
-
     /// Refuses the next child run at its setup for `reason`, answering the returned run as ended.
     pub(crate) fn refuse_next_child_run(&self, reason: RunSetupRefusal) -> RunId {
         let run_id = new_run_id();
@@ -233,27 +222,10 @@ impl RecordingRunEngine {
         run_id
     }
 
-    /// Makes every later daemon turn's start fail before any run exists.
-    pub(crate) fn fail_daemon_turns(&self) {
-        self.fails_daemon_turns.store(true, Ordering::SeqCst);
-    }
-
     /// Refuses the next `count` daemon turns' starts with [`DaemonTurnHeld`], before any run
     /// exists, as the engine refuses one while the session's turn is held for another run.
     pub(crate) fn refuse_next_daemon_turns_held(&self, count: usize) {
         self.daemon_turns_held.store(count, Ordering::SeqCst);
-    }
-
-    /// Refuses each later daemon turn's start with [`DaemonTurnHeld`] while another daemon turn's
-    /// start has not returned, as the engine takes no second lead run while one is live.
-    pub(crate) fn refuse_daemon_turns_while_one_starts(&self) {
-        self.refuses_overlapping_daemon_turns
-            .store(true, Ordering::SeqCst);
-    }
-
-    /// Makes every later turn open with no number, as a turn the engine could not number.
-    pub(crate) fn leave_turns_unnumbered(&self) {
-        self.leaves_turns_unnumbered.store(true, Ordering::SeqCst);
     }
 
     /// Makes `leg` the stored leg `session_id`'s reads answer; a session with none never ran.

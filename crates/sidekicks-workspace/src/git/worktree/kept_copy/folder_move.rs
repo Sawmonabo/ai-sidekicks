@@ -460,10 +460,8 @@ mod tests {
     use crate::git::worktree::naming::REMOVED_WORKTREES_FOLDER_NAME;
     use crate::git::worktree::path_holds::PathHolds;
 
-    // Kills dropping `PathHolds` from the listing, which lets the sweep remove a copy in
-    // flight; and a listing that misses the kept folders or matches a name of another form.
     #[tokio::test]
-    async fn a_leftover_listing_keeps_out_copies_in_flight_and_names_of_other_forms() {
+    async fn repair_lists_only_leftover_copies_that_are_no_longer_held() {
         let scratch = tempfile::tempdir().expect("a scratch folder");
         let worktrees = scratch.path();
         let project = worktrees.join("app");
@@ -471,36 +469,33 @@ mod tests {
         fs::create_dir_all(&kept).expect("the kept folder is made");
         let in_flight =
             leftover_name(&project.join("fix"), LeftoverKind::Copying).expect("a leftover name");
-        let cut_short =
+        let interrupted =
             leftover_name(&kept.join("worktree"), LeftoverKind::Copying).expect("a leftover name");
         let record_aside =
-            leftover_name(&project.join("other"), LeftoverKind::Removing).expect("a leftover name");
+            leftover_name(&project.join("other"), LeftoverKind::Removing).expect("an aside name");
         for folder in [
             &in_flight,
-            &cut_short,
+            &interrupted,
             &record_aside,
             &project.join("fix.copying-not-hex"),
         ] {
             fs::create_dir(folder).expect("the folder is made");
         }
         let names = Arc::new(PathHolds::default());
-        let copy_in_flight = names.hold(&in_flight);
+        let hold = names.hold(&in_flight);
 
         let leftovers = list_leftover_copies(&names, worktrees)
             .await
             .expect("the folders read");
+        assert_eq!(leftovers, std::slice::from_ref(&interrupted));
 
-        assert_eq!(leftovers, std::slice::from_ref(&cut_short));
-        drop(copy_in_flight);
+        drop(hold);
         let mut leftovers = list_leftover_copies(&names, worktrees)
             .await
             .expect("the folders read");
         leftovers.sort();
-        let mut expected = vec![in_flight, cut_short];
+        let mut expected = [in_flight, interrupted];
         expected.sort();
-        assert_eq!(
-            leftovers, expected,
-            "a copy no longer in flight is a leftover"
-        );
+        assert_eq!(leftovers, expected);
     }
 }

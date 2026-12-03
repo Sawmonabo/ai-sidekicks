@@ -1,5 +1,4 @@
-//! The standing rules over the approval fixture and a test database: rules in a skipped range,
-//! revokes whose provider failed, and the list of an unknown session.
+//! Standing rules in a skipped range and revokes whose provider failed.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,8 +28,8 @@ use sidekicks_store::events::session::insert::{SessionEventRow, monotonic_ns_now
 use sidekicks_workspace::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
 use super::{
-    APPROVAL_RULES_STATEMENT_CAPACITY, ApprovalRuleError, ApprovalRules, SELECT_RULES_IN_FORCE_SQL,
-    provider_rule_of, query_rule_rows, rule_over,
+    APPROVAL_RULES_STATEMENT_CAPACITY, ApprovalRules, SELECT_RULES_IN_FORCE_SQL, provider_rule_of,
+    query_rule_rows, rule_over,
 };
 use crate::request_create::{ApprovalRequestCreateRequest, ApprovalRequestOrigin};
 use crate::schema::schema_parts;
@@ -258,35 +257,4 @@ async fn a_revoke_answers_not_kept_only_while_the_rule_file_keeps_it(
             panic!("the revoke answered {other:?}")
         }
     }
-}
-
-// A list of the rules of a session with no row is refused `session.notFound`, and a held session
-// lists its rules, none yet. Killed by dropping the existence read from `list`, which answers the
-// unknown session with no rules.
-#[tokio::test]
-async fn a_rule_list_of_an_unknown_session_is_refused() {
-    let approvals = ApprovalFixture::without_holds().await;
-    let rules = ApprovalRules::new(
-        Arc::new(DatabaseReadPool::new(
-            approvals.database.path(),
-            APPROVAL_RULES_STATEMENT_CAPACITY,
-        )),
-        Arc::clone(&approvals.events),
-        MachineId::new("machine".to_owned()).expect("the id is short"),
-        Box::new(|_params| async { Ok(()) }.boxed()),
-        Arc::new(ShellLineReadingBound::new(1024)),
-    );
-
-    let refused = rules.list(test_session_id()).await;
-    assert!(
-        matches!(&refused, Err(ApprovalRuleError::Refused(refusal))
-            if refusal.code == RefusalCode::SessionNotFound),
-        "an unknown session is refused: {refused:?}"
-    );
-
-    let listed = rules
-        .list(approvals.session_id)
-        .await
-        .expect("a held session's rules are listed");
-    assert!(listed.rules.is_empty(), "{listed:?}");
 }

@@ -1,8 +1,7 @@
 // The session log one scenario has delivered: the record a late `session.subscribe` sink catches up
 // from. Beats are delivered at their authored sequences, which stay monotonic and dense as
 // `store/session/sequence-reconciler.ts` requires (it drops anything at or below its cursor as a
-// duplicate and records a skip as a gap). The script itself is never rewritten, so `scenario.beats`
-// stays the authored record the contract check reads.
+// duplicate and records a skip as a gap). Playback leaves the authored script intact.
 
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 

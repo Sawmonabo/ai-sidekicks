@@ -21,7 +21,6 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_std::mutex_lock::lock;
@@ -66,7 +65,6 @@ use crate::driver::{
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::run_host::RunHost;
 use crate::port::run_host::test_host::RecordingRunEngine;
-use crate::port::session_advisor_store::SessionAdvisorStore;
 use crate::run::posture::ExecutionPostureService;
 use crate::runtime_binding::resume::ResumeFunctionLegs;
 use crate::runtime_binding::store::{RuntimeBinding, mint_runtime_binding_id};
@@ -95,26 +93,21 @@ impl ScriptedAccounts {
 }
 
 // Every session runs in one folder, and every account on its registered folders, else on the
-// folders given, and is the current one, with the advisor the session store recorded as its own
-// and the step bound set last.
+// folders given, and is the current one.
 struct FolderContexts {
     work: PathBuf,
     account_folders: ProviderAccountFolders,
     accounts: Arc<ScriptedAccounts>,
-    advisors: Arc<RecordedAdvisors>,
-    step_bound: Arc<Mutex<Option<SafeInt<1>>>>,
 }
 
 impl SessionSpawnContextResolver for FolderContexts {
     fn resolve_spawn_context(
         &self,
-        session_id: SessionId,
+        _session_id: SessionId,
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn std::error::Error + Send + Sync>>> {
         let working_directory = self.work.clone();
         let account_folders = self.folders_of(&provider_account_id);
-        let advisor_model = lock(&self.advisors.advisors).get(&session_id).cloned();
-        let step_bound = *lock(&self.step_bound);
         async move {
             Ok(SessionSpawnContext {
                 working_directory,
@@ -122,8 +115,8 @@ impl SessionSpawnContextResolver for FolderContexts {
                 every_project_rows: Vec::new(),
                 project_rows: Vec::new(),
                 account_folders,
-                step_bound,
-                advisor_model,
+                step_bound: None,
+                advisor_model: None,
                 auto_memory: None,
             })
         }
@@ -194,26 +187,6 @@ impl FolderContexts {
     }
 }
 
-/// The advisor each session keeps as its own, as the session store records it once and the spawn
-/// context answers it at every later start.
-#[derive(Default)]
-pub(crate) struct RecordedAdvisors {
-    advisors: Mutex<HashMap<SessionId, Option<String>>>,
-}
-
-impl SessionAdvisorStore for RecordedAdvisors {
-    fn record_resolved(
-        &self,
-        session_id: SessionId,
-        advisor_model: Option<String>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
-        lock(&self.advisors)
-            .entry(session_id)
-            .or_insert(advisor_model);
-        async { Ok(()) }.boxed()
-    }
-}
-
 /// Each relaunch the driver reported, with the binding it resumed on, `None` for one that failed,
 /// each binding it had opened before its resume and each it asked legs alone for, answered with
 /// the status sink a test sets; every opening is refused once a test sets `is_open_refused`, and
@@ -236,11 +209,6 @@ impl RecordedRelaunches {
     /// The bindings opened so far, in the order the driver opened them.
     pub(crate) fn opened(&self) -> Vec<(SessionId, RuntimeBindingId)> {
         lock(&self.opened).clone()
-    }
-
-    /// The bindings the driver asked legs alone for, with no cursor, in the order it asked.
-    pub(crate) fn legs_opened(&self) -> Vec<(SessionId, RuntimeBindingId)> {
-        lock(&self.legs_opened).clone()
     }
 
     /// The relaunches once `count` are reported, each after the process it started, which a start
@@ -336,10 +304,6 @@ pub(crate) struct ScriptedDriver {
     pub(crate) accounts: Arc<ScriptedAccounts>,
     /// The binding writes the driver made.
     pub(crate) bindings: Arc<TakenBindingWrites>,
-    /// The advisors its spawn contexts answer, which a test registers as the session store.
-    pub(crate) advisors: Arc<RecordedAdvisors>,
-    /// The step bound its spawn contexts answer for every session; `None` until a test sets one.
-    pub(crate) step_bound: Arc<Mutex<Option<SafeInt<1>>>>,
     /// The shared services it was built over.
     pub(crate) services: DriverServices,
     /// The wall clock its scheduler runs on, set to the present at the build; a job set for an
@@ -369,18 +333,6 @@ pub(crate) fn sandbox_cannot_run(
     ))
 }
 
-/// A command sandbox check that answers the sandbox runs, on every system.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the check's signature is the driver's, whose production check can fail"
-)]
-pub(crate) fn sandbox_runs(
-    _environment: &[(String, String)],
-    _working_folder: &Path,
-) -> io::Result<CommandSandboxAvailability> {
-    Ok(CommandSandboxAvailability::Runs)
-}
-
 impl ScriptedDriver {
     /// The driver whose accounts run on Claude Code's default folder in the fixture's home, and
     /// whose command sandbox cannot start.
@@ -395,11 +347,6 @@ impl ScriptedDriver {
         sandbox_check: ClaudeCommandSandboxCheck,
     ) -> Self {
         Self::build(account_folders, sandbox_check, true)
-    }
-
-    /// The driver of [`Self::new`] before the daemon registered its callback tool host.
-    pub(crate) fn before_the_callback_tool_host() -> Self {
-        Self::build(None, sandbox_cannot_run, false)
     }
 
     // The driver over `account_folders` and `sandbox_check`, its callback tool host registered
@@ -447,8 +394,6 @@ impl ScriptedDriver {
             ..test_driver_services()
         };
         let ports = &base.ports;
-        let advisors = Arc::new(RecordedAdvisors::default());
-        let step_bound = Arc::new(Mutex::new(None));
         let default_folder = home.join(".claude");
         let contexts = Arc::new(FolderContexts {
             work: work.clone(),
@@ -457,8 +402,6 @@ impl ScriptedDriver {
                 credential_store_folder: default_folder,
             }),
             accounts: Arc::clone(&accounts),
-            advisors: Arc::clone(&advisors),
-            step_bound: Arc::clone(&step_bound),
         });
         ports
             .spawn_contexts
@@ -520,8 +463,6 @@ impl ScriptedDriver {
             relaunches,
             accounts,
             bindings,
-            advisors,
-            step_bound,
             services: base,
             wall_clock,
             home,

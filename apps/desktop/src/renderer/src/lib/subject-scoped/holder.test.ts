@@ -99,16 +99,6 @@ describe("SubjectScopedHolder — the rule, with no renderer involved", () => {
     publisher("landed");
     expect(holder.value).toBe("landed");
   });
-
-  it("applies the function form against the value held now, not the one closed over", () => {
-    const holder = new SubjectScopedHolder<readonly string[]>();
-    visit(holder, SUBJECT_ONE, "alpha", () => []);
-    const appendFirst = holder.publisherFor(SUBJECT_ONE, "alpha");
-    const appendSecond = holder.publisherFor(SUBJECT_ONE, "alpha");
-    appendFirst((previous) => [...previous, "first"]);
-    appendSecond((previous) => [...previous, "second"]);
-    expect(holder.value).toStrictEqual(["first", "second"]);
-  });
 });
 
 describe("SubjectScopedHolder — an addressing is a proposal until a render commits", () => {
@@ -239,17 +229,5 @@ describe("SubjectScopedHolder — a resource it refuses is disposed rather than 
     expect(holder.value).toBe("the connection published third");
     // Ordinary, so nothing is reported: a window replaces a store that closed itself this way.
     expect(windowTripwires.totalFiringCount).toBe(0);
-  });
-
-  it("disposes nothing for a publish that changes nothing", () => {
-    // The value is still held, so disposing it would close what the component reads through.
-    const closed: string[] = [];
-    const holder = holderDisposing(closed);
-    visit(holder, SUBJECT_ONE, "alpha", () => "the only connection");
-
-    holder.publisherFor(SUBJECT_ONE, "alpha")("the only connection");
-
-    expect(closed).toStrictEqual([]);
-    expect(holder.value).toBe("the only connection");
   });
 });

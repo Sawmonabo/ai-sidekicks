@@ -12,7 +12,7 @@
 //
 // The probe, its gates, the spawn and the display handling are in `lifecycle.gc.test-support.ts`
 // and `src/main/probes/gc.ts`. Failure shapes: A, count drift or a missing per-window
-// delta; B, `allClosedFired`; C, no probe line (usually environmental: no `xvfb-run`, smoke
+// delta; B, `allClosedFired`; C, no probe line (usually environmental: private display stopped, smoke
 // bundle unbuilt, or `--js-flags=--expose-gc` not forwarded).
 
 import { describe, expect, it } from "vitest";
@@ -34,7 +34,7 @@ describe("window lifecycle reachability", () => {
       if (!result.probe) {
         throw new Error(
           `GC probe did not emit \`${GC_PROBE_TAG}\` line within ${String(SPAWN_TIMEOUT_MS)}ms.\n` +
-            "Most likely cause: environmental (xvfb-run missing on a headless Linux runner, " +
+            "Most likely cause: environmental (private display stopped on Linux, " +
             "smoke bundle not built, --js-flags=--expose-gc not forwarded). " +
             "A genuine window lifecycle regression is also possible — check the window registry, " +
             "the Electron version and the BaseWindow::self_ref_ semantics if so.\n" +

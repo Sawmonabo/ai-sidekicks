@@ -7,9 +7,6 @@
 //! item before the next, so the session's events keep their order, and the driver's calls on the
 //! session's record take their place among its frames.
 
-#[cfg(test)]
-mod tests;
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -333,14 +330,6 @@ pub(crate) struct CodexSessionInboundSender {
 pub(crate) struct CodexSessionInboundReceiver {
     receiver: mpsc::UnboundedReceiver<CodexSessionInbound>,
     depth: Arc<QueueDepth>,
-}
-
-#[cfg(test)]
-impl CodexSessionInboundReceiver {
-    /// The next item already queued, `None` while none is.
-    pub(crate) fn try_next(&mut self) -> Option<CodexSessionInbound> {
-        self.receiver.try_recv().ok()
-    }
 }
 
 /// How deep a queue is, and the depth at which it is next logged.

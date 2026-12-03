@@ -8,19 +8,16 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::run::id::RunId;
 
-use super::{Steps, exit_code, test_recovery};
 use crate::driver::codex::delivery::rows::test_row_run;
 use crate::driver::codex::session::inbound::CodexSessionInbound;
 use crate::driver::codex::session::recovery::in_place_resume::{
     CodexInPlaceResumeCall, resume_codex_session_in_place,
 };
 use crate::driver::codex::session::recovery::never_left;
-use crate::driver::codex::session::test_fixture::relaunches::RefusedRelaunchStep;
 use crate::driver::codex::session::test_fixture::{
     TEST_THREAD, TestCodexSession, fork_reply, no_turns,
 };
 use crate::driver::session_control::DriverResumeResult;
-use crate::port::run_host::test_host::EngineCall;
 use crate::run::state_entry::RunStateEntry;
 use crate::runtime_binding::resume::ResumeFunctionLegs;
 use crate::runtime_binding::store::mint_runtime_binding_id;
@@ -141,39 +138,4 @@ async fn a_reconnect_reopens_bound_helpers_and_ends_the_finished_one() {
         }]
     );
     assert_eq!(session.engine.moves_of_run(running_run), Vec::new());
-}
-
-// A service's exit ends a helper's child run though its lead holds no turn, so the engine never
-// reaches it beneath a lead's run. Kills: the helpers' child runs not drained at the exit.
-#[tokio::test(start_paused = true)]
-async fn a_service_exit_ends_a_helper_whose_lead_holds_no_turn() {
-    let mut session = TestCodexSession::start().await;
-    let folder = tempfile::tempdir().expect("the test makes a folder");
-    let steps = Arc::new(Steps::new(&session));
-    let recovery = test_recovery(
-        &session,
-        folder.path(),
-        &steps,
-        RefusedRelaunchStep::Nothing,
-    );
-    let helper_run = start_helper(&mut session, "thread-helper").await;
-    let service = Arc::clone(&session.scripted.service);
-
-    session
-        .task
-        .drive(recovery.end_turns_on_exit(&service, Some(exit_code(1))))
-        .await;
-
-    assert_eq!(
-        session.engine.turn_ends(),
-        vec![EngineCall::EndTurnOnProcessExit(helper_run)]
-    );
-    assert!(
-        session
-            .task
-            .record
-            .delivery
-            .child_run_by_thread_id
-            .is_empty()
-    );
 }

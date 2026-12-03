@@ -8,6 +8,10 @@ use tokio::net::{TcpListener, TcpSocket};
 /// How many connections the listener queues before it accepts them, as Tokio's own bind does.
 const LISTEN_BACKLOG: u32 = 1024;
 
+/// Whether reusing a closing port needs a separate connection probe. Linux excludes wildcard
+/// holders with an exclusive bind on another loopback address.
+pub const NEEDS_LOOPBACK_HOLDER_PROBE: bool = cfg!(target_os = "macos");
+
 /// A listener on `127.0.0.1:<port>`, `0` for a port the system picks. Bound without reusing the
 /// address, the system refuses the bind wherever any socket holds the port, a wildcard holder
 /// among them; with `passes_closing_connections` it reuses the address, which passes the port's
@@ -20,6 +24,14 @@ pub fn bind_loopback_listener(
     port: u16,
     passes_closing_connections: bool,
 ) -> io::Result<TcpListener> {
+    #[cfg(target_os = "linux")]
+    let _wildcard_guard = if passes_closing_connections {
+        Some(crate::linux::loopback_listener::exclude_wildcard_holder(
+            port,
+        )?)
+    } else {
+        None
+    };
     let socket = TcpSocket::new_v4()?;
     socket.set_reuseaddr(passes_closing_connections)?;
     socket.bind((Ipv4Addr::LOCALHOST, port).into())?;

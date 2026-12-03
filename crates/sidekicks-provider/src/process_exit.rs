@@ -55,9 +55,10 @@ mod tests {
     use super::compose_process_exit;
 
     #[test]
-    fn a_tail_holding_nul_still_builds_an_exit() {
-        let mut tail = OutputTail::<32>::new();
-        tail.push(b"failed\0here");
+    fn a_tail_holding_a_nul_and_a_key_crosses_the_wire_safely() {
+        let key = format!("sk-{}", "q".repeat(24));
+        let mut tail = OutputTail::<128>::new();
+        tail.push(format!("refused\0: {key}").as_bytes());
 
         let exit = ChildExit {
             exit_code: 3_221_225_477,
@@ -69,31 +70,7 @@ mod tests {
             panic!("an exit with no signal carries its code");
         };
 
-        assert_eq!(exit.output_tail.as_str(), "failedhere");
-    }
-
-    // Kills the tail sent unscrubbed.
-    #[test]
-    fn a_key_in_the_tail_is_scrubbed_before_the_wire() {
-        let key = format!("sk-{}", "q".repeat(24));
-        let mut tail = OutputTail::<128>::new();
-        tail.push(format!("refused: {key}").as_bytes());
-
-        let exit = ChildExit {
-            exit_code: 1,
-            signal_number: None,
-            signal_name: None,
-        };
-
-        let ProcessExit::Code(exit) = compose_process_exit(exit, tail) else {
-            panic!("an exit with no signal carries its code");
-        };
-
-        assert!(
-            !exit.output_tail.as_str().contains(&key),
-            "{}",
-            exit.output_tail.as_str()
-        );
-        assert!(exit.output_tail.as_str().starts_with("refused: "));
+        assert_eq!(exit.exit_code.get(), 3_221_225_477);
+        assert_eq!(exit.output_tail.as_str(), "refused: ***");
     }
 }

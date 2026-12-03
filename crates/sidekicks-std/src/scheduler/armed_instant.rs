@@ -431,10 +431,9 @@ mod tests {
     }
 
     // A fire that waits, as one waiting on the database's writer, holds no timer: a timer due one
-    // second later runs at its own deadline while the fire still waits. Killed by the fire awaited
-    // on the scheduler's task, which holds the timer until the release.
+    // second later runs at its own deadline. The stop then waits for the same fire to end.
     #[tokio::test(start_paused = true)]
-    async fn a_waiting_fire_holds_no_timer() {
+    async fn a_held_fire_leaves_timers_free_but_delays_shutdown() {
         let wall_clock = Arc::new(TestWallClock::default());
         let scheduler = Arc::new(Scheduler::start(
             wall_clock.clone(),
@@ -477,39 +476,6 @@ mod tests {
             .expect("the timer runs while the fire waits")
             .expect("the timer reports its run");
         assert_eq!(Instant::now() - deadline, Duration::ZERO);
-
-        release.send(()).expect("the fire waits for its release");
-        scheduler
-            .stop(Instant::now() + RUN_BOUND)
-            .await
-            .expect("the task ends");
-    }
-
-    // The scheduler's stop waits for a fire still running, since the fire may still call into what
-    // the program stops after the scheduler, and ends once the fire does. Killed by the stop
-    // waiting for the scheduler's task alone, which returns while the fire still runs.
-    #[tokio::test(start_paused = true)]
-    async fn the_stop_waits_for_a_running_fire() {
-        let wall_clock = Arc::new(TestWallClock::default());
-        let scheduler = Arc::new(Scheduler::start(
-            wall_clock.clone(),
-            None,
-            watch::channel(0).1,
-        ));
-        let (started, fire_started) = oneshot::channel();
-        let (release, released) = oneshot::channel();
-        let owner = Arc::new(HeldFireOwner {
-            armed: ArmedInstant::new(Arc::clone(&scheduler), "held test fire", "test retry"),
-            started: Mutex::new(Some(started)),
-            release: Mutex::new(Some(released)),
-        });
-        let instant = wall_clock.now() + Duration::from_hours(1);
-        ArmedInstant::arm(&owner, Some(instant));
-        wall_clock.set_now(instant);
-        tokio::time::timeout(RUN_BOUND, fire_started)
-            .await
-            .expect("the fire starts")
-            .expect("the fire reports its start");
 
         let stopping = tokio::spawn({
             let scheduler = Arc::clone(&scheduler);

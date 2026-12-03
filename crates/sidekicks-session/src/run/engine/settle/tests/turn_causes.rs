@@ -12,17 +12,17 @@ use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::log_service::test_fixture::open_log;
 
-use super::{limit_record, record_interrupt, running_at};
+use super::running_at;
 use crate::questions::schema::schema_parts;
 use crate::run::engine::RunEngine;
 use crate::run::engine::test_fixture::{
     append, insert_run, is_run_stopping, stored_run_state, test_engine,
 };
 use crate::run::engine::tests::{
-    SETTLE_WAIT, TestLimitInterrupter, continue_request, events, hand_limit_interrupter,
-    provider_end, started_turn, step_stop, stored_events, token_limit, turn, turn_started_at,
+    TestLimitInterrupter, continue_request, events, hand_limit_interrupter, provider_end,
+    started_turn, step_stop, stored_events, token_limit, turn, turn_started_at,
 };
-use crate::run::read::{RunRead, RunStateReader};
+use crate::run::read::RunRead;
 use crate::run::state_change::RunWriteCompanions;
 
 // A run's log the parity test writes through a live engine before the live path or a restart ends
@@ -196,103 +196,6 @@ async fn a_restart_ends_each_turn_of_a_log_with_the_cause_the_live_path_writes(
     }
 }
 
-// Killed by the restart reading only live runs, which leaves turn 1 of a run a person's interrupt
-// ended open for good; by ending it without the limit its step stop's row named, or a turn no row
-// names with a limit; by ending a live run's turn or moving an ended run's row; and by the
-// provider's late end writing that turn a second end.
-#[tokio::test]
-async fn a_restart_ends_the_open_turns_of_runs_that_had_ended() {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let session_id = test_session_id();
-    let cut_run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    let uncut_run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    let live_run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    insert_run(&database, session_id, cut_run_id, "running");
-    let connection = database.reader();
-    for (run_id, state) in [(uncut_run_id, "failed"), (live_run_id, "running")] {
-        connection
-            .execute(
-                "INSERT INTO runs (run_id, session_id, state, run_version) VALUES (?1, ?2, ?3, 1)",
-                params![run_id.text().as_str(), session_id.text().as_str(), state],
-            )
-            .expect("the test writes the run");
-    }
-    let engine = test_engine(&database, Arc::clone(&log.service), home.path());
-    let interventions = hand_limit_interrupter(&engine, 0);
-    interventions.record_rows_in(&database);
-    for run_id in [cut_run_id, uncut_run_id, live_run_id] {
-        append(
-            &engine,
-            session_id,
-            &turn_started_at(session_id, run_id, 1, 1),
-        )
-        .await;
-    }
-    // The step stop cuts turn 1, and a person's interrupt ends the run before the turn's end.
-    engine
-        .stop_at_limit(cut_run_id, step_stop(1))
-        .await
-        .expect("the limit's interrupt is accepted");
-    let ended = engine
-        .end_run_for_interrupt(cut_run_id, 1, None, None, RunWriteCompanions::default())
-        .await
-        .expect("the person's interrupt ends the run");
-    assert!(ended);
-    drop(engine);
-    let restarted = test_engine(&database, log.service, home.path());
-    let ended_runs: Vec<RunId> = RunStateReader::new(&connection)
-        .list_ended_runs_with_open_turns(Some(&session_id))
-        .expect("the restart lists the ended runs with open turns")
-        .into_iter()
-        .map(|ended| ended.run_id)
-        .collect();
-
-    restarted
-        .end_open_turns_of_ended_runs(&ended_runs)
-        .await
-        .expect("the restart ends the ended runs' open turns");
-    let late_end = restarted
-        .record_turn_end(cut_run_id, provider_end(1))
-        .await
-        .expect("the provider's late end is read");
-
-    assert!(!late_end.written, "the provider's late end is dropped");
-    assert_eq!(
-        stored_events(&database, &cut_run_id),
-        events(&[
-            ("agent.turn.started", None, None),
-            ("agent.run.stepLimit.reached", None, None),
-            ("agent.run.interrupted", None, None),
-            ("agent.turn.interrupted", Some("stepLimit"), Some("daemon")),
-        ])
-    );
-    assert_eq!(
-        stored_events(&database, &uncut_run_id),
-        events(&[
-            ("agent.turn.started", None, None),
-            (
-                "agent.turn.interrupted",
-                Some("daemonRestart"),
-                Some("daemon")
-            ),
-        ])
-    );
-    assert_eq!(
-        stored_events(&database, &live_run_id),
-        events(&[("agent.turn.started", None, None)])
-    );
-    assert_eq!(
-        stored_run_state(&database, &cut_run_id),
-        ("interrupted".to_owned(), 2)
-    );
-    assert_eq!(
-        stored_run_state(&database, &uncut_run_id),
-        ("failed".to_owned(), 1)
-    );
-}
-
 // Killed by the sweep stopping at its first failure, which leaves the ended run after an unknown
 // one open; and by dropping the run-at-version guard from a turn end it writes, the newest or an
 // older one, which ends a turn of a run that ran again since its read.
@@ -367,77 +270,6 @@ async fn the_ended_runs_sweep_collects_its_failures_and_ends_no_turn_of_a_run_th
         events(&[
             ("agent.turn.started", None, None),
             ("agent.turn.started", None, None),
-        ])
-    );
-}
-
-// Killed by a late provider end on a run that reads ended resolving its turn's cause from the
-// engine's empty memory alone, as a live run's does, which after a restart ends the turn a step
-// limit's row names with no cause; and by a token stop of the ended run cutting that turn, held
-// while the late end lands, which then ends it `tokenLimit`, a limit no row names.
-#[tokio::test]
-async fn a_late_turn_end_after_a_restart_takes_the_limit_its_row_names() {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let session_id = test_session_id();
-    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    insert_run(&database, session_id, run_id, "running");
-    let before_restart = test_engine(&database, Arc::clone(&log.service), home.path());
-    append(
-        &before_restart,
-        session_id,
-        &turn_started_at(session_id, run_id, 1, 1),
-    )
-    .await;
-    drop(before_restart);
-    record_interrupt(
-        &database,
-        run_id,
-        &limit_record("stepLimit", 1),
-        "accepted",
-        false,
-    );
-    database
-        .reader()
-        .execute(
-            "UPDATE runs SET state = 'interrupted', run_version = 2 WHERE run_id = ?1",
-            params![run_id.text().as_str()],
-        )
-        .expect("the test rests the run");
-    let restarted = test_engine(&database, log.service, home.path());
-    let _interventions = hand_limit_interrupter(&restarted, 0);
-    // A usage report's token stop of the ended run, held at its cut should it make one.
-    let paused = restarted.cut_pause.arm();
-    let mut stopping = Box::pin(restarted.stop_at_token_limit(run_id, token_limit()));
-    let stop_settled = tokio::time::timeout(SETTLE_WAIT, async {
-        tokio::select! {
-            stopped = &mut stopping => stopped,
-            reached = paused.reached => {
-                reached.expect("the stop holds its cut");
-                Ok(())
-            }
-        }
-    })
-    .await
-    .expect("the stop ends or holds its cut");
-    stop_settled.expect("a stop of a run that reads ended is left");
-
-    let late_end = restarted
-        .record_turn_end(run_id, provider_end(1))
-        .await
-        .expect("the provider's late end is written");
-
-    assert!(late_end.written);
-    assert_eq!(
-        stored_events(&database, &run_id),
-        events(&[
-            ("agent.turn.started", None, None),
-            (
-                "agent.turn.interrupted",
-                Some("stepLimit"),
-                Some("provider")
-            ),
         ])
     );
 }

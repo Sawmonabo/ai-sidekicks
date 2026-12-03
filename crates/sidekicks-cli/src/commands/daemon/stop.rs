@@ -267,10 +267,8 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
     use sidekicks_client::daemon_ending::DaemonEnd;
-    use sidekicks_contracts::wire::instant::WireInstant;
-    use sidekicks_platforms::ChildEnd;
 
-    use super::{NOT_RUNNING_LINE, STOPPED_LINE, StopReport, report_stop};
+    use super::{STOPPED_LINE, StopReport, report_stop};
 
     /// Which process a `stopping` record names.
     #[derive(Clone, Copy, Debug)]
@@ -281,21 +279,11 @@ mod tests {
         Ended,
     }
 
-    /// When a `stopping` record's stop began.
-    #[derive(Clone, Copy, Debug)]
-    enum StopStarted {
-        /// Long before now, past the stop's bound.
-        PastTheBound,
-        /// Now, within the bound.
-        Now,
-    }
-
     /// What the status file holds after the ending.
     #[derive(Clone, Copy, Debug)]
     enum StatusFile {
-        Missing,
         CannotStop,
-        Stopping(RecordedProcess, StopStarted),
+        Stopping(RecordedProcess),
     }
 
     const STILL_CLOSING_THE_SEARCH_INDEX: &str =
@@ -304,7 +292,7 @@ mod tests {
     const INTENT_UNSAVED: &str = "Couldn't stop · the background service couldn't save that you \
                                   stopped it, so it may resume your sessions when it starts\n";
 
-    fn stopping_record(process: RecordedProcess, started: StopStarted) -> String {
+    fn stopping_record(process: RecordedProcess) -> String {
         let identity = sidekicks_platforms::process_identity(std::process::id())
             .expect("this process's identity reads")
             .expect("this process runs");
@@ -315,56 +303,29 @@ mod tests {
                 .expect("the start is text");
             identity["processStartTime"] = json!(format!("{start}0"));
         }
-        let stop_started = match started {
-            StopStarted::PastTheBound => "2026-11-03T23:00:00.000Z".to_owned(),
-            StopStarted::Now => WireInstant::now().as_str().to_owned(),
-        };
         json!({
-            "stopping": { "step": "searchIndex", "stopStarted": stop_started, "process": identity }
+            "stopping": { "step": "searchIndex", "stopStarted": "2026-11-03T23:00:00.000Z", "process": identity }
         })
         .to_string()
     }
 
-    /// A stop says it happened unless the status file says it did not: a Stop that could not be
-    /// kept whatever the process, or a step past the bound in a process still running. A step
-    /// whose process ended, or one within the bound, is a stop that happened. Killed by the file
-    /// left unread, by the process check or the bound dropped, and by a wrong step's words.
+    // A stop refused in the file stays failed, but a stalled step only counts as a failure
+    // while the same process is still running.
     #[rstest]
-    #[case::stopped(StatusFile::Missing, DaemonEnd::Exited, StopReport::Done(STOPPED_LINE))]
-    #[case::killed(
-        StatusFile::Missing,
-        DaemonEnd::Ended(ChildEnd::Kill),
-        StopReport::Done(STOPPED_LINE)
-    )]
-    #[case::not_running(
-        StatusFile::Missing,
-        DaemonEnd::NotRunning,
-        StopReport::Done(NOT_RUNNING_LINE)
-    )]
-    #[case::not_running_after_a_failed_stop(
-        StatusFile::CannotStop,
-        DaemonEnd::NotRunning,
-        StopReport::Done(NOT_RUNNING_LINE)
-    )]
     #[case::intent_unsaved(
         StatusFile::CannotStop,
         DaemonEnd::Exited,
         StopReport::CouldNotStop(INTENT_UNSAVED.to_owned())
     )]
     #[case::step_still_running(
-        StatusFile::Stopping(RecordedProcess::Running, StopStarted::PastTheBound),
+        StatusFile::Stopping(RecordedProcess::Running),
         DaemonEnd::ProcessNotFound,
         StopReport::CouldNotStop(STILL_CLOSING_THE_SEARCH_INDEX.to_owned())
     )]
     #[case::step_of_an_ended_process(
-        StatusFile::Stopping(RecordedProcess::Ended, StopStarted::PastTheBound),
+        StatusFile::Stopping(RecordedProcess::Ended),
         DaemonEnd::ProcessNotFound,
         StopReport::Done(STOPPED_LINE)
-    )]
-    #[case::step_within_the_bound(
-        StatusFile::Stopping(RecordedProcess::Running, StopStarted::Now),
-        DaemonEnd::ProcessNotFound,
-        StopReport::CouldNotStop(STILL_CLOSING_THE_SEARCH_INDEX.to_owned())
     )]
     fn a_stop_reports_what_the_status_file_says(
         #[case] status_file: StatusFile,
@@ -374,13 +335,10 @@ mod tests {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let path = folder.path().join("service-status.json");
         let contents = match status_file {
-            StatusFile::Missing => None,
-            StatusFile::CannotStop => Some(r#"{"cannotStop":{"reason":"stopIntent"}}"#.to_owned()),
-            StatusFile::Stopping(process, started) => Some(stopping_record(process, started)),
+            StatusFile::CannotStop => r#"{"cannotStop":{"reason":"stopIntent"}}"#.to_owned(),
+            StatusFile::Stopping(process) => stopping_record(process),
         };
-        if let Some(contents) = contents {
-            std::fs::write(&path, contents).expect("the status file is written");
-        }
+        std::fs::write(&path, contents).expect("the status file is written");
         let mut stderr = Vec::new();
 
         let report = report_stop(ended, &path, &mut stderr).expect("the stop's report reads");

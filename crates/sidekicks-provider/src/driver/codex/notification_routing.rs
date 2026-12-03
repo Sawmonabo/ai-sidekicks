@@ -70,12 +70,6 @@ impl CodexMcpServerStartups {
     pub(crate) fn server_names(&self) -> impl Iterator<Item = &McpServerName> {
         self.readings.keys()
     }
-
-    /// Whether no startup was heard since the conversation was bound.
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.round.is_none() && self.readings.is_empty()
-    }
 }
 
 /// One notification as the frame router sees it, kept whole so a held frame can be delivered once

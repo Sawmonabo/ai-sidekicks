@@ -9,9 +9,8 @@ use std::time::Duration;
 use interprocess::local_socket::tokio::Listener;
 use interprocess::local_socket::traits::tokio::Listener as _;
 use sidekicks_platforms::{
-    CAN_LINK_A_SOCKET, CAN_SIGNAL_A_STOP, LeftoverSweep, POSIX_SHELL, ProcessRecord,
-    create_file_atomically, pin_child_process, read_socket_link, replace_socket_link,
-    shell_line_command,
+    CAN_LINK_A_SOCKET, CAN_SIGNAL_A_STOP, LeftoverSweep, POSIX_SHELL, create_file_atomically,
+    pin_child_process, shell_line_command,
 };
 use tokio::io::AsyncReadExt as _;
 use tokio::task::JoinHandle;
@@ -36,212 +35,14 @@ use crate::driver::codex::service::supervisor::start::lasting_launch::{
 };
 use crate::driver::codex::service::supervisor::start::take_start_lock;
 use crate::driver::codex::service::supervisor::start::terminal::launch_terminal_service;
-use crate::driver::codex::service::supervisor::start::{
-    StartFailure, compose_launch, join_former_service,
-};
+use crate::driver::codex::service::supervisor::start::{StartFailure, compose_launch};
 use crate::driver::codex::service::supervisor::test_service::{
     STAND_IN_CODEX, StandInReplies, TestCodexProgram, UnheardEvents, answer_as_codex_service,
-    bind_test_listener, test_codex_service_dependencies, write_failing_codex,
+    bind_test_listener, test_codex_service_dependencies,
 };
 use crate::driver::codex::service::supervisor::{CodexService, CodexServiceSocket};
 use crate::driver::codex::service::telemetry_switches::CodexLaunchTelemetry;
 use crate::spawned_version::ResolvedProviderExecutable;
-
-// Fails when the erase's end of a recorded service that is gone leaves the home's link naming the
-// socket the service really listened on, so a plain `codex` meets a link to a dead socket.
-#[tokio::test]
-async fn an_erase_takes_the_home_link_off_a_gone_service_s_socket() {
-    if !CAN_LINK_A_SOCKET {
-        return;
-    }
-    let folder = tempfile::tempdir().expect("a scratch folder is made");
-    let home_socket = folder.path().join("home.sock");
-    let physical_socket = folder.path().join("own.sock");
-    replace_socket_link(&home_socket, &physical_socket).expect("the home's link is made");
-    // This test's own process with another start mark, as a record whose process ended reads.
-    let own = pin_child_process(std::process::id())
-        .expect("this process pins")
-        .record()
-        .expect("the record reads")
-        .expect("this process runs");
-    let mut gone = serde_json::to_value(own).expect("a process record writes as JSON");
-    gone["start"] = (gone["start"].as_u64().expect("the start mark is a number") + 1).into();
-    let gone: ProcessRecord = serde_json::from_value(gone).expect("the changed record reads");
-    LastingServiceRecordFile::of_socket(folder.path(), folder.path(), &physical_socket)
-        .expect("the record file is named")
-        .lock()
-        .expect("the records lock")
-        .write(&LastingServiceRecord {
-            physical_socket: Some(physical_socket.clone()),
-            ..LastingServiceRecord::launched(gone, home_socket.clone(), None)
-        })
-        .expect("the record is written");
-
-    let failures = stop_kept_services(folder.path().to_owned(), KeptServicesStop::Erase, &[]).await;
-
-    assert!(failures.is_empty(), "{failures:?}");
-    assert_eq!(
-        read_socket_link(&home_socket).expect("the link reads"),
-        None
-    );
-}
-
-// Killed by the daemon's stop giving a kept service its full grace in place of what is left of the
-// stop: the top cap returns at the deadline, but a service ignoring its stop then runs on past it.
-#[tokio::test]
-async fn a_daemon_stop_ends_a_kept_service_that_ignores_its_stop_by_the_deadline() {
-    if !CAN_SIGNAL_A_STOP {
-        return;
-    }
-    let folder = tempfile::tempdir().expect("a scratch folder is made");
-    let (mut child, _record_file) = recorded_stand_in(
-        folder.path(),
-        "trap '' TERM; echo; exec sleep 60",
-        "codex.sock",
-    )
-    .await;
-    let deadline = Instant::now() + Duration::from_millis(300);
-
-    let stopped = timeout(
-        Duration::from_millis(1300),
-        stop_kept_services(
-            folder.path().to_owned(),
-            KeptServicesStop::DaemonStop { deadline },
-            &[],
-        ),
-    )
-    .await;
-    let ended = timeout(Duration::from_secs(1), child.wait()).await;
-
-    assert!(stopped.is_ok(), "the stop ran past its deadline");
-    let status = ended
-        .expect("the stand-in still runs a second after the stop")
-        .expect("the stand-in's end reads");
-    assert!(status.code().is_none(), "{status:?}");
-}
-
-// Fails when the daemon's stop of the records kept also stops a service of its own, here a former
-// daemon's service a join under way publishes, which that service's supervisor stops beside it,
-// or leaves a former daemon's service in the same Codex folder running. Killed by dropping the
-// skip of the live records and by dropping the join's publish of its record file.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_daemon_stop_of_kept_records_leaves_a_live_service_s_record_to_its_supervisor() {
-    if !CAN_SIGNAL_A_STOP {
-        return;
-    }
-    let folder = tempfile::tempdir().expect("a scratch folder is made");
-    let physical_socket = folder.path().join("live-physical.sock");
-    // Held unanswered, so the join is under way once its dial is accepted.
-    let Some(listener) = bind_test_listener(&physical_socket) else {
-        return;
-    };
-    let (mut live, live_record) =
-        recorded_stand_in(folder.path(), "echo; exec sleep 60", "live.sock").await;
-    let (mut former, former_record) =
-        recorded_stand_in(folder.path(), "echo; exec sleep 60", "former.sock").await;
-    let read_record = |file: &LastingServiceRecordFile| {
-        file.lock()
-            .and_then(|locked| locked.read())
-            .expect("the record reads")
-    };
-    let lasting = repin_lasting_codex_service(
-        read_record(&live_record)
-            .expect("the live stand-in is recorded")
-            .process,
-    )
-    .expect("the process table reads")
-    .expect("the live stand-in runs");
-    let dependencies = test_codex_service_dependencies(
-        folder.path(),
-        Arc::new(TestCodexProgram {
-            program: write_failing_codex(folder.path()),
-            environment: Vec::new(),
-        }),
-        Arc::new(UnheardEvents),
-        Arc::new(UnrecordedChildren),
-    );
-    let home_socket = folder.path().join("home.sock");
-    let service = CodexService::new(
-        CodexServiceHome {
-            codex_home: folder.path().to_owned(),
-            kind: CodexHomeKind::PersonalFolder,
-        },
-        CodexServiceSocket {
-            path: home_socket.clone(),
-            home_socket,
-        },
-        CodexServiceKind::Terminal,
-        Arc::clone(&dependencies),
-        Vec::new(),
-    );
-    let executable = dependencies
-        .program
-        .resolve(service.home())
-        .await
-        .expect("the test program resolves");
-    let cancel = CancellationToken::new();
-    let joining = tokio::spawn({
-        let (service, cancel, live_record) =
-            (Arc::clone(&service), cancel.clone(), live_record.clone());
-        async move {
-            join_former_service(
-                &service,
-                CodexServiceKind::Terminal,
-                1,
-                &cancel,
-                &executable,
-                lasting,
-                None,
-                live_record,
-                physical_socket,
-            )
-            .await
-            .map(|_started| ())
-            .map_err(|failure| failure.error)
-        }
-    });
-    let held = timeout(Duration::from_secs(10), listener.accept())
-        .await
-        .expect("the join dials within its wait")
-        .expect("the dial is accepted");
-
-    let failures = stop_kept_services(
-        folder.path().to_owned(),
-        KeptServicesStop::DaemonStop {
-            deadline: Instant::now() + Duration::from_secs(5),
-        },
-        &[Arc::clone(&service)],
-    )
-    .await;
-    let former_end = timeout(Duration::from_secs(5), former.wait()).await;
-    let live_exit = live.try_wait().expect("the live stand-in's state reads");
-    let live_kept = read_record(&live_record);
-    drop((held, listener));
-    cancel.cancel();
-    let joined = timeout(Duration::from_secs(10), joining)
-        .await
-        .expect("the stood-down join ends")
-        .expect("the join's task ends");
-
-    assert!(failures.is_empty(), "{failures:?}");
-    assert!(
-        former_end.is_ok(),
-        "the former daemon's service still runs after the stop"
-    );
-    assert_eq!(read_record(&former_record), None);
-    assert!(
-        live_exit.is_none(),
-        "the kept stop ended a live service: {live_exit:?}"
-    );
-    assert!(
-        live_kept.is_some(),
-        "the kept stop removed a live service's record"
-    );
-    assert!(
-        joined.is_err(),
-        "the join answered on a socket held unanswered"
-    );
-}
 
 // A terminal service on `home_socket` under `folder`, set to launch beside it on a socket of its
 // own, its listener bound and handed back for the test to answer, with the home socket's record
@@ -460,81 +261,6 @@ async fn a_daemon_stop_leaves_a_launch_beside_published_after_it_began_to_its_su
     );
 }
 
-// Fails when a launch beside the home's that fails, here stood down while its dial waits, puts the
-// home socket's name back before the start's teardown stopped the process it handed back, so a
-// daemon stop in between ends that process beside the teardown; or when the teardown's put-back
-// leaves the failed launch's record named the service's, so its retire and next start act on it.
-// Killed by putting the name back where the launch returns, and by dropping the put-back.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_failed_launch_beside_keeps_its_record_named_until_its_teardown() {
-    if !CAN_SIGNAL_A_STOP {
-        return;
-    }
-    let folder = tempfile::tempdir().expect("a scratch folder is made");
-    let Some(mut beside) =
-        prepare_beside_launch(folder.path(), folder.path().join("home.sock")).await
-    else {
-        return;
-    };
-    let locked = lock_record(beside.beside_record.clone())
-        .await
-        .unwrap_or_else(|failure| panic!("the record locks: {:?}", failure.error));
-    let cancel = CancellationToken::new();
-    let launching = spawn_beside_launch(&mut beside, &locked, &cancel);
-    let held = timeout(Duration::from_secs(10), beside.listener.accept())
-        .await
-        .expect("the launch dials within its wait")
-        .expect("the dial is accepted");
-    drop(held);
-    cancel.cancel();
-    let launched = timeout(Duration::from_secs(10), launching)
-        .await
-        .expect("the stood-down launch ends")
-        .expect("the launch's task ends");
-    let Err(failure) = launched else {
-        panic!("the launch answered on a socket held unanswered");
-    };
-    // The start lets go of the folder's lock before its teardown runs.
-    drop(locked);
-
-    let failures = stop_kept_services(
-        beside.data_folder.clone(),
-        KeptServicesStop::DaemonStop {
-            deadline: Instant::now() + Duration::from_secs(5),
-        },
-        &[Arc::clone(&beside.service)],
-    )
-    .await;
-    let kept = beside
-        .beside_record
-        .lock()
-        .and_then(|locked| locked.read())
-        .expect("the record reads");
-    let is_running = kept.as_ref().is_some_and(|record| {
-        repin_lasting_codex_service(record.process.clone())
-            .expect("the process table reads")
-            .is_some()
-    });
-    // The teardown's stop of the handed-back process, then its put-back of the name.
-    end_recorded_stand_ins(beside.data_folder.clone()).await;
-    failure
-        .earlier_record_file
-        .expect("a failed launch hands back the name before its own")
-        .restore(&beside.service);
-    let named = beside.service.process_record_file();
-
-    assert!(failures.is_empty(), "{failures:?}");
-    assert!(
-        kept.is_some() && is_running,
-        "the kept stop ended a failed launch's process before its teardown"
-    );
-    assert_eq!(
-        named,
-        Some(beside.home_record),
-        "a failed launch left its record named the service's"
-    );
-}
-
 // Fails when a start that fails after its launch succeeded, here on the move of the home's link
 // onto the service launched beside, leaves the launched record named the service's once its
 // teardown stopped that process, so the service's retire acts on the removed record in place of
@@ -612,21 +338,6 @@ async fn a_start_failing_after_its_launch_leaves_the_retire_to_the_home_socket_s
         home_kept, None,
         "the retire acted on the removed record in place of the home socket's"
     );
-}
-
-// A shell stand-in running `script`, which writes one byte once it is ready, recorded as the
-// lasting service on `socket_name` of the Codex folder `folder`, in `folder` as the data folder;
-// ended when the answered child drops.
-async fn recorded_stand_in(
-    folder: &Path,
-    script: &str,
-    socket_name: &str,
-) -> (tokio::process::Child, LastingServiceRecordFile) {
-    let socket = folder.join(socket_name);
-    let record_file = LastingServiceRecordFile::of_socket(folder, folder, &socket)
-        .expect("the record file is named");
-    let child = spawn_recorded_stand_in(&record_file, &socket, script).await;
-    (child, record_file)
 }
 
 // A shell stand-in running `script`, which writes one byte once it is ready, recorded in

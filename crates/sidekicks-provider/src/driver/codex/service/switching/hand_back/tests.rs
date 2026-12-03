@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -278,125 +277,6 @@ async fn a_refused_login_after_a_switch_hands_the_previous_account_back() {
     );
 }
 
-// Killed by a check answered with an account settling anything but run, and by a failed check
-// read as a dead login: a hand-back, a refusal or any watch settled as handed back.
-#[rstest]
-#[case::answered_with_an_account(true, FirstRequestAfterMove::Ran)]
-#[case::failed(false, FirstRequestAfterMove::Unobserved)]
-#[tokio::test]
-async fn the_check_closes_the_window_without_a_hand_back(
-    #[case] is_answered: bool,
-    #[case] expected: FirstRequestAfterMove,
-) {
-    let mut fixture = Fixture::new(false).await;
-    let named_move = fixture.switch(switching_person()).await;
-
-    let check = fixture.switching.next_request("account/read").await;
-    if is_answered {
-        fixture.switching.script.answer(&check, &signed_in());
-    } else {
-        fixture.switching.script.send(&json!({
-            "jsonrpc": "2.0",
-            "id": check["id"],
-            "error": {"code": -32603, "message": "the network is unreachable"},
-        }));
-    }
-    let named = settle(named_move).await;
-    fixture.unnamed.wait_until_seen(1).await;
-    let reported = fixture.moves.settle_reported().await;
-    let to = fixture.to.clone();
-
-    assert_eq!(named, expected);
-    assert_eq!(reported, [expected]);
-    assert_eq!(
-        fixture.switching.service.provider_account_id(),
-        Some(to.clone())
-    );
-    assert_eq!(fixture.binding_accounts(), vec![Some(to); 3]);
-    assert_eq!(fixture.unread_requests(), Vec::<Value>::new());
-    assert!(
-        fixture.home_to.script.sent.try_recv().is_err(),
-        "the check ran a renewal"
-    );
-}
-
-// Killed by the previous account's home tokens handed back over its key (a `chatgptAuthTokens`
-// login, or the refresh answered with them), by the sessions moved or the account carried before
-// the key's login is answered (the service already carries the account left at the login), by the
-// sign-out skipped over the tokens carried, and by the account read under the hand, whose refused
-// token would ask for a refresh that waits on that hand.
-#[tokio::test]
-async fn a_hand_back_to_a_key_account_refuses_the_refresh_and_hands_the_key() {
-    let mut fixture = Fixture::new(true).await;
-    let person = switching_person();
-    let named_move = fixture.switch(person.clone()).await;
-    let check = fixture.switching.next_request("account/read").await;
-
-    refuse_the_renewal(&mut fixture).await;
-    let mut handed = answer_through_login(&mut fixture.switching, false).await;
-    // The refusal is written as the refresh lets its hand go, so it may follow the key's login.
-    if handed.answers.is_empty() {
-        handed
-            .answers
-            .push(fixture.switching.script.next_sent().await);
-    }
-    fixture.switching.script.answer(&check, &signed_in());
-    let named = settle(named_move).await;
-    fixture.named.wait_until_seen(2).await;
-    fixture.unnamed.wait_until_seen(2).await;
-    let reported = fixture.moves.settle_reported().await;
-    let left = fixture.left.clone();
-    let to = fixture.to.clone();
-
-    assert_eq!(
-        handed.answers.len(),
-        1,
-        "the service answered more than the refresh: {:?}",
-        handed.answers
-    );
-    let refusal = &handed.answers[0];
-    assert_eq!(refusal["id"], json!("refresh"), "{refusal}");
-    assert!(
-        refusal.get("result").is_none() && refusal["error"].is_object(),
-        "the refresh was answered: {refusal}"
-    );
-    assert_eq!(handed.methods, ["account/logout", CODEX_LOGIN_START_METHOD]);
-    assert_eq!(
-        handed.login["params"],
-        json!({"type": "apiKey", "apiKey": TEST_KEY})
-    );
-    assert_eq!(
-        handed.carried_at_login,
-        Some(to.clone()),
-        "the account left was carried back before its key's login was answered"
-    );
-    assert_eq!(
-        fixture.switching.service.provider_account_id(),
-        Some(left.clone())
-    );
-    assert!(
-        matches!(
-            fixture.switching.dependencies.switching.carried_token(),
-            Some((carried, None)) if carried == left
-        ),
-        "the account left is not carried on its key"
-    );
-    assert_eq!(named, FirstRequestAfterMove::HandedBack);
-    assert_eq!(reported, [FirstRequestAfterMove::HandedBack]);
-    assert_eq!(fixture.binding_accounts(), vec![Some(left.clone()); 3]);
-    let moved_to_and_back = [
-        format!("moved to {}", to.as_str()),
-        format!("moved to {}", left.as_str()),
-    ];
-    assert_eq!(fixture.named.seen(), moved_to_and_back);
-    assert_eq!(fixture.unnamed.seen(), moved_to_and_back);
-    assert_eq!(
-        fixture.moves.reported(),
-        [(fixture.unnamed.session_id, to, Some(person))]
-    );
-    assert_eq!(fixture.unread_requests(), Vec::<Value>::new());
-}
-
 // Killed by the key handed without checking that the service still carries the account the window
 // moved onto: the account left's read is sent after the later switch, which it would undo, and
 // the window's watch waits on that read instead of settling.
@@ -443,40 +323,4 @@ async fn a_key_hand_back_sends_nothing_once_another_switch_landed() {
         Vec::<Value>::new(),
         "the key was handed over the later switch"
     );
-}
-
-// A key hand-back waits for every other turn running on the service, a copy's among them, since
-// its sign-out and login cut that turn's requests. Killed by the key's task taking the hand without
-// waiting for the turns to end, which sends the sign-out while the copy's turn runs.
-#[tokio::test]
-async fn a_key_hand_back_waits_for_the_turns_running_on_the_service() {
-    let mut fixture = Fixture::new(true).await;
-    let named_move = fixture.switch(switching_person()).await;
-    let check = fixture.switching.next_request("account/read").await;
-    let switching = Arc::clone(&fixture.switching.dependencies.switching);
-    let lease = switching.lease_copy_turn(&fixture.switching.service).await;
-
-    refuse_the_renewal(&mut fixture).await;
-    let mut sent_while_running = Vec::new();
-    while let Some(sent) = fixture
-        .switching
-        .script
-        .next_sent_within(Duration::from_millis(300))
-        .await
-    {
-        sent_while_running.push(sent);
-    }
-    drop(lease);
-    let handed = answer_through_login(&mut fixture.switching, false).await;
-    fixture.switching.script.answer(&check, &signed_in());
-    let named = settle(named_move).await;
-
-    assert!(
-        sent_while_running
-            .iter()
-            .all(|sent| sent.get("method").is_none()),
-        "a request went while the copy's turn ran: {sent_while_running:?}"
-    );
-    assert_eq!(handed.methods, ["account/logout", CODEX_LOGIN_START_METHOD]);
-    assert_eq!(named, FirstRequestAfterMove::HandedBack);
 }

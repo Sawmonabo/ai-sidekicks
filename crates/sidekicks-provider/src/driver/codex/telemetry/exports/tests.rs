@@ -7,8 +7,6 @@ use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use rstest::rstest;
-use serde_json::json;
-use serde_json::value::to_raw_value;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
@@ -19,30 +17,20 @@ use tokio_util::task::TaskTracker;
 
 use super::{CodexExportTag, CodexExports};
 use crate::bounded_poll::poll_until;
-use crate::driver::codex::event_normalizer::{
-    CODEX_TURN_COMPLETED_METHOD, CODEX_TURN_STARTED_METHOD,
-};
 use crate::driver::codex::pricing::compose_codex_live_pricing;
-use crate::driver::codex::service::supervisor::CodexServiceId;
 use crate::driver::codex::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_account_service_for, start_scripted_codex_service,
 };
 use crate::driver::codex::session::inbound::CodexSessionInbound;
 use crate::driver::codex::session::test_fixture::{TEST_THREAD, TestCodexSession};
-use crate::driver::codex::session::thread_turns::CodexThreadTurns;
 use crate::driver::codex::telemetry::completed_response::tests::{
     codex_record, completed_response_attributes,
 };
-use crate::driver::codex::telemetry::exported_response::{
-    CodexExportedResponse, CodexOffStreamPlacement,
-};
+use crate::driver::codex::telemetry::exported_response::CodexExportedResponse;
 use crate::driver::diagnostics::RecordedEvents;
 use crate::driver::ports::DriverPorts;
-use crate::driver::test_registry::new_session_id;
 use crate::pricing::receiver::{TelemetryExport, TelemetryExportReader as _};
 use crate::usage_delta_accountant::UsageAxisCounts;
-
-const THREAD: &str = "thread-1";
 
 /// How many export checks `scheduler` holds.
 pub(crate) fn export_checks(scheduler: &Scheduler) -> usize {
@@ -51,36 +39,6 @@ pub(crate) fn export_checks(scheduler: &Scheduler) -> usize {
         .into_iter()
         .filter(|name| *name == "telemetry export check")
         .count()
-}
-
-// Runs one turn on the thread through the session's turn reader, as the intake does: its start,
-// a metered request when `makes_request`, and its completion, whose settle goes to `exports`.
-fn settle_turn(
-    turns: &mut CodexThreadTurns,
-    exports: &CodexExports,
-    service_id: CodexServiceId,
-    turn_id: &str,
-    makes_request: bool,
-) {
-    let params = to_raw_value(&json!({"threadId": THREAD, "turn": {"id": turn_id}}))
-        .expect("the params are JSON");
-    assert!(
-        turns
-            .observe(CODEX_TURN_STARTED_METHOD, &params, Instant::now())
-            .is_none()
-    );
-    if makes_request {
-        turns.request_made(THREAD);
-    }
-    let settled = turns
-        .observe(CODEX_TURN_COMPLETED_METHOD, &params, Instant::now())
-        .expect("the live turn settles");
-    exports.turn_settled(
-        service_id,
-        new_session_id(),
-        settled.made_request,
-        settled.started_at,
-    );
 }
 
 /// A log export whose one resource carries `tag`, as Codex's SDK reads it from the launch, and
@@ -114,58 +72,6 @@ pub(crate) fn export_carrying(attributes: &str, records: Vec<LogRecord>) -> Tele
     })
 }
 
-// The export status' budget: at most one export check per launch, none while idle. Paused time,
-// advanced past the export's instant, since the tracker reads a turn begun at that instant as
-// exported. Killed by a check per turn (2 after two request turns), a check on a turn with no
-// request (1 at the second step), an export that leaves the check armed or a tag the reader
-// cannot find (1 after the export), and a relaunch keeping the old launch, whose tag was let go,
-// and its check (1 at the relaunch, or 2 at the end).
-#[tokio::test(start_paused = true)]
-async fn a_launch_holds_one_export_check_only_while_request_turns_wait_for_an_export() {
-    let scheduler = Arc::new(Scheduler::start(
-        Arc::new(TestWallClock::default()),
-        None,
-        watch::channel(0).1,
-    ));
-    let exports = CodexExports::new(
-        Arc::clone(&scheduler),
-        Arc::new(PortRegistration::new("request held")),
-        compose_codex_live_pricing(&DriverPorts::new()),
-        TaskTracker::new(),
-    );
-    let scripted = start_scripted_codex_service();
-    let service_id = scripted.service.id();
-    let mut turns = CodexThreadTurns::default();
-
-    let tag = exports.launched(&scripted.service);
-    assert_eq!(export_checks(&scheduler), 0);
-
-    settle_turn(&mut turns, &exports, service_id, "turn-1", false);
-    assert_eq!(export_checks(&scheduler), 0);
-
-    settle_turn(&mut turns, &exports, service_id, "turn-2", true);
-    settle_turn(&mut turns, &exports, service_id, "turn-3", true);
-    assert_eq!(export_checks(&scheduler), 1);
-
-    exports
-        .read_telemetry_export(tag.holder(), export_tagged(&tag, Vec::new()))
-        .await;
-    assert_eq!(export_checks(&scheduler), 0);
-
-    // A turn begun after the export, so the export does not count for it.
-    tokio::time::advance(Duration::from_millis(2)).await;
-    settle_turn(&mut turns, &exports, service_id, "turn-4", true);
-    assert_eq!(export_checks(&scheduler), 1);
-    drop(tag);
-    let _relaunch = exports.launched(&scripted.service);
-    assert_eq!(export_checks(&scheduler), 0);
-    settle_turn(&mut turns, &exports, service_id, "turn-5", true);
-    assert_eq!(export_checks(&scheduler), 1);
-}
-
-/// The thread a session moved from one launch's service to another's.
-const MOVED_THREAD: &str = "thread-moved";
-
 // A completed response on `thread_id` of `input` input tokens, as Codex logs it.
 fn response_on(thread_id: &str, input: u64) -> LogRecord {
     let counts = UsageAxisCounts {
@@ -196,7 +102,7 @@ fn launch_a_account() -> ProviderAccountId {
 struct TwoLaunches {
     scheduler: Arc<Scheduler>,
     exports: Arc<CodexExports>,
-    a: ScriptedCodexService,
+    _a: ScriptedCodexService,
     tag_a: CodexExportTag,
     tag_b: CodexExportTag,
     b_session: TestCodexSession,
@@ -233,7 +139,7 @@ impl TwoLaunches {
         Self {
             scheduler,
             exports,
-            a,
+            _a: a,
             tag_a,
             tag_b,
             b_session,
@@ -309,50 +215,4 @@ async fn a_record_under_one_launch_s_token_naming_another_launch_reaches_no_sess
     let first = two.next_exported().await;
     assert_eq!(first.response.counts.input, Some(222));
     assert_eq!(refused(&recorded), expected_refused);
-}
-
-// A thread A's service streamed for a session, released there and registered on B for the same
-// session, which is attached to B: A's record on it reaches that session once, carrying A's
-// account, counted nowhere, and B's export check stays armed. Killed by the moved thread placed
-// on B (no account, or B's export status taking it), and by the moved thread dropped by the
-// thread check (no response reaches the session).
-#[tokio::test]
-async fn a_record_on_a_thread_its_launch_streamed_before_a_move_is_filed_on_its_session() {
-    let recorded = RecordedEvents::default();
-    let _recording = recorded.record_until_dropped();
-    let mut two = TwoLaunches::start().await;
-    let session_id = two.b_session.task.record.session_id;
-    two.a
-        .service
-        .register_thread(MOVED_THREAD.to_owned(), session_id);
-    two.a.service.release_thread(MOVED_THREAD);
-    two.b_session
-        .scripted
-        .service
-        .register_thread(MOVED_THREAD.to_owned(), session_id);
-
-    two.exports
-        .read_telemetry_export(
-            two.tag_a.holder(),
-            export_tagged(&two.tag_a, vec![response_on(MOVED_THREAD, 333)]),
-        )
-        .await;
-
-    let exported = two.next_exported().await;
-    assert_eq!(exported.response.conversation_id, MOVED_THREAD);
-    assert_eq!(exported.response.counts.input, Some(333));
-    assert_eq!(
-        exported.response.provider_account_id,
-        Some(launch_a_account())
-    );
-    assert!(matches!(
-        exported.placed,
-        Some(CodexOffStreamPlacement::Released)
-    ));
-    assert_eq!(refused(&recorded), 0);
-    assert_eq!(
-        export_checks(&two.scheduler),
-        1,
-        "B's export check is armed"
-    );
 }

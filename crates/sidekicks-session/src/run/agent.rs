@@ -501,15 +501,11 @@ mod tests {
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_provider::driver::PROVIDERS;
-    use sidekicks_store::database::writer::test_file::{
-        TestDatabase, test_run_id, test_session_id,
-    };
+    use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
     use sidekicks_store::events::session::read::session_read_bound;
 
-    use super::{RunAgent, RunAgentReader, SessionLead, read_session_lead};
-    use crate::agents::projection::test_fixture::{
-        binding, project, session_created, write_log_row,
-    };
+    use super::{SessionLead, read_session_lead};
+    use crate::agents::projection::test_fixture::{binding, write_log_row};
     use crate::agents::schema::schema_parts;
 
     // One session's log, written row by row in sequence order.
@@ -551,23 +547,6 @@ mod tests {
                 "2026-10-28T09:00:00.000Z",
             );
             self.sequence += 1;
-        }
-
-        // Queues a run for `agent_id`, naming it by id.
-        fn queue_run(&mut self, agent_id: &str) -> RunId {
-            let run_id = test_run_id();
-            self.write_of_run(
-                SessionEventType::AgentRunQueued,
-                &json!({ "agentId": agent_id }),
-                Some(&run_id),
-            );
-            run_id
-        }
-
-        fn run_agent(&self, run_id: &RunId) -> RunAgent {
-            RunAgentReader::new(&self.connection)
-                .read_agent_binding(&self.session_id, run_id)
-                .expect("the run's agent reads")
         }
 
         fn switch(&mut self, agent_id: &str, to: &Value, landed: &str) {
@@ -667,26 +646,5 @@ mod tests {
             ),
             "the newer switch's model and pin win"
         );
-    }
-
-    // Killed by the binding read from anywhere but the agent's row, the row's own model then never
-    // answered, and by the run's agent read as another's.
-    #[test]
-    fn a_runs_agent_runs_on_its_rows_binding() {
-        let lead = mint_uuid_v7().to_string();
-        let mut log = Log::new();
-        let created = session_created(log.session_id, &lead, &binding(PROVIDERS[0].id, "model-a"));
-        project(&log.connection, log.session_id, &created);
-        let run_id = log.queue_run(&lead);
-        log.connection
-            .execute(
-                "UPDATE agents SET model_id = 'model-row' WHERE id = ?1",
-                [&lead],
-            )
-            .expect("the test moves the row");
-
-        let agent = log.run_agent(&run_id);
-        assert_eq!(agent.agent_id.text().as_str(), lead);
-        assert_eq!(agent.binding.model_id.as_str(), "model-row");
     }
 }

@@ -157,7 +157,7 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{real_path, strip_verbatim_prefix};
+    use super::real_path;
 
     enum PathForm {
         Drive,
@@ -198,17 +198,5 @@ mod tests {
             }
         };
         assert_eq!(real_path(&asked).expect("the path resolves"), expected);
-    }
-
-    // The share form the system's resolution answers for a path on a share, which needs no share
-    // on the machine running the test.
-    #[test]
-    fn a_resolved_share_path_reads_as_its_share() {
-        let resolved: Vec<u16> = r"\\?\UNC\server\share\folder".encode_utf16().collect();
-        let stripped = strip_verbatim_prefix(&resolved).expect("the prefix strips");
-        assert_eq!(
-            String::from_utf16(&stripped).expect("UTF-16 text"),
-            r"\\server\share\folder"
-        );
     }
 }

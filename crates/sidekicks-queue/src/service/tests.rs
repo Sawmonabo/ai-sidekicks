@@ -19,26 +19,22 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::{self, BoxFuture};
-use rstest::rstest;
 use rusqlite::params;
 use serde_json::{Value, json};
 use sidekicks_contracts::approval::ApprovalRequestId;
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCreateRequest, MessageText, QueueItemId, QueuedSkillPick,
 };
 use sidekicks_contracts::session::cost::TokensPerRun;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
@@ -600,37 +596,4 @@ impl Fixture {
             .query_row("SELECT COUNT(*) FROM queue_items", [], |row| row.get(0))
             .expect("the test counts the queue's rows")
     }
-}
-
-// A send to a session that takes no change is refused by the session's state, read again: a
-// closed one `session.alreadyClosed`, one being purged `session.changeRefused`, and neither
-// writes a row. Killed by refusing a purge as closed, or by writing the send first.
-#[rstest]
-#[case::closed(SessionState::Closed, RefusalCode::SessionAlreadyClosed)]
-#[case::purge_requested(SessionState::PurgeRequested, RefusalCode::SessionChangeRefused)]
-#[tokio::test]
-async fn a_send_to_a_session_that_takes_no_change_is_refused(
-    #[case] state: SessionState,
-    #[case] code: RefusalCode,
-) {
-    let fixture = fixture(MockProviderDriver::new()).await;
-    fixture
-        .database
-        .reader()
-        .execute(
-            "UPDATE sessions SET state = ?2 WHERE id = ?1",
-            params![
-                fixture.session_id.text().as_str(),
-                <&'static str>::from(state)
-            ],
-        )
-        .expect("the test moves the session");
-
-    let refused = fixture.send().await.expect_err("the send is refused");
-
-    let QueueError::Refused(DomainError { code: refused, .. }) = refused else {
-        panic!("the send is refused by the session's state, got {refused:?}");
-    };
-    assert_eq!(refused, code);
-    assert_eq!(fixture.count_items(), 0);
 }

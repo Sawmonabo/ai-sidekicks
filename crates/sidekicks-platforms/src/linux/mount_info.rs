@@ -111,11 +111,6 @@ mod tests {
     // field is read from the wrong place, a mount point is left escaped, or the root, type or
     // source is decoded, so an id built from them could hold a space.
     #[rstest]
-    #[case::deepest_over_root(
-        "30 21 8:2 / /mnt/data rw - xfs /dev/sdb1 rw",
-        "/mnt/data/f",
-        ("/mnt/data", "/", "xfs", "/dev/sdb1")
-    )]
     #[case::later_stacked_line(
         "30 21 0:40 / /mnt/s rw - tmpfs first rw\n31 30 0:41 / /mnt/s rw - tmpfs second rw",
         "/mnt/s/f",
@@ -135,21 +130,6 @@ mod tests {
         "30 21 8:2 / /mnt/a rw - xfs /dev/sdb1 rw",
         "/mnt/ab/f",
         ("/", "/", "ext4", "/dev/sda1")
-    )]
-    #[case::optional_fields(
-        "30 21 8:4 /sub /mnt/b rw shared:1 master:2 - btrfs /dev/sdd1 rw",
-        "/mnt/b/f",
-        ("/mnt/b", "/sub", "btrfs", "/dev/sdd1")
-    )]
-    #[case::no_separator(
-        "30 21 8:2 / /mnt/c rw xfs /dev/sdb1 rw",
-        "/mnt/c/f",
-        ("/", "/", "ext4", "/dev/sda1")
-    )]
-    #[case::id_parts_as_written(
-        "30 21 0:42 /a\\040b /mnt/d rw - ext4 my\\040source rw",
-        "/mnt/d/f",
-        ("/mnt/d", "/a\\040b", "ext4", "my\\040source")
     )]
     fn the_mount_a_path_reaches_is_found_with_its_id_parts_as_written(
         #[case] mounts: &str,

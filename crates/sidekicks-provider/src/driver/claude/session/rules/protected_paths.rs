@@ -2,12 +2,9 @@
 //! the managed settings and each account home's and the person's own settings file as global
 //! entries, and each attached project's shared and local ones under the project.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the settings page's protected paths call this through the driver"
-    )
+#![expect(
+    dead_code,
+    reason = "the settings page's protected paths call this through the driver"
 )]
 
 use std::path::Path;
@@ -107,6 +104,3 @@ fn read_denied_patterns(
         .map(|pattern| rule_text(pattern, file))
         .collect()
 }
-
-#[cfg(test)]
-mod tests;

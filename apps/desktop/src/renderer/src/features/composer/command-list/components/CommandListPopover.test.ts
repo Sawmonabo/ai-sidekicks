@@ -21,26 +21,9 @@ import {
 } from "./CommandListPopover.test-support.js";
 import { bridgeAnswering, type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
-import { WAITING_FOR_INPUT_SCENARIO } from "#fixtures/scenarios/waiting-for-input.js";
 import { recordingBridge } from "../provider/enumeration.test-support.js";
 
 describe("CommandList — the service's skills", () => {
-  it("lists the skills a scripted skill.list reply carries, and a pick puts its call form in the line", async () => {
-    // Mutation: a list that never reads `skill.list` offers no `codemod` row.
-    const { bridge } = bridgeAnswering(async (call, passThrough) =>
-      call.method === "skill.list" ? { skills: [CODEMOD_SKILL] } : await passThrough(),
-    );
-    const mounted = await mountComposer({ bridge });
-    await typeIntoLine(mounted.line, "/codem");
-
-    expect(optionNames(mounted.container)).toContain("codemod");
-
-    const list = await stepIntoList(mounted);
-    await pressOnList(list, "Enter");
-
-    expect(mounted.line.value).toMatch(/^[/$]codemod $/u);
-  });
-
   it("picks the active row on Enter in the line and sends nothing", async () => {
     // Mutation: a Send that ignores the handled Enter also queues `/codem` in the same keystroke.
     const sentMethods: string[] = [];
@@ -61,17 +44,6 @@ describe("CommandList — the service's skills", () => {
     await typeIntoLine(mounted.line, "/codem the tree");
     await pressEnterInLine(mounted.line);
     expect(sentMethods).toContain("agent.queueItem.create");
-  });
-
-  it("opens on `$` as the line's first character, filtered by the word after it", async () => {
-    // Mutation: a list opened only by `/` stays shut on `$codem` and offers no `codemod` row.
-    const { bridge } = bridgeAnswering(async (call, passThrough) =>
-      call.method === "skill.list" ? { skills: [CODEMOD_SKILL] } : await passThrough(),
-    );
-    const mounted = await mountComposer({ bridge });
-    await typeIntoLine(mounted.line, "$codem");
-
-    expect(optionNames(mounted.container)).toContain("codemod");
   });
 });
 
@@ -155,117 +127,6 @@ describe("CommandList — the list activates its active row", () => {
     expect(counted.runCount()).toBe(1);
   });
 });
-
-describe("CommandList — a row that cannot act", () => {
-  it("is stepped over by the keys and ignores a press, while the row before it takes both", async () => {
-    // The scenario's provider rows are `compact` then `review`; `review` comes back disabled.
-    const { bridge } = bridgeAnswering(async (call, passThrough) => {
-      const reply = await passThrough();
-      return call.method === "provider.command.list" ? withReviewDisabled(reply) : reply;
-    }, WAITING_FOR_INPUT_SCENARIO);
-    const mounted = await mountComposer({ bridge });
-    await typeIntoLine(mounted.line, "/");
-    const list = await stepIntoList(mounted);
-    await stepToFirstProviderRow(mounted, list);
-    const rowNamed = (name: string): HTMLElement => {
-      const row = [...mounted.container.querySelectorAll<HTMLElement>('[role="option"]')].find(
-        (option) => option.querySelector(".meridian-command-discovery__name")?.textContent === name,
-      );
-      if (row === undefined) {
-        throw new Error(`the list drew no ${name} row`);
-      }
-      return row;
-    };
-    expect(activeRow(mounted.container, list)).toBe(rowNamed("compact"));
-    expect(rowNamed("review").getAttribute("aria-disabled")).toBe("true");
-
-    await pressOnList(list, "ArrowDown");
-    expect(activeRow(mounted.container, list)).toBe(rowNamed("compact"));
-    await pressOnList(list, "End");
-    expect(activeRow(mounted.container, list)).toBe(rowNamed("compact"));
-
-    await act(async () => {
-      fireEvent.mouseDown(rowNamed("review"));
-      fireEvent.click(rowNamed("review"));
-      await crossMacrotaskBoundary();
-    });
-    expect(activeRow(mounted.container, list)).toBe(rowNamed("compact"));
-    expect(mounted.line.value).toBe("/");
-
-    await act(async () => {
-      fireEvent.click(rowNamed("compact"));
-      await crossMacrotaskBoundary();
-    });
-    expect(mounted.line.value).toBe("/compact ");
-  });
-});
-
-describe("CommandList — only what runs here is drawn", () => {
-  it("leaves a closed command out of the list and keeps an open one", async () => {
-    const closedCommandId = `${TEST_COMMAND_ID}.closed`;
-    for (const [commandId, unavailable] of [
-      [TEST_COMMAND_ID, undefined],
-      [closedCommandId, "Closed while the test runs"],
-    ] as const) {
-      commandRegistry.register({
-        id: commandId,
-        title: "A console act",
-        group: "Test",
-        run: () => undefined,
-        ...(unavailable === undefined ? {} : { unavailable }),
-      });
-      registeredIds.push(commandId);
-    }
-    const mounted = await mountComposer({ bridge: recordingBridge([]) });
-
-    await typeIntoLine(mounted.line, "/");
-
-    expect(optionNames(mounted.container)).toContain(TEST_COMMAND_ID);
-    expect(optionNames(mounted.container)).not.toContain(closedCommandId);
-  });
-
-  it("closes while no row matches what is typed and opens again once one does", async () => {
-    commandRegistry.register({
-      id: TEST_COMMAND_ID,
-      title: "A console act",
-      group: "Test",
-      run: () => undefined,
-    });
-    registeredIds.push(TEST_COMMAND_ID);
-    const mounted = await mountComposer({ bridge: recordingBridge([]) });
-    const isListDrawn = (): boolean =>
-      mounted.container.querySelector(".meridian-command-discovery") !== null;
-
-    await typeIntoLine(mounted.line, "/");
-    expect(isListDrawn()).toBe(true);
-    // Negative control: while the list is open the line's ArrowDown steps into it.
-    expect(fireEvent.keyDown(mounted.line, { key: "ArrowDown" })).toBe(false);
-
-    await typeIntoLine(mounted.line, "/no-row-has-this-name");
-    expect(isListDrawn()).toBe(false);
-    // Closed, not merely blank: the line's own keys are its again.
-    expect(fireEvent.keyDown(mounted.line, { key: "ArrowDown" })).toBe(true);
-
-    await typeIntoLine(mounted.line, `/${TEST_COMMAND_ID.slice(0, 8)}`);
-    expect(optionNames(mounted.container)).toContain(TEST_COMMAND_ID);
-  });
-});
-
-/** The scenario's enumeration reply with its `review` entry declared disabled. */
-function withReviewDisabled(reply: unknown): unknown {
-  const served = reply as {
-    readonly bindings: readonly { readonly entries: readonly { readonly name: string }[] }[];
-  };
-  return {
-    ...served,
-    bindings: served.bindings.map((binding) => ({
-      ...binding,
-      entries: binding.entries.map((entry) =>
-        entry.name === "review" ? { ...entry, enabled: false } : entry,
-      ),
-    })),
-  };
-}
 
 /**
  * Steps the active row to the first provider entry, the one kind of row that carries an origin

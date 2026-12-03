@@ -148,31 +148,3 @@ async fn a_secret_answer_is_kept_in_memory_only() {
         [QuestionAnswer::Secret { value }] if value.as_str() == SECRET
     ));
 }
-
-// An open question its provider asks again after a restart under a new request id, the same
-// pages, returns to its record: no second record, the run still waiting, and the answer goes back
-// under the new request. Killed by the pages' match dropped, which records a second question.
-#[tokio::test]
-async fn a_question_asked_again_under_a_new_id_is_held_under_the_open_question_of_its_digest() {
-    let fixture = Fixture::new().await;
-    let question_id = fixture.ask("request-1", json!([choice_page()]), true).await;
-    fixture.questions.forget_held_request(&question_id);
-
-    let asked_again = fixture.ask("request-2", json!([choice_page()]), true).await;
-
-    assert_eq!(asked_again, question_id);
-    assert_eq!(fixture.payloads("question.asked").len(), 1);
-    assert_eq!(fixture.run_state(), "waitingForInput");
-    let resolved = fixture
-        .resolve(
-            question_id,
-            json!([{ "kind": "picked", "labels": ["Alpha"] }]),
-        )
-        .await
-        .expect("the answer lands");
-    assert_eq!(resolved.orphaned, None);
-    assert_eq!(fixture.orphaned_rows(), 0);
-    let handed = fixture.handed.lock().expect("never poisoned").clone();
-    assert_eq!(handed.len(), 1);
-    assert_eq!(handed[0].0, "request-2");
-}

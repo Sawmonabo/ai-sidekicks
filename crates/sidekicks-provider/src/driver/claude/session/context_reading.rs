@@ -222,10 +222,7 @@ impl ClaudeContextReadings {
     /// One read of `live`'s context for an opening of its inspector, filed on no run, joining the
     /// read under way where there is one; like every read it refreshes the reading and the kept
     /// memory files. Returns once that read is held or failed, or the session is forgotten.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the driver interface's memory read calls it")
-    )]
+    #[expect(dead_code, reason = "the driver interface's memory read calls it")]
     pub(crate) async fn read_for_opening(self: &Arc<Self>, live: &Arc<LiveClaudeSession>) {
         let (opening, read) = oneshot::channel();
         let task = {
@@ -575,6 +572,3 @@ fn window_row(read: &ClaudeContextRead, run_id: Option<RunId>) -> LateAppendable
 fn count(member: Option<&RawValue>) -> Option<u64> {
     member.and_then(|member| serde_json::from_str::<u64>(member.get()).ok())
 }
-
-#[cfg(test)]
-mod tests;

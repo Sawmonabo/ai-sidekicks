@@ -18,6 +18,8 @@ const BIND_CONTROLS_AVAILABLE: BindControlAvailability = { available: true };
  * A fail-closed projection of daemon-reported state, not an eligibility rule: the daemon alone
  * decides whether a bind is admissible. Lifecycle is checked before health, so a detached row
  * never reads as unreachable.
+ *
+ * @consumedBy the repository mount card's workspace binding control
  */
 export function readBindControlAvailability(mount: RepoMountReadResponse): BindControlAvailability {
   if (mount.state !== "attached") {

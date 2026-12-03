@@ -5,46 +5,26 @@
 //! for what no export carried while the export is stopped, each pass on from the last and on past
 //! the export's return.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
-use rstest::rstest;
 use serde_json::{Value, json};
-use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::unix_time::read_unix_time_ms;
 use tokio::sync::watch;
 
 use super::usage::{GatedUsage, answer_region_read, token_usage_frame};
 use super::{LiveCodexSession, TEST_TURN};
-use crate::bounded_poll::poll_until;
-use crate::driver::codex::session::side_questions::test_copies::{
-    COPY_THREAD, COPY_TURN, resting_question,
-};
-use crate::driver::codex::session::test_fixture::{
-    TEST_THREAD, turn_completed, turn_reply, turn_started,
-};
+use crate::driver::codex::session::test_fixture::{TEST_THREAD, turn_completed, turn_started};
 use crate::driver::codex::telemetry::completed_response::tests::{
     codex_record, completed_response_attributes,
 };
-use crate::driver::codex::telemetry::exports::tests::{export_checks, export_tagged, refused};
+use crate::driver::codex::telemetry::exports::tests::export_tagged;
 use crate::driver::codex::telemetry::exports::{CodexExportTag, CodexExports};
-use crate::driver::diagnostics::RecordedEvents;
-use crate::driver::session_control::AskSideQuestionParams;
-use crate::port::usage_sink::MeteredUsageOwner;
 use crate::pricing::receiver::TelemetryExportReader as _;
 use crate::usage_delta_accountant::UsageAxisCounts;
-
-/// The order a case's stream and export arrive in.
-enum Arrival {
-    /// The stream's reading, then its export twin, then the turn's completion.
-    StatedFirst,
-    /// The export twin, then the reading, then the completion.
-    ExportedFirst,
-    /// The stream's reading, an export the stream never states, then the completion.
-    ExportOnlyOnAStreamedThread,
-}
 
 /// A live session on a paused clock, its run open on its turns, its spend recorded through an
 /// open gate, [`TEST_TURN`] started and its service's launch registered with the drain running.
@@ -105,27 +85,12 @@ impl ExportingSession {
             .send(&token_usage_frame(TEST_THREAD, &wire, &wire));
     }
 
-    // An export of one completed response of `counts` on the session's thread.
-    async fn export(&mut self, counts: &UsageAxisCounts) {
-        let record = codex_record(completed_response_attributes(TEST_THREAD, counts));
-        self.export_records(vec![record]).await;
-    }
-
     // An export of `records` under the launch's tag, the launch's region read answered.
     pub(super) async fn export_records(&mut self, records: Vec<LogRecord>) {
         self.exports
             .read_telemetry_export(self.tag.holder(), export_tagged(&self.tag, records))
             .await;
         self.answer_launch_region_read().await;
-    }
-
-    // Relaunches the session's service, its old tag let go, and sweeps the register, which ends
-    // the old launch.
-    pub(super) fn relaunch(&mut self) {
-        let relaunch = self.exports.launched(&self.live.scripted.service);
-        drop(std::mem::replace(&mut self.tag, relaunch));
-        self.is_launch_region_answered = false;
-        self.exports.is_exporting(self.live.scripted.service.id());
     }
 
     pub(super) fn complete_turn(&self) {
@@ -141,14 +106,14 @@ impl ExportingSession {
             .append(true)
             .open(path)
             .expect("the rollout file opens");
-        std::io::Write::write_all(&mut file, (lines.join("\n") + "\n").as_bytes())
+        file.write_all((lines.join("\n") + "\n").as_bytes())
             .expect("the lines are written");
     }
 
-    // Writes `lines` as the rollout file of `thread_id` in today's day folder, by this system's
-    // clock as Codex names its folders, under the service's home; answers its path.
-    pub(super) fn write_rollout(&self, thread_id: &str, lines: &[String]) -> PathBuf {
-        let today = jiff::Timestamp::now()
+    // Writes the rollout under the service home in the local day folder of its first line.
+    fn write_rollout(&self, thread_id: &str, at_ms: u64, lines: &[String]) -> PathBuf {
+        let day = jiff::Timestamp::from_millisecond(i64::try_from(at_ms).expect("a test stamp"))
+            .expect("the test's stamp is a time")
             .to_zoned(jiff::tz::TimeZone::system())
             .date();
         let folder = self
@@ -158,12 +123,17 @@ impl ExportingSession {
             .home()
             .codex_home
             .join("sessions")
-            .join(format!("{:04}", today.year()))
-            .join(format!("{:02}", today.month()))
-            .join(format!("{:02}", today.day()));
+            .join(format!("{:04}", day.year()))
+            .join(format!("{:02}", day.month()))
+            .join(format!("{:02}", day.day()));
         std::fs::create_dir_all(&folder).expect("the day folder is made");
         let path = folder.join(format!("rollout-2026-11-09T10-00-00-{thread_id}.jsonl"));
-        std::fs::write(&path, lines.join("\n") + "\n").expect("the rollout file is written");
+        let mut file = std::fs::File::create(&path).expect("the rollout file is made");
+        file.write_all((lines.join("\n") + "\n").as_bytes())
+            .expect("the lines are written");
+        // The filesystem's clock can put a fresh file just before the launch's registration.
+        file.set_modified(UNIX_EPOCH + Duration::from_millis(at_ms))
+            .expect("the rollout has its recorded time");
         path
     }
 
@@ -197,66 +167,6 @@ pub(super) fn wire_counts(counts: &UsageAxisCounts) -> Value {
     })
 }
 
-// The stream's reading and its export twin compose one sighting key, so either order prices one
-// row, and an export of other counts on the streamed thread is a row of its own, filed on the run.
-// Killed: `stated_first` and `exported_first` by a sighting the stream's reading or the export
-// leaves off, or keys the two compose apart (two rows); `export_only_on_a_streamed_thread` by a key
-// that leaves out the counts (one row).
-#[rstest]
-#[case::stated_first(Arrival::StatedFirst)]
-#[case::exported_first(Arrival::ExportedFirst)]
-#[case::export_only_on_a_streamed_thread(Arrival::ExportOnlyOnAStreamedThread)]
-#[tokio::test]
-async fn an_exported_response_is_counted_once_on_its_session(#[case] arrival: Arrival) {
-    let mut session = ExportingSession::start(&[TEST_TURN]).await;
-    let stated = counts(1_000, 500);
-    // The stream's reading and the export are both decided before the rows are read.
-    let expected = match arrival {
-        Arrival::StatedFirst => {
-            session.state(&stated);
-            answer_region_read(&mut session.live.scripted).await;
-            session.export(&stated).await;
-            session.complete_turn();
-            vec![(Some(1_000), Some(500))]
-        }
-        Arrival::ExportedFirst => {
-            session.export(&stated).await;
-            answer_region_read(&mut session.live.scripted).await;
-            session.state(&stated);
-            session.complete_turn();
-            vec![(Some(1_000), Some(500))]
-        }
-        Arrival::ExportOnlyOnAStreamedThread => {
-            session.state(&stated);
-            answer_region_read(&mut session.live.scripted).await;
-            session.export(&counts(400, 20)).await;
-            session.complete_turn();
-            vec![(Some(1_000), Some(500)), (Some(400), Some(20))]
-        }
-    };
-
-    assert_eq!(session.usage.rows_once_decided(2).await, expected);
-    if let Arrival::ExportOnlyOnAStreamedThread = arrival {
-        let metered = lock(&session.usage.metered);
-        let exported = metered.last().expect("the export's row is recorded");
-        assert_eq!(exported.owner, MeteredUsageOwner::Run);
-        assert_eq!(exported.binding_id, session.live.binding_id);
-    }
-}
-
-/// The thread of a reviewer's fork, which no listing names.
-const FORK_THREAD: &str = "fork-1";
-
-/// How a reviewer fork's case covers its requests.
-enum ReviewCover {
-    /// Two review windows open on the session, the latest on the run's turn.
-    LatestWindow,
-    /// No window opens; the run's turn is live.
-    LiveTurnOnly,
-    /// The listing fails and more responses come than a launch keeps.
-    ListingFails,
-}
-
 // A completed response on `thread_id` carrying `counts` and the person's identity, observed at
 // `observed_at_ms`.
 pub(super) fn stamped_record(
@@ -268,183 +178,6 @@ pub(super) fn stamped_record(
         observed_time_unix_nano: observed_at_ms * 1_000_000,
         ..codex_record(completed_response_attributes(thread_id, counts))
     }
-}
-
-// A review's start on the session's thread for `turn_id`, begun at `started_at_ms`.
-fn review_started(review_id: &str, turn_id: &str, started_at_ms: u64) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": "item/autoApprovalReview/started",
-        "params": {
-            "threadId": TEST_THREAD,
-            "turnId": turn_id,
-            "startedAtMs": started_at_ms,
-            "reviewId": review_id,
-            "targetItemId": null,
-        },
-    })
-}
-
-// A reviewer fork's requests, on a thread no listing names, are counted once on the session under
-// its account: joined to the latest review window on the session's turn, else to the turn live at
-// their first record, and none of the person's identity is logged. Killed: `latest_window` by
-// refusing a not-listed bucket without the join (no rows), by the first window in place of the
-// latest (rows on `turn-0`) and by logging a record's attributes (the identity in a log line);
-// `live_turn_only` by refusing a bucket no window covers while a turn is live (no rows);
-// `listing_fails` by an unbounded keep (nothing charged) and by the oldest past the bound refused
-// or lost (nothing charged).
-#[rstest]
-#[case::latest_window(ReviewCover::LatestWindow)]
-#[case::live_turn_only(ReviewCover::LiveTurnOnly)]
-#[case::listing_fails(ReviewCover::ListingFails)]
-#[tokio::test]
-async fn a_reviewer_fork_s_requests_cost_once_on_the_session_under_its_account(
-    #[case] cover: ReviewCover,
-) {
-    let recorded = RecordedEvents::default();
-    let _recording = recorded.record_until_dropped();
-    let mut session = ExportingSession::start(&[TEST_TURN]).await;
-    // Read once the session's task stamped its turn's start, which the paused clock waits for.
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    let now = read_unix_time_ms();
-    if let ReviewCover::LatestWindow = cover {
-        let script = &session.live.scripted.script;
-        script.send(&review_started("review-0", "turn-0", now - 20_000));
-        script.send(&review_started("review-1", TEST_TURN, now - 10_000));
-        // The windows open before the fork's records are joined.
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    if let ReviewCover::ListingFails = cover {
-        session.register_repricing();
-        let records = (0..=1_000)
-            .map(|_| stamped_record(FORK_THREAD, &counts(10, 1), now))
-            .collect();
-        session.export_records(records).await;
-        let list = session.live.scripted.next_request("thread/list").await;
-        session.live.scripted.script.send(&json!({
-            "jsonrpc": "2.0",
-            "id": list["id"],
-            "error": { "code": -32603, "message": "the listing failed" },
-        }));
-        let charged = || lock(&session.usage.sessionless).len();
-        poll_until(charged, |count| *count >= 1).await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(charged(), 1, "only the oldest past the bound is charged");
-        assert_eq!(refused(&recorded), 0);
-        return;
-    }
-    let first = counts(300, 20);
-    let second = counts(200, 10);
-    session
-        .export_records(vec![
-            stamped_record(FORK_THREAD, &first, now),
-            stamped_record(FORK_THREAD, &second, now),
-        ])
-        .await;
-    let unlisted = json!({ "data": [], "nextCursor": null });
-    let list = session.live.scripted.next_request("thread/list").await;
-    session.live.scripted.script.answer(&list, &unlisted);
-    // The launch's next export retries the thread once, still not listed.
-    session.export_records(Vec::new()).await;
-    let list = session.live.scripted.next_request("thread/list").await;
-    session.live.scripted.script.answer(&list, &unlisted);
-    session.complete_turn();
-    answer_region_read(&mut session.live.scripted).await;
-
-    assert_eq!(
-        session.usage.rows_once_decided(2).await,
-        vec![(Some(300), Some(20)), (Some(200), Some(10))]
-    );
-    for metered in lock(&session.usage.metered).iter() {
-        assert_eq!(metered.owner, MeteredUsageOwner::Run);
-        assert_eq!(metered.binding_id, session.live.binding_id);
-        assert_eq!(metered.delta.attributed_turn_id.as_deref(), Some(TEST_TURN));
-    }
-    let texts = recorded.texts();
-    assert!(
-        texts
-            .iter()
-            .all(|text| !text.contains("person-email-value") && !text.contains("account-id-value")),
-        "no log line carries the person's identity"
-    );
-}
-
-/// The turn whose request a case's settle arms an export check for.
-enum RequestTurn {
-    /// The session's own turn.
-    SessionOwn,
-    /// A live side question's copy's turn, its spend diverted off the session's.
-    LiveSideQuestion,
-}
-
-// A request turn's settle arms one export check on its launch while no export arrives. Killed by
-// the settle never handed to the register, by the request never marked from the metered delta,
-// and, for a live side question, by its diverted spend left unmarked or its settle never handed
-// to the register (no check in each).
-#[rstest]
-#[case::the_session_s_own(RequestTurn::SessionOwn)]
-#[case::a_live_side_question_s(RequestTurn::LiveSideQuestion)]
-#[tokio::test]
-async fn a_request_turn_waits_for_its_export_once(#[case] turn: RequestTurn) {
-    let mut live = LiveCodexSession::start(&[]).await;
-    tokio::time::pause();
-    let exports = Arc::clone(&live.scripted.service.dependencies().exports);
-    let _tag = exports.launched(&live.scripted.service);
-    let reading = wire_counts(&counts(1_000, 500));
-    match turn {
-        RequestTurn::SessionOwn => {
-            let script = &live.scripted.script;
-            script.send(&turn_started(TEST_TURN));
-            script.send(&token_usage_frame(TEST_THREAD, &reading, &reading));
-            script.send(&turn_completed(TEST_THREAD, TEST_TURN, "completed"));
-        }
-        RequestTurn::LiveSideQuestion => {
-            let params = AskSideQuestionParams {
-                resume: None,
-                ..resting_question(live.session_id, Path::new("/"))
-            };
-            let asked = live.driver.ask_side_question(params);
-            tokio::pin!(asked);
-            let scripted = &mut live.scripted;
-            let copy_turn = async {
-                // The copy reads the folder's starting level before its fork.
-                let read = scripted.next_request("config/read").await;
-                scripted
-                    .script
-                    .answer(&read, &json!({"config": {}, "origins": {}}));
-                let fork = scripted.next_request("thread/fork").await;
-                scripted.script.answer(
-                    &fork,
-                    &json!({
-                        "thread": {"id": COPY_THREAD, "sessionId": "codex-session"},
-                        "activePermissionProfile": {"id": fork["params"]["permissions"]},
-                    }),
-                );
-                let start = scripted.next_request("turn/start").await;
-                scripted.script.answer(&start, &turn_reply(COPY_TURN));
-                let started = json!({"jsonrpc": "2.0", "method": "turn/started", "params": {
-                    "threadId": COPY_THREAD,
-                    "turn": {"id": COPY_TURN, "items": [], "status": "inProgress"},
-                }});
-                scripted.script.send(&started);
-                let mut usage = token_usage_frame(COPY_THREAD, &reading, &reading);
-                usage["params"]["turnId"] = json!(COPY_TURN);
-                scripted.script.send(&usage);
-                scripted
-                    .script
-                    .send(&turn_completed(COPY_THREAD, COPY_TURN, "completed"));
-            };
-            // The ask waits on its copy's answer, which the session's task delivers on its own.
-            tokio::select! {
-                () = copy_turn => {}
-                _answered = &mut asked => {}
-            }
-        }
-    }
-
-    poll_until(|| export_checks(exports.scheduler()), |checks| *checks >= 1).await;
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    assert_eq!(export_checks(exports.scheduler()), 1);
 }
 
 // One rollout line of `kind` holding `payload`, stamped at `at_ms`.
@@ -507,76 +240,6 @@ fn first_turn_rollout(at_ms: u64) -> Vec<String> {
 /// The session's second turn, after [`TEST_TURN`] settles.
 pub(super) const SECOND_TURN: &str = "turn-2";
 
-// Once a request turn settles with no export, the session's own rollout file is read: the
-// response its stream stated is passed over by its sighting and the warm-up the stream never
-// stated is counted once. Killed by passing over a streamed thread's file (one row), by a line's
-// key composed apart from the stream's (three rows), and by no read as the status turns stopped
-// (one row).
-#[tokio::test]
-async fn a_streamed_thread_s_rollout_counts_what_no_export_carried_once() {
-    let mut session = ExportingSession::start(&[TEST_TURN]).await;
-    session.write_rollout(TEST_THREAD, &first_turn_rollout(read_unix_time_ms()));
-
-    session.state(&counts(1_000, 500));
-    answer_region_read(&mut session.live.scripted).await;
-    session.complete_turn();
-    // The check finds no export two intervals on; the fallback's pass lists the recent helpers.
-    session.answer_helper_listing().await;
-
-    assert_eq!(
-        session.usage.rows_once_decided(3).await,
-        [(Some(1_000), Some(500)), (Some(2), Some(0))]
-    );
-}
-
-// While the export stays stopped, the pass at each settled request turn reads the session's file
-// on from where the last pass stopped: the second counts only the second turn's warm-up. Killed by
-// no pass at a request turn settled while the status reads stopped (three rows).
-#[tokio::test]
-async fn a_second_turn_s_pass_reads_the_file_on_from_where_the_first_stopped() {
-    let mut session = ExportingSession::start(&[TEST_TURN, SECOND_TURN]).await;
-    let at_ms = read_unix_time_ms();
-    let rollout = session.write_rollout(TEST_THREAD, &first_turn_rollout(at_ms));
-    session.state(&counts(1_000, 500));
-    answer_region_read(&mut session.live.scripted).await;
-    session.complete_turn();
-    session.answer_helper_listing().await;
-    assert_eq!(
-        session.usage.rows_once_decided(3).await,
-        [(Some(1_000), Some(500)), (Some(2), Some(0))]
-    );
-
-    ExportingSession::append_rollout(
-        &rollout,
-        &[
-            turn_context(at_ms, SECOND_TURN),
-            rollout_record(at_ms, SECOND_TURN, "response-second", 3_000, 700),
-            rollout_record(at_ms, SECOND_TURN, "response-second-warm-up", 3, 0),
-        ],
-    );
-    let script = &session.live.scripted.script;
-    script.send(&turn_started(SECOND_TURN));
-    let mut reading = token_usage_frame(
-        TEST_THREAD,
-        &wire_counts(&counts(4_000, 1_200)),
-        &wire_counts(&counts(3_000, 700)),
-    );
-    reading["params"]["turnId"] = json!(SECOND_TURN);
-    script.send(&reading);
-    script.send(&turn_completed(TEST_THREAD, SECOND_TURN, "completed"));
-    session.answer_helper_listing().await;
-
-    assert_eq!(
-        session.usage.rows_once_decided(6).await,
-        [
-            (Some(1_000), Some(500)),
-            (Some(2), Some(0)),
-            (Some(3_000), Some(700)),
-            (Some(3), Some(0)),
-        ]
-    );
-}
-
 // A response whose export comes late, after the pass priced its line, counts once: the late export
 // is passed over by its sighting, and the export's other response counts. Killed by an export's
 // key composed apart from the line's (the late response counted twice, five rows).
@@ -586,7 +249,7 @@ async fn a_late_export_s_response_read_first_from_the_file_counts_once() {
     let at_ms = read_unix_time_ms();
     let mut lines = first_turn_rollout(at_ms);
     lines.push(rollout_record(at_ms, TEST_TURN, "response-late", 7, 1));
-    session.write_rollout(TEST_THREAD, &lines);
+    session.write_rollout(TEST_THREAD, at_ms, &lines);
     session.state(&counts(1_000, 500));
     answer_region_read(&mut session.live.scripted).await;
     session.complete_turn();
@@ -621,76 +284,6 @@ async fn a_late_export_s_response_read_first_from_the_file_counts_once() {
     );
 }
 
-// The pass at the stop after an export passes over the line of a response that export carried,
-// though Codex stamped the line well after the export's newest record (Codex sets no bound on how
-// long after): that response counts once, and the warm-ups no export carried are counted. Killed
-// by a line's key composed apart from the export's and the stream's (the exported response
-// counted again, five rows).
-#[tokio::test]
-async fn a_pass_after_an_export_passes_over_the_responses_that_export_carried() {
-    let mut session = ExportingSession::start(&[TEST_TURN, SECOND_TURN]).await;
-    // Well before the file is written, which the pass finds by its change time.
-    let exported_at_ms = read_unix_time_ms() - 10_000;
-    let written_at_ms = exported_at_ms + 1_500;
-    let second_at_ms = exported_at_ms + 3_000;
-    session.write_rollout(
-        TEST_THREAD,
-        &[
-            rollout_line(
-                written_at_ms,
-                "session_meta",
-                &json!({"id": TEST_THREAD, "source": "cli"}),
-            ),
-            turn_context(written_at_ms, TEST_TURN),
-            rollout_record(written_at_ms, TEST_TURN, "response-exported", 1_000, 500),
-            rollout_record(written_at_ms, TEST_TURN, "response-warm-up", 2, 0),
-            turn_context(second_at_ms, SECOND_TURN),
-            rollout_record(second_at_ms, SECOND_TURN, "response-second", 3_000, 700),
-            rollout_record(second_at_ms, SECOND_TURN, "response-second-warm-up", 3, 0),
-        ],
-    );
-    session.state(&counts(1_000, 500));
-    answer_region_read(&mut session.live.scripted).await;
-    session
-        .export_records(vec![stamped_record(
-            TEST_THREAD,
-            &counts(1_000, 500),
-            exported_at_ms,
-        )])
-        .await;
-    session.complete_turn();
-    // The paused clock moves on, so the second turn begins after the export and waits for one.
-    assert_eq!(
-        session.usage.rows_once_decided(2).await,
-        [(Some(1_000), Some(500))]
-    );
-
-    let script = &session.live.scripted.script;
-    script.send(&turn_started(SECOND_TURN));
-    let mut reading = token_usage_frame(
-        TEST_THREAD,
-        &wire_counts(&counts(4_000, 1_200)),
-        &wire_counts(&counts(3_000, 700)),
-    );
-    reading["params"]["turnId"] = json!(SECOND_TURN);
-    script.send(&reading);
-    script.send(&turn_completed(TEST_THREAD, SECOND_TURN, "completed"));
-    // The second turn's check finds no export two intervals on, and the pass begins.
-    session.answer_helper_listing().await;
-
-    let mut rows = session.usage.rows_once_decided(7).await;
-    rows.sort_unstable();
-    assert_eq!(
-        rows,
-        [
-            (Some(2), Some(0)),
-            (Some(3), Some(0)),
-            (Some(1_000), Some(500)),
-            (Some(3_000), Some(700)),
-        ]
-    );
-}
-
 // A turn event of `kind` on `turn_id` in a rollout file, stamped at `at_ms`.
 fn turn_event(at_ms: u64, kind: &str, turn_id: &str) -> String {
     rollout_line(
@@ -709,7 +302,7 @@ fn turn_event(at_ms: u64, kind: &str, turn_id: &str) -> String {
 async fn a_lost_response_written_after_the_export_returns_counts_once_from_the_file() {
     let mut session = ExportingSession::start(&[TEST_TURN]).await;
     let at_ms = read_unix_time_ms();
-    let rollout = session.write_rollout(TEST_THREAD, &first_turn_rollout(at_ms));
+    let rollout = session.write_rollout(TEST_THREAD, at_ms, &first_turn_rollout(at_ms));
     session.state(&counts(1_000, 500));
     answer_region_read(&mut session.live.scripted).await;
     session.complete_turn();

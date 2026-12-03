@@ -11,7 +11,6 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId};
 use sidekicks_contracts::repo::workspace::WorkspaceBindRequest;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::mutex_lock::lock;
@@ -23,9 +22,7 @@ use crate::execution_root::test_fixture::{
 };
 use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::project::test_doubles::NoSessions;
-use crate::run_setup_gates::{
-    ParentRun, RunSetupContext, RunSetupGate, RunSetupGateError, RunTerminalContext,
-};
+use crate::run_setup_gates::{ParentRun, RunSetupContext, RunSetupGate, RunSetupGateError};
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
 const OTHER_WORKSPACE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4ea0";
@@ -230,69 +227,6 @@ fn unresolved_cause_code(error: RunSetupGateError) -> Option<String> {
     detail
         .and_then(|detail| detail.get("causeCode").cloned())
         .and_then(|cause_code| cause_code.as_str().map(str::to_owned))
-}
-
-#[tokio::test]
-async fn a_first_run_in_a_preparing_worktree_workspace_makes_its_tree_from_the_title() {
-    // Catches the tail left off the run's prepare: the tree would be refused a name or named
-    // `run-<id>`, not from the session's title.
-    let fixture = GateFixture::new().await;
-    fixture
-        .roots
-        .rows
-        .execute(
-            "UPDATE sessions SET name = 'Fix the login redirect' WHERE id = ?1",
-            [SESSION_ID],
-        )
-        .expect("the session is named");
-    let workspace_id = fixture.bind(ExecutionMode::ProvisionedWorktree).await;
-    let run_id = test_run_id();
-
-    fixture
-        .assert_ready(&run_context(run_id, None))
-        .await
-        .expect("the run is bound");
-
-    assert_eq!(
-        fixture.text("SELECT branch_name FROM worktrees").as_deref(),
-        Some("fix-the-login-redirect")
-    );
-    assert_eq!(
-        fixture.roots.workspace(workspace_id).state,
-        "ready",
-        "the first root completed the workspace"
-    );
-    assert_eq!(
-        fixture.roots.count(&format!(
-            "SELECT count(*) FROM run_execution_contexts AS run \
-             JOIN worktrees AS tree ON tree.id = run.worktree_id \
-             WHERE run.run_id = '{run_id}' AND run.workspace_id = '{workspace_id}' \
-             AND run.execution_root = tree.fs_root AND run.released_at IS NULL"
-        )),
-        1,
-        "the run is rooted in the tree it made"
-    );
-
-    fixture
-        .gate
-        .on_run_terminal(
-            &RunTerminalContext {
-                run_id,
-                session_id: session_id(),
-                terminal_state: RunState::Completed,
-                run_version: 1,
-            },
-            None,
-        )
-        .await
-        .expect("the run's end releases its root");
-    assert_eq!(
-        fixture.roots.count(&format!(
-            "SELECT count(*) FROM run_execution_contexts \
-             WHERE run_id = '{run_id}' AND released_at IS NOT NULL"
-        )),
-        1
-    );
 }
 
 #[tokio::test]

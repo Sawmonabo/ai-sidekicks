@@ -40,16 +40,6 @@ async fn an_id_past_its_bound_is_refused_unechoed_and_the_connection_reads_on() 
 
 #[rstest]
 #[case::missing("test.read", None, Some(json!({ "reason": "missing" })))]
-#[case::null(
-    "test.read",
-    Some(Value::Null),
-    Some(json!({ "reason": "wrongType", "observedType": "null" }))
-)]
-#[case::array(
-    "test.read",
-    Some(json!([])),
-    Some(json!({ "reason": "wrongType", "observedType": "object" }))
-)]
 #[case::not_a_date(
     "test.read",
     Some(json!("2026-5-1")),

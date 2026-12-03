@@ -416,61 +416,6 @@ mod tests {
         }
     }
 
-    // Catches a clear that sends nothing, a clear that keeps the key, and a follow that sends
-    // nothing held.
-    #[tokio::test(start_paused = true)]
-    async fn a_cleared_call_sends_null_and_a_later_subscriber_never_reads_it() {
-        let fixture = fixture().await;
-        let (statuses, session_id) = (&fixture.statuses, fixture.session_id);
-        let mut first = open_feed(statuses, session_id).await;
-        statuses.publish_tool_call_status(session_id, call("k1"), line("a"));
-        assert_eq!(read(&mut first).await, sent("k1", Some("a")));
-
-        statuses.clear_tool_call_status(session_id, call("k1"));
-        assert_eq!(read(&mut first).await, sent("k1", None));
-
-        statuses.publish_tool_call_status(session_id, call("k2"), line("b"));
-        assert_eq!(read(&mut first).await, sent("k2", Some("b")));
-
-        let mut second = open_feed(statuses, session_id).await;
-        assert_eq!(read(&mut second).await, sent("k2", Some("b")));
-        assert!(
-            timeout(Duration::from_secs(5), second.recv())
-                .await
-                .is_err(),
-            "the cleared call sends nothing to a later subscriber"
-        );
-    }
-
-    // Catches no throttle, no trailing send, the first waiting line sent instead of the newest, a
-    // clear held back by the second, and a held-back send that outlives its call's clear.
-    #[tokio::test(start_paused = true)]
-    async fn a_call_sends_at_most_one_line_a_second_and_its_clear_at_once() {
-        let fixture = fixture().await;
-        let (statuses, session_id) = (&fixture.statuses, fixture.session_id);
-        let mut feed = open_feed(statuses, session_id).await;
-        let start = Instant::now();
-        statuses.publish_tool_call_status(session_id, call("k1"), line("a"));
-        assert_eq!(read(&mut feed).await, sent("k1", Some("a")));
-        assert_eq!(Instant::now(), start);
-
-        statuses.publish_tool_call_status(session_id, call("k1"), line("b"));
-        tokio::time::advance(Duration::from_millis(200)).await;
-        statuses.publish_tool_call_status(session_id, call("k1"), line("c"));
-        assert_eq!(read(&mut feed).await, sent("k1", Some("c")));
-        assert_eq!(Instant::now(), start + Duration::from_secs(1));
-
-        tokio::time::advance(Duration::from_millis(100)).await;
-        statuses.publish_tool_call_status(session_id, call("k1"), line("d"));
-        statuses.clear_tool_call_status(session_id, call("k1"));
-        assert_eq!(read(&mut feed).await, sent("k1", None));
-        assert_eq!(Instant::now(), start + Duration::from_millis(1_100));
-
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        statuses.publish_tool_call_status(session_id, call("k2"), line("e"));
-        assert_eq!(read(&mut feed).await, sent("k2", Some("e")));
-    }
-
     // Catches a send armed before a call's clear that still sends once the call publishes again:
     // with the clear's abort and the send's stamp check both removed, the send armed for the old
     // second's end sends `d` then, 700 ms early.

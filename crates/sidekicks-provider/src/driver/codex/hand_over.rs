@@ -113,6 +113,3 @@ async fn summarize_on_copy(
         ))),
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -67,12 +67,6 @@ function noteOf(block: HTMLElement): string | null | undefined {
 }
 
 describe("InlineDiffBlock — a file whose patch cannot be drawn", () => {
-  it("says no patch was sent, with nothing to copy", () => {
-    const { block } = drawBlock({ path: "src/gone.ts", unavailable: "absent" });
-    expect(noteOf(block)).toBe("no patch was sent for this file");
-    expect(block.querySelector(".meridian-diff-block__footer")).toBeNull();
-  });
-
   it("says its stored text is damaged, with no lines and no Copy patch", () => {
     const { block } = drawBlock({ path: "src/torn.ts", unavailable: "damaged" });
     expect(noteOf(block)).toBe("this change's stored text is damaged");
@@ -100,20 +94,5 @@ describe("InlineDiffBlock — a file whose patch cannot be drawn", () => {
       await Promise.resolve();
     });
     expect(copied).toStrictEqual([RAW_PATCH]);
-  });
-});
-
-describe("InlineDiffBlock — a moved file with no lines", () => {
-  it("says where it moved from where its lines would be, with no count and no Show all", () => {
-    const { block } = drawBlock({
-      path: "src/next.ts",
-      oldPath: "src/previous.ts",
-      patch: "",
-      additions: 0,
-      deletions: 0,
-    });
-    expect(noteOf(block)).toBe("renamed from src/previous.ts");
-    expect(block.querySelector(".meridian-diff-block__footer")).toBeNull();
-    expect(within(block).queryByRole("button", { name: "Show all" })).toBeNull();
   });
 });

@@ -4,9 +4,13 @@
 
 import { describe, expect, it } from "vitest";
 
-import { UNREPRESENTABLE_VALUE_TEXT } from "./errors.js";
+import {
+  readWireErrorEnvelopeWithCode,
+  UNREPRESENTABLE_VALUE_TEXT,
+  wireRejectionToError,
+} from "./errors.js";
 import { everyTrapThrows, nullPrototypeValue } from "./errors.test-support.js";
-import { RefusalError, isRefusal, refuse } from "../refusal/contract.js";
+import { RefusalError, refuse } from "../refusal/contract.js";
 import { normalizeWireRejection } from "./rejection.js";
 
 describe("normalizeWireRejection — the refusing side's own code survives", () => {
@@ -51,39 +55,17 @@ describe("normalizeWireRejection — the refusing side's own code survives", () 
   });
 });
 
-describe("normalizeWireRejection — total against a value that fights back", () => {
-  it.each([
-    ["undefined", undefined],
-    ["null", null],
-    ["a string", "the call failed"],
-    ["a number", 42],
-    ["a symbol", Symbol("thrown")],
-    ["a plain object", { unexpected: true }],
-    ["an array", [1, 2, 3]],
-    ["a function", () => undefined],
-  ])("answers a refusal for %s", (_label, thrown) => {
-    const refusal = normalizeWireRejection("browser", thrown);
-    expect(isRefusal(refusal)).toBe(true);
-    expect(refusal.code).toBe("browser-call-failed");
-    expect(refusal.origin).toBe("browser");
-  });
-
-  it("answers a refusal for a null-prototype object, where String(...) throws", () => {
-    const value = nullPrototypeValue();
+it("leaves a total failure path when rejected objects throw during inspection", () => {
+  for (const value of [nullPrototypeValue(), everyTrapThrows()]) {
     expect(() => String(value)).toThrow();
-    const refusal = normalizeWireRejection("browser", value);
-    expect(refusal.code).toBe("browser-call-failed");
-    expect(refusal.detail).toBe("[unrepresentable value]");
-  });
-
-  it("answers a refusal for a Proxy whose every trap throws, prototype included", () => {
-    const hostile = everyTrapThrows();
-    expect(() => hostile instanceof Error).toThrow();
-    const refusal = normalizeWireRejection("browser", hostile);
-    expect(refusal.code).toBe("browser-call-failed");
-    expect(refusal.origin).toBe("browser");
-    expect(typeof refusal.detail).toBe("string");
-  });
+    expect(readWireErrorEnvelopeWithCode(value, "repoMount.notFound")).toBeUndefined();
+    expect(wireRejectionToError(value).message).toBe(UNREPRESENTABLE_VALUE_TEXT);
+    expect(normalizeWireRejection("browser", value)).toMatchObject({
+      origin: "browser",
+      code: "browser-call-failed",
+      detail: UNREPRESENTABLE_VALUE_TEXT,
+    });
+  }
 });
 
 // What may stand in the detail sentence: never the refused value, which may be user content. A

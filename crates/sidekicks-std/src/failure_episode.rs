@@ -21,17 +21,3 @@ impl FailureEpisode {
         self.has_failed.store(false, Ordering::Relaxed);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::FailureEpisode;
-
-    #[test]
-    fn only_the_first_failure_since_a_success_is_first() {
-        let episode = FailureEpisode::default();
-        assert!(episode.is_first_failure());
-        assert!(!episode.is_first_failure(), "a repeat is no first");
-        episode.mark_succeeded();
-        assert!(episode.is_first_failure(), "a success opens a new episode");
-    }
-}

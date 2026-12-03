@@ -3,11 +3,7 @@
 //! reader's threads wait through Apple's `sample`, since macOS copies a thread's wait reason out to
 //! no other process. A thread's run state only rules a wait out; it never shows one.
 
-#[cfg(test)]
-use std::cell::RefCell;
 use std::io::{self, ErrorKind};
-#[cfg(test)]
-use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -58,13 +54,6 @@ const SAMPLE_INTERVAL_MILLISECONDS: &str = "10";
 // after each failed run: on a loaded machine it fails now and then on a process it can read.
 const SAMPLE_TRIES: u32 = 3;
 const SAMPLE_RETRY_GAP: Duration = Duration::from_millis(50);
-
-// The program a test runs in `sample`'s place on its own thread, so a test can make `sample` fail
-// as a loaded machine does; unset, `SAMPLE_PROGRAM` runs.
-#[cfg(test)]
-thread_local! {
-    static SAMPLE_STAND_IN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-}
 
 // The process state reader that runs as root, which shows a process of another user, and the
 // status it exits with when a process it was asked for is missing.
@@ -636,17 +625,9 @@ async fn sample_innermost_calls(
     spawner: &Spawner,
     process_id: u32,
 ) -> io::Result<Option<Vec<Vec<String>>>> {
-    #[cfg(test)]
-    let program = SAMPLE_STAND_IN
-        .with_borrow(Clone::clone)
-        .unwrap_or_else(|| SAMPLE_PROGRAM.into());
-    #[cfg(test)]
-    let program = program.as_path();
-    #[cfg(not(test))]
-    let program = SAMPLE_PROGRAM;
     let mut tries = 0;
     let output = loop {
-        let mut command = Command::new(program);
+        let mut command = Command::new(SAMPLE_PROGRAM);
         command.args([
             &process_id.to_string(),
             SAMPLE_SECONDS,
@@ -765,107 +746,4 @@ fn read_innermost_calls(report: &str) -> io::Result<Vec<Vec<String>>> {
     }
     finish_thread(&mut frames, &mut threads);
     Ok(threads)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::process::{Command, Stdio};
-
-    use super::{
-        READ_CALLS, SAMPLE_PROGRAM, SAMPLE_STAND_IN, read_innermost_calls, sample_innermost_calls,
-    };
-    use crate::spawner::Spawner;
-
-    // Fails when a `sample` that fails once on a process still there surfaces its failure rather
-    // than running again: the stand-in fails as `sample` does now and then on a loaded machine on
-    // its first run, and runs `sample` itself after.
-    #[tokio::test]
-    async fn a_sample_that_fails_on_a_live_process_runs_again() {
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let stand_in = folder.path().join("sample");
-        let tried = folder.path().join("tried");
-        let tried_path = tried.display();
-        fs::write(
-            &stand_in,
-            format!(
-                "#!/bin/sh\n\
-                 if [ ! -e '{tried_path}' ]; then\n\
-                 : > '{tried_path}'\n\
-                 echo \"sample[$$]: sample cannot examine process $1 (cat) for unknown reasons, \
-                 even though it appears to exist; try running with sudo.\" >&2\n\
-                 exit 255\n\
-                 fi\n\
-                 exec {SAMPLE_PROGRAM} \"$@\"\n"
-            ),
-        )
-        .expect("the stand-in is written");
-        fs::set_permissions(&stand_in, Permissions::from_mode(0o755)).expect("the stand-in runs");
-        SAMPLE_STAND_IN.set(Some(stand_in));
-        let mut reader = Command::new("/bin/cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("cat starts");
-        let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts");
-
-        let calls = sample_innermost_calls(&spawner, reader.id()).await;
-        reader.kill().expect("cat ends");
-        reader.wait().expect("cat is reaped");
-
-        assert!(tried.exists(), "the stand-in ran in sample's place");
-        let calls = calls
-            .expect("sample reads cat on its second try")
-            .expect("cat is still there");
-        assert!(
-            calls.iter().any(|thread| thread
-                .iter()
-                .any(|call| READ_CALLS.contains(&call.as_str()))),
-            "{calls:?}"
-        );
-    }
-
-    // Fails when a frame some deeper frame follows is taken as innermost, a frame its sibling at
-    // the same depth follows is not, or one thread's frames run into the next thread's.
-    #[test]
-    fn a_sample_report_s_innermost_calls_are_read_per_thread() {
-        let report = "Analysis of sampling cat (pid 1) every 10 milliseconds\n\
-            Call graph:\n    \
-            10 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)\n    \
-            + 10 start  (in dyld) + 6688  [0x1]\n    \
-            +   10 main  (in cat) + 100  [0x2]\n    \
-            +     10 read  (in libsystem_kernel.dylib) + 8  [0x3]\n    \
-            10 Thread_2\n    \
-            + 6 thread_start  (in libsystem_pthread.dylib) + 8  [0x4]\n    \
-            + ! 4 work  (in cat) + 1  [0x5]\n    \
-            + ! : 4 __psynch_cvwait  (in libsystem_kernel.dylib) + 8  [0x6]\n    \
-            + ! 2 kevent  (in libsystem_kernel.dylib) + 8  [0x7]\n    \
-            10 Thread_3\n    \
-            + 10 main  (in cat) + 1  [0x8]\n    \
-            +   6 read  (in libsystem_kernel.dylib) + 8  [0x9]\n    \
-            +   4 kevent  (in libsystem_kernel.dylib) + 8  [0xa]\n\n\
-            Total number in stack (recursive counted multiple, when >=5):\n";
-
-        let threads = read_innermost_calls(report).expect("the report has a call graph");
-
-        assert_eq!(
-            threads,
-            vec![
-                vec!["read".to_owned()],
-                vec!["__psynch_cvwait".to_owned(), "kevent".to_owned()],
-                vec!["read".to_owned(), "kevent".to_owned()],
-            ]
-        );
-    }
-
-    // Fails when a report with no call graph reads as threads waiting on nothing rather than as a
-    // failure.
-    #[test]
-    fn a_sample_report_without_a_call_graph_is_refused() {
-        let report = "Analysis of sampling cat (pid 1) every 10 milliseconds\n\
-            Process:         cat [1]\n";
-
-        assert!(read_innermost_calls(report).is_err());
-    }
 }

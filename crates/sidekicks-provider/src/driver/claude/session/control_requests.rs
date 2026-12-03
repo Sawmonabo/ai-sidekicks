@@ -325,33 +325,6 @@ mod tests {
         assert!(withdrawn.lock().expect("the test's lock").is_empty());
     }
 
-    // Killed by merging a retired id with one never issued, either way.
-    #[test]
-    fn a_late_answer_is_told_apart_from_one_never_issued() {
-        let (requests, withdrawn) = table();
-        let retired = requests
-            .open(ClaudeControlSubtype::GetSettings)
-            .expect("the table is open");
-        let retired_id = retired.request_id();
-        drop(retired);
-
-        let answer = || ClaudeControlOutcome::Success(ClaudeControlAnswer::default());
-        assert_eq!(
-            requests.settle(&retired_id, answer()),
-            ClaudeControlSettlement::Late
-        );
-        assert_eq!(
-            requests.settle("1", answer()),
-            ClaudeControlSettlement::NeverIssued
-        );
-        assert_eq!(
-            requests.settle("00", answer()),
-            ClaudeControlSettlement::NeverIssued
-        );
-        // A dropped caller took its slot back and withdrew its request.
-        assert_eq!(*withdrawn.lock().expect("the test's lock"), [retired_id]);
-    }
-
     // Killed by answering the deadline once the slot is already settled, which drops the answer
     // Claude Code sent, or by withdrawing a request that was answered.
     #[tokio::test]

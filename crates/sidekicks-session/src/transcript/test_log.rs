@@ -1,14 +1,14 @@
 //! A session's log for the transcript's tests: the store's session test log with its runs stored
 //! beside its events, the run and turn events the transcript reads, and the rows it damages.
 
-#[cfg(test)]
-use rusqlite::ToSql;
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 use sidekicks_contracts::run::id::RunId;
+#[cfg(test)]
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::attachment::write;
 #[cfg(test)]
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -16,6 +16,10 @@ use sidekicks_store::database::schema::SchemaParts;
 use sidekicks_store::events::test_log::SessionTestLog;
 
 use crate::transcript::block_cut::{ChildStartsParse, MARKDOWN_PARSE};
+#[cfg(test)]
+use crate::transcript::body::starts_cache::BlockCuts;
+#[cfg(test)]
+use crate::transcript::body::{BodyReadError, read_row_body};
 
 /// A text [`stalling_parse`] stalls on.
 pub const STALLING_TEXT: &str = "THE-BLOCK-CUT-STALLS-HERE";
@@ -48,6 +52,27 @@ impl TranscriptTestLog {
         };
         log.store_run(log.session_log.run_id, None, "running");
         log
+    }
+
+    /// Reads a body's wire part from the log, sharing the supplied cache across offsets.
+    #[cfg(test)]
+    pub(crate) fn read_body_part(
+        &self,
+        row_id: &str,
+        offset: u64,
+        block_cuts: &BlockCuts,
+    ) -> Result<Value, BodyReadError> {
+        let part = read_row_body(
+            &self.session_log.reader(),
+            &|_: &SessionId| None,
+            &self.session_log.session_id,
+            row_id,
+            offset,
+            MARKDOWN_PARSE,
+            block_cuts,
+        )?
+        .expect("the test's row is present");
+        Ok(wire_message(&part).0)
     }
 
     /// Stores `run_id` in the runs table in `state`, a child of `parent_run_id` where it names one.
@@ -143,74 +168,6 @@ impl TranscriptTestLog {
             None,
         )
     }
-
-    /// Damages the row at `sequence` as `damage` says, its payload still valid JSON.
-    #[cfg(test)]
-    pub(crate) fn damage_row(&self, sequence: i64, damage: RowDamage) {
-        match damage {
-            RowDamage::Encoding => self.set_payload_value(sequence, "$.contentEncoding", "zstdx"),
-            RowDamage::EncodingByte => self.flip_encoding_high_bit(sequence),
-            RowDamage::Length => self.set_payload_value(sequence, "$.contentLength", "many"),
-            RowDamage::ToolName => self.set_payload_value(sequence, "$.toolName", 5),
-            RowDamage::Frame(frame) => self.session_log.damage_frame(sequence, frame),
-        }
-    }
-
-    // Sets the payload value at the JSON `path` of the row at `sequence` to `value`.
-    #[cfg(test)]
-    fn set_payload_value(&self, sequence: i64, path: &str, value: impl ToSql) {
-        self.session_log
-            .writer
-            .execute(
-                "UPDATE session_events SET payload = json_set(payload, ?1, ?2) WHERE sequence = ?3",
-                params![path, value, sequence],
-            )
-            .expect("the payload is written");
-    }
-
-    // Flips the high bit of the `z` in the `"zstd"` the payload of the row at `sequence` names, so
-    // that text is no longer UTF-8; fails the test when the payload names no `zstd` encoding.
-    #[cfg(test)]
-    fn flip_encoding_high_bit(&self, sequence: i64) {
-        self.session_log
-            .writer
-            .execute(
-                "UPDATE session_events SET payload = CAST(replace(CAST(payload AS BLOB), \
-                 CAST('\"zstd\"' AS BLOB), X'22FA73746422') AS TEXT) WHERE sequence = ?1",
-                [sequence],
-            )
-            .expect("the payload is written");
-        let is_flipped: bool = self
-            .session_log
-            .writer
-            .query_row(
-                "SELECT json_valid(payload) AND instr(CAST(payload AS BLOB), X'22FA73746422') > 0 \
-                 FROM session_events WHERE sequence = ?1",
-                [sequence],
-                |row| row.get(0),
-            )
-            .expect("the payload reads");
-        assert!(
-            is_flipped,
-            "the payload names the zstd encoding and still parses"
-        );
-    }
-}
-
-/// How a test damages a log row after it was written, its payload still valid JSON.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum RowDamage {
-    /// Its payload names an encoding no build writes.
-    Encoding,
-    /// Its payload's `zstd` encoding has one bit flipped, so that text is not UTF-8.
-    EncodingByte,
-    /// Its payload states its length as text.
-    Length,
-    /// Its payload names its tool with a number.
-    ToolName,
-    /// Its stored body fails the checksum of the frame at this place, counted from 0.
-    Frame(usize),
 }
 
 /// `value` as the wire writes it, its byte members as their placeholders, beside its attachments.

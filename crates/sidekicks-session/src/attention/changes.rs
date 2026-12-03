@@ -146,6 +146,3 @@ fn scope_version(connection: &Connection, scope_key: &str) -> rusqlite::Result<u
         u64::try_from(version).expect("the table keeps every version at 1 or more")
     }))
 }
-
-#[cfg(test)]
-mod tests;

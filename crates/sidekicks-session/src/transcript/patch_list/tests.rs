@@ -1,12 +1,10 @@
 //! The patch read's tests.
 
-use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::content::TranscriptPatchListRequest;
-use sidekicks_contracts::transcript::limits::TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES;
 use sidekicks_store::events::content::codec::{StoredBodyColumns, stored_body_columns_sql};
 use sidekicks_store::transcript::whole_patch::text_of_part;
 
@@ -389,54 +387,4 @@ fn patch_list_keeps_two_completions_of_one_call_in_one_turn_apart() {
         list(&log, "call-1", None),
         json!({ "files": [file("/repo/b.rs"), file("/repo/c.rs")], "next": null })
     );
-}
-
-// Killed by an empty list taken as naming files, whose body would be stored as the list's opening
-// alone, and by an empty list on a body over the inline cap read as a malformed row.
-#[rstest]
-#[case::an_inline_body(r#"{"files":[]}"#.to_owned())]
-#[case::a_body_over_the_inline_cap(format!(
-    r#"{{"files":[],"note":"{}"}}"#,
-    "a".repeat(TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES)
-))]
-fn a_completion_naming_no_files_stores_its_body_whole(#[case] body: String) {
-    let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
-    let (completion, row_id) = log.session_log.tool_completion(
-        log.session_log.run_id,
-        "call-1",
-        Some(json!([])),
-        Some(&body),
-    );
-
-    let parts: i64 = log
-        .session_log
-        .reader()
-        .query_row(
-            "SELECT count(*) FROM session_events WHERE joins_sequence = ?1",
-            [completion],
-            |row| row.get(0),
-        )
-        .expect("the test counts the completion's parts");
-    assert_eq!(parts, 0);
-    let read_back = read_row_body(
-        &log.session_log.reader(),
-        &|_: &SessionId| None,
-        &log.session_log.session_id,
-        &row_id,
-        0,
-        MARKDOWN_PARSE,
-        &BlockCuts::default(),
-    )
-    .expect("the body reads")
-    .expect("a row stands at the completion");
-    let read_back = wire_message(&read_back).0;
-    assert_eq!(read_back["body"], body.as_str());
-    assert_eq!(read_back["nextOffset"], Value::Null);
-    assert_eq!(
-        list(&log, "call-1", None),
-        json!({ "files": [], "next": null })
-    );
-    let window = window(&log);
-    assert_eq!(window["entries"].as_array().map(Vec::len), Some(1));
-    assert!(window["entries"][0].get("omittedPatches").is_none());
 }

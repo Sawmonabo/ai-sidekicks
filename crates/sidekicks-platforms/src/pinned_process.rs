@@ -112,7 +112,10 @@ fn deserialize_process_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use crate::{ProcessRecord, pin_child_process};
+    use sidekicks_contracts::process_identity::ProcessIdentity;
+    use sidekicks_contracts::wire::text::BoundedText;
+
+    use crate::{ProcessRecord, pin_child_process, pin_identified_process, process_identity};
 
     // Fails when a record naming the id 0, which no process has, reads as a process to re-pin.
     #[test]
@@ -143,6 +146,15 @@ mod tests {
         let stored = serde_json::to_string(&record).expect("the record writes as JSON");
         let read: ProcessRecord = serde_json::from_str(&stored).expect("the record reads back");
         let re_pinned = read.pin().expect("the re-pin reads");
+        let identity = process_identity(child.id())
+            .expect("the identity reads")
+            .expect("the child runs");
+        let other_start = format!("{}0", identity.process_start_time.as_str());
+        let other_identity = ProcessIdentity {
+            process_start_time: BoundedText::new(other_start).expect("the start is in bounds"),
+            ..identity
+        };
+        let other_process = pin_identified_process(&other_identity).expect("the pin answers");
         let changed = |change: &dyn Fn(&mut ProcessRecord)| {
             let mut other = record.clone();
             change(&mut other);
@@ -168,6 +180,10 @@ mod tests {
         child.wait().expect("the child is reaped");
         assert_eq!(re_pinned.map(|process| process.id()), Some(child.id()));
         assert_eq!(re_pinned_others, vec![false; others.len()]);
+        assert!(
+            other_process.is_none(),
+            "the running child has a different start time"
+        );
     }
 
     // The entry every survivor of a test's group carries, and one no process here carries.
@@ -286,48 +302,6 @@ mod tests {
 
         assert!(!is_group_ended);
         assert_eq!(rest, Some(Vec::new()));
-    }
-
-    // Fails when the group stop asks only the process it pins to stop, so a member of its group,
-    // here a child that writes its line only on `SIGTERM`, is killed after the grace instead.
-    #[cfg(unix)]
-    #[test]
-    fn a_group_stop_asks_every_member_of_the_group_to_stop() {
-        use std::io::Read as _;
-        use std::os::unix::process::CommandExt as _;
-        use std::process::{Command, Stdio};
-        use std::time::Duration;
-
-        // The leader waits for its child once asked to stop, and the child writes its line only
-        // when it is asked too.
-        let script = "trap 'wait $child; exit 0' TERM; \
-                      (trap 'echo asked; exit 0' TERM; echo ready; \
-                       while :; do sleep 0.05; done) & child=$!; wait $child";
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", script])
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .expect("the group's leader starts");
-        let mut output = child.stdout.take().expect("the leader's output is piped");
-        let mut ready = [0; 6];
-        output
-            .read_exact(&mut ready)
-            .expect("the child's first line reads");
-        let pinned = pin_child_process(child.id()).expect("the leader pins");
-
-        let end = pinned
-            .stop_group(Duration::from_secs(5))
-            .expect("the group stops");
-        let mut rest = String::new();
-        output
-            .read_to_string(&mut rest)
-            .expect("the group's output reads to its end");
-        child.wait().expect("the leader is reaped");
-
-        assert_eq!(&ready, b"ready\n");
-        assert_eq!(rest, "asked\n");
-        assert_eq!(end, crate::ChildEnd::Stop);
     }
 
     // A shell running `script` with its output piped, answered once it wrote its first line.

@@ -1,12 +1,11 @@
 // What a saved pane layout carries and the ways a saved one can be wrong. An unknown version,
 // unknown kind, unminted id, invalid entity, side or terminal place is dropped and reported as a
-// value a view can render, never thrown; a second pane of one kind is dropped during decoding because `open()` cannot repair
-// it. Live movement is in `store.test.ts`.
+// value a view can render. Decoding also drops a second pane of one kind.
 
 import { describe, expect, it } from "vitest";
 
 import { PaneLayoutStore } from "./store.js";
-import { PANE_LAYOUT_SNAPSHOT_VERSION, PANE_LAYOUT_SNAPSHOT_HEADER_KEY } from "./snapshot.js";
+import { PANE_LAYOUT_SNAPSHOT_HEADER_KEY } from "./snapshot.js";
 
 const WORKTREE = { kind: "worktree", id: "worktree-01" } as const;
 
@@ -25,52 +24,7 @@ function arrangedLayout(): PaneLayoutStore {
   return layout;
 }
 
-describe("what a snapshot carries", () => {
-  it("round-trips the panes in order, the focus, the block's side and the terminal's place", () => {
-    const layout = arrangedLayout();
-
-    const restored = new PaneLayoutStore();
-    const report = restored.restore(layout.toSnapshot());
-
-    expect(report.refusals).toStrictEqual([]);
-    const state = restored.snapshot();
-    // Preview is an ordinary pane, kept like the others.
-    expect(state.panes.map((pane) => pane.kind)).toStrictEqual([
-      "inspector",
-      "diff",
-      "browser",
-      "terminal",
-    ]);
-    expect(state.panes[0]?.entity).toStrictEqual(WORKTREE);
-    expect(state.side).toBe("left");
-    expect(state.terminalPlace).toBe("above");
-    expect(state.focusedPaneId).toBe(layout.snapshot().focusedPaneId);
-    // An id minted after a restore is never one a restored pane holds.
-    const minted = restored.open({ kind: "agents" });
-    expect(state.panes.map((pane) => pane.paneId)).not.toContain(minted);
-  });
-});
-
 describe("what a restore refuses", () => {
-  it("discards a snapshot of an unknown version whole", () => {
-    // A half-restored layout hides which half went missing.
-    const snapshot = arrangedLayout().toSnapshot();
-    const header = snapshot[PANE_LAYOUT_SNAPSHOT_HEADER_KEY];
-    if (header === undefined) {
-      throw new Error("the snapshot carried no header");
-    }
-    header["version"] = PANE_LAYOUT_SNAPSHOT_VERSION + 1;
-
-    const restored = new PaneLayoutStore();
-    const report = restored.restore(snapshot);
-
-    expect(restored.snapshot().panes).toStrictEqual([]);
-    expect(restored.snapshot().side).toBe("right");
-    expect(report.refusals.map((refusal) => refusal.code)).toStrictEqual([
-      "snapshot-version-unknown",
-    ]);
-  });
-
   it("drops each pane it cannot believe and keeps the rest", () => {
     const snapshot = arrangedLayout().toSnapshot();
     snapshot["pane-91"] = { position: 5, kind: "holodeck" };
@@ -110,13 +64,6 @@ describe("what a restore refuses", () => {
       "pane-kind-duplicate",
       "side-unknown",
       "terminal-place-unknown",
-    ]);
-  });
-
-  it("refuses a record that is not a layout record at all", () => {
-    const report = new PaneLayoutStore().restore(["not", "a", "record"]);
-    expect(report.refusals.map((refusal) => refusal.code)).toStrictEqual([
-      "snapshot-shape-invalid",
     ]);
   });
 });

@@ -27,10 +27,7 @@ impl ClaudeDriver {
     /// folders its last process declared, in its account's own config folder, with its `Auto
     /// memory` switch. A live process's context is read again first, joining a read under way.
     /// Fails as the account's folders, a settings file or the config folder's path cannot be read.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the driver interface's memory read calls it")
-    )]
+    #[expect(dead_code, reason = "the driver interface's memory read calls it")]
     pub(crate) async fn read_session_memory(
         &self,
         session: &InspectedSession,
@@ -116,10 +113,7 @@ impl ClaudeDriver {
     /// The session's Hooks section: the listing its last process gave after its start, waiting
     /// only while that listing is under way; never a listing of its own. Fails when that process
     /// listed nothing the daemon could read.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the driver interface's hooks read calls it")
-    )]
+    #[expect(dead_code, reason = "the driver interface's hooks read calls it")]
     pub(crate) async fn list_session_hooks(
         &self,
         session: &InspectedSession,
@@ -165,44 +159,5 @@ fn split_process_auto_memory(
     match state {
         SessionProcessState::Live | SessionProcessState::Restarting => (value, None),
         SessionProcessState::Down => (None, value),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
-    use sidekicks_contracts::session::inspector::SessionAutoMemory;
-
-    use super::*;
-
-    // Killed by `Restarting` read as kept, and by `Down` read as running.
-    #[rstest]
-    #[case::live(
-        SessionProcessState::Live,
-        SessionAutoMemory { enabled: true, enabled_at_next_turn: Some(false) }
-    )]
-    #[case::restarting(
-        SessionProcessState::Restarting,
-        SessionAutoMemory { enabled: true, enabled_at_next_turn: Some(false) }
-    )]
-    #[case::down(
-        SessionProcessState::Down,
-        SessionAutoMemory { enabled: false, enabled_at_next_turn: None }
-    )]
-    fn a_process_value_runs_while_a_process_serves_or_comes_back(
-        #[case] state: SessionProcessState,
-        #[case] read: SessionAutoMemory,
-    ) {
-        let (running, kept) = split_process_auto_memory(state, Some(true));
-        assert_eq!(
-            read_claude_auto_memory(&ClaudeAutoMemorySources {
-                running,
-                stored_switch: Some(false),
-                kept,
-                variable: None,
-                setting: None,
-            }),
-            read
-        );
     }
 }

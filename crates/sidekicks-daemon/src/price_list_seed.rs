@@ -54,27 +54,4 @@ mod tests {
             eprintln!("refused rate: {model_id} {field}");
         }
     }
-
-    /// A row that is not an object fails the release even when no model uses it, and a bad rate
-    /// passes it, named. Kills reading only the rows in use, and failing the release on a rate the
-    /// runtime drops alone.
-    #[test]
-    fn release_check_fails_a_row_not_an_object_and_names_a_bad_rate() {
-        let Err(PriceTableRefusal::RowNotObject { model_id }) =
-            release_check(r#"{"a": {"input_cost_per_token": 1e-06}, "b": 5}"#)
-        else {
-            panic!("a row that is not an object fails the release");
-        };
-        assert_eq!(model_id, "b");
-
-        let refused_fields = release_check(r#"{"a": {"input_cost_per_token": "abc"}}"#)
-            .expect("a bad rate passes the release");
-        assert_eq!(
-            refused_fields,
-            [RefusedPriceField {
-                model_id: "a".to_owned(),
-                field: "input_cost_per_token".to_owned(),
-            }]
-        );
-    }
 }

@@ -2,11 +2,6 @@
 
 use crate::terminal::{AbnormalExit, TestProgram};
 
-/// A shell that prints `text` on a line of its own and exits with code 0.
-pub fn echo_program(text: &str) -> TestProgram {
-    shell_script(&format!("echo {text}"))
-}
-
 /// A shell that turns its terminal's echo off, prints `ready`, waits for one input line, then
 /// prints the numbers from 0 below `line_count`, one a line, and exits with code 0.
 pub fn waiting_printer(line_count: usize) -> TestProgram {
@@ -52,19 +47,6 @@ pub fn input_recorder(path: &std::path::Path, byte_count: usize) -> TestProgram 
     let path = path.display().to_string().replace('\'', "'\\''");
     shell_script(&format!(
         "stty raw -echo; printf '\\033[c'; echo ready; head -c {byte_count} > '{path}'; echo done"
-    ))
-}
-
-/// A shell that takes its input unread and byte by byte, asks its terminal for its device
-/// attributes `question_count` times, prints `asked`, and a second later reads every input byte
-/// until two seconds pass with none, printing `read <bytes> key <count>`, where the count is of
-/// `Z` bytes among them.
-pub fn device_attribute_asker(question_count: usize) -> TestProgram {
-    shell_script(&format!(
-        "stty -icanon -echo; i=0; while [ $i -lt {question_count} ]; do printf '\\033[c'; \
-         i=$((i+1)); done; echo asked; sleep 1; stty min 0 time 20; cat | od -An -tx1 -v | \
-         awk '{{for(i=1;i<=NF;i++){{n++; if($i==\"5a\")z++}}}} \
-         END{{print \"read \" n+0 \" key \" z+0}}'"
     ))
 }
 

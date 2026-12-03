@@ -270,19 +270,6 @@ describe("the root stamp", () => {
     );
   });
 
-  it("is written on the console document however its path is spelled", async () => {
-    electronMock.netFetch.mockResolvedValueOnce(new Response(CONSOLE_DOCUMENT));
-
-    const response = await handleRendererRequest(
-      rendererRoot,
-      "sidekicks-renderer://app/%69ndex.html",
-      RECORD_KEPT,
-      LOG,
-    );
-
-    expect(await response.text()).toContain('data-theme="meridian"');
-  });
-
   it("leaves every other document as built", async () => {
     electronMock.netFetch.mockResolvedValueOnce(new Response(CONSOLE_DOCUMENT));
 

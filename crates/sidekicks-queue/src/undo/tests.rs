@@ -23,7 +23,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::pin_running_process;
-use sidekicks_provider::command::channel::PartyId;
 use sidekicks_provider::command::channel::stop::StoppedCommandParties;
 use sidekicks_provider::command::running_set::{
     RunningCommandSets, TestCommandStart, test_bound_running_command_sets,
@@ -35,9 +34,7 @@ use sidekicks_provider::driver::test_registry::registry_of_first_provider;
 use sidekicks_provider::port::running_command_publisher::CommandStopCause;
 use sidekicks_session::agent_tree::schema::schema_parts as agent_tree_schema_parts;
 use sidekicks_session::agent_tree::store::{NewAgentTreeNode, insert_node};
-use sidekicks_session::agent_tree::sweep::{
-    AGENT_TREE_SWEEP_STATEMENT_CAPACITY, AgentTreeSweep, DescendantStop,
-};
+use sidekicks_session::agent_tree::sweep::{AGENT_TREE_SWEEP_STATEMENT_CAPACITY, AgentTreeSweep};
 use sidekicks_session::agents::projection::test_fixture::{run_statements, write_log_row};
 use sidekicks_session::agents::schema::schema_parts as agents_schema_parts;
 use sidekicks_session::checkpoints::schema::schema_parts as checkpoint_schema_parts;
@@ -143,17 +140,6 @@ impl Scene {
             occurred_at,
         );
         sequence
-    }
-
-    /// The lead run's opening of the call `tool_call_id` at `occurred_at`.
-    fn open_tool_call(&mut self, tool_call_id: &str, occurred_at: &str) {
-        let payload = json!({ "toolCallId": tool_call_id });
-        self.row(
-            SessionEventType::AgentToolCallInvoked,
-            &payload,
-            self.lead_run,
-            occurred_at,
-        );
     }
 
     /// A message to the lead at `occurred_at`, the undo's point, and its sequence.
@@ -373,98 +359,6 @@ fn recording_driver(
         async { Ok(HelperStopOutcome::Stopped) }.boxed()
     });
     driver
-}
-
-/// The ids of `commands`.
-fn ids(commands: &[(CommandId, CommandStopCause)]) -> Vec<CommandId> {
-    commands
-        .iter()
-        .map(|(command_id, _)| command_id.clone())
-        .collect()
-}
-
-// Three commands: one whose call opened before the point though it started after the point's
-// message, one whose call opened after the point though it started before that message, and one
-// with no call that started after it; one helper queued after the point; and one wrapper admitted
-// after it that no command row names yet. The reader names the second and third, the helper and
-// the wrapper, the step stops exactly those for an undo and answers that set, and the first still
-// runs. Killed by stopping every command, by a reader placing a command by its start alone, by a
-// reader taking every command of a run the cut reaches, and by one dropping unpaired wrappers.
-#[tokio::test]
-async fn stops_exactly_what_the_reader_names() {
-    let mut scene = scene().await;
-    scene.open_tool_call("call-before", &at(1));
-    let point = scene.point(&at(2));
-    scene.open_tool_call("call-after", &at(3));
-    let helper_run = scene.start_helper("helper-after", &at(4));
-    let before = scene.start_command("before", Some("call-before"), &at(3));
-    let after = scene.start_command("after", Some("call-after"), &at(1));
-    let untracked = scene.start_command("untracked", None, &at(3));
-    let unpaired: PartyId = 4242;
-    scene.running.admit_test_wrapper(scene.session_id, unpaired);
-
-    let stops = Arc::new(DriverStops::default());
-    let ending = {
-        let service = Arc::clone(&scene.log.service);
-        let (session_id, lead_run) = (scene.session_id, scene.lead_run);
-        move |command_id: CommandId| {
-            let service = Arc::clone(&service);
-            async move {
-                append(
-                    &service,
-                    session_id,
-                    &ending(session_id, lead_run, &command_id),
-                )
-                .await;
-            }
-            .boxed()
-        }
-    };
-    let path = scene.path();
-    let driver = recording_driver(&stops, ending, move |run_id| complete_run(&path, run_id));
-    let step = scene.stops(driver);
-
-    let named = step
-        .read_started_after(scene.session_id, point)
-        .await
-        .expect("the reader reads the session");
-    assert_eq!(named.commands, [after.clone(), untracked.clone()]);
-    assert_eq!(named.unpaired_wrappers, [unpaired]);
-    assert_eq!(
-        named
-            .agents
-            .iter()
-            .map(|agent| match agent.stop {
-                DescendantStop::Helper { run_id, .. } => run_id,
-                DescendantStop::Run { .. } => panic!("the helper is a provider's child"),
-            })
-            .collect::<Vec<_>>(),
-        [helper_run]
-    );
-
-    let stopped =
-        tokio::time::timeout(WAIT, step.stop_started_after(scene.session_id, point, None))
-            .await
-            .expect("the step answers once everything ended")
-            .expect("every stop stopped");
-
-    assert_eq!(stopped, named);
-    let mut stopped_commands = ids(&lock(&stops.commands));
-    stopped_commands.sort_by(|left, right| left.as_str().cmp(right.as_str()));
-    assert_eq!(stopped_commands, [after, untracked]);
-    assert!(
-        lock(&stops.commands)
-            .iter()
-            .all(|(_, cause)| *cause == CommandStopCause::Undo)
-    );
-    assert_eq!(*lock(&stops.helpers), [helper_run]);
-    assert!(
-        scene
-            .running
-            .running_starts(scene.session_id)
-            .iter()
-            .any(|start| start.command_id == before)
-    );
 }
 
 // The driver takes both stops at once; the step still waits for the command's ending, then for

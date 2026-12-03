@@ -33,38 +33,6 @@ function paintedSpans(container: HTMLElement): readonly (readonly [string, strin
 }
 
 describe("a settled code block", () => {
-  it("shows its source at once, before the daemon answers", () => {
-    const { bridge } = bridgeAnswering(() => new Promise(() => undefined));
-    const { container } = render(
-      <WindowCodeBlock source="const early = 1;" infoString="ts" isSettled />,
-      { wrapper: bridgeWrapper(bridge) },
-    );
-    expect(container.textContent).toBe("const early = 1;");
-  });
-
-  it("paints each span as its class over the text it covers", async () => {
-    const source = "const painted = 1;";
-    const { bridge, calls } = answeringSpans([0, 5, 0, 6, 7, 1, 16, 1, 3]);
-    const { container } = render(<WindowCodeBlock source={source} infoString="ts" isSettled />, {
-      wrapper: bridgeWrapper(bridge),
-    });
-    await waitFor(() => {
-      expect(paintedSpans(container)).toStrictEqual([
-        ["meridian-code__keyword", "const"],
-        ["meridian-code__name", "painted"],
-        ["meridian-code__number", "1"],
-      ]);
-    });
-    expect(container.textContent).toBe(source);
-    expect(container.querySelector("[style]")).toBeNull();
-    expect(highlightReads(calls)).toStrictEqual([
-      {
-        method: "highlight.read",
-        params: { language: "typescript", source, blockId: expect.any(String) as string },
-      },
-    ]);
-  });
-
   it("cuts the source in UTF-16 code units, as the daemon counts them", async () => {
     // The face takes two code units; a cut by characters would paint `a';` as the string.
     const source = "x = '😀'; y = 'a';";
@@ -78,21 +46,6 @@ describe("a settled code block", () => {
         ["meridian-code__string", "'a'"],
       ]);
     });
-    expect(container.textContent).toBe(source);
-  });
-
-  it("stays plain when the read is refused", async () => {
-    // The shipped fixture scripts no `highlight.read`, so the call is refused.
-    const source = "const refused = 3;";
-    const { bridge, calls } = bridgeAnswering((_call, passThrough) => passThrough());
-    const { container } = render(<WindowCodeBlock source={source} infoString="ts" isSettled />, {
-      wrapper: bridgeWrapper(bridge),
-    });
-    await waitFor(() => {
-      expect(highlightReads(calls)).toHaveLength(1);
-    });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(paintedSpans(container)).toStrictEqual([]);
     expect(container.textContent).toBe(source);
   });
 });

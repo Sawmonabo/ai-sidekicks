@@ -5,7 +5,6 @@
 import { START_OF_LOG_POSITION } from "@ai-sidekicks/contracts/session/id";
 import { act, fireEvent, render, type RenderResult } from "@testing-library/react";
 import { useRef, useState, type ReactNode } from "react";
-import { type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
 import { DEFAULT_ROUTE } from "#renderer/routing/routes.js";
 import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
 import { DraftStore } from "#renderer/store/drafts.js";
@@ -14,7 +13,7 @@ import { SessionStore } from "#renderer/store/session/store.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { RUN_LIFECYCLE_PROJECTORS } from "#renderer/store/session/events/run/lifecycle-projector.js";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
-import { QUEUE_CREATED, SESSION_ID } from "../send/router.test-support.js";
+import { SESSION_ID } from "../send/router.test-support.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
 import { FixtureBridgeProvider } from "#test/helpers/app/frame-fixtures.js";
@@ -34,9 +33,9 @@ import type { ComposerSendCalls } from "../send/dispatch.js";
 import type { WorkflowStartOperations } from "../../command-list/workflow/start-from-line.js";
 import { fixtureWorkflowStartOperations } from "../../command-list/workflow/start-from-line.test-support.js";
 
-/** An initialized, empty session store for the default session. */
-export function openSessionStore(): SessionStore {
-  const sessionStore = new SessionStore({ sessionId: SESSION_ID });
+/** An initialized, empty session store for the given session. */
+export function openSessionStore(sessionId: string = SESSION_ID): SessionStore {
+  const sessionStore = new SessionStore({ sessionId });
   sessionStore.initialize({ shape: "project", cursor: 0, entities: [] });
   return sessionStore;
 }
@@ -205,23 +204,6 @@ const LEAD_SESSION_BEATS = composeScriptBeats({
 /** How many of `LEAD_SESSION_BEATS` take the lead's run from nothing to `running`. */
 const LEAD_RUN_START_END = 4;
 
-/** One mounted line and Send over the lead's session, and what a case does to the lead's run. */
-export interface LeadDraftLine {
-  /** The mounted tree, for the cases that query it directly. */
-  readonly result: RenderResult;
-  /** The message line, or a throw naming what was missing. */
-  line(): HTMLTextAreaElement;
-  /** Play the lead's run from its birth to `running`: the composer is addressed at it. */
-  startLeadRun(): void;
-  /** Settle the lead's run: the composer is addressed at the session again. */
-  settleLeadRun(): void;
-}
-
-/** An answering arm that queues a message and serves nothing else. */
-export async function answerQueued(call: RecordedDaemonCall): Promise<unknown> {
-  return call.method === "agent.queueItem.create" ? QUEUE_CREATED : undefined;
-}
-
 /**
  * One mounted line and Send over a session whose lead has no run yet, whose run the case starts
  * and settles without remounting the line.
@@ -269,4 +251,16 @@ export function mountOverLead(calls: ComposerSendCalls): LeadDraftLine {
       play(LEAD_SESSION_BEATS.slice(LEAD_RUN_START_END));
     },
   };
+}
+
+/** One mounted line and Send over the lead's session, and what a case does to the lead's run. */
+interface LeadDraftLine {
+  /** The mounted tree, for the cases that query it directly. */
+  readonly result: RenderResult;
+  /** The message line, or a throw naming what was missing. */
+  line(): HTMLTextAreaElement;
+  /** Play the lead's run from its birth to `running`: the composer is addressed at it. */
+  startLeadRun(): void;
+  /** Settle the lead's run: the composer is addressed at the session again. */
+  settleLeadRun(): void;
 }

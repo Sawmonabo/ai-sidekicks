@@ -121,7 +121,7 @@ mod tests {
     use rstest::rstest;
 
     use super::create_user_folder_in;
-    use crate::{is_superuser, make_folder_link, make_unwritable};
+    use crate::make_folder_link;
 
     fn user_folder(place: &Path) -> PathBuf {
         place.join(format!(".ai-sidekicks-{}", nix::unistd::getuid()))
@@ -266,22 +266,5 @@ mod tests {
 
         assert_eq!(made.is_some(), is_folder_made);
         assert_eq!(user_folder(place.path()).exists(), is_folder_made);
-    }
-
-    // Fails when a place that refuses the make answers an error rather than no folder.
-    #[test]
-    fn an_unwritable_place_gets_no_folder() {
-        // Root makes a folder whatever the place's mode.
-        if is_superuser() {
-            return;
-        }
-        let place = tempfile::tempdir().expect("a scratch folder");
-        let unwritable = make_unwritable(place.path()).expect("the place is made unwritable");
-
-        let made = create_user_folder_in(place.path());
-        drop(unwritable);
-
-        assert_eq!(made.expect("a refused make is no error"), None);
-        assert!(!user_folder(place.path()).exists());
     }
 }

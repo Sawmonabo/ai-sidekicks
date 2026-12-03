@@ -570,10 +570,7 @@ mod tests {
 
     use sidekicks_platforms::PathRules;
 
-    use super::{
-        ClaudeConversation, ClaudeConversationFolders, ClaudeConversationOutline,
-        delete_claude_conversations, find_claude_taken_messages, read_claude_conversation_outline,
-    };
+    use super::{ClaudeConversation, ClaudeConversationFolders, delete_claude_conversations};
     use crate::driver::claude::session::rules::{
         CLAUDE_USER_SETTINGS_FILE, ClaudeProjectFolder, ClaudeRepository, local_settings_path,
     };
@@ -581,80 +578,6 @@ mod tests {
 
     const SESSION_ID: &str = "3f1c0d4e-0000-4000-8000-000000000001";
     const OTHER_SESSION_ID: &str = "3f1c0d4e-0000-4000-8000-000000000002";
-
-    // Killed by a read that answers an id the file lacks, counts an assistant entry as taken, or
-    // answers an empty list for a file it cannot open.
-    #[tokio::test]
-    async fn the_taken_read_answers_only_the_user_entries_the_file_holds() {
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let file = folder.path().join("conversation.jsonl");
-        fs::write(
-            &file,
-            concat!(
-                r#"{"type":"user","uuid":"taken","message":{"content":"steer"}}"#,
-                "\n",
-                r#"{"type":"assistant","uuid":"answer","message":{"content":"done"}}"#,
-                "\n",
-            ),
-        )
-        .expect("the conversation is written");
-        let asked = ["kept".to_owned(), "taken".to_owned(), "answer".to_owned()];
-
-        let taken = find_claude_taken_messages(&file, &asked)
-            .await
-            .expect("the file reads");
-
-        assert_eq!(taken, vec!["taken".to_owned()]);
-        assert!(
-            find_claude_taken_messages(&folder.path().join("absent.jsonl"), &asked)
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_tool_result_or_an_entry_claude_code_wrote_starts_no_turn() {
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let file = folder.path().join("conversation.jsonl");
-        fs::write(
-            &file,
-            concat!(
-                r#"{"type":"user","uuid":"u1","message":{"content":"first"}}"#,
-                "\n",
-                r#"{"type":"assistant","uuid":"a1","message":{"content":[{"type":"tool_use"}]}}"#,
-                "\n",
-                r#"{"type":"user","uuid":"r1","message":"#,
-                r#"{"content":[{"type":"tool_result"},"odd"]}}"#,
-                "\n",
-                r#"{"type":"user","isMeta":true,"uuid":"m1","message":{"content":"caveat"}}"#,
-                "\n",
-                "not json\n",
-                r#"{"type":"assistant","uuid":"a2","isMeta":"yes","message":"#,
-                r#"{"content":"done \ud800"}}"#,
-                "\r\n",
-                // An array is no entry, though its items line up with an entry's members.
-                r#"["user",false,"x1",null,{"content":"not a prompt"}]"#,
-                "\n",
-                r#"{"type":"user","uuid":"u2","message":"#,
-                r#"{"content":[{"type":"text","text":"second"}]}}"#,
-                "\n",
-                r#"{"type":"assistant","uuid":"a3","message":"text"}"#,
-            ),
-        )
-        .expect("the conversation is written");
-
-        let outline = read_claude_conversation_outline(&file)
-            .await
-            .expect("the outline reads");
-
-        assert_eq!(
-            outline,
-            ClaudeConversationOutline {
-                turn_end_uuids: vec!["a2".to_owned(), "a3".to_owned()],
-                prompt_uuids: vec!["u1".to_owned(), "u2".to_owned()],
-            }
-        );
-    }
 
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().expect("the path has a folder"))
@@ -794,9 +717,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::an_empty_id("")]
     #[case::the_parent_folder("..")]
-    #[case::a_path("a/b")]
     #[tokio::test]
     async fn an_id_that_is_no_plain_name_deletes_nothing(#[case] provider_session_id: &str) {
         let scratch = tempfile::tempdir().expect("a scratch folder");

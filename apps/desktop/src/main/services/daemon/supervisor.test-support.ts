@@ -336,7 +336,7 @@ export interface SupervisorUnderTest {
 }
 
 /** A fresh scripted service and the supervisor over it; the suite installs fake timers first. */
-export function supervisorOverScriptedService(): SupervisorUnderTest {
+export function supervisorOverScriptedService(isExternallyManaged = false): SupervisorUnderTest {
   const service = new ScriptedService();
   const link = new DaemonLink();
   const connections: DaemonConnection[] = [];
@@ -347,7 +347,7 @@ export function supervisorOverScriptedService(): SupervisorUnderTest {
   const supervisor = new DaemonSupervisor({
     link,
     helper: service.helper,
-    startService: service.startService,
+    startService: isExternallyManaged ? undefined : service.startService,
     readServiceStatus: service.readServiceStatus,
     log,
   });

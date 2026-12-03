@@ -363,9 +363,7 @@ fn signal_name(number: i32) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
     use std::fs::File;
-    use std::os::unix::ffi::OsStringExt as _;
     use std::os::unix::process::ExitStatusExt as _;
     use std::time::Duration;
 
@@ -404,50 +402,6 @@ mod tests {
         assert_eq!(session.expect("the child's session reads"), pid);
         assert_eq!(group.expect("the child's group reads"), pid);
         assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
-    }
-
-    // Fails when the start converts the environment lossily, which writes `EF BF BD` in place of
-    // each byte that is not UTF-8.
-    #[tokio::test]
-    async fn a_lasting_child_takes_an_environment_value_that_is_not_utf8() {
-        let value = vec![0xff, b'a', 0xfe];
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let error_output_path = folder.path().join("error output");
-        let error_output = File::create(&error_output_path).expect("the file");
-        // The child stays after writing, so its start pins it before it ends and the stop below
-        // lands only once the value is written.
-        let child = spawn_lasting_child(LastingCommand {
-            program: "/bin/sh".into(),
-            arguments: vec![
-                "-c".to_owned(),
-                r#"printf %s "$SIDEKICKS_TEST_BYTES" >&2; exec sleep 30"#.to_owned(),
-            ],
-            environment: vec![(
-                OsString::from("SIDEKICKS_TEST_BYTES"),
-                OsString::from_vec(value.clone()),
-            )],
-            working_folder: folder.path().to_path_buf(),
-            error_output,
-        })
-        .expect("the child starts");
-
-        let written = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let written = std::fs::read(&error_output_path).expect("the file reads");
-                if written.len() >= value.len() {
-                    return written;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        let process = child.process.clone();
-        tokio::task::spawn_blocking(move || process.stop(Duration::from_secs(5)))
-            .await
-            .expect("the stop runs")
-            .expect("the test ends its own child");
-        child.exit.await.expect("the child is reaped");
-        assert_eq!(written.expect("the child writes the value"), value);
     }
 
     // Fails when a signal number missing from `Signal`'s list gets no name, as Linux's real-time

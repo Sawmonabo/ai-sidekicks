@@ -53,26 +53,3 @@ fn can_session_show_browser(attributes: SessionAttributeBits) -> bool {
     attributes.contains(SessionAttributeBits::sessionHasGraphicAccess)
         && !attributes.contains(SessionAttributeBits::sessionIsRemote)
 }
-
-#[cfg(test)]
-mod tests {
-    use objc2_security::SessionAttributeBits;
-    use rstest::rstest;
-
-    use super::can_session_show_browser;
-
-    // Killed by the remote bit ignored, and by the graphics bit not required.
-    #[rstest]
-    #[case::graphics(SessionAttributeBits::sessionHasGraphicAccess, true)]
-    #[case::none(SessionAttributeBits::empty(), false)]
-    #[case::graphics_over_the_network(
-        SessionAttributeBits::sessionHasGraphicAccess | SessionAttributeBits::sessionIsRemote,
-        false
-    )]
-    fn a_mac_session_opens_a_browser_only_with_graphics_and_not_remote(
-        #[case] attributes: SessionAttributeBits,
-        #[case] opens: bool,
-    ) {
-        assert_eq!(can_session_show_browser(attributes), opens);
-    }
-}

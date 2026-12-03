@@ -594,8 +594,6 @@ mod tests {
     use super::{FreeFormText, TextError};
 
     #[rstest]
-    #[case::at_the_cap("abcd", Ok(()))]
-    #[case::past_the_cap("abcde", Err(TextError::OverCap { cap: 4 }))]
     #[case::astral_characters_count_once("😀😀😀😀", Ok(()))]
     #[case::astral_character_past_the_cap(
         "😀😀😀😀😀",

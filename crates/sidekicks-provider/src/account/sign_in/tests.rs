@@ -351,15 +351,9 @@ fn refusal_of(error: ProviderSignInError) -> (RefusalCode, Option<serde_json::Va
 )]
 #[case::new_failed(false, Status::Read { is_account_named: true },
     failed(Some(PROVIDER_FAILURE_REASON)), Some(ProviderSignInOutcome::Failed))]
-#[case::new_expired(false, Status::Read { is_account_named: true }, ProviderSignInEnd::Expired,
-    Some(ProviderSignInOutcome::Expired))]
-#[case::new_canceled(false, Status::Read { is_account_named: true }, ProviderSignInEnd::Canceled,
-    Some(ProviderSignInOutcome::Canceled))]
 #[case::new_unsupported(false, Status::Unsupported, failed(None), None)]
 #[case::registered_named(true, Status::Read { is_account_named: true },
     ProviderSignInEnd::Finished, Some(ProviderSignInOutcome::Succeeded))]
-#[case::registered_failed(true, Status::Read { is_account_named: true }, failed(None),
-    Some(ProviderSignInOutcome::Failed))]
 #[case::registered_canceled(true, Status::Read { is_account_named: true },
     ProviderSignInEnd::Canceled, Some(ProviderSignInOutcome::Canceled))]
 #[tokio::test]

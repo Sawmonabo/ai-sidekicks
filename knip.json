@@ -128,12 +128,9 @@
       // internally and also exports for its own co-located test reports as an unused export.
       "ignoreExportsUsedInFile": true,
 
-      // `xdpyinfo` is an X11 host utility the Xvfb smoke helper probes for with `spawnSync`
-      // (`tests/helpers/display-readiness.ts`); `swiftc` is the Swift compiler the macOS real-click
-      // test builds its mouse-event program with (`tests/e2e/drag-region/real-clicks.test.ts`),
-      // shipped with Xcode's command line tools. Neither is a package dependency, so knip is told
-      // not to expect them in a manifest.
-      "ignoreBinaries": ["xdpyinfo", "swiftc"],
+      // xauth prepares the private display's authority, and setpriv ties its processes to Vitest.
+      // Smoke diagnostics use xdpyinfo.
+      "ignoreBinaries": ["xauth", "setpriv", "xdpyinfo"],
 
       // Libraries installed ahead of the code that imports them, each with what will import it.
       "ignoreDependencies": [
@@ -155,6 +152,7 @@
         "src/renderer/src/components/AxisField/AxisCombobox.tsx",
         // The daemon's callback tools on an agent definition's tool allowlist.
         "src/renderer/src/features/agents/definitions/callback-tools/registry.ts",
+        "src/renderer/src/features/agents/definitions/callback-tools/arguments.ts",
         "src/renderer/src/features/agents/definitions/callback-tools/components/CallbackToolRows.tsx",
         "src/renderer/src/features/agents/definitions/callback-tools/components/CallbackTools.tsx",
         // The agent library's chunk, mounted by the Sidekicks screen's registration.
@@ -163,6 +161,8 @@
         "src/renderer/src/features/agents/pane/hooks/useChildRunDisclosure.ts",
         // The definitions a `/workflow run` name autocompletes over.
         "src/renderer/src/features/composer/command-list/workflow/components/WorkflowStartCandidates.tsx",
+        // The composer's announcement and focus handoff when an approval arrives.
+        "src/renderer/src/features/composer/approval/hooks/useApprovalArrivalAnnouncement.ts",
         // An agent's question card.
         "src/renderer/src/features/composer/question-card/SessionQuestionCard.tsx",
         // A child agent's steer box, under the flow of that agent's own view.
@@ -172,12 +172,23 @@
         "src/renderer/src/features/inspector/artifacts/components/ArtifactsSection.tsx",
         // The inspector's Rules section with Revoke.
         "src/renderer/src/features/inspector/rules/components/RulesSection.tsx",
+        "src/renderer/src/lib/reads/rows-phase.ts",
         // The Preview pane's handback: which chords the page claims, told to the page host.
         "src/renderer/src/features/preview/handback/chord/mirror.ts",
         // Attaching a folder by path, for the session strip's `Attach a repo` and `Open folder…`.
         "src/renderer/src/features/repos/mounts/attach/AttachRepositoryDialog.tsx",
+        "src/renderer/src/features/repos/mounts/attach/form.ts",
         // The attach dialog's controller hook, for the same two acts.
         "src/renderer/src/features/repos/mounts/attach/hooks/useAttachController.ts",
+        // Repository mounts and workspace rows in the attached-folders list.
+        "src/renderer/src/features/repos/mounts/components/MountList.tsx",
+        "src/renderer/src/features/repos/mounts/components/MountCard.tsx",
+        "src/renderer/src/features/repos/mounts/components/WorkspaceCard.tsx",
+        // Review opened for a workspace or worktree from its repository mount.
+        "src/renderer/src/features/repos/mounts/components/OpenDiffControl.tsx",
+        // Worktree details and state in the runtime settings page's attached folders.
+        "src/renderer/src/features/repos/mounts/components/WorktreeCard.tsx",
+        "src/renderer/src/features/repos/mounts/execution-roots/state-tones.ts",
         // What the git host reports about a pull request, for the Pull request tab's header,
         // check rows and review list.
         "src/renderer/src/features/repos/mounts/hosting-status.ts",
@@ -187,6 +198,7 @@
         "src/renderer/src/features/sessions/components/SessionListNothing.tsx",
         "src/renderer/src/features/sessions/components/SessionRowGroup.tsx",
         "src/renderer/src/features/sessions/rows/list-degradation.ts",
+        "src/renderer/src/features/sessions/rows/session-directory-rows.ts",
         // The New session control and its picker, mounted by the sessions list.
         "src/renderer/src/features/sessions/new-session/components/NewSessionControl.tsx",
         // The session header's title read and its fixture answer.
@@ -202,6 +214,9 @@
         "src/renderer/src/store/attention/hooks/useAttention.ts",
         // What the Notifications list says of the attention read when a later read changes it.
         "src/renderer/src/layout/NotificationsList/hooks/useAttentionSettlementAnnouncement.ts",
+        "src/renderer/src/layout/NotificationsList/attention-sentences.ts",
+        // The Notifications page's notice when the system denies notifications.
+        "src/renderer/src/features/settings/pages/notifications/components/NotificationPermissionNotice.tsx",
         // The operating-system notification permission fold, which moves to main beside the
         // notification poster.
         "src/renderer/src/features/settings/pages/notifications/os/delivery.ts",

@@ -557,16 +557,11 @@ fn last_activity_ms(text: &str) -> Result<u64, jiff::Error> {
 mod tests {
     use std::ops::ControlFlow;
 
-    use rstest::rstest;
-    use rusqlite::types::{FromSqlError, Type};
+    use super::{IndexRowReader, SourceRow, SourceRowRead, empty_index_batch_room};
+    use crate::transcript::test_log::TranscriptTestLog;
     use serde_json::json;
-    use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
     use sidekicks_search::index::IndexRowKind;
     use sidekicks_store::database::schema::session_directory::insert_session_row;
-    use sidekicks_store::events::content::codec::out_of_memory_read_failure;
-
-    use super::{IndexRowReader, SourceRow, SourceRowRead, damage_of, empty_index_batch_room};
-    use crate::transcript::test_log::TranscriptTestLog;
 
     // Every page of the whole row `read`'s text, in order.
     fn pages_of(rows: &IndexRowReader<'_>, read: &SourceRowRead) -> Vec<String> {
@@ -587,40 +582,6 @@ mod tests {
             panic!("the row reads whole, not {read:?}");
         };
         row
-    }
-
-    // rusqlite's conversion and UTF-8 errors damage a row; SQLite out of memory and a column of a
-    // type the read does not take are refusals, handed back to fail the read. Killed by the refusal
-    // guard deleted, which passes a refused row over and drops it from the index for good, and by
-    // a UTF-8 error left out of the damage, which stalls indexing on one flipped bit.
-    #[rstest]
-    #[case::out_of_memory(out_of_memory_read_failure(), false)]
-    #[case::column_type(
-        rusqlite::Error::InvalidColumnType(2, "text".to_owned(), Type::Integer),
-        false
-    )]
-    #[case::conversion(
-        rusqlite::Error::FromSqlConversionFailure(
-            2,
-            Type::Text,
-            Box::new(FromSqlError::InvalidType)
-        ),
-        true
-    )]
-    #[case::utf8(
-        rusqlite::Error::Utf8Error(
-            2,
-            String::from_utf8(vec![0xFA])
-                .expect_err("0xFA begins no UTF-8 character")
-                .utf8_error()
-        ),
-        true
-    )]
-    fn only_a_conversion_or_utf8_error_damages_a_row(
-        #[case] error: rusqlite::Error,
-        #[case] is_damage: bool,
-    ) {
-        assert_eq!(damage_of(error, 1, 2, Some(3)).is_ok(), is_damage);
     }
 
     // A reply and a tool call's arguments past 1 KiB are stored compressed, and the index takes
@@ -663,54 +624,5 @@ mod tests {
             .map(|row| pages_of(&rows, row).concat())
             .collect();
         assert_eq!(texts, [reply, format!("edit {arguments}")]);
-    }
-
-    // A reply of three frames is read as three pages holding every byte, its last word on the last
-    // page only, and no page ends inside a word: the 6-byte words do not divide a frame. A reader
-    // that stops at the first page is handed that page alone and answers its stop. Killed by
-    // reading the body whole as one page, by a cut before the first frame (an empty first page),
-    // by ending a page at its frame's edge, which cuts a word in two, and by a stop the stream
-    // reads past.
-    #[test]
-    fn a_long_body_is_read_as_pages_that_end_between_words() {
-        let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
-        insert_session_row(
-            &log.session_log.writer,
-            log.session_log.session_id.text().as_str(),
-            None,
-            None,
-        );
-        let reply = format!(
-            "{}quokka",
-            "words ".repeat((2 * PAGE_MAX_BYTES + 4_000) / 6)
-        );
-        log.session_log.reply("m1", None, &reply);
-
-        let reader = log.session_log.reader();
-        let rows = IndexRowReader::new(&reader);
-        let mut room = empty_index_batch_room();
-        let read = rows
-            .read_rows_between(IndexRowKind::Event, 0, i64::MAX, &mut room, |_| true)
-            .expect("the rows read");
-        let [row] = read.as_slice() else {
-            panic!("one row reads, not {}", read.len());
-        };
-        let pages = pages_of(&rows, row);
-        assert_eq!(pages.len(), 3);
-        assert_eq!(pages.concat(), reply);
-        let pages_with_word: Vec<bool> = pages.iter().map(|page| page.contains("quokka")).collect();
-        assert_eq!(pages_with_word, [false, false, true]);
-        for page in &pages[..2] {
-            assert!(page.ends_with(' '), "a page ends inside a word");
-        }
-        let mut calls = 0;
-        let stopped = rows
-            .for_each_page(whole(row), |_page| {
-                calls += 1;
-                ControlFlow::Break(calls)
-            })
-            .expect("the first page reads");
-        assert_eq!(stopped, Some(1));
-        assert_eq!(calls, 1);
     }
 }

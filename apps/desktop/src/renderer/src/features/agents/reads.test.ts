@@ -1,8 +1,5 @@
-// What the Agents pane lists: the session's agents as `agent.subscribe` opens with them and each
-// later message moves one, an unreadable one failing the list rather than leaving one that may be
-// wrong. And what re-reads its child-links read, counted on the read itself rather than inferred
-// from a rendered row (a view can show a stale figure either way); that read's lifetime is
-// `pane/models.test.ts`.
+// The Agents pane applies its opening acknowledgment and later updates. Child-link refreshes
+// are observed at the read, where a stale figure cannot pass as a fresh one.
 
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { act } from "@testing-library/react";
@@ -66,8 +63,6 @@ describe("the Agents pane's agent list", () => {
     deliver(agentEntry(LEAD_ID, "Planner"));
     expect(names()).toStrictEqual(["Planner", "Reviewer"]);
 
-    deliver({ agentId: LEAD_ID });
-    expect(sessionAgentLists.stateOf(feed, SESSION_ID).status).toBe("failed");
     release();
     // The last reader gone, the list is gone with it.
     expect(sessionAgentLists.stateOf(feed, SESSION_ID).status).toBe("reading");

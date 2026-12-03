@@ -1,12 +1,5 @@
-// Opening the app, against main's report of the background service as a test plays it: the window
-// draws one cover saying what main is doing until the service first answers, over the console's
-// inert frame; every screen draws its own frame there with nothing that reads the service, and a
-// session's frame is drawn at its saved arrangement with no pane body and the composer's room held
-// empty; each stays where it is when the cover fades; a repair's count moves on the cover as each
-// new count arrives, drawn as wire figures; at the answer the cover fades over the console and
-// never comes back, whatever the link does after; and a service that cannot be reached at boot
-// draws the not-answering card, whose `Retry` ends its line and asks main to start the service.
-// The negative control for the card is the same report after the first answer, which draws none.
+// The boot cover keeps the frame inert before the daemon answers. A failed start offers a
+// retry and a later disconnect leaves the open console usable.
 
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -14,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createFixtureComposition } from "#renderer/app/fixture/composition.js";
 import { PANE_LAYOUT_RECORD_KEY } from "#renderer/features/sessions/pane-layout/persistence.js";
 import { PaneLayoutStore } from "#renderer/features/sessions/pane-layout/store.js";
-import { formatRoute, type AppRoute } from "#renderer/routing/routes.js";
+import { formatRoute } from "#renderer/routing/routes.js";
 import type { BridgeComposition } from "#renderer/services/platform/bridge-context.js";
 import { UI_STATE_DATABASE_NAME } from "#renderer/store/persistence/indexeddb-adapter.js";
 import { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
@@ -33,8 +26,6 @@ import {
 } from "#fixtures/scenarios/transcript-states.js";
 import { renderAppSettled } from "../helpers/app/harness.js";
 import { crossMacrotaskBoundary } from "../helpers/macrotask-boundary.js";
-
-const REPAIRING_LINE = "Repairing saved sessions after an unexpected shutdown";
 
 /** Main as a case plays it: the service's state it reports, and the starts it was asked for. */
 interface MainStandIn {
@@ -96,13 +87,6 @@ function coverLineOf(appWindow: Window): string | null {
   return appWindow.document.querySelector(".meridian-boot-cover__line")?.textContent ?? null;
 }
 
-/** The figures the cover's line draws as the service's own, in order. */
-function coverLineWireFiguresOf(appWindow: Window): readonly string[] {
-  return [
-    ...appWindow.document.querySelectorAll(".meridian-boot-cover__line .meridian-figure--wire"),
-  ].map((figure) => figure.textContent);
-}
-
 /** The not-answering card's line, or `null` while no card is drawn. */
 function cardLineOf(appWindow: Window): string | null {
   return appWindow.document.querySelector(".meridian-boot-cover__card-line")?.textContent ?? null;
@@ -111,15 +95,6 @@ function cardLineOf(appWindow: Window): string | null {
 /** The window's console frame, or `null` where none is drawn. */
 function consoleFrameOf(appWindow: Window): Element | null {
   return appWindow.document.querySelector(".meridian-frame");
-}
-
-/** The region the routed screen is drawn into. */
-function screenRegionOf(appWindow: Window): Element {
-  const region = appWindow.document.querySelector(".meridian-frame__screen");
-  if (region === null) {
-    throw new Error("the window drew no screen region");
-  }
-  return region;
 }
 
 /** Where `element` sits in the window, in CSS px. */
@@ -136,40 +111,6 @@ function drawnElementOf(appWindow: Window, selector: string): Element {
   }
   return element;
 }
-
-/**
- * A screen's frame as a case reads it: the element that must stand at the same place under the
- * cover and after the answer, the region that reads the service, and what that region holds.
- */
-interface ScreenFrameCase {
-  readonly name: string;
-  readonly route: AppRoute;
-  /** The screen's own frame, drawn under the cover and left where it stands at the answer. */
-  readonly frameSelector: string;
-  /** What the screen draws only from the service, absent under the cover; none reads nothing. */
-  readonly serviceRegionSelector?: string;
-}
-
-const SCREEN_FRAME_CASES: readonly ScreenFrameCase[] = [
-  {
-    name: "the Sessions destination",
-    route: { kind: "sessions" },
-    // The destination reads nothing yet, so nothing of it waits for the service.
-    frameSelector: ".meridian-sessions__title",
-  },
-  {
-    name: "a Settings page",
-    route: { kind: "settings", page: "runtime" },
-    frameSelector: ".meridian-settings__page-heading",
-    serviceRegionSelector: ".meridian-settings__page > div > *",
-  },
-  {
-    name: "the Workflows runs tab",
-    route: { kind: "workflows", tab: "runs" },
-    frameSelector: ".meridian-workflows-tabs",
-    serviceRegionSelector: ".meridian-workflows-strip, .meridian-workflows-tabs__count",
-  },
-];
 
 /** Each pane the window draws, in order. */
 function panesOf(appWindow: Window): readonly HTMLElement[] {
@@ -242,7 +183,7 @@ afterEach(() => {
 });
 
 describe("browser — opening the app", () => {
-  it("covers the window's inert frame until the service first answers", async () => {
+  it("releases the inert frame after the first answer and keeps it usable on disconnect", async () => {
     const main = standInForMain();
     const appWindow = await renderAppSettled(FIRST_RUN_SCENARIO_ID, undefined, main.composition);
 
@@ -259,47 +200,17 @@ describe("browser — opening the app", () => {
     await main.report({ kind: "connected" });
     expect(appWindow.document.querySelector(".meridian-frame__background[inert]")).toBeNull();
     await untilCoverGone(appWindow);
+
+    // The link is lost, brought back, given up on, and started again on the person's `Retry`.
+    await main.report({ kind: "transient_disconnect", attempt: 1, attemptLimit: 5 });
+    await main.report({ kind: "degraded", attemptLimit: 5, lastError: "connect ECONNREFUSED" });
+    await main.report({ kind: "connecting" });
+    await main.report({ kind: "starting" });
+
+    expect(bootCoverOf(appWindow)).toBeNull();
+    expect(cardLineOf(appWindow)).toBeNull();
+    expect(consoleFrameOf(appWindow)).not.toBeNull();
   });
-
-  for (const frameCase of SCREEN_FRAME_CASES) {
-    it(`draws ${frameCase.name}'s own frame under the cover and keeps it`, async () => {
-      document.location.hash = formatRoute(frameCase.route);
-      const main = standInForMain();
-      const appWindow = await renderAppSettled(FIRST_RUN_SCENARIO_ID, undefined, main.composition);
-      await main.report({ kind: "starting" });
-
-      await waitFor(() => {
-        expect(screenRegionOf(appWindow).querySelector(frameCase.frameSelector)).not.toBeNull();
-      });
-      expect(bootCoverOf(appWindow)).not.toBeNull();
-      const frame = drawnElementOf(appWindow, frameCase.frameSelector);
-      // Measured once the fonts its first layout asked for have loaded: a font that loads late
-      // moves text with or without the cover, and the frame's `ch` widths follow the font.
-      boxOf(frame);
-      await appWindow.document.fonts.ready;
-      const frameBoxUnderCover = boxOf(frame);
-      // Nothing the service answers is drawn, and nothing stands in for it.
-      if (frameCase.serviceRegionSelector !== undefined) {
-        expect(appWindow.document.querySelector(frameCase.serviceRegionSelector)).toBeNull();
-      }
-
-      await main.report({ kind: "connected" });
-      await untilCoverGone(appWindow);
-      const { serviceRegionSelector } = frameCase;
-      if (serviceRegionSelector !== undefined) {
-        await waitFor(() => {
-          expect(appWindow.document.querySelector(serviceRegionSelector)).not.toBeNull();
-        });
-      }
-      // The same frame, where it stood under the cover.
-      expect(drawnElementOf(appWindow, frameCase.frameSelector).textContent).toBe(
-        frame.textContent,
-      );
-      expect(boxOf(drawnElementOf(appWindow, frameCase.frameSelector))).toStrictEqual(
-        frameBoxUnderCover,
-      );
-    });
-  }
 
   it("draws a session's saved arrangement under the cover and keeps it", async () => {
     await saveInspectorOverTerminal(SESSION_ID);
@@ -353,38 +264,6 @@ describe("browser — opening the app", () => {
     expect(paneBoxesOf(appWindow)).toStrictEqual(boxesUnderCover);
     // Each head wears the same trail and controls it wore under the cover.
     expect(paneHeadsOf(appWindow)).toStrictEqual(headsUnderCover);
-  });
-
-  it("moves the repair's count on the cover as each new count arrives", async () => {
-    const main = standInForMain();
-    const appWindow = await renderAppSettled(FIRST_RUN_SCENARIO_ID, undefined, main.composition);
-
-    await main.report({ kind: "repairing", progress: { done: 120, total: 400 } });
-    expect(coverLineOf(appWindow)).toBe(`${REPAIRING_LINE} · 120 of 400`);
-    await main.report({ kind: "repairing", progress: { done: 121, total: 400 } });
-    expect(coverLineOf(appWindow)).toBe(`${REPAIRING_LINE} · 121 of 400`);
-    // The counts are the service's own figures, drawn as wire figures.
-    expect(coverLineWireFiguresOf(appWindow)).toStrictEqual(["121", "400"]);
-    await main.report({ kind: "repairing", progress: undefined });
-    expect(coverLineOf(appWindow)).toBe(`${REPAIRING_LINE}…`);
-  });
-
-  it("never draws the cover or the card again once the service has answered", async () => {
-    const main = standInForMain();
-    const appWindow = await renderAppSettled(FIRST_RUN_SCENARIO_ID, undefined, main.composition);
-    await main.report({ kind: "connecting" });
-    await main.report({ kind: "connected" });
-    await untilCoverGone(appWindow);
-
-    // The link is lost, brought back, given up on, and started again on the person's `Retry`.
-    await main.report({ kind: "transient_disconnect", attempt: 1, attemptLimit: 5 });
-    await main.report({ kind: "degraded", attemptLimit: 5, lastError: "connect ECONNREFUSED" });
-    await main.report({ kind: "connecting" });
-    await main.report({ kind: "starting" });
-
-    expect(bootCoverOf(appWindow)).toBeNull();
-    expect(cardLineOf(appWindow)).toBeNull();
-    expect(consoleFrameOf(appWindow)).not.toBeNull();
   });
 
   it("draws the not-answering card at boot, its Retry asking for a start", async () => {

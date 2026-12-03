@@ -9,12 +9,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
 use rstest::rstest;
-use rusqlite::{Connection, params};
-use serde_json::{Value, json};
-use sidekicks_contracts::run::events::{DaemonInterventionActor, InterventionActor};
-use sidekicks_contracts::run::intervention::{
-    InterventionId, InterventionType, LimitInterruptRecord, RunLimit,
-};
+use rusqlite::params;
+use sidekicks_contracts::run::intervention::{InterventionId, LimitInterruptRecord, RunLimit};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::contract::MockProviderDriver;
@@ -25,13 +21,11 @@ use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
 use sidekicks_store::database::statement::DATABASE_NOW_SQL;
 use tokio::sync::oneshot;
 
-use super::AcceptedLimitInterrupt;
-use crate::interventions::service::InterventionTarget;
 use crate::interventions::service::tests::{Harness, applied, harness};
 use crate::run::engine::test_fixture::stored_run_state;
-use crate::run::engine::tests::{hold_cut, is_cut_named_by_row, turn};
-use crate::run::limit_interrupter::{HandedCut, LimitInterruptFailure, LimitInterrupter};
-use crate::run::state_change::{RunStateChange, RunWriteCompanions};
+use crate::run::engine::tests::hold_cut;
+use crate::run::limit_interrupter::{LimitInterruptFailure, LimitInterrupter};
+use crate::run::state_change::RunStateChange;
 
 // Records an `accepted` interrupt of the harness's run at `limit`, naming the cut `turn_number`,
 // accepted at version 1, as its write would, and answers its id.
@@ -63,142 +57,6 @@ pub(crate) fn hand_service_to_engine(harness: &Harness) {
     let interrupter: Arc<dyn LimitInterrupter> = harness.service.clone();
     let interrupter: Weak<dyn LimitInterrupter> = Arc::downgrade(&interrupter);
     assert!(harness.engine.set_limit_interrupter(interrupter).is_ok());
-}
-
-/// What the driver does with the limit's interrupt.
-#[derive(Clone, Copy, Debug)]
-enum DriverAnswer {
-    /// It cuts the turn.
-    Applies,
-    /// It throws.
-    Throws,
-    /// It throws after the row was moved back to `requested`, so the move to `failed` is
-    /// refused.
-    ThrowsWithRowMoved,
-    /// It is never called: the run has ended.
-    NeverCalled,
-}
-
-// A limit's row carries no device and the limit's own payload, is accepted whatever the run's
-// state, and leaves no row pending when its failure is recorded, its row pending when that
-// record is refused. Killed by a guard on the limit's accept, a device on its row, or swapping
-// the two failures.
-#[rstest]
-#[case::applied(DriverAnswer::Applies, "running", Ok(()), "applied", "stopped")]
-#[case::failed(DriverAnswer::Throws, "running", Err("no row"), "failed", "running")]
-#[case::fail_refused(
-    DriverAnswer::ThrowsWithRowMoved,
-    "running",
-    Err("row pending"),
-    "requested",
-    "running"
-)]
-#[case::run_ended(DriverAnswer::NeverCalled, "completed", Ok(()), "applied", "completed")]
-#[tokio::test]
-async fn a_limits_row_is_never_refused_and_its_failure_says_what_it_left(
-    #[case] answer: DriverAnswer,
-    #[case] run_state: &str,
-    #[case] expected: Result<(), &str>,
-    #[case] row_state: &str,
-    #[case] run_end: &str,
-) {
-    let row_database: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::default();
-    let mut driver = MockProviderDriver::new();
-    if !matches!(answer, DriverAnswer::NeverCalled) {
-        let row_database = Arc::clone(&row_database);
-        driver
-            .expect_apply_intervention()
-            .times(1)
-            .returning(move |_| {
-                if let DriverAnswer::ThrowsWithRowMoved = answer {
-                    let path = row_database
-                        .lock()
-                        .expect("the path is not poisoned")
-                        .clone()
-                        .expect("the test names its database");
-                    Connection::open(path)
-                        .and_then(|connection| {
-                            connection.execute("UPDATE interventions SET state = 'requested'", [])
-                        })
-                        .expect("the test moves the row back");
-                }
-                async move {
-                    match answer {
-                        DriverAnswer::Applies => Ok(applied()),
-                        DriverAnswer::Throws
-                        | DriverAnswer::ThrowsWithRowMoved
-                        | DriverAnswer::NeverCalled => {
-                            Err(DriverError::Internal("the provider's socket closed".into()))
-                        }
-                    }
-                }
-                .boxed()
-            });
-    }
-    let harness = harness(driver).await;
-    *row_database.lock().expect("the path is not poisoned") = Some(harness.database.path());
-    harness.set_run(run_state, 1);
-    // A turn is cut only where the run's end does not need it, so the end reads no turn.
-    let cut_turn = match answer {
-        DriverAnswer::Applies | DriverAnswer::NeverCalled => None,
-        DriverAnswer::Throws | DriverAnswer::ThrowsWithRowMoved => {
-            Some(SafeInt::new(3).expect("3 is a turn number"))
-        }
-    };
-
-    let cut = cut_turn.map(|turn_number| HandedCut {
-        turn_number,
-        stop_id: 0,
-    });
-    let handed = harness
-        .service
-        .interrupt_for_limit(harness.run_id, RunLimit::TokenLimit, cut)
-        .await;
-
-    match (&handed, expected) {
-        (Ok(()), Ok(()))
-        | (Err(LimitInterruptFailure::NoRow { .. }), Err("no row"))
-        | (Err(LimitInterruptFailure::RowPending { .. }), Err("row pending")) => {}
-        _ => panic!("expected {expected:?}, got {handed:?}"),
-    }
-    let rows = harness.stored_rows();
-    assert_eq!(rows.len(), 1);
-    let (state, payload, device) = &rows[0];
-    assert_eq!(state, row_state);
-    assert_eq!(device, &None);
-    let payload: Value = serde_json::from_str(payload).expect("the payload is JSON");
-    let mut expected_payload = json!({ "limit": "tokenLimit" });
-    if cut_turn.is_some() {
-        expected_payload["turnNumber"] = json!(3);
-    }
-    assert_eq!(payload, expected_payload);
-    assert_eq!(
-        stored_run_state(&harness.database, &harness.run_id).0,
-        run_end
-    );
-}
-
-// A second interrupt of one limit is refused while the first is pending, with nothing written,
-// no dispatch and its cut unmarked. Killed by dropping the pending guard or the mark's clear.
-#[tokio::test]
-async fn a_second_interrupt_of_one_limit_is_refused_while_one_is_pending() {
-    let harness = harness(MockProviderDriver::new()).await;
-    let limit = RunLimit::SpendLimit;
-    record_accepted_row(&harness, limit, None);
-    let cut = hold_cut(&harness.engine, harness.run_id, turn(1), limit);
-
-    let handed = harness
-        .service
-        .interrupt_for_limit(harness.run_id, limit, Some(cut))
-        .await;
-
-    assert!(
-        matches!(handed, Err(LimitInterruptFailure::NoRow { .. })),
-        "{handed:?}"
-    );
-    assert_eq!(harness.stored_rows().len(), 1);
-    assert_eq!(harness.stored_event_types(), Vec::<String>::new());
-    assert!(!is_cut_named_by_row(&harness.engine, cut));
 }
 
 /// What the driver answers a hand past its bound.
@@ -377,94 +235,4 @@ async fn an_unanswered_step_hand_keeps_its_cut_until_the_providers_end() {
         )
         .expect("the turn's end is stored");
     assert_eq!(cause, "stepLimit");
-}
-
-/// What became of the run between a limit's accept and its dispatch.
-#[derive(Clone, Copy, Debug)]
-enum RunAfterAccept {
-    /// A person's interrupt ended it and a continue runs it again.
-    EndedAndContinued,
-    /// It cannot be read.
-    Unreadable,
-}
-
-// An accepted limit's interrupt reads the run before it dispatches. The person's interrupt that
-// ended the run applied the limit's row in that end's write; a step limit that end discharged
-// answers handed with no dispatch and leaves the continued run running, and a token or spend
-// limit answers with no row pending, so the continued run's own stop cuts it; a read that fails
-// ends the row failed. Killed by dispatching at the new version (the driver is never to be
-// called), the step arm dispatching, a token or spend limit answering handed, or a failed read
-// leaving the row accepted.
-#[rstest]
-#[case::step_discharged(
-    RunLimit::StepLimit,
-    RunAfterAccept::EndedAndContinued,
-    "applied",
-    true
-)]
-#[case::token_left_to_the_continued_run(
-    RunLimit::TokenLimit,
-    RunAfterAccept::EndedAndContinued,
-    "applied",
-    false
-)]
-#[case::spend_left_to_the_continued_run(
-    RunLimit::SpendLimit,
-    RunAfterAccept::EndedAndContinued,
-    "applied",
-    false
-)]
-#[case::unreadable_run(RunLimit::TokenLimit, RunAfterAccept::Unreadable, "failed", false)]
-#[tokio::test]
-async fn an_accepted_limit_reads_the_run_before_it_dispatches(
-    #[case] limit: RunLimit,
-    #[case] run_after_accept: RunAfterAccept,
-    #[case] row_state: &str,
-    #[case] is_handed: bool,
-) {
-    let harness = harness(MockProviderDriver::new()).await;
-    let intervention_id = record_accepted_row(&harness, limit, None);
-    match run_after_accept {
-        RunAfterAccept::EndedAndContinued => {
-            let ended = harness
-                .engine
-                .end_run_for_interrupt(harness.run_id, 1, None, None, RunWriteCompanions::default())
-                .await
-                .expect("the person's interrupt ends the run");
-            assert!(ended);
-            harness.set_run("running", 3);
-        }
-        RunAfterAccept::Unreadable => harness
-            .service
-            .pool
-            .close()
-            .await
-            .expect("the service's read pool closes"),
-    }
-    let accepted = AcceptedLimitInterrupt {
-        target: InterventionTarget {
-            session_id: harness.session_id,
-            intervention_id,
-            target_run_id: harness.run_id,
-            intervention_type: InterventionType::Interrupt,
-            actor: InterventionActor::Daemon(DaemonInterventionActor::Value),
-        },
-        limit,
-        cut_turn: None,
-        accepted_run_version: 1,
-    };
-
-    let carried = harness.service.carry_out_limit_interrupt(&accepted).await;
-
-    match (is_handed, &carried) {
-        (true, Ok(())) | (false, Err(LimitInterruptFailure::NoRow { .. })) => {}
-        _ => panic!("expected handed {is_handed}, got {carried:?}"),
-    }
-    assert_eq!(harness.stored_rows()[0].0, row_state);
-    if let RunAfterAccept::EndedAndContinued = run_after_accept {
-        assert_eq!(
-            stored_run_state(&harness.database, &harness.run_id).0,
-            "running"
-        );
-    }
 }

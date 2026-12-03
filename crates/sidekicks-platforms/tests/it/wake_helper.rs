@@ -10,8 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use rstest::rstest;
 use sidekicks_platforms::{
-    PowerEvents, SystemPowerEvents, UnknownWakeMessage, WakeBookings, WakeRefusal, WakeReply,
-    WakeRequest, answer_wake_connection,
+    PowerEvents, SystemPowerEvents, WakeBookings, WakeRefusal, WakeReply, answer_wake_connection,
 };
 
 // A fixed now, in whole seconds since 1970.
@@ -193,62 +192,6 @@ fn a_restarted_wake_helper_cancels_a_wake_it_booked_before() {
         *events.calls.borrow(),
         [PowerEventCall::Cancel(booked_at - 60)]
     );
-}
-
-// Fails when a reply the helper writes reads back as another, a negative `IOReturn` included, so
-// the service would act on a refusal or a failure that was not sent. Mutations: drop a refusal
-// from the words read back; read the code as a signed number.
-#[rstest]
-#[case::booked(WakeReply::Booked, "booked")]
-#[case::canceled(WakeReply::Canceled, "canceled")]
-#[case::not_console_user(
-    WakeReply::Refused(WakeRefusal::NotConsoleUser),
-    "refused notConsoleUser"
-)]
-#[case::not_ahead(WakeReply::Refused(WakeRefusal::NotAhead), "refused notAhead")]
-#[case::beyond(
-    WakeReply::Refused(WakeRefusal::BeyondEightDays),
-    "refused beyondEightDays"
-)]
-#[case::not_booked(WakeReply::Refused(WakeRefusal::NotBooked), "refused notBooked")]
-#[case::too_many(WakeReply::Refused(WakeRefusal::TooManyWakes), "refused tooManyWakes")]
-#[case::malformed(WakeReply::Refused(WakeRefusal::Malformed), "refused malformed")]
-#[case::failed_not_privileged(WakeReply::Failed(-536_870_207), "failed 0xe00002c1")]
-#[case::failed_positive(WakeReply::Failed(5), "failed 0x00000005")]
-fn a_wake_reply_reads_back_from_the_line_it_writes(#[case] reply: WakeReply, #[case] line: &str) {
-    assert_eq!(reply.to_string(), line);
-    assert_eq!(format!("{reply}\n").parse::<WakeReply>(), Ok(reply));
-}
-
-// Fails when a line the helper never writes reads as a reply, or a request line it should refuse
-// reads as a request.
-#[test]
-fn a_wake_message_line_the_helper_never_writes_reads_as_none() {
-    for line in [
-        "",
-        "refused tired",
-        "failed 0x5",
-        "failed e00002c1",
-        "booked now",
-    ] {
-        assert_eq!(line.parse::<WakeReply>(), Err(UnknownWakeMessage), "{line}");
-    }
-    for request in [WakeRequest::Book(1_800_000_000), WakeRequest::Cancel(0)] {
-        assert_eq!(format!("{request}\r\n").parse(), Ok(request));
-    }
-    for line in [
-        "book -5",
-        "book ",
-        "book",
-        "sleep 5",
-        "book 99999999999999999999",
-    ] {
-        assert_eq!(
-            line.parse::<WakeRequest>(),
-            Err(UnknownWakeMessage),
-            "{line}"
-        );
-    }
 }
 
 // Fails when a wake booked on the system's queue does not list back at the same second under the

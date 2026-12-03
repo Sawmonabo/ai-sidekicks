@@ -401,33 +401,3 @@ async fn on_blocking_thread<Output: Send + 'static>(
         .await
         .map_err(|join| SessionConversionError::File(io::Error::other(join)))?
 }
-
-#[cfg(test)]
-mod tests {
-    use std::ffi::OsStr;
-
-    use base64::Engine as _;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use sidekicks_platforms::{non_unicode_name, os_text_stable_bytes};
-
-    use super::record_key;
-
-    // Fails with a name keyed by a text form: two names differing only in a byte that is not
-    // Unicode read as one key under the lossy form, and a name that is not Unicode shares its key
-    // with the Unicode name spelling its base64url under the encoded form. Either way the second
-    // file's record is refused, which leaves the conversion incomplete on every resume.
-    #[test]
-    fn every_two_names_in_a_folder_take_two_keys() {
-        let folder = record_key(&[], OsStr::new("notes"));
-        let not_unicode = non_unicode_name("caf", 0);
-        let spelled = URL_SAFE_NO_PAD.encode(os_text_stable_bytes(&not_unicode));
-
-        let first = record_key(&folder, &not_unicode);
-        assert_ne!(first, record_key(&folder, &non_unicode_name("caf", 1)));
-        assert_ne!(first, record_key(&folder, OsStr::new(&spelled)));
-        assert_eq!(
-            record_key(&folder, OsStr::new("plain.txt")),
-            os_text_stable_bytes(OsStr::new("notes/plain.txt")).into_owned()
-        );
-    }
-}

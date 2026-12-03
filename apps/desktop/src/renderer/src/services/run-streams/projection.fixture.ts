@@ -18,9 +18,8 @@
 //
 // Every composed candidate is checked with its shape's generated check before delivery and a
 // failure is a refusal with the failing member's path. Hand-checking required members and casting
-// would leave optionals such as `intendedClose` unchecked; the run-lifecycle kinds register no
-// payload variant for the scenario contract check to read, so nothing else catches it. The check
-// also removes the branded-identifier casts. The value import of the checks costs the release
+// would leave optionals such as `intendedClose` unchecked. The checks also narrow the branded
+// identifiers. The value import of the checks costs the release
 // bundle nothing: this module is reached only from the fixture bridge, and the fixture composition
 // sits behind the build-time `__FIXTURE_BUILD__` branch in `App.tsx`. `projection.ts` holds what
 // all arms share, and `lib/wire/strings.ts` the string reader every wire reader uses.
@@ -118,13 +117,6 @@ const QUEUE_ROW_CARRIED_OPTIONAL_MEMBERS: Readonly<
   planMessage: true,
   notDeliveredReason: true,
 };
-
-/** The registered payload one beat travels as on the `agent.run.subscribe` stream. */
-export function projectRunStateStreamDelivery(
-  event: ProjectedSessionEvent,
-): RunStreamProjection<RunStateStreamDelivery> {
-  return projectRunStateStreamBeat(event);
-}
 
 /**
  * The change one beat carries on a narrowed run stream's frame, at the beat's cursor, or

@@ -436,8 +436,6 @@ impl RunEngine {
             run_id,
             entry: Arc::clone(&entry),
         };
-        #[cfg(test)]
-        self.resume_read_pause.pass().await;
         let (run, bound) = self
             .pool
             .read(

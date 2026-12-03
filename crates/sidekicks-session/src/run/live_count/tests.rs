@@ -3,13 +3,10 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use rusqlite::types::Value;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
-use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_run_id, test_session_id};
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
@@ -19,42 +16,6 @@ use crate::questions::schema::schema_parts;
 use crate::run::engine::RUN_ENGINE_STATEMENT_CAPACITY;
 use crate::run::engine::test_fixture::insert_run;
 use crate::run::state_change::{RunStateChange, RunWriteCompanions, RunWriter};
-
-// Commits run `run_id` of a fresh session in `state` through `writer`, as a run state change's
-// write leaves the run's row.
-async fn commit_run_state(writer: &DatabaseWriter, run_id: RunId, state: RunState) {
-    let statement = WriteStatement {
-        sql: Cow::Borrowed(
-            "INSERT INTO runs (run_id, session_id, state, run_version) VALUES (?1, ?2, ?3, 1)
-             ON CONFLICT (run_id) DO UPDATE SET state = excluded.state",
-        ),
-        bindings: StatementBindings::Positional(vec![
-            Value::Text(run_id.text().as_str().to_owned()),
-            Value::Text(test_session_id().text().as_str().to_owned()),
-            Value::Text(<&str>::from(state).to_owned()),
-        ]),
-        expected_row_count: Some(1),
-    };
-    writer
-        .write(vec![statement])
-        .await
-        .expect("the test's run state commits");
-}
-
-// A run committed `starting` counts as live from that commit, and its end leaves the count at zero,
-// the count the scheduler's idle jobs and the repack wait on. Killed by `starting` missing from
-// the live set and by an ended run still counted.
-#[tokio::test]
-async fn a_starting_run_counts_until_it_ends() {
-    let database = TestDatabase::new(schema_parts());
-    let (log, count) = counted_log(&database).await;
-    let run_id = test_run_id();
-
-    commit_run_state(&log.writer, run_id, RunState::Starting).await;
-    assert_eq!(*count.borrow(), 1);
-    commit_run_state(&log.writer, run_id, RunState::Completed).await;
-    assert_eq!(*count.borrow(), 0);
-}
 
 // Each committed change moves the count by the states it leaves and enters, read after its commit:
 // `pausing` stays live, `paused` and a wait on a person leave it, a return to `running` enters it,

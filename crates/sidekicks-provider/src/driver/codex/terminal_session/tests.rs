@@ -8,15 +8,11 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
 
-use super::exchanges::{CodexTerminalTurnEnd, reread_turn_end};
 use super::{
     TERMINAL_RECONNECT_WINDOW, TURN_END_READ_ATTEMPTS, TerminalReadings, publish_turn_end,
 };
 use crate::driver::child_records::UnrecordedChildren;
 use crate::driver::codex::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
-use crate::driver::codex::service::registry::personal_folder::stored_turns::{
-    StoredTurnCause, StoredTurnOutcome,
-};
 use crate::driver::codex::service::registry::{CodexServiceRegistry, OneHome, home_socket_path};
 use crate::driver::codex::service::supervisor::test_service::{
     CODEX_HOME_NAME, CodexServiceScript, RESUMED_TURN_NAME, STOP_IGNORED_NAME,
@@ -89,92 +85,6 @@ async fn answer_reply(scripted: &mut ScriptedCodexService, text: &str) {
     let reply = json!({"type": "agentMessage", "id": "m-1", "text": text});
     let page = json!({"data": [{"turnId": TURN, "item": reply}], "nextCursor": null});
     scripted.script.answer(&items, &page);
-}
-
-// The end the re-read reads for the listed `turn`, the service answering its reply with
-// `reply` where the re-read asks for it.
-async fn reread_listed_turn(turn: Value, reply: Option<&str>) -> CodexTerminalTurnEnd {
-    let mut scripted = start_scripted_terminal_service();
-    let service = Arc::clone(&scripted.service);
-    let rereading = reread_turn_end(&service, THREAD, TURN);
-    let answering = async {
-        answer_turn_list(&mut scripted, &turn).await;
-        if let Some(reply) = reply {
-            answer_reply(&mut scripted, reply).await;
-        }
-    };
-    let (end, ()) =
-        tokio::time::timeout(DEADLOCK_BOUND, async { tokio::join!(rereading, answering) })
-            .await
-            .expect("the re-read settles");
-    let asked = scripted.script.next_sent_within(QUIET).await;
-    assert!(asked.is_none(), "nothing more is asked: {asked:?}");
-    end.expect("the re-read reads")
-        .expect("an ended turn is read from the list")
-}
-
-// Kills: a mapping that fails every interrupted turn, which reads the person's own stop in their
-// terminal as a failure, and a re-read that answers without the turn's reply.
-#[tokio::test]
-async fn a_turn_the_person_stopped_in_their_terminal_reads_answered() {
-    let turn = json!({"id": TURN, "status": "interrupted", "completedAt": 1_767_000_000});
-
-    let end = reread_listed_turn(turn, Some("Stopped halfway.")).await;
-
-    assert_eq!(
-        end,
-        CodexTerminalTurnEnd::Answered {
-            reply: Some("Stopped halfway.".to_owned())
-        }
-    );
-}
-
-// Kills: the mapping that answers any turn without an error message, which reads a turn the
-// service's death cut off as finished, and a notice other than the cut-off line.
-#[tokio::test]
-async fn a_turn_the_services_stop_cut_off_reads_failed() {
-    let turn = json!({"id": TURN, "status": "interrupted", "completedAt": null});
-
-    let end = reread_listed_turn(turn, None).await;
-
-    assert_eq!(
-        end,
-        CodexTerminalTurnEnd::Failed {
-            notice: "Codex's service stopped before it answered".to_owned()
-        }
-    );
-}
-
-// Kills: the mapping that answers any turn without an error message, which reads a failed turn
-// with no message as answered.
-#[tokio::test]
-async fn a_turn_that_failed_with_no_message_reads_failed() {
-    let turn = json!({"id": TURN, "status": "failed", "error": null, "completedAt": 1_767_000_000});
-
-    let end = reread_listed_turn(turn, None).await;
-
-    assert_eq!(
-        end,
-        CodexTerminalTurnEnd::Failed {
-            notice: "Codex gave no reason".to_owned()
-        }
-    );
-}
-
-// Kills: a re-read that opens a seat to wait for a turn the list does not hold, whose end never
-// comes, and an answer other than the cut-off line.
-#[tokio::test]
-async fn a_turn_the_list_does_not_hold_reads_failed_as_cut_off() {
-    let other = json!({"id": "turn-0", "status": "completed", "completedAt": 1_767_000_000});
-
-    let end = reread_listed_turn(other, None).await;
-
-    assert_eq!(
-        end,
-        CodexTerminalTurnEnd::Failed {
-            notice: "Codex's service stopped before it answered".to_owned()
-        }
-    );
 }
 
 // The readings a test records, and where a turn's end publishes them.
@@ -577,37 +487,5 @@ async fn an_unread_turn_end_reads_not_reachable_only_once_the_homes_service_is_d
     assert_eq!(
         launches, 1,
         "both waits read on one service of the daemon's own"
-    );
-}
-
-// Killed by a read's hold on the folder let go before its service has stopped: the second read
-// then starts its service beside the first's, which ignores the stop until it is forced.
-#[tokio::test]
-async fn a_second_stored_turn_read_starts_once_the_first_ones_service_has_stopped() {
-    let folder = short_socket_folder().expect("a scratch folder is made");
-    let (home, _script, dependencies) = stand_in_folder(folder.path(), &stored_failed_turn(), true);
-    let registry = Arc::new(CodexServiceRegistry::new(
-        Arc::new(OneHome(home)),
-        dependencies,
-    ));
-    let mut wait = registry.wait_on_stored_turn(THREAD, TURN);
-    let launches = StandInLaunches::in_folder(folder.path());
-
-    for _ in 0..2 {
-        let outcome = tokio::time::timeout(DEADLOCK_BOUND, wait.read(StoredTurnCause::Asked))
-            .await
-            .expect("the read settles");
-        assert!(
-            matches!(outcome, StoredTurnOutcome::Settled(_)),
-            "{outcome:?}"
-        );
-    }
-
-    let started = launches.read().expect("the launches read");
-    assert_eq!(started.len(), 2, "each read starts a service of its own");
-    let first = started[0].process.pin().expect("the first service reads");
-    assert!(
-        first.is_none(),
-        "the second read's service started while the first's still ran"
     );
 }

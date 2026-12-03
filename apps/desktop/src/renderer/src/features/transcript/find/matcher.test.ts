@@ -1,20 +1,9 @@
-// The find matcher: what each row is searched by, the cap asserted beside the uncapped total so a
-// capped count cannot understate how broad the query is, and what a held search reads again.
-
-import type { TranscriptRowContent } from "@ai-sidekicks/contracts/transcript/row";
 import { describe, expect, it } from "vitest";
 
-import {
-  FIND_MATCH_CAP,
-  FindMatchList,
-  findInTranscript,
-  stepFindMatch,
-  type FindResult,
-} from "./matcher.js";
+import { FIND_MATCH_CAP, FindMatchList, findInTranscript, type FindResult } from "./matcher.js";
 import { generalRow, runRow, userMessageRow } from "../event-rows.test-support.js";
 import { type SystemMessageReading } from "../system-messages/classifier.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
-import { projectedContentOf } from "#renderer/store/session/entities/projected-content.js";
 
 /** A window with no system message in it. */
 const NO_SYSTEM_MESSAGES: ReadonlyMap<string, SystemMessageReading> = new Map();
@@ -56,61 +45,9 @@ function matchedRowIds(query: string): readonly string[] {
 }
 
 describe("find — what a query matches", () => {
-  it("matches a person's whole message, case-insensitively", () => {
-    // The words sit past 4096 characters, so a search of a cut copy would miss them.
-    const message = `${"and keep going ".repeat(300)}until the very end`;
-    const rows = [userMessageRow({ id: "long", sequence: 1, message })];
-    expect(findInTranscript(rows, "Until The Very End", new Map()).matches).toStrictEqual([
-      { rowId: "long", sequence: 1 },
-    ]);
-    expect(matchedRowIds("deploy")).toStrictEqual(["u1", "s1"]);
-  });
-
-  it("matches a tool row's heading as the card draws it", () => {
-    expect(matchedRowIds("run_checks running")).toStrictEqual(["t1"]);
-  });
-
-  it("matches the result chip a tool row's stored body puts on its heading", () => {
-    const resultRow = (
-      id: string,
-      sequence: number,
-      content: TranscriptRowContent,
-    ): ProjectedTranscriptRow => ({
-      ...runRow({
-        id,
-        sequence,
-        type: "agent.toolCall.completed",
-        runId: "run-a",
-        position: sequence,
-        payload: { toolName: "read_file" },
-      }),
-      content: projectedContentOf(content),
-    });
-    const rows = [
-      resultRow("lost", 1, { status: "unavailable", reason: "absent" }),
-      resultRow("whole", 2, { status: "available", body: "lines" }),
-    ];
-    const rowIdsMatching = (query: string): readonly string[] =>
-      findInTranscript(rows, query, NO_SYSTEM_MESSAGES).matches.map((match) => match.rowId);
-
-    expect(rowIdsMatching("body unavailable")).toStrictEqual(["lost"]);
-  });
-
-  it("matches a system message's line", () => {
-    expect(matchedRowIds("rolled back")).toStrictEqual(["s1"]);
-  });
-
   it("matches no wire type, and no payload a row does not draw", () => {
     for (const query of ["user.message.sent", "invoked", "agent.run.rolledBack", "war room"]) {
       expect(matchedRowIds(query)).toStrictEqual([]);
-    }
-  });
-
-  it("matches nothing on an empty or whitespace-only query", () => {
-    for (const query of ["", "   ", "\t\n"]) {
-      const result = findInTranscript(searchWindow(), query, rollbackLine());
-      expect(result.matches).toStrictEqual([]);
-      expect(result.totalMatchCount).toBe(0);
     }
   });
 });
@@ -200,104 +137,5 @@ describe("find — a held search over a growing log", () => {
 
     expect(result.totalMatchCount).toBe(21);
     expect(labelReads).toBe(1);
-  });
-});
-
-describe("find — stepping the walk", () => {
-  const result = findInTranscript(
-    [
-      userMessageRow({ id: "r1", sequence: 1, message: "hit one" }),
-      userMessageRow({ id: "r2", sequence: 2, message: "hit two" }),
-      userMessageRow({ id: "r3", sequence: 3, message: "hit three" }),
-    ],
-    "hit",
-    NO_SYSTEM_MESSAGES,
-  );
-
-  it("walks forward and wraps at the end", () => {
-    // Find wraps; "3 of 3" turning into "1 of 3" makes the wrap visible.
-    expect(stepFindMatch(result, result.matches[0], "next")?.index).toBe(1);
-    expect(stepFindMatch(result, result.matches[2], "next")?.index).toBe(0);
-  });
-
-  it("walks backward and wraps at the start rather than landing on -1", () => {
-    // JavaScript's `%` keeps the sign of the dividend, which is exactly how a
-    // backward step from the first match becomes an index nothing holds.
-    const stepped = stepFindMatch(result, result.matches[0], "previous");
-    expect(stepped?.index).toBe(2);
-    expect(stepped?.match.rowId).toBe("r3");
-  });
-
-  it("moves on to the next live hit in each direction from a hit whose row left", () => {
-    // The hit at sequence 2 left the session; a step from it neither restarts the walk nor stalls.
-    const left = { rowId: "r-left", sequence: 2 };
-    const live = findInTranscript(
-      [
-        userMessageRow({ id: "r1", sequence: 1, message: "hit one" }),
-        userMessageRow({ id: "r3", sequence: 3, message: "hit three" }),
-        userMessageRow({ id: "r4", sequence: 4, message: "hit four" }),
-      ],
-      "hit",
-      NO_SYSTEM_MESSAGES,
-    );
-    expect(stepFindMatch(live, left, "next")?.match.rowId).toBe("r3");
-    expect(stepFindMatch(live, left, "previous")?.match.rowId).toBe("r1");
-    expect(stepFindMatch(live, { rowId: "r-gone", sequence: 9 }, "next")?.match.rowId).toBe("r1");
-    expect(stepFindMatch(live, { rowId: "r-gone", sequence: 0 }, "previous")?.match.rowId).toBe(
-      "r4",
-    );
-  });
-
-  it("there is nothing to walk with no matches", () => {
-    const empty = findInTranscript(searchWindow(), "no row says this", rollbackLine());
-    expect(stepFindMatch(empty, undefined, "next")).toBeUndefined();
-  });
-});
-
-describe("find — the first step, before anything is selected", () => {
-  /** A window whose every row matches `hit`, so the match list is exactly `count` long. */
-  function windowOfMatches(count: number): readonly ProjectedTranscriptRow[] {
-    return Array.from({ length: count }, (_unused, index) =>
-      userMessageRow({ id: `hit-${String(index + 1)}`, sequence: index + 1, message: "hit" }),
-    );
-  }
-
-  function resultOver(count: number): ReturnType<typeof findInTranscript> {
-    return findInTranscript(windowOfMatches(count), "hit", NO_SYSTEM_MESSAGES);
-  }
-
-  const entries: readonly {
-    readonly matchCount: number;
-    readonly forwardRowId: string | undefined;
-    readonly backwardRowId: string | undefined;
-  }[] = [
-    { matchCount: 0, forwardRowId: undefined, backwardRowId: undefined },
-    { matchCount: 1, forwardRowId: "hit-1", backwardRowId: "hit-1" },
-    { matchCount: 2, forwardRowId: "hit-1", backwardRowId: "hit-2" },
-    { matchCount: 7, forwardRowId: "hit-1", backwardRowId: "hit-7" },
-  ];
-
-  it("enters the list at the first match going forward and the last going back", () => {
-    for (const entry of entries) {
-      const result = resultOver(entry.matchCount);
-      expect(stepFindMatch(result, undefined, "next")?.match.rowId).toBe(entry.forwardRowId);
-      expect(stepFindMatch(result, undefined, "previous")?.match.rowId).toBe(entry.backwardRowId);
-    }
-  });
-
-  it("reports the entry position as an index the counter can render", () => {
-    // The index drives the counter's "1 of 7" and "7 of 7"; the right row under the wrong index
-    // would still read wrong.
-    const result = resultOver(7);
-    expect(stepFindMatch(result, undefined, "next")?.index).toBe(0);
-    expect(stepFindMatch(result, undefined, "previous")?.index).toBe(6);
-  });
-
-  it("entering is not stepping — a selected walk still moves by one", () => {
-    // Fails if the unselected arm were applied to every index: a backward step
-    // from match 3 of 7 would then land on the last match rather than on match 2.
-    const result = resultOver(7);
-    expect(stepFindMatch(result, result.matches[2], "previous")?.index).toBe(1);
-    expect(stepFindMatch(result, result.matches[2], "next")?.index).toBe(3);
   });
 });

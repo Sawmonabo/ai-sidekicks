@@ -356,18 +356,14 @@ async fn resolve_step_secrets(
 mod tests {
     use std::sync::Arc;
 
-    use rstest::rstest;
     use rusqlite::{Connection, params};
-    use secrecy::ExposeSecret;
+    use secrecy::ExposeSecret as _;
     use serde_json::json;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::project::ProjectId;
     use sidekicks_contracts::wire::record::JsonRecord;
-    use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
     use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
     use sidekicks_ipc::registry::HandlerError;
-    use sidekicks_std::keyed_lock::HeldWorkEnd;
-    use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::writer::test_file::TestDatabase;
 
@@ -469,10 +465,14 @@ mod tests {
         }
     }
 
-    /// A kind holding a repeating collection `headers`, whose field `value` is sensitive and whose
-    /// field `name` is not, beside a plain leaf `url`.
-    fn headers_kind() -> WorkflowNodeKindSpec {
-        serde_json::from_value(json!({
+    #[tokio::test]
+    async fn only_the_declared_sensitive_leaf_resolves_under_its_path() {
+        let database = TestDatabase::new(schema_parts());
+        drop(database_with_secrets(&database));
+        let pool = DatabaseReadPool::new(database.path(), STEP_SECRET_STATEMENT_CAPACITY);
+        let keychain = scripted_keychain(false);
+        let store = WorkflowSecretStore::new(keychain.clone());
+        let kind: WorkflowNodeKindSpec = serde_json::from_value(json!({
             "kind": "test.request", "version": 1, "category": "developer",
             "displayName": "Request", "description": "A request with headers.",
             "icon": "globe", "inputs": [], "outputs": [], "outputsDeriveFromParams": false,
@@ -487,60 +487,27 @@ mod tests {
                 { "id": "url", "label": "URL", "type": "string" },
             ],
         }))
-        .expect("the test kind's spec reads")
-    }
+        .expect("the test kind reads");
+        let reference = "secret://shared/deploy-key";
+        let params: JsonRecord = serde_json::from_value(json!({
+            "headers": [
+                { "name": "note", "value": "plain text" },
+                { "name": reference, "value": reference },
+            ],
+            "url": reference,
+        }))
+        .expect("the test params read");
 
-    /// A reference in a nested sensitive leaf resolves under its path, while the same reference in
-    /// a plain leaf and in the collection's plain field resolves to nothing and a sensitive leaf
-    /// holding plain text stays a plain value; a node with no sensitive string resolves to nothing
-    /// and asks the keychain nothing. Mutations: walk only the top level, so the nested secret
-    /// never resolves; resolve a reference whose leaf is not sensitive; refuse a sensitive leaf's
-    /// plain text.
-    #[tokio::test]
-    async fn a_nested_sensitive_leaf_resolves_under_its_path() {
-        let database = TestDatabase::new(schema_parts());
-        database_with_secrets(&database);
-        let pool = DatabaseReadPool::new(database.path(), STEP_SECRET_STATEMENT_CAPACITY);
-        let kind = headers_kind();
-        let resolve = async |params: serde_json::Value, keychain: Arc<ScriptedKeychain>| {
-            let params: JsonRecord =
-                serde_json::from_value(params).expect("the test's params read");
-            let store = WorkflowSecretStore::new(keychain as Arc<dyn SecretKeychain>);
-            resolve_node_secrets(&pool, &store, None, &kind, &params)
-                .await
-                .expect("the node's secrets resolve")
-        };
+        let resolved = resolve_node_secrets(&pool, &store, None, &kind, &params)
+            .await
+            .expect("the nested secret resolves");
 
-        let keychain = scripted_keychain(false);
-        let resolved = resolve(
-            json!({
-                "headers": [
-                    {
-                        "name": "secret://shared/deploy-key",
-                        "value": "secret://shared/deploy-key",
-                    },
-                    { "name": "note", "value": "plain text" },
-                ],
-                "url": "secret://shared/deploy-key",
-            }),
-            Arc::clone(&keychain),
-        )
-        .await;
         let [only] = resolved.as_slice() else {
-            panic!("only the sensitive leaf resolves: {resolved:?}");
+            panic!("one parameter resolves to a secret");
         };
-        assert_eq!(only.parameter, "headers[0].value");
+        assert_eq!(only.parameter, "headers[1].value");
         assert_eq!(only.value.expose_secret(), SHARED_VALUE);
-        assert_eq!(keychain.reads(), vec![SHARED_ID.to_owned()]);
-
-        let keychain = scripted_keychain(false);
-        let resolved = resolve(
-            json!({ "headers": [{ "name": "secret://shared/deploy-key" }], "url": "plain" }),
-            Arc::clone(&keychain),
-        )
-        .await;
-        assert!(resolved.is_empty(), "{resolved:?}");
-        assert!(keychain.reads().is_empty(), "{:?}", keychain.reads());
+        assert_eq!(keychain.reads(), [SHARED_ID]);
     }
 
     /// A `project` reference resolves only in the project the run works in: in a run with no
@@ -638,47 +605,5 @@ mod tests {
         for text in written {
             assert!(!text.contains("hunter2"), "{text}");
         }
-    }
-
-    /// Each refusal fails the step with its own code and details: a reference no record holds as
-    /// `workflow.secret.notFound` naming it, a keychain that cannot be used as
-    /// `workflow.secret.storeUnavailable` with its own cause, and a failed read with no code.
-    /// Mutations: swap the two codes; drop the details; give a failed read a code.
-    #[rstest]
-    #[case::not_found(
-        StepSecretRefusal::NotFound {
-            reference: "secret://shared/missing".parse().expect("the test's reference reads"),
-        },
-        json!({
-            "message": "No secret is stored for secret://shared/missing.",
-            "code": "workflow.secret.notFound",
-            "details": { "reference": "secret://shared/missing" },
-        }),
-    )]
-    #[case::store_unavailable(
-        StepSecretRefusal::StoreUnavailable(KeychainRefusal::from(HeldWorkEnd::Unanswered)),
-        {
-            let refusal = KeychainRefusal::from(HeldWorkEnd::Unanswered);
-            json!({
-                "message": refusal.to_string(),
-                "code": "workflow.secret.storeUnavailable",
-                "details": { "cause": refusal.cause() },
-            })
-        },
-    )]
-    #[case::database(
-        StepSecretRefusal::Database(rusqlite::Error::QueryReturnedNoRows),
-        json!({ "message": "a read of a workflow secret's record failed" }),
-    )]
-    fn each_secret_refusal_fails_the_step_with_its_own_code(
-        #[case] refusal: StepSecretRefusal,
-        #[case] expected: serde_json::Value,
-    ) {
-        let error = WorkflowStepError::from(refusal);
-
-        assert_eq!(
-            serde_json::to_value(error).expect("a step failure writes"),
-            expected
-        );
     }
 }

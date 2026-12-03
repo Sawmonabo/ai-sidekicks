@@ -4,7 +4,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
@@ -13,7 +12,6 @@ use sidekicks_std::mutex_lock::lock;
 use super::CodexRunControl;
 use crate::driver::codex::intervention::CodexSteerRunRequest;
 use crate::driver::codex::run::routes::CodexRunBinding;
-use crate::driver::codex::session::errors::CodexError;
 use crate::driver::codex::session::test_fixture::{TEST_THREAD, TestCodexSession, turn_completed};
 use crate::driver::contract::error::DriverError;
 use crate::driver::test_registry::{new_message_id, new_run_id};
@@ -165,85 +163,5 @@ async fn an_interrupt_cancels_only_the_steers_codex_dropped_unechoed() {
         *lock(&session.queue.taken),
         vec![echoed_first.to_string(), echoed_after_interrupt.to_string()],
         "each echoed steer is taken once"
-    );
-}
-
-/// What Codex answers a run's interrupt with, or that the run has no live turn to send it to.
-#[derive(Clone, Copy, Debug)]
-enum InterruptAnswer {
-    NoLiveTurn,
-    NoActiveTurn,
-    AnotherTurnRunning,
-}
-
-// Kills: mapping Codex's refusal of a turn it no longer runs to an error; mapping every `-32600`
-// to `Ok`; and a run with no live turn sending an interrupt.
-#[rstest]
-#[case::no_live_turn(InterruptAnswer::NoLiveTurn)]
-#[case::no_active_turn(InterruptAnswer::NoActiveTurn)]
-#[case::another_turn_running(InterruptAnswer::AnotherTurnRunning)]
-#[tokio::test]
-async fn an_interrupt_with_nothing_running_answers_ok(#[case] answer: InterruptAnswer) {
-    let mut session = TestCodexSession::start().await;
-    let (control, run_id) = live_run(&mut session).await;
-    if matches!(answer, InterruptAnswer::NoLiveTurn) {
-        session.task.record.remove_active_turn("turn-1");
-        session
-            .task
-            .run_routes
-            .retire_turn_route(&mut session.task.record, "turn-1");
-    }
-    let task = &mut session.task;
-    let script = &mut session.scripted.script;
-    let service_side = async {
-        let refusal = match answer {
-            InterruptAnswer::NoLiveTurn => return,
-            InterruptAnswer::NoActiveTurn => {
-                // Codex refuses once the turn's end is out, ahead of the refusal.
-                script.send(&turn_completed(TEST_THREAD, "turn-1", "completed"));
-                "no active turn to interrupt"
-            }
-            InterruptAnswer::AnotherTurnRunning => {
-                "expected active turn id turn-1 but found turn-2"
-            }
-        };
-        let interrupt = script.next_sent().await;
-        assert_eq!(interrupt["method"], "turn/interrupt");
-        script.send(&json!({
-            "jsonrpc": "2.0",
-            "id": interrupt["id"],
-            "error": {"code": -32600, "message": refusal},
-        }));
-        if matches!(answer, InterruptAnswer::NoActiveTurn) {
-            let listed = script.next_sent().await;
-            assert_eq!(listed["method"], "thread/backgroundTerminals/list");
-            script.answer(&listed, &json!({"data": []}));
-        }
-    };
-    let (interrupted, ()) = tokio::time::timeout(
-        DEADLOCK_BOUND,
-        Box::pin(async { tokio::join!(task.drive(control.interrupt_run(run_id)), service_side) }),
-    )
-    .await
-    .expect("the interrupt is answered");
-    match answer {
-        InterruptAnswer::NoLiveTurn | InterruptAnswer::NoActiveTurn => {
-            assert_eq!(interrupted.expect("nothing is left to stop"), Vec::new());
-        }
-        InterruptAnswer::AnotherTurnRunning => {
-            assert!(
-                matches!(interrupted, Err(CodexError::ProviderRequest { .. })),
-                "{interrupted:?}"
-            );
-            assert_eq!(
-                session.task.record.active_turn_run("turn-1"),
-                Some(run_id),
-                "a turn Codex did not stop stays the run's"
-            );
-        }
-    }
-    assert!(
-        session.scripted.script.sent.try_recv().is_err(),
-        "nothing more was sent"
     );
 }

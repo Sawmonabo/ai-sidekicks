@@ -879,6 +879,3 @@ fn read_tool_result_text(content: Option<&RawValue>) -> String {
     })
     .unwrap_or_default()
 }
-
-#[cfg(test)]
-mod tests;

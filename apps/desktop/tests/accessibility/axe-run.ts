@@ -21,7 +21,7 @@ import axe, { type Result } from "axe-core";
  * additions are Consistent Help and Redundant Entry, which axe does not automate) and
  * `wcag22aa` selects `target-size`.
  */
-export const AXE_TAGS: readonly string[] = [
+const AXE_TAGS: readonly string[] = [
   "wcag2a",
   "wcag2aa",
   "wcag21a",

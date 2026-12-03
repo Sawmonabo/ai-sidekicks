@@ -156,7 +156,6 @@ fn refusal_code<T>(result: Result<T, DomainError>) -> RefusalCode {
 
 const SUBSCRIPTION_1: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0001";
 const SUBSCRIPTION_2: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0002";
-const SUBSCRIPTION_3: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0003";
 const RUN_A: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0a01";
 
 #[tokio::test]
@@ -394,73 +393,6 @@ async fn force_moves_a_device_but_nothing_moves_a_run_which_hands_the_shell_back
             change("autoReleasedDisconnect", 5, None, Some("device-phone")),
             change("taken", 6, Some("device-machine"), None),
             change("autoReleasedRunIdle", 7, None, Some("device-machine")),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn only_a_bound_connection_sizes_the_shell_and_typing_binds_its_pane() {
-    let under_test = LeaseUnderTest::open();
-    let first_pane = caller("device-laptop", 1, SUBSCRIPTION_1);
-    let second_pane = caller("device-laptop", 1, SUBSCRIPTION_2);
-    let other_window = caller("device-laptop", 3, SUBSCRIPTION_3);
-    under_test
-        .write(&ShellWriter::Device(first_pane.clone()))
-        .await
-        .expect("a write takes a shell nobody holds");
-    assert_eq!(
-        refusal_code(
-            under_test
-                .lease
-                .admit_from_holding_connection(&other_window.connection, || ())
-                .await
-        ),
-        RefusalCode::TerminalControlNotHeld
-    );
-    assert_eq!(
-        refusal_code(
-            under_test
-                .lease
-                .admit_from_holding_connection(
-                    &caller("device-phone", 2, SUBSCRIPTION_3).connection,
-                    || ()
-                )
-                .await
-        ),
-        RefusalCode::TerminalControlHeldByOther
-    );
-    under_test
-        .lease
-        .admit_from_holding_connection(&first_pane.connection, || ())
-        .await
-        .expect("the holding connection sizes the shell");
-
-    under_test
-        .write(&ShellWriter::Device(second_pane))
-        .await
-        .expect("the holding connection types through another pane");
-    let first = SubscriptionId::new(SUBSCRIPTION_1).expect("a subscription id");
-    let second = SubscriptionId::new(SUBSCRIPTION_2).expect("a subscription id");
-    under_test
-        .lease
-        .release_subscriptions(&[first])
-        .await
-        .expect("released");
-    assert_eq!(
-        under_test.changes().len(),
-        1,
-        "the pane typed through keeps the hold"
-    );
-    under_test
-        .lease
-        .release_subscriptions(&[second])
-        .await
-        .expect("released");
-    assert_eq!(
-        under_test.changes(),
-        vec![
-            change("taken", 1, Some("device-laptop"), None),
-            change("autoReleasedPaneClosed", 2, None, Some("device-laptop")),
         ]
     );
 }

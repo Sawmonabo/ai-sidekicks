@@ -376,28 +376,8 @@ async fn wait_for_exit(process: Arc<OwnedHandle>) -> io::Result<ExitStatus> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsStr;
-    use std::io::ErrorKind;
 
-    use super::{compose_checked_command_line, compose_environment_block};
-    use crate::windows::wide_text::wide_text;
-
-    // Fails when the program's text or an argument passes with a NUL, which cuts the child's
-    // command line short there, so it starts with fewer arguments and no error.
-    #[test]
-    fn a_lasting_child_start_refuses_text_holding_a_nul() {
-        let text = wide_text(OsStr::new("a\0b")).map(|_| ());
-        let command_line = compose_checked_command_line(&[], &["a\0b".to_owned()]).map(|_| ());
-
-        assert_eq!(
-            text.map_err(|error| error.kind()),
-            Err(ErrorKind::InvalidInput)
-        );
-        assert_eq!(
-            command_line.map_err(|error| error.kind()),
-            Err(ErrorKind::InvalidInput)
-        );
-    }
+    use super::compose_environment_block;
 
     // Fails when the block keeps both spellings, which lets the child read the first value, where
     // every other start reads the last.

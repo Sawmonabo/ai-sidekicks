@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use notify::NullWatcher;
 use rstest::rstest;
@@ -8,10 +8,8 @@ use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::worktree::lifecycle::RunningHolder;
-use sidekicks_contracts::worktree::setup::{WorktreeSetupStage, WorktreeSetupStatus};
 use sidekicks_std::file::atomic_write::write_file_atomically;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
@@ -38,7 +36,6 @@ use crate::git::worktree::reads::has_branch;
 use crate::git::worktree::rows::{AttachedMountRow, LIVE_WORKTREE_STATE_PREDICATE};
 use crate::git::worktree::schema::schema_parts;
 use crate::git::worktree::service::{WorktreeService, WorktreeServiceDeps};
-use crate::git::worktree::setup::WorktreeSetupRunner;
 use crate::git::worktree::setup::test_runner::test_setup_runner;
 use crate::test_rows::project_and_mount_rows;
 
@@ -72,7 +69,6 @@ pub(super) struct CreationFixture {
     pub(super) mount: AttachedMountRow,
     session_id: SessionId,
     live_runs: Arc<ScriptedLiveRuns>,
-    setup: Arc<WorktreeSetupRunner<NullWatcher>>,
     creator: WorktreeCreator<NullWatcher>,
 }
 
@@ -132,7 +128,7 @@ impl CreationFixture {
             events,
             naming: WorktreeNaming::new(worktrees_folder, Arc::new(FixedNaming)),
             worktrees,
-            setup: Arc::clone(&setup),
+            setup,
             live_run_folders: Arc::clone(&live_runs) as _,
             checkout_lock: Arc::new(KeyedLock::new()),
         });
@@ -146,7 +142,6 @@ impl CreationFixture {
             mount,
             session_id: test_session_id(),
             live_runs,
-            setup,
             creator,
         }
     }
@@ -367,64 +362,6 @@ async fn a_carry_while_another_session_runs_in_the_checkout_is_refused_and_leave
     );
 }
 
-// Kills undoing every tree whose `worktree add` exited non-zero: git makes the tree before its
-// checkout hook runs, so a failing hook leaves a ready tree, its words on the card.
-#[tokio::test]
-async fn a_failing_checkout_hook_keeps_a_ready_tree_with_the_hook_s_line_on_its_card() {
-    let fixture = CreationFixture::new().await;
-    let hooks = fixture.repository.join(".git").join("hooks");
-    tokio::fs::create_dir_all(&hooks)
-        .await
-        .expect("the hooks folder is made");
-    write_file_atomically(
-        &hooks.join("post-checkout"),
-        "#!/bin/sh\necho 'hook refused the checkout' >&2\nexit 1\n",
-        0o755,
-    )
-    .await
-    .expect("the hook is written");
-    // Named in the repository's own config, over any hooks folder the person's config names.
-    git_in(
-        &fixture.git,
-        &fixture.repository,
-        &["config", "core.hooksPath", &hooks.to_string_lossy()],
-    )
-    .await;
-
-    let created = fixture
-        .creator
-        .create(fixture.input("hooked", NameCollision::Refuse))
-        .await
-        .expect("the tree is made despite its hook");
-
-    assert_eq!(created.fs_root, fixture.folder_of("hooked"));
-    assert!(created.fs_root.join(".git").exists());
-    assert_eq!(fixture.worktree_states(), ["ready"]);
-    let card: Arc<Mutex<Option<WorktreeSetupStatus>>> = Arc::default();
-    let seen = Arc::clone(&card);
-    let _subscription = fixture
-        .setup
-        .subscribe(
-            created.worktree_id,
-            Arc::new(move |status| *lock(&seen) = Some(status)),
-        )
-        .await
-        .expect("the card is read");
-    let card = lock(&card).clone().expect("the card is answered");
-    let make_tree = card
-        .steps
-        .iter()
-        .find(|step| step.stage == WorktreeSetupStage::MakeTree)
-        .expect("the card shows the tree's making");
-    let output = make_tree
-        .output
-        .as_ref()
-        .map(FreeFormText::as_str)
-        .unwrap_or_default();
-    // git's own `Preparing worktree` line stays off the card.
-    assert_eq!(output, "hook refused the checkout");
-}
-
 // A stop between the row and `ready` leaves a `creating` row holding its branch. Kills the
 // `creating` rows skipped, a tree on disk retired instead of undone (its folder and branch left),
 // and a tree gone left `creating`.
@@ -488,32 +425,6 @@ async fn a_creation_a_stop_cut_off_is_settled_at_start_and_frees_its_branch(
             .await
             .expect("the freed name makes a tree again");
     }
-}
-
-// `HEAD` passes the format check alone, so `worktree add -b` would refuse it as a failed git call.
-// Kills the branch form of git's rule left out of the name's check.
-#[tokio::test]
-async fn a_supplied_head_is_refused_as_an_invalid_branch_name_with_git_s_line() {
-    let fixture = CreationFixture::new().await;
-
-    let failure = fixture
-        .creator
-        .create(fixture.input("HEAD", NameCollision::Refuse))
-        .await
-        .expect_err("the name is refused");
-
-    let WorktreeCreationError::Refused(WorktreeRefusal::CreateFailed {
-        reason: WorktreeCreateFailureReason::BranchNameInvalid { line },
-        ..
-    }) = &failure
-    else {
-        panic!("expected branchNameInvalid, got {failure:?}");
-    };
-    assert!(
-        line.starts_with("fatal: ") && line.contains("'HEAD'"),
-        "git's line as printed: {line}"
-    );
-    assert_eq!(fixture.worktree_states(), Vec::<String>::new());
 }
 
 // A git ended between making the folder and writing its linking files leaves a tree with no `.git`

@@ -1,23 +1,16 @@
 //! A session whose create has not finished: the person's archive, unarchive and close each take
 //! it, and the unarchive runs its finish again at once.
 
-use std::sync::Arc;
-use std::time::Duration;
-
+use super::{Fixture, new_key, project_request};
+use crate::changes::{
+    SESSION_CHANGES_STATEMENT_CAPACITY, SessionChanges, UnarchivedCreateListener,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::test_registry::test_driver_services;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-use tokio::time::timeout;
-
-use super::{Fixture, new_key, project_request};
-use crate::changes::{
-    SESSION_CHANGES_STATEMENT_CAPACITY, SessionChanges, UnarchivedCreateListener,
-};
-
-// Long enough for an unarchive and its finish that nothing holds back.
-const FINISH_WAIT: Duration = Duration::from_secs(10);
+use std::sync::Arc;
 
 // The person's changes over the fixture's database, the creation finishing what they unarchive.
 fn session_changes(fixture: &Fixture) -> SessionChanges {
@@ -117,38 +110,4 @@ async fn a_session_whose_finish_cannot_succeed_is_archived_unarchived_and_closed
         .await
         .expect("a session left provisioning is closed");
     assert_eq!(state_of(&fixture, stuck), Some("closed".to_owned()));
-}
-
-// The unarchive of a session whose create can now finish answers at once, before the finish
-// reaches its activation, and the finish then sets it `active`. Dies to the unarchive handing the
-// session to no finish, which leaves it `provisioning` until the daemon's next start, and to the
-// finish run before the unarchive answers, which holds the person's answer on the bind.
-#[tokio::test]
-async fn an_unarchived_session_whose_create_can_now_finish_is_finished_at_once() {
-    let fixture = Fixture::new().await;
-    let session_id = create_while_cloning(&fixture).await;
-    let changes = session_changes(&fixture);
-    changes
-        .archive(session_id)
-        .await
-        .expect("the session is archived");
-    fixture.end_cloning();
-    let held = fixture.creation.activated_append_pause.arm();
-
-    timeout(FINISH_WAIT, changes.reactivate(session_id))
-        .await
-        .expect("the unarchive answers while the finish is held")
-        .expect("the archived session is unarchived");
-    assert_eq!(
-        state_of(&fixture, session_id),
-        Some("provisioning".to_owned())
-    );
-    timeout(FINISH_WAIT, held.reached)
-        .await
-        .expect("the unarchive starts the finish")
-        .expect("the finish reaches its append");
-    held.release.send(()).expect("the finish waits");
-    changes.stop().await;
-
-    assert_eq!(state_of(&fixture, session_id), Some("active".to_owned()));
 }

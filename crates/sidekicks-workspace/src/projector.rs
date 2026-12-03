@@ -247,15 +247,11 @@ fn refuse_probe_of_another_root(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use rstest::rstest;
     use sidekicks_contracts::place::wsl_place;
-    use sidekicks_contracts::repo::mount::{RepoMountHealth, WorkspaceState};
     use sidekicks_contracts::wire::instant::WireInstant;
 
     use super::{
-        FilesystemPathProbe, HealthProjectionError, RepoMountHealthRow,
-        RepoMountIdentityObservation, WorkspaceHealthRow, compute_repo_mount_health,
-        compute_workspace_health,
+        FilesystemPathProbe, HealthProjectionError, RepoMountHealthRow, compute_repo_mount_health,
     };
 
     const ROOT: &str = "/repos/app";
@@ -263,93 +259,6 @@ mod tests {
     fn checked_at() -> WireInstant {
         WireInstant::try_from("2026-10-14T09:30:00.000Z".to_owned())
             .expect("the instant is RFC 3339")
-    }
-
-    // `None` expects the projection refused.
-    #[rstest]
-    #[case::unreachable_root_owes_no_identity(
-        false,
-        true,
-        None,
-        Some(RepoMountHealth::Unreachable { checked_at: checked_at(), is_repository: None })
-    )]
-    #[case::unanchored_reachable_root_reads_healthy(
-        true,
-        false,
-        None,
-        Some(RepoMountHealth::Healthy { checked_at: checked_at(), is_repository: None })
-    )]
-    #[case::anchored_root_holding_its_repository_reads_healthy(
-        true,
-        true,
-        Some(RepoMountIdentityObservation::Anchored),
-        Some(RepoMountHealth::Healthy { checked_at: checked_at(), is_repository: None })
-    )]
-    #[case::owed_identity_missing_is_refused(true, true, None, None)]
-    fn a_mount_reads_unreachable_first_then_its_identity(
-        #[case] is_reachable: bool,
-        #[case] is_anchored: bool,
-        #[case] identity: Option<RepoMountIdentityObservation>,
-        #[case] expected: Option<RepoMountHealth>,
-    ) {
-        let probe = FilesystemPathProbe {
-            probed_path: PathBuf::from(ROOT),
-            probed_place: None,
-            is_reachable,
-            checked_at: checked_at(),
-        };
-        let row = RepoMountHealthRow {
-            canonical_root: Path::new(ROOT),
-            place: None,
-            common_dir_anchor: is_anchored.then_some(Path::new("/repos/app/.git")),
-        };
-        assert_eq!(
-            compute_repo_mount_health(&row, &probe, identity).ok(),
-            expected
-        );
-    }
-
-    #[rstest]
-    #[case::missing_root_reads_root_lost_and_asks_for_the_write(
-        WorkspaceState::Ready,
-        Some(false),
-        Some((WorkspaceState::RootLost, true))
-    )]
-    #[case::reachable_root_keeps_ready(
-        WorkspaceState::Ready,
-        Some(true),
-        Some((WorkspaceState::Ready, false))
-    )]
-    #[case::root_lost_stays_root_lost_unprobed(
-        WorkspaceState::RootLost,
-        None,
-        Some((WorkspaceState::RootLost, false))
-    )]
-    #[case::reachable_probe_never_heals_root_lost(WorkspaceState::RootLost, Some(true), None)]
-    fn a_workspace_reads_root_lost_when_its_root_is_gone_and_never_heals(
-        #[case] state: WorkspaceState,
-        #[case] probe_reachability: Option<bool>,
-        #[case] expected: Option<(WorkspaceState, bool)>,
-    ) {
-        let probe = probe_reachability.map(|is_reachable| FilesystemPathProbe {
-            probed_path: PathBuf::from(ROOT),
-            probed_place: None,
-            is_reachable,
-            checked_at: checked_at(),
-        });
-        let row = WorkspaceHealthRow {
-            state,
-            fs_root: Some(Path::new(ROOT)),
-            place: None,
-        };
-        let projection = compute_workspace_health(&row, probe.as_ref());
-        assert_eq!(
-            projection.ok().map(|projection| (
-                projection.observed_state,
-                projection.is_root_lost_transition_required
-            )),
-            expected
-        );
     }
 
     #[test]

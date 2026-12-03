@@ -25,15 +25,10 @@ export interface DrawnDiffCard {
   readonly flow: HTMLElement;
   readonly card: HTMLElement;
   readonly block: HTMLElement;
-  /**
-   * Unmount the card or mount it again under the same host, as the transcript's window does with
-   * a row scrolled out and back.
-   */
-  readonly setCardMounted: (isMounted: boolean) => void;
 }
 
 /** The transcript row a suite's card is drawn in. */
-export const DIFF_CARD_ROW_KEY = "diff-row";
+const DIFF_CARD_ROW_KEY = "diff-row";
 
 /**
  * A diff card whose open files are held outside it, as the transcript's fold will hold them, so
@@ -72,32 +67,29 @@ export function drawDiffCard(
   },
 ): DrawnDiffCard {
   const BridgeHost = liveBridgeWrapper();
-  const tree = (isCardMounted: boolean): React.JSX.Element => {
-    const card = (
-      <div {...{ [WINDOWED_ROW_INDEX_ATTRIBUTE]: 0 }}>
-        <DiffCardWithOpenState card={DIFF_CARD} diff={diff} isCardMounted={isCardMounted} />
-      </div>
-    );
-    return (
-      <BridgeHost>
-        <AlignmentWorkerProvider>
-          <div
-            data-flow=""
-            // The conversation's own scroll anchoring is off, so the browser's is too.
-            style={{
-              blockSize: options.heightPx,
-              inlineSize: options.widthPx,
-              overflowY: "auto",
-              overflowAnchor: "none",
-            }}
-          >
-            {options.inViewport === undefined ? card : options.inViewport(card)}
-          </div>
-        </AlignmentWorkerProvider>
-      </BridgeHost>
-    );
-  };
-  const { container, rerender } = render(tree(true));
+  const card = (
+    <div {...{ [WINDOWED_ROW_INDEX_ATTRIBUTE]: 0 }}>
+      <DiffCardWithOpenState card={DIFF_CARD} diff={diff} isCardMounted />
+    </div>
+  );
+  const { container } = render(
+    <BridgeHost>
+      <AlignmentWorkerProvider>
+        <div
+          data-flow=""
+          // The conversation's own scroll anchoring is off, so the browser's is too.
+          style={{
+            blockSize: options.heightPx,
+            inlineSize: options.widthPx,
+            overflowY: "auto",
+            overflowAnchor: "none",
+          }}
+        >
+          {options.inViewport === undefined ? card : options.inViewport(card)}
+        </div>
+      </AlignmentWorkerProvider>
+    </BridgeHost>,
+  );
   const flow = container.querySelector<HTMLElement>("[data-flow]");
   const drawnCard = container.querySelector<HTMLElement>(".meridian-diff-card");
   const block = drawnCard?.querySelector<HTMLElement>(".meridian-diff-block");
@@ -108,9 +100,6 @@ export function drawDiffCard(
     flow,
     card: drawnCard,
     block,
-    setCardMounted: (isMounted) => {
-      rerender(tree(isMounted));
-    },
   };
 }
 

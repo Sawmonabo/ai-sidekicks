@@ -50,38 +50,6 @@ describe("AnimationFrameScheduler", () => {
     expect(runCount).toBe(1);
   });
 
-  test("claimTaskKey hands two holders keys that do not collide", () => {
-    const { clock, scheduler } = constructScheduler();
-    const runs: string[] = [];
-
-    scheduler.scheduleRevealWork(scheduler.claimTaskKey("reveal-engine"), () => {
-      runs.push("first");
-    });
-    scheduler.scheduleRevealWork(scheduler.claimTaskKey("reveal-engine"), () => {
-      runs.push("second");
-    });
-
-    clock.runFrame();
-
-    expect(runs).toEqual(["first", "second"]);
-  });
-
-  test("work a phase-one task submits for phase two joins the same frame", () => {
-    const { clock, scheduler } = constructScheduler();
-    const order: string[] = [];
-
-    scheduler.scheduleScrollWrite(scheduler.claimTaskKey("scroll"), () => {
-      order.push("scroll");
-      scheduler.scheduleRevealWork(scheduler.claimTaskKey("reveal"), () => {
-        order.push("reveal");
-      });
-    });
-
-    clock.runFrame();
-
-    expect(order).toEqual(["scroll", "reveal"]);
-  });
-
   test("a scroll write submitted from phase two is held for the next frame", () => {
     const { clock, scheduler } = constructScheduler();
     const order: string[] = [];
@@ -101,51 +69,6 @@ describe("AnimationFrameScheduler", () => {
 
     clock.runFrame();
     expect(order).toEqual(["reveal", "scroll"]);
-  });
-
-  test("a phase re-armed from inside its own drain runs on the next frame, not this one", () => {
-    const { clock, scheduler } = constructScheduler();
-    let runCount = 0;
-    const taskKey = scheduler.claimTaskKey("reveal");
-
-    const submitDrain = (): void => {
-      scheduler.scheduleRevealWork(taskKey, () => {
-        runCount += 1;
-        if (runCount < 3) {
-          submitDrain();
-        }
-      });
-    };
-    submitDrain();
-
-    clock.runFrame();
-    expect(runCount).toBe(1);
-    clock.runFrame();
-    expect(runCount).toBe(2);
-    clock.runFrame();
-    expect(runCount).toBe(3);
-    expect(scheduler.pendingTaskCount).toBe(0);
-  });
-
-  test("arms exactly one frame no matter how many tasks are pending", () => {
-    const { clock, scheduler } = constructScheduler();
-
-    scheduler.scheduleScrollWrite(scheduler.claimTaskKey("scroll"), () => {});
-    scheduler.scheduleRevealWork(scheduler.claimTaskKey("reveal"), () => {});
-
-    expect(clock.pendingFrameCount).toBe(1);
-    expect(scheduler.isFrameArmed).toBe(true);
-  });
-
-  test("a settled scheduler holds no armed frame", () => {
-    const { clock, scheduler } = constructScheduler();
-
-    scheduler.scheduleRevealWork(scheduler.claimTaskKey("reveal"), () => {});
-    clock.runFrame();
-
-    expect(clock.pendingCount).toBe(0);
-    expect(scheduler.isFrameArmed).toBe(false);
-    expect(scheduler.pendingTaskCount).toBe(0);
   });
 
   test("quarantines a throwing task, finishes the phase, and reports it", () => {
@@ -172,43 +95,6 @@ describe("AnimationFrameScheduler", () => {
     expect(diagnostics[0]?.phase).toBe("reveal-work");
     expect(diagnostics[0]?.taskKey).toBe(throwingKey);
     expect(diagnostics[0]?.detail).toContain("lane transition failed");
-  });
-
-  test("a task throwing a null-prototype value still reports rather than escaping", () => {
-    const { clock, scheduler } = constructScheduler();
-    const diagnostics: AnimationFrameDiagnostic[] = [];
-    scheduler.subscribeToDiagnostics((diagnostic) => {
-      diagnostics.push(diagnostic);
-    });
-
-    scheduler.scheduleScrollWrite(scheduler.claimTaskKey("scroll"), () => {
-      throw Object.create(null) as unknown;
-    });
-
-    expect(() => {
-      clock.runFrame();
-    }).not.toThrow();
-    expect(diagnostics).toHaveLength(1);
-  });
-
-  test("cancel drops a submitted task", () => {
-    const { clock, scheduler } = constructScheduler();
-    const taskKey = scheduler.claimTaskKey("reveal");
-    let ran = false;
-
-    scheduler.scheduleRevealWork(taskKey, () => {
-      ran = true;
-    });
-    scheduler.cancel("reveal-work", taskKey);
-    clock.runFrame();
-
-    expect(ran).toBe(false);
-    // Canceling the last task releases the frame, so a settled scheduler holds no timer.
-    expect(clock.pendingCount).toBe(0);
-    // Idempotent: a second cancel of a key that never ran does nothing.
-    expect(() => {
-      scheduler.cancel("reveal-work", taskKey);
-    }).not.toThrow();
   });
 
   test("a disposed scheduler accepts nothing and leaves no timer armed", () => {

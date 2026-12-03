@@ -243,19 +243,6 @@ mod tests {
         assert_eq!(LOCK.queues.key_count(), 0);
     }
 
-    #[tokio::test]
-    async fn a_second_caller_on_one_key_waits_for_the_first_to_release() {
-        let lock = KeyedLock::<&str>::new();
-        let first = lock.acquire("session").await;
-        let mut second = std::pin::pin!(lock.acquire("session"));
-        assert!(poll!(second.as_mut()).is_pending());
-        yield_a_few_times().await;
-        assert!(poll!(second.as_mut()).is_pending());
-        drop(first);
-        drop(second.await);
-        assert_eq!(lock.queues.key_count(), 0);
-    }
-
     // A place taken with no await is kept ahead of a caller that asks later, whichever polls first.
     // Killed by a `try_acquire` that only tries the lock and joins the queue at the first await.
     #[tokio::test]

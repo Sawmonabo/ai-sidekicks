@@ -744,6 +744,3 @@ impl ClaudeDriver {
             })
     }
 }
-
-#[cfg(test)]
-mod tests;

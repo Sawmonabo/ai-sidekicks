@@ -153,6 +153,8 @@ export const ATTENTION_SUBJECT = "notifications";
  * `refusedSessions` is not folded in, because how many sessions never answered is the whole of
  * what it tells a person and a `beside-an-answer` refusal carries no figure; it stays the
  * attention read's own sentence. The still-reading and failed phases map to nothing.
+ *
+ * @consumedBy the Notifications list's settlement announcement
  */
 export function answeredReadingStates(reading: AnsweredAttentionReading): readonly ReadingState[] {
   return [unreadableDeliveryReading(reading.droppedCount)];

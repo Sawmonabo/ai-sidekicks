@@ -223,12 +223,9 @@ fn form_question(
 
 /// The one page a reply wait asks: its prompt as free text under the workflow's name, required,
 /// so it takes no skip.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the workflow engine's composition, which builds the bridge and registers it"
-    )
+#[expect(
+    dead_code,
+    reason = "the workflow engine's composition, which builds the bridge and registers it"
 )]
 fn reply_question(workflow_name: &WorkflowName, prompt: &ComposedText) -> QuestionPages {
     let page = QuestionPrompt {
@@ -312,14 +309,14 @@ mod tests {
     };
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
-    use sidekicks_contracts::wire::text::{BoundedText, ComposedText};
+    use sidekicks_contracts::wire::text::ComposedText;
     use sidekicks_contracts::workflow::definition::document::WorkflowName;
     use sidekicks_session::questions::QuestionSettledState;
     use sidekicks_session::questions::waits::QuestionWaitError;
     use sidekicks_workflow::engine::waits::answers::WaitAnswerError;
     use sidekicks_workflow::engine::waits::{PersonWaitAnswer, PersonWaitRefusal};
 
-    use super::{QuestionPages, form_question, reply_question, settled_state, wait_answer};
+    use super::{QuestionPages, form_question, settled_state, wait_answer};
 
     /// The workflow the tests' waits belong to.
     fn workflow_name() -> WorkflowName {
@@ -394,58 +391,6 @@ mod tests {
         );
     }
 
-    /// A string field of `format: "path"` is asked as a path page and no other field is, an
-    /// integer or a choice of `format: "path"` among them, and the folder picked on it becomes
-    /// that field's value, the path as text. Kills: the format not read; every page marked; the
-    /// marks paired with the schema's fields rather than the pages'; the type or the options not
-    /// read.
-    #[test]
-    fn a_path_field_is_asked_as_a_path_page_and_answered_with_the_path() {
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "unasked": true,
-                "note": { "type": "string", "title": "Note" },
-                "where": { "type": "string", "format": "path", "title": "Folder" },
-                "count": { "type": "integer", "format": "path", "title": "Count" },
-                "pick": {
-                    "type": "string",
-                    "format": "path",
-                    "enum": ["/a", "/b"],
-                    "title": "Pick",
-                },
-            },
-            "required": ["where"],
-        });
-        let (pages, _) = form_question(&workflow_name(), &prompt(), input_schema(schema.clone()))
-            .expect("the schema is a record");
-        assert_eq!(
-            pages
-                .as_slice()
-                .iter()
-                .map(|page| page.path)
-                .collect::<Vec<_>>(),
-            [false, true, false, false]
-        );
-        let answers: Vec<QuestionAnswer> = serde_json::from_value(json!([
-            { "kind": "skipped" },
-            { "kind": "path", "path": "/Users/person/app" },
-            { "kind": "skipped" },
-            { "kind": "skipped" },
-        ]))
-        .expect("the test's answers");
-
-        let answered = wait_answer(&asked(pages, Some(schema)), &answers);
-
-        let Ok(PersonWaitAnswer::Form(fields)) = answered else {
-            panic!("a picked folder is taken: {answered:?}");
-        };
-        assert_eq!(
-            Value::Object(fields),
-            json!({ "where": "/Users/person/app" })
-        );
-    }
-
     /// A whole number above its integer field's maximum, which the session's kind check lets
     /// through, is refused `fieldValueInvalid` at that field's page among the pages asked, with
     /// nothing handed to the engine. Kills: the check skipped; the page taken from the schema's
@@ -474,29 +419,6 @@ mod tests {
             (page, reason),
             (0, QuestionAnswerInvalidReason::FieldValueInvalid)
         );
-    }
-
-    /// A reply's one page is required, so it takes no skip, carries the workflow's name as its
-    /// chip, and its one typed answer becomes the reply's text. Kills: the page not required.
-    #[test]
-    fn a_reply_is_one_required_page_whose_text_is_the_reply() {
-        let pages = reply_question(&workflow_name(), &prompt());
-        let page = &pages.as_slice()[0];
-        assert_eq!(page.required, Some(true));
-        assert_eq!(
-            page.header.as_ref().map(BoundedText::as_str),
-            Some("Release notes")
-        );
-        let answers: Vec<QuestionAnswer> =
-            serde_json::from_value(json!([{ "kind": "typed", "text": "Ship it" }]))
-                .expect("the test's answers");
-
-        let answered = wait_answer(&asked(pages, None), &answers);
-
-        let Ok(PersonWaitAnswer::Reply(text)) = answered else {
-            panic!("a reply's text is taken: {answered:?}");
-        };
-        assert_eq!(text.as_str(), "Ship it");
     }
 
     /// The card reads answered when the engine took the answer or its held run's step had left

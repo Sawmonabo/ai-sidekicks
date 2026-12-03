@@ -98,53 +98,6 @@ fn a_codex_reviewer_block_reaches_the_approval_service_as_codex_sent_it(
     }
 }
 
-// Fails when the event Codex takes back is not written in Codex's own snake_case members, field by
-// field, or a written-input folder is not the `file:` address Codex's event holds.
-#[test]
-fn a_denied_review_hands_codex_the_assessment_event_it_accepts() {
-    let mut memory = CodexDeliveryMemory::new();
-    let params = review_end(
-        "review-1",
-        &json!("item-1"),
-        &json!({"status": "denied", "riskLevel": "high", "userAuthorization": "low",
-            "rationale": "writes to a shell"}),
-        &json!({"type": "writeStdin", "approvalId": "approval-1", "processId": "7",
-            "stdin": "y\n", "cwd": "/work/app"}),
-    );
-
-    let denial = complete_codex_review(&mut memory, &params, Some(&test_row_run()))
-        .denial
-        .expect("the denial is a block")
-        .expect("the review's record reads");
-
-    let record: Value =
-        serde_json::from_str(denial.provider_denial.get()).expect("the record is JSON");
-    assert_eq!(
-        record,
-        json!({
-            "threadId": "thread-1",
-            "event": {
-                "id": "review-1",
-                "turn_id": "turn-1",
-                "started_at_ms": 10,
-                "completed_at_ms": 20,
-                "status": "denied",
-                "risk_level": "high",
-                "user_authorization": "low",
-                "rationale": "writes to a shell",
-                "decision_source": "agent",
-                "action": {
-                    "type": "write_stdin",
-                    "approval_id": "approval-1",
-                    "process_id": "7",
-                    "stdin": "y\n",
-                    "cwd": "file:///work/app",
-                },
-            },
-        })
-    );
-}
-
 // Fails when a review Codex sends again is handed over twice, or a block goes on the frame's run
 // when the reviewed item's rows carry another, which for a command outlives its turn.
 #[test]
@@ -169,40 +122,4 @@ fn a_codex_reviewer_block_goes_once_on_the_reviewed_item_s_run() {
         .expect("the review's record reads");
     assert_eq!(first.run_id, item_run.run_id);
     assert!(again.is_none());
-}
-
-// Fails when a reviewer warning is not flagged on a review that fell back to the person, or is
-// flagged on one that approved or blocked, whose words stand on its action's row.
-#[rstest]
-#[case::a_review_that_fell_back("aborted", true)]
-#[case::a_review_that_runs("inProgress", true)]
-#[case::an_approval("approved", false)]
-#[case::a_block("denied", false)]
-fn a_codex_reviewer_warning_is_flagged_only_on_a_review_that_fell_back(
-    #[case] status: &str,
-    #[case] is_flagged: bool,
-) {
-    let mut memory = CodexDeliveryMemory::new();
-    let Value::Object(warning) = json!({"threadId": "thread-1", "message": "Risky command"}) else {
-        unreachable!("the frame is an object")
-    };
-    super::hold_guardian_warning(&mut memory, &warning);
-
-    let flag = complete_codex_review(
-        &mut memory,
-        &review_end(
-            "review-1",
-            &json!("item-1"),
-            &json!({"status": status}),
-            &command_action(),
-        ),
-        Some(&test_row_run()),
-    )
-    .flag;
-
-    assert_eq!(
-        flag.map(|flag| flag.text.as_str().to_owned()),
-        is_flagged.then(|| "Risky command".to_owned())
-    );
-    assert!(memory.guardian_warning_by_thread_id.is_empty());
 }

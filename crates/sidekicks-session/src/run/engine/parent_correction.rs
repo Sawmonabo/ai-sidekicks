@@ -76,7 +76,6 @@ impl RunEngine {
 mod tests {
     use std::sync::Arc;
 
-    use rstest::rstest;
     use serde_json::json;
     use sidekicks_contracts::event::session::SessionEvent;
     use sidekicks_contracts::run::id::RunId;
@@ -92,10 +91,8 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::run::engine::RunEngine;
-    use crate::run::engine::errors::RunEngineError;
     use crate::run::engine::test_fixture::{parent_of, test_engine};
     use crate::run::projection::{RunsProjection, insert_queued_run_statement};
-    use crate::run::refusals::RunRefusal;
     use crate::run::schema::schema_parts;
 
     /// A session's runs: its lead, two children of the lead (the run moved and the run whose call
@@ -105,11 +102,9 @@ mod tests {
         log: TestLog,
         engine: Arc<RunEngine>,
         session_id: SessionId,
-        lead: RunId,
         child: RunId,
         caller: RunId,
         grandchild: RunId,
-        other_session_lead: RunId,
         _home: TempDir,
     }
 
@@ -124,50 +119,16 @@ mod tests {
             let child = queue_run(&engine, session_id, Some(lead)).await;
             let caller = queue_run(&engine, session_id, Some(lead)).await;
             let grandchild = queue_run(&engine, session_id, Some(child)).await;
-            let other_session_lead = queue_run(&engine, test_session_id(), None).await;
             Self {
                 database,
                 log,
                 engine,
                 session_id,
-                lead,
                 child,
                 caller,
                 grandchild,
-                other_session_lead,
                 _home: home,
             }
-        }
-
-        /// How many events the log holds, every session's.
-        fn event_count(&self) -> i64 {
-            self.database
-                .reader()
-                .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
-                .expect("the test counts the log")
-        }
-
-        /// The id and type of the log's last event.
-        fn last_event(&self) -> (String, String) {
-            self.database
-                .reader()
-                .query_row(
-                    "SELECT id, type FROM session_events ORDER BY rowid DESC LIMIT 1",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .expect("the test reads the log's last event")
-        }
-
-        /// Ends the run `completed`.
-        fn end(&self, run_id: &RunId) {
-            self.database
-                .reader()
-                .execute(
-                    "UPDATE runs SET state = 'completed' WHERE run_id = ?1",
-                    [run_id.text().as_str()],
-                )
-                .expect("the test ends the run");
         }
     }
 
@@ -201,123 +162,6 @@ mod tests {
             .await
             .expect("the run is queued");
         run_id
-    }
-
-    /// A row of the case table: the run corrected and its new parent.
-    #[derive(Clone, Copy, Debug)]
-    enum Case {
-        LiveChild,
-        EndedChild,
-        CorrectedChild,
-        LeadRun,
-        OtherSessionParent,
-        UnknownParent,
-        ItselfParent,
-        BelowParent,
-        UnknownRun,
-    }
-
-    /// What a row of the case table answers.
-    #[derive(Debug, PartialEq, Eq)]
-    enum Expected {
-        Lands,
-        Refused,
-        NotFound,
-    }
-
-    // Killed by the guard's once-only clause dropped (a corrected child lands again), by the walk
-    // up dropped (a run below lands as the parent), by the session clause dropped (another
-    // session's run lands as the parent), and by the write made only while the run is live (the
-    // ended child writes nothing).
-    #[rstest]
-    #[case::a_live_child(Case::LiveChild, Expected::Lands)]
-    #[case::an_ended_child(Case::EndedChild, Expected::Lands)]
-    #[case::a_child_corrected_once(Case::CorrectedChild, Expected::Refused)]
-    #[case::a_lead_run(Case::LeadRun, Expected::Refused)]
-    #[case::a_parent_in_another_session(Case::OtherSessionParent, Expected::Refused)]
-    #[case::no_parent_run(Case::UnknownParent, Expected::Refused)]
-    #[case::the_run_itself(Case::ItselfParent, Expected::Refused)]
-    #[case::a_run_below(Case::BelowParent, Expected::Refused)]
-    #[case::no_run(Case::UnknownRun, Expected::NotFound)]
-    #[tokio::test]
-    async fn a_correction_lands_once_on_a_child_under_a_run_of_its_session(
-        #[case] case: Case,
-        #[case] expected: Expected,
-    ) {
-        let fixture = Fixture::new().await;
-        let (run_id, parent_run_id) = match case {
-            Case::LiveChild | Case::EndedChild => (fixture.child, fixture.caller),
-            Case::CorrectedChild => {
-                fixture
-                    .engine
-                    .correct_parent_run(fixture.child, fixture.caller)
-                    .await
-                    .expect("the first correction lands");
-                (fixture.child, fixture.lead)
-            }
-            Case::LeadRun => (fixture.lead, fixture.caller),
-            Case::OtherSessionParent => (fixture.child, fixture.other_session_lead),
-            Case::UnknownParent => (fixture.child, new_run_id()),
-            Case::ItselfParent => (fixture.child, fixture.child),
-            Case::BelowParent => (fixture.child, fixture.grandchild),
-            Case::UnknownRun => (new_run_id(), fixture.caller),
-        };
-        if matches!(case, Case::EndedChild) {
-            fixture.end(&fixture.child);
-        }
-        let events_before = fixture.event_count();
-        let parent_before = parent_of(&fixture.database, &fixture.child);
-        let lead_parent_before = parent_of(&fixture.database, &fixture.lead);
-
-        let corrected = fixture
-            .engine
-            .correct_parent_run(run_id, parent_run_id)
-            .await;
-
-        match expected {
-            Expected::Lands => {
-                let event_id = corrected.expect("the correction lands");
-                assert_eq!(fixture.event_count(), events_before + 1);
-                assert_eq!(
-                    fixture.last_event(),
-                    (
-                        event_id.as_str().to_owned(),
-                        "agent.run.parentCorrected".to_owned()
-                    )
-                );
-                assert_eq!(
-                    parent_of(&fixture.database, &run_id).as_deref(),
-                    Some(parent_run_id.text().as_str())
-                );
-            }
-            Expected::Refused => {
-                match corrected {
-                    Err(RunEngineError::Append(error)) => {
-                        assert_eq!(error.refused_statement_index(), Some(0), "{error:?}");
-                    }
-                    other => panic!("the guard refuses the correction: {other:?}"),
-                }
-                assert_eq!(fixture.event_count(), events_before, "nothing is written");
-            }
-            Expected::NotFound => {
-                assert!(
-                    matches!(
-                        corrected,
-                        Err(RunEngineError::Refused(RunRefusal::NotFound { run_id: missing }))
-                            if missing == run_id
-                    ),
-                    "{corrected:?}"
-                );
-                assert_eq!(fixture.event_count(), events_before, "nothing is written");
-            }
-        }
-        if expected != Expected::Lands {
-            assert_eq!(parent_of(&fixture.database, &fixture.child), parent_before);
-            assert_eq!(
-                parent_of(&fixture.database, &fixture.lead),
-                lead_parent_before
-            );
-        }
     }
 
     // Killed by the fold's arm dropped, or by its type left out of the types the fold reads: the

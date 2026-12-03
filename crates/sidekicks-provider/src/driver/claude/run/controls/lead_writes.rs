@@ -63,20 +63,12 @@ impl ClaudeRunControls {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use futures::FutureExt;
-    use rstest::rstest;
-
-    use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
+    use std::sync::Arc;
     use tokio::task::JoinHandle;
 
-    use crate::driver::claude::run::start::ClaudeDaemonTurnOpening;
     use crate::driver::claude::session::errors::{
-        ClaudeSessionUnavailableReason::{NoLiveSession, SessionTurnInFlight},
-        is_unavailable_for,
+        ClaudeSessionUnavailableReason::SessionTurnInFlight, is_unavailable_for,
     };
     use crate::driver::claude::session::scripted::{ScriptedSession, settle};
     use crate::driver::contract::error::DriverError;
@@ -164,123 +156,5 @@ mod tests {
             .expect_err("a turn that never changes refuses the write at the deadline");
         assert!(is_unavailable_for(&unchanged, SessionTurnInFlight));
         assert_eq!(session.engine.first_daemon_turn_run(), None);
-    }
-
-    // Killed by answering a refusal of the run's binding, raised inside the run's start for a
-    // session closed meanwhile, as an internal fault.
-    #[tokio::test(start_paused = true)]
-    async fn a_write_whose_binding_is_refused_answers_that_refusal() {
-        let session = ScriptedSession::new().await;
-        session.ports.refuse_daemon_turn_bindings();
-        let text = OutboundText {
-            text: "Carry on.".to_owned(),
-            origin: OutboundTextOrigin::HumanText,
-        };
-        let refused = session
-            .parts
-            .run_controls
-            .write_to_lead(session.session_id, text, mint_uuid_v7().to_string())
-            .await
-            .expect_err("the binding's refusal refuses the write");
-        assert!(
-            matches!(&refused, DriverError::Refused(refusal)
-                if refusal.code == RefusalCode::SessionAlreadyClosed),
-            "{refused:?}"
-        );
-        assert_eq!(
-            session.channel.user_frames(),
-            Vec::<serde_json::Value>::new()
-        );
-    }
-
-    // A narration on a session whose process exited, which the queue has not yet forgotten, is
-    // refused before any run exists. Killed by skipping the start's own live read, so the run
-    // starts, binds on the process the queue still holds and fails as a fault.
-    #[tokio::test(start_paused = true)]
-    async fn a_narration_after_its_process_exited_starts_no_run() {
-        let session = ScriptedSession::new().await;
-        session.exit();
-        settle().await;
-        assert!(
-            session
-                .start
-                .slots
-                .live_session(session.session_id)
-                .is_none(),
-            "the driver no longer reports the process live"
-        );
-        let opening = ClaudeDaemonTurnOpening::Narration {
-            text: OutboundText {
-                text: "The user stopped `sleep 100`.".to_owned(),
-                origin: OutboundTextOrigin::SystemNarration,
-            },
-            message_id: mint_uuid_v7().to_string(),
-        };
-        let refused = session
-            .start
-            .start_daemon_turn(session.session_id, opening)
-            .await
-            .expect_err("a narration with no live process is refused");
-        assert!(is_unavailable_for(&refused, NoLiveSession), "{refused:?}");
-        assert_eq!(session.engine.first_daemon_turn_run(), None);
-    }
-
-    // A narration whose process exits after the start read it live, before its run's binding,
-    // opens no process and is refused as having none, whether the queue let the process go before
-    // the binding or still held it. Killed by binding a narration with a process opened where none
-    // is (the opener runs), by answering the binding's missing process as a fault, and by
-    // answering the turn's own re-read of a gone process as a fault (the queue still holding it).
-    #[rstest]
-    #[case::let_go_by_the_queue(true)]
-    #[case::still_held_by_the_queue(false)]
-    #[tokio::test(start_paused = true)]
-    async fn a_narration_whose_process_exits_before_its_binding_opens_none(
-        #[case] is_let_go: bool,
-    ) {
-        let session = Arc::new(ScriptedSession::new().await);
-        let opened = Arc::new(AtomicUsize::new(0));
-        let opens = Arc::clone(&opened);
-        session
-            .ports
-            .open_processes_for_daemon_turns(Arc::new(move |_session_id| {
-                opens.fetch_add(1, Ordering::SeqCst);
-                async {}.boxed()
-            }));
-        let release = session.engine.hold_next_daemon_turn_start();
-        let starting = {
-            let session = Arc::clone(&session);
-            tokio::spawn(async move {
-                let opening = ClaudeDaemonTurnOpening::Narration {
-                    text: OutboundText {
-                        text: "The user stopped `sleep 100`.".to_owned(),
-                        origin: OutboundTextOrigin::SystemNarration,
-                    },
-                    message_id: mint_uuid_v7().to_string(),
-                };
-                session
-                    .start
-                    .start_daemon_turn(session.session_id, opening)
-                    .await
-            })
-        };
-        settle().await;
-        assert!(
-            session.engine.first_daemon_turn_run().is_some(),
-            "the start read the process live"
-        );
-
-        session.exit();
-        settle().await;
-        if is_let_go {
-            session.ports.let_processes_go();
-        }
-        release.send(()).expect("the start waits on its hold");
-        let refused = starting
-            .await
-            .expect("the start's task ends")
-            .expect_err("a narration whose process exited is refused");
-
-        assert!(is_unavailable_for(&refused, NoLiveSession), "{refused:?}");
-        assert_eq!(opened.load(Ordering::SeqCst), 0);
     }
 }

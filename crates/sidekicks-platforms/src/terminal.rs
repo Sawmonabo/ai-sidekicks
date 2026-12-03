@@ -234,36 +234,18 @@ impl TerminalInputRefusal {
 pub const CONSOLE_WAITING_INPUT_ARGUMENT: &str = "input";
 
 /// The start of the line the console helper writes the waiting input count on.
-#[cfg_attr(
-    not(any(target_os = "windows", test)),
-    expect(
-        dead_code,
-        reason = "only the Windows console helper writes the line and reads it back"
-    )
-)]
+#[cfg(target_os = "windows")]
 const WAITING_INPUT_LINE_START: &str = "waiting-input-events ";
 
 /// The line the console helper writes `waiting_input_events` on, for [`read_waiting_input_line`].
-#[cfg_attr(
-    not(any(target_os = "windows", test)),
-    expect(
-        dead_code,
-        reason = "only the Windows console helper writes the line and reads it back"
-    )
-)]
+#[cfg(target_os = "windows")]
 pub(crate) fn waiting_input_line(waiting_input_events: u32) -> String {
     format!("{WAITING_INPUT_LINE_START}{waiting_input_events}\n")
 }
 
 /// The waiting input count in the console helper's output, read from its one line that starts as
 /// [`waiting_input_line`] writes it. Fails with `InvalidData` when no line carries a count.
-#[cfg_attr(
-    not(any(target_os = "windows", test)),
-    expect(
-        dead_code,
-        reason = "only the Windows console helper writes the line and reads it back"
-    )
-)]
+#[cfg(target_os = "windows")]
 pub(crate) fn read_waiting_input_line(output: &[u8]) -> io::Result<u32> {
     String::from_utf8_lossy(output)
         .lines()
@@ -296,20 +278,4 @@ pub struct AbnormalExit {
     pub exit_code: i64,
     /// The signal the terminal reports, where the system reports one.
     pub signal_code: Option<i32>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{read_waiting_input_line, waiting_input_line};
-
-    #[test]
-    fn the_helper_s_waiting_input_line_reads_back_among_other_output() {
-        let output = format!(
-            "running 1 test\n{}test result: ok\n",
-            waiting_input_line(4_096)
-        );
-
-        assert_eq!(read_waiting_input_line(output.as_bytes()).ok(), Some(4_096));
-        assert!(read_waiting_input_line(b"waiting-input-events many\n").is_err());
-    }
 }

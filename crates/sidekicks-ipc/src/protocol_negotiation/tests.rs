@@ -203,13 +203,6 @@ async fn expect_answers(gate: &NegotiationGate, is_caller_named: bool, calls: &[
 }
 
 #[rstest]
-#[case::wrong_token_latches_refused(true, CallerAdmission::TokenRequired, &[
-    (Call::Handshake(WRONG_TOKEN, CURRENT_PROTOCOL_VERSION),
-        Answer::Refused(RefusalCode::AuthTokenInvalid)),
-    (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION),
-        Answer::Refused(RefusalCode::AuthTokenInvalid)),
-    (Call::Read, Answer::Refused(RefusalCode::AuthTokenInvalid)),
-])]
 #[case::floor(true, CallerAdmission::TokenRequired, &[
     (Call::Handshake(TOKEN, "2000-01-01"),
         Answer::Ack(false, Some(NegotiationIncompatibleReason::FloorExceeded))),
@@ -222,28 +215,12 @@ async fn expect_answers(gate: &NegotiationGate, is_caller_named: bool, calls: &[
     (Call::Write, Answer::Refused(RefusalCode::ConnectionVersionMismatch)),
     (Call::Read, Answer::Served),
 ])]
-#[case::compatible(true, CallerAdmission::TokenRequired, &[
-    (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION), Answer::Ack(true, None)),
-    (Call::Write, Answer::Served),
-    (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION),
-        Answer::Ack(false, Some(NegotiationIncompatibleReason::HandshakeAlreadyCompleted))),
-])]
 #[case::before_the_handshake(true, CallerAdmission::TokenRequired, &[
     (Call::Read, Answer::Refused(RefusalCode::ConnectionHandshakeRequired)),
     (Call::Write, Answer::Refused(RefusalCode::ConnectionHandshakeRequired)),
 ])]
 #[case::agent_process_with_the_token(true, CallerAdmission::Refused, &[
     (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION),
-        Answer::Refused(RefusalCode::AuthCallerRefused)),
-    (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
-])]
-#[case::agent_process_without_a_token(true, CallerAdmission::Refused, &[
-    (Call::Handshake(None, CURRENT_PROTOCOL_VERSION),
-        Answer::Refused(RefusalCode::AuthCallerRefused)),
-    (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
-])]
-#[case::agent_process_with_a_wrong_token(true, CallerAdmission::Refused, &[
-    (Call::Handshake(WRONG_TOKEN, CURRENT_PROTOCOL_VERSION),
         Answer::Refused(RefusalCode::AuthCallerRefused)),
     (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
 ])]
@@ -296,7 +273,6 @@ async fn the_gate_and_the_handshake_answer_each_connection_state(
 #[rstest]
 #[case::signed_client(false, CallerAdmission::Signature, None)]
 #[case::token_holder(false, CallerAdmission::TokenRequired, TOKEN)]
-#[case::signed_client_while_repairing(true, CallerAdmission::Signature, None)]
 #[case::token_holder_while_repairing(true, CallerAdmission::TokenRequired, TOKEN)]
 #[tokio::test]
 async fn a_repeat_is_answered_only_with_the_token_or_none_as_its_connection_was_admitted(

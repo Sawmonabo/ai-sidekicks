@@ -12,7 +12,7 @@
 import { configDefaults, defineConfig, type ViteUserConfig } from "vitest/config";
 
 import { sharedCoverageOptions, WORKSPACE_SOURCE_CONDITIONS } from "../../vitest.shared.js";
-import { RENDERER_TESTS_OUTSIDE_SOURCE, TIER_PROJECTS } from "./vitest/tier-projects.js";
+import { TIER_PROJECTS } from "./vitest/tier-projects.js";
 
 const config: ViteUserConfig = defineConfig({
   test: {
@@ -31,6 +31,7 @@ const config: ViteUserConfig = defineConfig({
       {
         test: {
           name: "smoke",
+          globalSetup: "./vitest/electron-display.ts",
           environment: "node",
           // The files directly under `tests/`, and only those: the Electron-spawning probes.
           // `tests/**/*.test.ts` would pull every tier under `tests/<tier>/**` into this node
@@ -85,8 +86,7 @@ const config: ViteUserConfig = defineConfig({
           // and `scripts/**` are the package's two executable trees, where a unit sits beside its
           // executable as in `src/main/**`, spawned as commands from a node environment.
           // `tests/helpers/**` joins them because a helper's own suite drives Node scaffolding with
-          // no DOM and no need for a renderer bundle. A helper test that needs the DOM runs in the
-          // renderer project and is excluded here.
+          // no DOM and no need for a renderer bundle.
           include: [
             "src/main/**/*.test.ts",
             "src/preload/**/*.test.ts",
@@ -95,7 +95,7 @@ const config: ViteUserConfig = defineConfig({
             "scripts/**/*.test.ts",
             "tests/helpers/**/*.test.ts",
           ],
-          exclude: [...configDefaults.exclude, ...RENDERER_TESTS_OUTSIDE_SOURCE],
+          exclude: [...configDefaults.exclude],
         },
       },
       // --- Renderer test tiers ---------------------------------------------

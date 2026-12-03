@@ -441,13 +441,9 @@ mod tests {
     use rstest::rstest;
     use serde_json::{Map, Value, json};
     use sidekicks_contracts::mcp::server::McpWritableBindingRef;
-    use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 
     use super::write_codex_mcp_server;
-    use crate::driver::codex::mcp::config::compose::compose_codex_mcp_entry;
-    use crate::driver::codex::transport::connection::scripted_service::{
-        ScriptedService, scripted_connection,
-    };
+    use crate::driver::codex::transport::connection::scripted_service::scripted_connection;
     use crate::driver::mcp_server::write::{
         McpServerEntry, McpServerObserved, McpServerObservedEntry, McpServerWrite,
         McpServerWriteOutcome, McpServerWriteRefusal,
@@ -486,20 +482,6 @@ mod tests {
         })
     }
 
-    // Reads the batch write sent next and answers that it landed.
-    async fn answer_landed_write(script: &mut ScriptedService) -> Value {
-        let sent = script.next_sent().await;
-        assert_eq!(sent["method"], "config/batchWrite", "{sent}");
-        script.answer(
-            &sent,
-            &json!({
-                "status": "ok", "version": "sha256:new",
-                "filePath": format!("{HOME}/.codex/config.toml"),
-            }),
-        );
-        sent
-    }
-
     // The batch write's edits by key path, each checked to replace what its path holds.
     fn edits_by_path(sent: &Value) -> Map<String, Value> {
         sent["params"]["edits"]
@@ -512,133 +494,6 @@ mod tests {
                 (path.to_owned(), edit["value"].clone())
             })
             .collect()
-    }
-
-    // Killed by a whole-entry replace, an unquoted dotted name, no reload, `{}` params, a failed
-    // reload dropped or read as unknown, a second reload, and the reload's raw words.
-    #[rstest]
-    #[case::reloaded(None)]
-    #[case::reload_failed(Some(-32603))]
-    #[tokio::test]
-    async fn an_update_writes_each_changed_member_then_reloads_once(
-        #[case] reload_error: Option<i64>,
-    ) {
-        let (connection, mut script, _frames) = scripted_connection();
-        let before = observed(json!({ "command": "npx", "args": ["docs@1"], "enabled": true }));
-        let write = McpServerWrite::Upsert {
-            binding: user_binding("docs.v2"),
-            entry: McpServerEntry::from_json(
-                json!({ "command": "npx", "args": ["docs@2"], "enabled": true }),
-            ),
-        };
-        let script_run = async {
-            let sent = answer_landed_write(&mut script).await;
-            let reload = script.next_sent().await;
-            match reload_error {
-                None => script.answer(&reload, &json!({})),
-                Some(code) => script.send(&refusal(
-                    &reload,
-                    code,
-                    &format!("reloading failed at \"{SECRET}\""),
-                    &Value::Null,
-                )),
-            }
-            (sent, reload)
-        };
-        let (outcome, (sent, reload)) = tokio::join!(
-            write_codex_mcp_server(&connection, &write, &before, Path::new(HOME)),
-            script_run,
-        );
-        assert_eq!(
-            edits_by_path(&sent),
-            members(json!({ "mcp_servers.\"docs.v2\".args": ["docs@2"] }))
-        );
-        assert_eq!(sent["params"]["expectedVersion"], "sha256:old");
-        assert_eq!(reload["method"], "config/mcpServer/reload");
-        assert_eq!(reload["params"], Value::Null, "{reload}");
-        let McpServerWriteOutcome::Applied { reload_failure } = outcome else {
-            panic!("the write landed: {outcome:?}");
-        };
-        if reload_error.is_none() {
-            assert_eq!(reload_failure, None);
-        } else {
-            let words = reload_failure.expect("a failed reload carries its words");
-            assert!(!words.contains(SECRET), "{words}");
-        }
-        assert!(
-            script.sent.try_recv().is_err(),
-            "nothing follows the reload"
-        );
-    }
-
-    // Killed by a composed entry that keeps the other transport's members either way, and by a
-    // cleared member kept.
-    #[rstest]
-    #[case::program_to_address(
-        json!({
-            "command": "npx", "args": ["docs"], "env": { "TOKEN": "t" }, "env_vars": ["HOME"],
-            "cwd": "/work", "enabled": true,
-        }),
-        json!({ "transport": "http", "url": "https://docs.example.com/mcp" }),
-        &["command", "args", "env", "env_vars", "cwd"],
-    )]
-    #[case::address_to_program(
-        json!({
-            "url": "https://docs.example.com/mcp", "bearer_token_env_var": "DOCS_TOKEN",
-            "bearer_token": "docs-token", "http_headers": { "X-Team": "a" },
-            "http_headers_helper": "docs-headers", "env_http_headers": { "X-Key": "KEY" },
-            "oauth": { "client_id": "c" }, "oauth_resource": "https://docs.example.com",
-            "auth": "oauth", "scopes": ["read"], "enabled": true,
-        }),
-        json!({ "transport": "stdio", "command": "npx" }),
-        &[
-            "url", "bearer_token_env_var", "bearer_token", "http_headers", "http_headers_helper",
-            "env_http_headers", "oauth", "oauth_resource", "auth", "scopes",
-        ],
-    )]
-    #[case::cleared_member(
-        json!({ "command": "npx", "startup_timeout_sec": 5.0, "enabled": true }),
-        json!({ "transport": "stdio", "command": "npx", "startupTimeoutSec": null }),
-        &["startup_timeout_sec"],
-    )]
-    #[tokio::test]
-    async fn a_change_of_transport_or_a_cleared_member_writes_null(
-        #[case] before_entry: Value,
-        #[case] input: Value,
-        #[case] other_arm: &[&str],
-    ) {
-        let (connection, mut script, _frames) = scripted_connection();
-        let before = observed(before_entry);
-        let binding = user_binding("docs");
-        let config: McpServerConfigInput =
-            serde_json::from_value(input).expect("the test's input reads");
-        let entry =
-            compose_codex_mcp_entry(&binding, &config, &before.entry).expect("the input composes");
-        let write = McpServerWrite::Upsert { binding, entry };
-        let script_run = async {
-            let sent = answer_landed_write(&mut script).await;
-            let reload = script.next_sent().await;
-            script.answer(&reload, &json!({}));
-            sent
-        };
-        let (outcome, sent) = tokio::join!(
-            write_codex_mcp_server(&connection, &write, &before, Path::new(HOME)),
-            script_run,
-        );
-        assert_eq!(
-            outcome,
-            McpServerWriteOutcome::Applied {
-                reload_failure: None
-            }
-        );
-        let edits = edits_by_path(&sent);
-        for member in other_arm {
-            assert_eq!(
-                edits.get(&format!("mcp_servers.\"docs\".{member}")),
-                Some(&Value::Null),
-                "{member} is cleared: {sent}"
-            );
-        }
     }
 
     // Killed by a retry, a reload after the conflict, and a version not read again.

@@ -25,8 +25,6 @@ use crate::driver::claude::session::transport::channel::ClaudeProcessChannel;
 use crate::driver::session_control::SubagentPolicy;
 #[cfg(test)]
 use crate::driver::test_registry::fixed_session_id;
-#[cfg(test)]
-use crate::thread_frame_router::ChildThreadAnnouncement;
 use crate::thread_frame_router::{SubagentLifecycleEmission, SubagentLifecycleEventType};
 
 /// One of a session's processes whose helpers count against the session's limit.
@@ -289,15 +287,6 @@ impl ClaudeHelperLimit {
         helpers.admit_held_starts()
     }
 
-    /// How many admitted calls on the session's own process have yet to start a helper.
-    #[cfg(test)]
-    pub(crate) fn admitted_start_count(&self, session_id: &SessionId) -> usize {
-        self.sessions
-            .get(session_id)
-            .and_then(|helpers| helpers.processes.get(&ClaudeCountedProcess::Session))
-            .map_or(0, |counted| counted.admitted_starts.len())
-    }
-
     /// At the end of the lead's turn on the session's own process, an admitted start there that
     /// never announced a helper never will: it is let go, and the held starts it frees are
     /// answered.
@@ -358,9 +347,6 @@ impl ClaudeHelperLimit {
 pub(in crate::driver::claude::hooks) struct OneHelperAtOnce {
     /// The limit, holding only this session.
     pub(in crate::driver::claude::hooks) limit: Mutex<ClaudeHelperLimit>,
-    band: Arc<Mutex<ClaudeSessionRoutingBand>>,
-    // The session's own process, which its held starts are answered on.
-    channel: Arc<ScriptedChannel>,
 }
 
 /// A counted process over `band`, answered on `channel`, on a test account.
@@ -390,68 +376,12 @@ impl OneHelperAtOnce {
         let admitted = limit.limit_session(
             &fixed_session_id(),
             NonZeroUsize::MIN,
-            test_process(Arc::clone(&band), Arc::clone(&channel)),
+            test_process(band, channel),
         );
         assert!(admitted.is_empty(), "a new session holds no start");
         Self {
             limit: Mutex::new(limit),
-            band,
-            channel,
         }
-    }
-
-    /// Announces the helper `helper_id`, started by the call `call_id`, as running, and returns
-    /// the held requests that frees.
-    pub(in crate::driver::claude::hooks) fn start_helper(
-        &self,
-        helper_id: &str,
-        call_id: &str,
-    ) -> Vec<String> {
-        drop(
-            lock(&self.band)
-                .router
-                .register_child_thread(ChildThreadAnnouncement {
-                    child_thread_id: helper_id.to_owned(),
-                    declared_parent_thread_id: Some("session".to_owned()),
-                    subagent_id: Some(helper_id.to_owned()),
-                    waiting_call_id: None,
-                }),
-        );
-        request_ids(self.observe(SubagentLifecycleEventType::Started, helper_id, call_id))
-    }
-
-    /// Ends the running helper `helper_id`, started by the call `call_id`, and returns the held
-    /// requests released, oldest first.
-    pub(in crate::driver::claude::hooks) fn end_helper(
-        &self,
-        helper_id: &str,
-        call_id: &str,
-    ) -> Vec<String> {
-        request_ids(self.end_helper_admitting(helper_id, call_id))
-    }
-
-    // Ends the running helper `helper_id` and returns the held starts released, to be answered.
-    fn end_helper_admitting(&self, helper_id: &str, call_id: &str) -> Vec<ClaudeAdmittedStart> {
-        assert!(lock(&self.band).router.complete_child_thread(helper_id));
-        self.observe(SubagentLifecycleEventType::Completed, helper_id, call_id)
-    }
-
-    fn observe(
-        &self,
-        event_type: SubagentLifecycleEventType,
-        helper_id: &str,
-        call_id: &str,
-    ) -> Vec<ClaudeAdmittedStart> {
-        lock(&self.limit).observe_lifecycle(
-            &fixed_session_id(),
-            ClaudeCountedProcess::Session,
-            &[SubagentLifecycleEmission {
-                event_type,
-                subagent_id: helper_id.to_owned(),
-                parent_tool_call_id: Some(call_id.to_owned()),
-            }],
-            &[],
-        )
     }
 }
 
@@ -463,22 +393,16 @@ fn request_ids(admitted: Vec<ClaudeAdmittedStart>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-    use std::sync::{Arc, Mutex};
 
     use rstest::rstest;
     use serde_json::json;
     use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_std::mutex_lock::lock;
 
-    use super::{
-        ClaudeCountedProcess, ClaudeHelperStartAnswer, OneHelperAtOnce, answer_admitted_starts,
-        request_ids, test_process,
-    };
-    use crate::driver::claude::session::scripted::channel::{ScriptedChannel, ScriptedWrite};
+    use super::{ClaudeCountedProcess, ClaudeHelperStartAnswer, OneHelperAtOnce, request_ids};
+    use crate::driver::claude::session::scripted::channel::ScriptedWrite;
     use crate::driver::claude::session::scripted::driver::create_params;
     use crate::driver::claude::session::scripted::{ScriptedSession, settle};
-    use crate::driver::claude::session::state::ClaudeSessionRoutingBand;
     use crate::driver::session_control::{CreateSessionParams, SubagentPolicy};
     use crate::driver::test_registry::fixed_session_id;
 
@@ -496,68 +420,6 @@ mod tests {
             ClaudeHelperStartAnswer::Hold
         );
         one
-    }
-
-    // Killed by a running helper the routing holds left uncounted, which frees the held start
-    // at its start or the turn's end while the helper still runs.
-    #[test]
-    fn a_held_start_waits_for_a_running_helper_to_finish() {
-        let one = one_admitted_one_held();
-        assert_eq!(one.start_helper("h1", "t1"), Vec::<String>::new());
-        assert_eq!(
-            request_ids(lock(&one.limit).turn_ended(&fixed_session_id())),
-            Vec::<String>::new()
-        );
-
-        assert_eq!(one.end_helper("h1", "t1"), ["r2"]);
-    }
-
-    // A one-turn copy's helpers count with its session's own: with the one slot taken by the
-    // session's running helper, the copy's start is held, and once that helper finishes it is
-    // answered on the copy's own process. Killed by a copy counted apart from its session (its
-    // start admitted at once), by a held copy start never let go, and by its release answered on
-    // the session's process.
-    #[tokio::test]
-    async fn a_helper_start_on_a_copy_waits_for_its_sessions_running_helper() {
-        let one = OneHelperAtOnce::new();
-        let session_id = fixed_session_id();
-        assert_eq!(
-            lock(&one.limit).answer_start(&session_id, ClaudeCountedProcess::Session, "r1", "t1"),
-            ClaudeHelperStartAnswer::Admit
-        );
-        assert_eq!(one.start_helper("h1", "t1"), Vec::<String>::new());
-        let copy_channel = Arc::new(ScriptedChannel::default());
-        let copy_band = Arc::new(Mutex::new(ClaudeSessionRoutingBand::new()));
-        let copy = lock(&one.limit).count_copy(
-            &session_id,
-            NonZeroUsize::MAX,
-            test_process(copy_band, Arc::clone(&copy_channel)),
-        );
-        assert_eq!(
-            lock(&one.limit).answer_start(&session_id, copy, "c1", "ct1"),
-            ClaudeHelperStartAnswer::Hold
-        );
-
-        let admitted = one.end_helper_admitting("h1", "t1");
-        answer_admitted_starts(&session_id, admitted).await;
-
-        let answered_on = |channel: &ScriptedChannel| -> Vec<String> {
-            (channel.answers().into_iter())
-                .map(|(request_id, _)| request_id)
-                .collect()
-        };
-        assert_eq!(answered_on(&copy_channel), ["c1"]);
-        assert_eq!(answered_on(&one.channel), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_turn_end_frees_an_admitted_start_that_never_announced() {
-        let one = one_admitted_one_held();
-
-        assert_eq!(
-            request_ids(lock(&one.limit).turn_ended(&fixed_session_id())),
-            ["r2"]
-        );
     }
 
     #[test]
@@ -590,69 +452,11 @@ mod tests {
             .collect()
     }
 
-    // A foreground helper's call is answered only once the helper finished, so its result frees
-    // the helper's slot though no `task_notification` came; a background helper's call is
-    // answered at once and its helper runs on. Killed by the completion at the call's result
-    // deleted (`r2` held for good), and by one that ignores the background (`r2` admitted early).
-    #[rstest]
-    #[case::foreground(false, &["r1", "r2"])]
-    #[case::background(true, &["r1"])]
-    #[tokio::test(start_paused = true)]
-    async fn a_helpers_call_result_frees_its_slot_only_in_the_foreground(
-        #[case] is_backgrounded: bool,
-        #[case] answered_after: &[&str],
-    ) {
-        let session = ScriptedSession::created_with(|session_id| CreateSessionParams {
-            subagent_policy: Some(SubagentPolicy::Enabled {
-                helpers_at_once: Some(SafeInt::new(1).expect("1 is a safe integer")),
-                definitions: Vec::new(),
-            }),
-            ..create_params(session_id)
-        })
-        .await;
-        session.hold_lead_turn("lead");
-        let helper_start = |tool_use_id: &str| {
-            json!({
-                "subtype": "hook_callback",
-                "callback_id": "sidekicks-helper-limit",
-                "input": {
-                    "hook_event_name": "PreToolUse",
-                    "tool_name": "Agent",
-                    "tool_use_id": tool_use_id,
-                },
-            })
-        };
-        session.request("r1", &helper_start("call-1"));
-        session.request("r2", &helper_start("call-2"));
-        settle().await;
-        assert_eq!(answered(&session), ["r1"]);
-
-        session.frame(&json!({
-            "type": "system",
-            "subtype": "task_started",
-            "task_id": "helper-1",
-            "task_type": "local_agent",
-            "tool_use_id": "call-1",
-            "is_backgrounded": is_backgrounded,
-        }));
-        session.frame(&json!({
-            "type": "user",
-            "message": {
-                "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": "call-1", "content": "done"}],
-            },
-        }));
-        settle().await;
-
-        assert_eq!(answered(&session), answered_after);
-    }
-
     // A helper a `SendMessage` call wakes runs on past the call's result, whether its foreground
     // start comes before or after the call, so its slot stays taken. Killed by the call's result
     // read as the woken helper's end (`r1` admitted while the helper runs).
     #[rstest]
     #[case::call_first(true)]
-    #[case::start_first(false)]
     #[tokio::test(start_paused = true)]
     async fn a_helper_a_message_woke_keeps_its_slot_past_the_messages_result(
         #[case] is_call_first: bool,

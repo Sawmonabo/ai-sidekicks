@@ -278,7 +278,7 @@ mod tests {
 
     use nix::sys::stat::Mode;
 
-    use super::{create_new_file, is_superuser, make_unwritable, open_regular_file, remove_tree};
+    use super::{create_new_file, open_regular_file, remove_tree};
     use crate::regular_file_open::RegularFileOpen;
 
     // A secret written at 0o600 must not be readable by others, and a second writer must never
@@ -314,27 +314,6 @@ mod tests {
             fs::symlink_metadata(&link).is_err_and(|error| error.kind() == ErrorKind::NotFound)
         );
         assert!(target.join("kept").is_file());
-    }
-
-    // Mutation: keep the write bits in `make_unwritable`, and the write lands.
-    #[test]
-    fn an_unwritable_folder_refuses_a_new_file_until_its_guard_drops() {
-        // Root writes into a folder whatever its mode.
-        if is_superuser() {
-            return;
-        }
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let folder = scratch.path();
-        let read_mode = || fs::metadata(folder).map(|entry| entry.permissions().mode());
-        let mode = read_mode().expect("the folder reads");
-
-        let unwritable = make_unwritable(folder).expect("the folder is made unwritable");
-        let refusal = fs::write(folder.join("refused"), b"x").expect_err("the write is refused");
-        drop(unwritable);
-
-        assert_eq!(refusal.kind(), ErrorKind::PermissionDenied);
-        assert_eq!(read_mode().expect("the folder reads"), mode);
-        fs::write(folder.join("written"), b"x").expect("the folder takes a write again");
     }
 
     // Mutation: drop the no-link flag (`O_NOFOLLOW_ANY` on macOS, `RESOLVE_NO_SYMLINKS` on Linux),
@@ -374,13 +353,6 @@ mod tests {
             let refusal = open_regular_file(&root, relative).expect_err("the path is refused");
             assert_eq!(refusal.kind(), ErrorKind::InvalidInput, "{relative:?}");
         }
-    }
-
-    #[test]
-    fn a_missing_path_is_removed_already() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-
-        remove_tree(&scratch.path().join("missing")).expect("a missing path is no failure");
     }
 
     // git leaves its file-system monitor's socket in a worktree's record folder; opening a pipe

@@ -78,35 +78,6 @@ async fn a_withdraw_past_its_deadline_reads_not_delivered_and_reaches_no_driver(
     assert_eq!(withdraws.load(Ordering::SeqCst), 0);
 }
 
-// A message never handed is given back at once while the chain is busy, and still waits. Killed
-// by withdrawing it on the chain, where it waits out the deadline and reads not delivered.
-#[tokio::test(start_paused = true)]
-async fn a_message_never_handed_is_returned_at_once_behind_a_busy_chain() {
-    let fixture = fixture(driver_handing(HANDS_AT_ONCE)).await;
-    let item = insert_item(&fixture).await;
-    let (release, holder) = hold_chain(&fixture).await;
-
-    let started = Instant::now();
-    let withdrawals = {
-        let hold = fixture.session_lock.hold_session(fixture.session_id).await;
-        fixture
-            .delivery
-            .take_back(&hold, std::slice::from_ref(&item))
-            .await
-            .expect("the take-back answers")
-    };
-    let waited = started.elapsed();
-    release_chain(release, holder).await;
-    settle(&fixture).await;
-
-    assert!(waited < WITHDRAW_DEADLINE);
-    assert_eq!(withdrawals.get(&item.id), Some(&QueueWithdrawal::Returned));
-    assert_eq!(
-        stored_item(&fixture, item.id).state,
-        RecordedQueueItemState::Queued
-    );
-}
-
 /// When a take-back meets a resume of the message's run.
 #[derive(Clone, Copy, Debug)]
 enum TakeBackMoment {

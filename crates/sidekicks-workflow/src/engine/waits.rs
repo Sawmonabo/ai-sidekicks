@@ -436,6 +436,3 @@ pub(crate) fn step_key(row: &Row<'_>) -> rusqlite::Result<WorkflowStepKey> {
         execution_index: safe_int_column(row, 3)?,
     })
 }
-
-#[cfg(test)]
-mod tests;

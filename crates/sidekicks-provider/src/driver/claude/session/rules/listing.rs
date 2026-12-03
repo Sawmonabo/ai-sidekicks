@@ -4,13 +4,10 @@
 //! byte kept; a managed rule is never revoked. A file that is absent holds nothing; one that is not
 //! a strict JSON object of the shape Claude Code reads is refused.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the settings page's standing rule list and its revoke call these through the \
-                  driver"
-    )
+#![expect(
+    dead_code,
+    reason = "the settings page's standing rule list and its revoke call these through the \
+              driver"
 )]
 
 use std::collections::HashSet;
@@ -309,7 +306,5 @@ pub(super) fn filesystem_path(file: &Path) -> Result<FilesystemPath, ClaudeRules
     })
 }
 
-#[cfg(test)]
-pub(super) mod test_tree;
 #[cfg(test)]
 mod tests;

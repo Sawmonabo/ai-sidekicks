@@ -1439,7 +1439,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e96a4956774c13c126a8b5af4daa79384f4d826534c95a02d76afb39e2ab64e3"
 dependencies = [
  "encode_unicode",
- "libc",
  "windows-sys 0.61.2",
 ]
 
@@ -3089,12 +3088,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd"
 
 [[package]]
-name = "futures-timer"
-version = "3.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af43fadb8a98512d547e37b4e92e0ced13e205c061b87b4623eff01d918d6968"
-
-[[package]]
 name = "futures-util"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4211,19 +4204,6 @@ checksum = "4250ce6452e92010fdf7268ccc5d14faa80bb12fc741938534c58f16804e03c7"
 dependencies = [
  "block-padding",
  "hybrid-array",
-]
-
-[[package]]
-name = "insta"
-version = "1.49.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67d3d2e287e4b86c10b3f3b641033d1f89b74bdb39d05f34952e2b9a6fe21cd"
-dependencies = [
- "console",
- "once_cell",
- "serde",
- "similar",
- "tempfile",
 ]
 
 [[package]]
@@ -7643,8 +7623,6 @@ version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "948203e6d13b83e51a90d7cf236dd58a0065f23f4b902f00f306e7eb2bd09b9c"
 dependencies = [
- "futures-timer",
- "futures-util",
  "rstest_macros",
 ]
 
@@ -7656,7 +7634,6 @@ checksum = "a8d92eaf7b6e51e12471d71ddc72608e7151573de44099aacfbb1128177c0da4"
 dependencies = [
  "cfg-if",
  "glob",
- "proc-macro-crate",
  "proc-macro2",
  "quote",
  "regex",
@@ -8511,10 +8488,8 @@ dependencies = [
  "getrandom 0.4.3",
  "http",
  "jiff",
- "jsonschema",
  "reqwest",
  "rmcp",
- "rstest",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -8627,7 +8602,6 @@ dependencies = [
  "garde",
  "icu_decimal",
  "icu_locale_core",
- "insta",
  "jiff",
  "rpassword",
  "rstest",
@@ -8803,7 +8777,6 @@ dependencies = [
  "minidumper",
  "p256 0.14.0",
  "pasetors",
- "proptest",
  "quick_cache",
  "regex",
  "reqwest",
@@ -9145,7 +9118,6 @@ dependencies = [
  "caseless",
  "icu_casemap",
  "lru 0.19.0",
- "rstest",
  "serde",
  "serde_json",
  "sidekicks-contracts",
@@ -9220,7 +9192,6 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "memchr",
- "rstest",
  "serde",
  "serde_json",
  "sidekicks-contracts",
@@ -9306,14 +9277,12 @@ version = "0.0.0"
 dependencies = [
  "alacritty_terminal",
  "bytes",
- "rstest",
  "sidekicks-platforms",
  "sidekicks-std",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "vte",
 ]
@@ -9373,7 +9342,6 @@ dependencies = [
  "getrandom 0.4.3",
  "icu_collator",
  "ignore",
- "insta",
  "interprocess",
  "jiff",
  "lru 0.19.0",
@@ -9474,12 +9442,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "similar"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "siphasher"

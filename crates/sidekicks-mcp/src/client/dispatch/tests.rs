@@ -258,13 +258,6 @@ fn canceled_requests(server: &TestServer) -> Vec<Value> {
         .collect()
 }
 
-/// The id of the one request of `method` `server` received.
-fn request_id(server: &TestServer, method: &str) -> Value {
-    let requests = server.requests(method);
-    assert_eq!(requests.len(), 1, "one {method} reached the server");
-    requests[0].1["id"].clone()
-}
-
 // Mutations: in `call_task_tool`, observe the acceptance after the follow; or never write the
 // end in `complete`.
 #[tokio::test(start_paused = true)]
@@ -450,15 +443,12 @@ async fn a_canceled_task_is_asked_to_cancel_and_followed_to_the_end_it_reaches(
     );
 }
 
-// Mutation: leave the call's await unraced against `cancellation`; the call then waits out its
-// idle window and ends with its timeout.
 #[tokio::test(start_paused = true)]
-async fn a_plain_call_canceled_before_its_answer_ends_canceled_with_its_end_unknown() {
+async fn plain_calls_settle_unknown_when_canceled_or_the_session_closes() {
     let fixture = Fixture::new().await;
     let (standing, server) = fixture.connect(silent_call_server()).await;
     let contact = contact();
     let cancellation = CancellationToken::new();
-
     let (dispatched, ()) = tokio::join!(
         fixture
             .dispatch
@@ -471,58 +461,49 @@ async fn a_plain_call_canceled_before_its_answer_ends_canceled_with_its_end_unkn
         },
     );
     let (end, written) = dispatched.expect("the call is dispatched").complete().await;
-    server
-        .wait_until(|server| !canceled_requests(server).is_empty())
-        .await;
-
     assert_eq!(end.expect("the call ends"), McpToolCallEnd::Canceled);
     written.expect("the caller writes the end");
     assert_eq!(fixture.receipts(), [receipt_without_task("unknown", true)]);
-    assert_eq!(
-        canceled_requests(&server),
-        [request_id(&server, "tools/call")]
-    );
-}
 
-// Mutation: leave the call's await unraced against the closed mark; the close then waits for the
-// call's 30-minute idle window.
-#[tokio::test(start_paused = true)]
-async fn a_plain_call_cut_by_its_sessions_close_is_written_unknown_at_once() {
-    let fixture = Fixture::new().await;
-    let (standing, server) = fixture.connect(silent_call_server()).await;
-    let contact = contact();
+    let mut next_call = track_call();
+    next_call.dispatch.command_id = "command-2".to_owned();
     let uncanceled = CancellationToken::new();
-    let started = Instant::now();
-
     let (dispatched, closed_after) = tokio::join!(
         fixture
             .dispatch
-            .call(&standing, track_call(), &contact, &uncanceled),
+            .call(&standing, next_call, &contact, &uncanceled),
         async {
             server
-                .wait_until(|server| server.requests("tools/call").len() == 1)
+                .wait_until(|server| server.requests("tools/call").len() == 2)
                 .await;
+            let started = Instant::now();
             fixture.client.close_session(fixture.session_id).await;
             started.elapsed()
         },
     );
-    let stored = fixture.receipts();
-    let (end, written) = dispatched.expect("the call is dispatched").complete().await;
-    server
-        .wait_until(|server| !canceled_requests(server).is_empty())
-        .await;
-
     assert!(
         closed_after < Duration::from_secs(60),
         "the close waits for no answer: {closed_after:?}"
     );
-    assert_eq!(stored, [receipt_without_task("unknown", true)]);
+    assert_eq!(
+        fixture.receipts(),
+        [
+            receipt_without_task("unknown", true),
+            receipt_without_task("unknown", true)
+        ]
+    );
+    let (end, written) = dispatched.expect("the call is dispatched").complete().await;
     assert_eq!(end.expect("the call ends"), McpToolCallEnd::Canceled);
     assert!(matches!(written, Err(McpCallCompletionError::Settled)));
-    assert_eq!(
-        canceled_requests(&server),
-        [request_id(&server, "tools/call")]
-    );
+    server
+        .wait_until(|server| canceled_requests(server).len() == 2)
+        .await;
+    let called_ids: Vec<_> = server
+        .requests("tools/call")
+        .into_iter()
+        .map(|(_, message)| message["id"].clone())
+        .collect();
+    assert_eq!(canceled_requests(&server), called_ids);
 }
 
 // Mutations: close the connection before the cancel, as a close that does not wait for the
@@ -671,39 +652,6 @@ async fn a_closing_sessions_task_that_ended_meanwhile_is_read_once_for_its_resul
     );
 }
 
-// Mutation: leave the closed mark unread before the call; the call then finds no live connection
-// and fails `NotConnected`.
-#[tokio::test(start_paused = true)]
-async fn a_call_after_its_sessions_close_sends_and_writes_nothing() {
-    let fixture = Fixture::new().await;
-    let (standing, server) = fixture
-        .connect(task_server(|_, _| method_not_found()))
-        .await;
-    fixture.client.close_session(fixture.session_id).await;
-
-    let dispatched = fixture
-        .dispatch
-        .call(
-            &standing,
-            track_call(),
-            &contact(),
-            &CancellationToken::new(),
-        )
-        .await;
-
-    assert!(matches!(
-        dispatched,
-        Err(McpToolDispatchError::SessionClosed)
-    ));
-    assert_eq!(
-        server.requests("tools/list").len(),
-        1,
-        "only the start's read"
-    );
-    assert_eq!(server.requests("tools/call").len(), 0);
-    assert_eq!(fixture.receipts(), []);
-}
-
 // Mutations: leave the tools read unraced against the closed mark, or read the marks only before
 // it; the read then waits out its 60 s and fails, and the close waits for it.
 #[tokio::test(start_paused = true)]
@@ -730,6 +678,12 @@ async fn a_call_whose_session_closes_during_its_tools_read_sends_no_call() {
         dispatched,
         Err(McpToolDispatchError::SessionClosed)
     ));
+    let next = fixture
+        .dispatch
+        .call(&standing, track_call(), &contact, &uncanceled)
+        .await;
+    assert!(matches!(next, Err(McpToolDispatchError::SessionClosed)));
+    assert_eq!(server.requests("tools/list").len(), 2);
     assert_eq!(server.requests("tools/call").len(), 0);
     assert_eq!(fixture.receipts(), []);
 }

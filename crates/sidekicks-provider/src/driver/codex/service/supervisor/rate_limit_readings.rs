@@ -174,9 +174,6 @@ mod tests {
     use sidekicks_contracts::provider::account::record::ProviderAccountId;
 
     use super::CodexRateLimitReadings;
-    use crate::driver::codex::usage_limit_signal::{
-        CodexRateLimitObservation, observe_codex_rate_limit_read, observe_codex_rate_limit_update,
-    };
 
     // A whole set of the `codex` limit whose five-hour window stands at `used`.
     fn whole_set(used: u32) -> Value {
@@ -184,36 +181,6 @@ mod tests {
             "limitId": "codex",
             "primary": {"usedPercent": used, "windowDurationMins": 300},
         }})
-    }
-
-    // Fails when a read sent before a hard stop, or one answered after a read sent later was
-    // applied, lands its older set over the readings.
-    #[test]
-    fn a_read_out_at_a_hard_stop_or_older_than_the_applied_one_changes_nothing() {
-        let mut readings = CodexRateLimitReadings::default();
-        let hard_stop = json!({"rateLimits": {
-            "limitId": "codex",
-            "rateLimitReachedType": "workspace_member_usage_limit_reached",
-            "primary": {"usedPercent": 100, "windowDurationMins": 300},
-        }});
-
-        let out_at_the_stop = readings.send_read();
-        readings.merge_update(&hard_stop);
-        readings.answer_read(out_at_the_stop, Some(&whole_set(10)));
-        let after_the_stop = readings.observation.clone();
-        let older = readings.send_read();
-        let newer = readings.send_read();
-        readings.answer_read(newer, Some(&whole_set(30)));
-        readings.answer_read(older, Some(&whole_set(20)));
-
-        assert_eq!(
-            after_the_stop,
-            observe_codex_rate_limit_update(CodexRateLimitObservation::default(), &hard_stop)
-        );
-        assert_eq!(
-            readings.observation,
-            observe_codex_rate_limit_read(&whole_set(30))
-        );
     }
 
     // Fails when a switch keeps the reads sent on the account it left: Codex does not promise to

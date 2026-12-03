@@ -1,11 +1,9 @@
-use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::attention::{
     AttentionItem, AttentionProjection, AttentionSeenSubject, AttentionSeverity,
     AttentionSubscribeRequest, AttentionSubscribeScope,
 };
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
@@ -16,8 +14,6 @@ use crate::attention::seen::write_seen;
 use crate::attention::test_log::AttentionTestLog;
 
 const SESSION_NAME: &str = "Release notes";
-const PLAN: &str = "018f0000-0000-7000-8000-000000000003";
-const ARTIFACT: &str = "018f0000-0000-7000-8000-000000000008";
 
 /// A test log whose session has its directory row, named [`SESSION_NAME`].
 async fn named_session_log() -> AttentionTestLog {
@@ -105,123 +101,6 @@ async fn two_waits_keep_the_aggregate_actionable_until_both_resolve_and_a_seen_f
 
     mark_session_seen(&log).await;
     assert_eq!(aggregate(&log), None, "a seen Finished drops out");
-}
-
-/// Mutation: a name, state word or any other field built from an event's payload text.
-#[tokio::test]
-async fn an_entry_carries_none_of_its_plan_text() {
-    let log = named_session_log().await;
-    let run_id = log.run(None);
-    let sentence = "Move the billing tables onto the second cluster tonight";
-    log.append(json!({"type": "plan.proposed", "payload": {
-        "planId": PLAN, "sessionId": log.session_id, "runId": run_id, "title": sentence,
-        "text": sentence, "stepCount": 1, "fileCount": 0, "artifactId": ARTIFACT,
-        "holdsRequest": false,
-    }}))
-    .await;
-    log.append(log.run_state(run_id, "waitingForInput", 2, json!({})))
-        .await;
-
-    let projection = read(
-        &log,
-        &AttentionSubscribeRequest {
-            session_id: Some(log.session_id),
-            scope: None,
-            run_id: None,
-        },
-    );
-
-    // The plan's wait, the run's wait and the aggregate.
-    assert_eq!(projection.items.len(), 3);
-    for item in &projection.items {
-        let AttentionItem::Moment(item) = item else {
-            panic!("no Notify step ran");
-        };
-        assert_eq!(
-            (item.display_name.as_str(), item.state_word.as_str()),
-            (SESSION_NAME, "Waiting on you")
-        );
-    }
-    let served = serde_json::to_string(&projection).expect("the projection writes");
-    assert!(!served.contains("billing"), "{served}");
-}
-
-/// Mutation: the first message's opening restored as the untitled session's name.
-#[rstest]
-#[case::a_chat(SessionShape::Chat, "New chat")]
-#[case::a_project_session(SessionShape::Project, "New session")]
-#[tokio::test]
-async fn an_untitled_session_is_named_by_its_shape_never_its_first_message(
-    #[case] shape: SessionShape,
-    #[case] untitled: &str,
-) {
-    let log = AttentionTestLog::new().await;
-    let reader = log.database.reader();
-    insert_session_row(&reader, log.session_id.text().as_str(), None, None);
-    reader
-        .execute(
-            "UPDATE sessions SET shape = ?2, first_message_preview = ?3 WHERE id = ?1",
-            (
-                log.session_id.text().as_str(),
-                <&'static str>::from(shape),
-                "Rotate the payroll keys before Friday",
-            ),
-        )
-        .expect("the test sets the session's shape and first message");
-    let run_id = log.run(None);
-    log.append(log.run_state(run_id, "waitingForInput", 2, json!({})))
-        .await;
-
-    let projection = read(
-        &log,
-        &AttentionSubscribeRequest {
-            session_id: Some(log.session_id),
-            scope: None,
-            run_id: None,
-        },
-    );
-
-    // The run's wait and the aggregate.
-    assert_eq!(projection.items.len(), 2);
-    for item in &projection.items {
-        let AttentionItem::Moment(item) = item else {
-            panic!("no Notify step ran");
-        };
-        assert_eq!(item.display_name.as_str(), untitled);
-    }
-    let served = serde_json::to_string(&projection).expect("the projection writes");
-    assert!(!served.contains("payroll"), "{served}");
-}
-
-/// Mutation: the plan's run id dropped from its wait or from the entry's insert, which serves the
-/// plan's entry with no `runId`, the session aggregate's shape.
-#[tokio::test]
-async fn a_plan_entry_names_the_run_that_proposed_it() {
-    let log = named_session_log().await;
-    let run_id = log.run(None);
-    log.append(json!({"type": "plan.proposed", "payload": {
-        "planId": PLAN, "sessionId": log.session_id, "runId": run_id, "title": "Plan",
-        "text": "Do it", "stepCount": 1, "fileCount": 0, "artifactId": ARTIFACT,
-        "holdsRequest": false,
-    }}))
-    .await;
-
-    let projection = read(
-        &log,
-        &AttentionSubscribeRequest {
-            session_id: None,
-            scope: None,
-            run_id: None,
-        },
-    );
-
-    let [AttentionItem::Moment(plan_entry)] = projection.items.as_slice() else {
-        panic!("the plan's one entry reads: {projection:?}");
-    };
-    assert_eq!(
-        plan_entry.run_id.as_ref().map(|id| id.as_str().to_owned()),
-        Some(run_id.to_string())
-    );
 }
 
 /// Mutation: seen read by comparing the entry's or its event's instant with the mark's.

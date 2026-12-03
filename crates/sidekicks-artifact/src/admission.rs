@@ -134,7 +134,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rstest::rstest;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 
     use super::UploadAdmission;
@@ -149,39 +148,34 @@ mod tests {
         UploadAdmission::new(folder.path().join("spool"), |_folder| Ok(FREE_BYTES))
     }
 
-    #[rstest]
-    #[case::past_the_free_room(FREE_BYTES + 1, 0, RefusalCode::ArtifactTooLarge)]
-    #[case::at_the_open_bound(
-        1,
-        MAX_ACTIVE_INGEST_STREAMS,
-        RefusalCode::ArtifactIngestCapacityExhausted
-    )]
-    #[case::past_the_room_left(FREE_BYTES, 1, RefusalCode::ArtifactIngestCapacityExhausted)]
     #[tokio::test]
-    async fn a_refused_admission_holds_nothing_and_a_release_admits_the_next(
-        #[case] declared_size_bytes: u64,
-        #[case] open_before: usize,
-        #[case] expected: RefusalCode,
-    ) {
+    async fn a_refused_admission_holds_nothing_and_a_release_admits_the_next() {
         let folder = tempfile::tempdir().expect("the test makes a folder");
         let admission = test_admission(&folder);
-        let mut open = Vec::new();
-        for _ in 0..open_before {
-            open.push(admission.admit(1, None).await.expect("an upload admits"));
-        }
-        let refused = admission
-            .admit(declared_size_bytes, Some("a.txt"))
-            .await
-            .err()
-            .expect("the admission refuses");
-        assert_eq!(refusal_code_of(&refused), Some(expected));
-        if declared_size_bytes <= FREE_BYTES {
-            // Releasing one open upload, by its drop, gives back its place and its room.
-            drop(open.pop());
-            admission
+        for (declared_size_bytes, open_before, expected) in [
+            (FREE_BYTES + 1, 0, RefusalCode::ArtifactTooLarge),
+            (
+                1,
+                MAX_ACTIVE_INGEST_STREAMS,
+                RefusalCode::ArtifactIngestCapacityExhausted,
+            ),
+            (FREE_BYTES, 1, RefusalCode::ArtifactIngestCapacityExhausted),
+        ] {
+            let mut open = Vec::new();
+            for _ in 0..open_before {
+                open.push(admission.admit(1, None).await.expect("an upload admits"));
+            }
+            let refused = admission
                 .admit(declared_size_bytes, Some("a.txt"))
                 .await
-                .expect("the freed place and room admit it");
+                .err()
+                .expect("the admission refuses");
+            assert_eq!(refusal_code_of(&refused), Some(expected));
+            drop(open.pop());
+            admission
+                .admit(declared_size_bytes.min(FREE_BYTES), Some("a.txt"))
+                .await
+                .expect("the available place and room admit a valid upload");
         }
     }
 

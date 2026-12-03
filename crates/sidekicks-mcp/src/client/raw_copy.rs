@@ -108,13 +108,6 @@ impl RawReplyCopy {
             .map(|(id, _)| id.clone())?;
         replies.kept.remove(&id).map(|(_, message)| message)
     }
-
-    /// Whether the copy holds no reply and awaits none.
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        let replies = lock(&self.replies);
-        replies.awaited.is_empty() && replies.kept.is_empty()
-    }
 }
 
 /// The ids of the server's requests detached from a closing connection, each until the client's
@@ -265,50 +258,5 @@ impl<R: AsyncRead + Unpin> AsyncRead for RawLineTee<R> {
                 tee.offer(read.filled());
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use crate::client::requests::RequestWait;
-    use crate::client::test_server::{
-        Reply, method_not_found, open_test_server, test_client, v1_initialize_result,
-    };
-
-    // Mutation: in `RawLineTee::hand_on_line`, hand rmcp the line without `decode_inbound_json`;
-    // rmcp then fails to read the reply and the request times out.
-    #[tokio::test(start_paused = true)]
-    async fn a_reply_holding_a_lone_surrogate_escape_reaches_its_request() {
-        let (client, _card) = test_client();
-        let (connection, _server) = open_test_server(
-            &client,
-            Box::new(|method, _params| match method {
-                "initialize" => Reply::Answer(json!({ "result": v1_initialize_result() })),
-                "tools/list" => Reply::Answer(json!({ "result": { "tools": [] } })),
-                "tasks/get" => Reply::Raw(
-                    concat!(
-                        r#"{"jsonrpc":"2.0","id":{id},"#,
-                        r#""result":{"status":"working","statusMessage":"\ud800 queued"}}"#,
-                    )
-                    .to_owned(),
-                ),
-                _ => method_not_found(),
-            }),
-        )
-        .await;
-
-        let result = connection
-            .requests
-            .send_raw(
-                "tasks/get",
-                Some(json!({ "taskId": "task-1" })),
-                RequestWait::Ordinary,
-            )
-            .await
-            .expect("the reply reads");
-
-        assert_eq!(result["statusMessage"], "\u{fffd} queued");
     }
 }

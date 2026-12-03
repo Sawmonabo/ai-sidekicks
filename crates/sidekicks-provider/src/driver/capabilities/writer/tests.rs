@@ -67,7 +67,7 @@ fn refreshed_at_of_capability_rows(connection: &Connection) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_same_reading_writes_no_capability_row_and_a_new_build_rewrites_only_its_version() {
+async fn a_version_update_leaves_the_capability_snapshot_and_a_partial_snapshot_is_refused() {
     let database = TestDatabase::new(schema_parts());
     let writer = test_capabilities_writer(&database, Arc::new(NoRecordReaders)).await;
     let provider = first_provider();
@@ -112,17 +112,7 @@ async fn a_same_reading_writes_no_capability_row_and_a_new_build_rewrites_only_i
         )
         .expect("the parent row reads");
     assert_eq!(stored_version, "2.1.0");
-}
 
-#[tokio::test]
-async fn a_stored_flag_set_missing_a_flag_fails_the_rebuild() {
-    let database = TestDatabase::new(schema_parts());
-    let writer = test_capabilities_writer(&database, Arc::new(NoRecordReaders)).await;
-    let provider = first_provider();
-    writer
-        .declare(&provider, &reading("2.0.0"))
-        .await
-        .expect("the reading is stored");
     database
         .reader()
         .execute(

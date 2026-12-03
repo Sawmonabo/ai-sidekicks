@@ -1,7 +1,6 @@
-//! Every way a connection closes: both cleanups, every call canceled, the feeds released and one
-//! disconnect; and the stop, which sends what lane 0 holds before it cuts the connection.
+//! Connection shutdown over a live stream, and the bound on the final control-lane drain.
 
-use bytes::{BufMut as _, Bytes, BytesMut};
+use bytes::{BufMut as _, BytesMut};
 use futures::StreamExt as _;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -25,10 +24,7 @@ use super::{
 enum Ending {
     ClientClose,
     MalformedFrame,
-    UnadmittedLane,
-    ReadError,
     OversizedMessage,
-    OversizedReply,
     Stop,
 }
 
@@ -52,23 +48,20 @@ async fn gate_refusal(harness: &Harness, transport: TransportId) -> RefusalCode 
 #[rstest]
 #[case::client_close(Ending::ClientClose, SupervisionDisconnectReason::ClientClose, 0)]
 #[case::malformed_frame(Ending::MalformedFrame, SupervisionDisconnectReason::MalformedFrame, 1)]
-#[case::unadmitted_lane(Ending::UnadmittedLane, SupervisionDisconnectReason::MalformedFrame, 1)]
-#[case::read_error(Ending::ReadError, SupervisionDisconnectReason::TransportError, 1)]
 #[case::oversized_message(
     Ending::OversizedMessage,
     SupervisionDisconnectReason::OversizedBody,
     1
 )]
-#[case::oversized_reply(Ending::OversizedReply, SupervisionDisconnectReason::ServerClose, 1)]
 #[case::stop(Ending::Stop, SupervisionDisconnectReason::ServerClose, 0)]
 #[tokio::test(start_paused = true)]
-async fn every_close_cleans_up_cancels_every_call_and_disconnects_once(
+async fn closing_a_connection_releases_its_feed_cancels_its_call_and_disconnects_once(
     #[case] ending: Ending,
     #[case] reason: SupervisionDisconnectReason,
     #[case] errors: usize,
 ) {
     let harness = harness();
-    let mut connection = harness.connect_with(1 << 20, matches!(ending, Ending::ReadError));
+    let mut connection = harness.connect(1 << 20);
     let transport = connection.transport;
 
     // A handshake with a wrong token latches the connection refused in the negotiator.
@@ -105,9 +98,21 @@ async fn every_close_cleans_up_cancels_every_call_and_disconnects_once(
         .await;
     settle().await;
     let waiting = harness.script.dispatched("test.wait");
+    assert_eq!(waiting.len(), 1);
+
+    let surviving = if matches!(ending, Ending::ClientClose) {
+        let mut other = harness.connect(1 << 20);
+        let (other_values, _taken, feed) = channel_feed();
+        harness.script.prepare(feed);
+        other.client.send(&subscribe(1)).await;
+        other.client.answer().await;
+        Some((other, other_values))
+    } else {
+        None
+    };
 
     match ending {
-        Ending::ClientClose | Ending::ReadError => {
+        Ending::ClientClose => {
             within(connection.client.frames.get_mut().shutdown())
                 .await
                 .expect("the client's end shuts");
@@ -117,18 +122,6 @@ async fn every_close_cleans_up_cancels_every_call_and_disconnects_once(
             connection
                 .client
                 .write_raw(&[0x04, 0, 0, 0, 0, 1, 0, 0, 0, 0])
-                .await;
-        }
-        Ending::UnadmittedLane => {
-            // The daemon admits no lane but lane 0.
-            connection
-                .client
-                .send_frame(Frame::Data {
-                    lane: LaneId::new(1),
-                    is_end: false,
-                    closes_lane: false,
-                    body: Bytes::new(),
-                })
                 .await;
         }
         Ending::OversizedMessage => {
@@ -156,12 +149,6 @@ async fn every_close_cleans_up_cancels_every_call_and_disconnects_once(
                 Some(&fields),
             );
         }
-        Ending::OversizedReply => {
-            connection
-                .client
-                .send(&call(3, "test.huge", &json!({})))
-                .await;
-        }
         Ending::Stop => connection.stop.cancel(),
     }
     within(&mut connection.serving)
@@ -169,6 +156,27 @@ async fn every_close_cleans_up_cancels_every_call_and_disconnects_once(
         .expect("the connection's task ends");
     // The subscription's own task drops it once the cleanup has canceled it.
     settle().await;
+
+    while let Some(frame) = within(connection.client.frames.next()).await {
+        let frame = frame.expect("the remaining frames decode");
+        assert!(
+            match frame {
+                Frame::Data { lane, .. } | Frame::Abort { lane, .. } => lane.is_control(),
+                Frame::Credit { .. } => true,
+            },
+            "transport cleanup sends no subscription frame"
+        );
+    }
+
+    if let Some((mut other, other_values)) = surviving {
+        other_values
+            .send(json!("still live"))
+            .expect("the other feed is held");
+        assert_eq!(
+            other.client.notification().await.1["params"]["value"],
+            "still live"
+        );
+    }
 
     let mut expected: Vec<HookCall> = (0..errors).map(|_| HookCall::Error(transport)).collect();
     expected.push(HookCall::Disconnect(transport, reason));

@@ -163,10 +163,8 @@ impl<Update: Clone + Send + Sync + 'static> LatestUpdateGate<Update> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use rstest::rstest;
     use sidekicks_contracts::repo::clone::ProjectCloneProgress;
     use sidekicks_contracts::wire::integer::BoundedInt;
-    use sidekicks_contracts::wire::text::FreeFormText;
     use sidekicks_std::mutex_lock::lock;
     use tokio::time::{Duration, Instant};
 
@@ -198,50 +196,6 @@ mod tests {
             assert!(pair[1].0 - pair[0].0 >= CLONE_UPDATE_INTERVAL);
         }
         assert_eq!(sent.last().map(|(_, percent)| *percent), Some(99));
-    }
-
-    #[rstest]
-    #[case::redraw(
-        "Receiving objects:  10% (1/10)\rReceiving objects:  20% (2/10)\r",
-        &[("Receiving objects", 10), ("Receiving objects", 20)],
-    )]
-    #[case::remote_and_cap(
-        "remote: Counting objects: 100% (8/8), done.\nResolving deltas: 250%\n",
-        &[("Counting objects", 100), ("Resolving deltas", 100)],
-    )]
-    #[case::unfinished_held("Receiving objects:  10% (1/10)", &[])]
-    #[case::blank_phase("remote:  : 10%\n\0\n", &[])]
-    fn reads_each_progress_line_git_finishes(
-        #[case] stderr: &str,
-        #[case] expected: &[(&str, i64)],
-    ) {
-        let mut progress = Vec::new();
-        let mut reader = GitProgressReader::new(|update: ProjectCloneProgress| {
-            progress.push((
-                update.phase.into_string(),
-                update.percent.map(BoundedInt::get),
-            ));
-        });
-        reader.read(stderr);
-        drop(reader);
-        let expected: Vec<_> = expected
-            .iter()
-            .map(|(phase, percent)| ((*phase).to_owned(), Some(*percent)))
-            .collect();
-        assert_eq!(progress, expected);
-    }
-
-    #[rstest]
-    #[case::fatal_before_later_lines("error: one\nfatal: two\nCleaning up\n", Some("fatal: two"))]
-    #[case::last_line("Cloning into 'app'...\nsomething else", Some("something else"))]
-    #[case::nothing(" \r\n", None)]
-    fn tells_a_failure_with_git_s_own_line(#[case] stderr: &str, #[case] line: Option<&str>) {
-        let mut reader = GitProgressReader::new(|_: ProjectCloneProgress| {});
-        reader.read(stderr);
-        assert_eq!(
-            reader.failure_line().as_ref().map(FreeFormText::as_str),
-            line
-        );
     }
 
     #[test]

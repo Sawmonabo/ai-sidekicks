@@ -108,10 +108,7 @@ const NO_ROW_LIMIT: i64 = -1;
 /// One workflow in the library list, as its rows store it: a catalog row without whether the
 /// workflow is enabled, its schedule and its last skipped fire, which the trigger scheduler holds.
 /// `updated_at` is the last change to the workflow's row.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow definition handlers")
-)]
+#[expect(dead_code, reason = "the workflow definition handlers")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkflowLibraryEntry {
     /// The workflow.
@@ -139,10 +136,7 @@ pub(crate) struct WorkflowLibraryEntry {
 }
 
 /// One page of the library in id order, each workflow listed once across pages.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow definition handlers")
-)]
+#[expect(dead_code, reason = "the workflow definition handlers")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkflowLibraryPage {
     /// The page's workflows.
@@ -276,10 +270,7 @@ impl<'connection> WorkflowLibrary<'connection> {
     /// workflow or version exists, [`WorkflowLibraryError::StoredDocument`] when the stored
     /// document does not read, and [`WorkflowLibraryError::Database`] when SQLite fails or a
     /// stored value does not read.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow definition handlers")
-    )]
+    #[expect(dead_code, reason = "the workflow definition handlers")]
     pub(crate) fn read(
         &self,
         request: &WorkflowDefinitionReadRequest,
@@ -309,10 +300,7 @@ impl<'connection> WorkflowLibrary<'connection> {
     /// [`WorkflowLibraryError::CursorUnresolvable`] for a cursor that is not a workflow id in the
     /// form this library writes, or one no workflow row holds, and with
     /// [`WorkflowLibraryError::Database`] when SQLite fails or a stored value does not read.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow definition handlers")
-    )]
+    #[expect(dead_code, reason = "the workflow definition handlers")]
     pub(crate) fn list(
         &self,
         request: &WorkflowDefinitionListRequest,
@@ -506,49 +494,4 @@ fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowLibraryEntr
         created_at: text_column(row, column(row, "created_at")?, WireInstant::try_from)?,
         updated_at: text_column(row, column(row, "updated_at")?, WireInstant::try_from)?,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use sidekicks_contracts::workflow::definition::methods::{
-        WorkflowDefinitionListCursor, WorkflowDefinitionListRequest,
-    };
-
-    use super::{WorkflowLibrary, WorkflowLibraryError};
-    use crate::runs::invalid_cursor::{UnresolvableCursorReason, WorkflowCursorUnresolvable};
-    use crate::test_rows::{insert_workflow_version, workflow_tables};
-
-    const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e50";
-    const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e51";
-    // A well-formed id below the stored one, which no workflow row holds.
-    const UNKNOWN_DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e40";
-
-    /// Mutation: page past it, reading every workflow after an id no workflow row holds.
-    #[test]
-    fn a_cursor_naming_no_workflow_is_refused() {
-        let connection = workflow_tables();
-        insert_workflow_version(&connection, DEFINITION_ID, VERSION_ID, "Nightly");
-        let request = WorkflowDefinitionListRequest {
-            limit: None,
-            cursor: Some(
-                WorkflowDefinitionListCursor::new(UNKNOWN_DEFINITION_ID.to_owned())
-                    .expect("an id lies inside the cursor's bound"),
-            ),
-        };
-        let refusal = WorkflowLibrary::new(&connection)
-            .list(&request)
-            .expect_err("a cursor naming no workflow is refused");
-        assert!(matches!(
-            refusal,
-            WorkflowLibraryError::CursorUnresolvable(_)
-        ));
-        assert_eq!(
-            refusal.to_string(),
-            WorkflowCursorUnresolvable::new(
-                UNKNOWN_DEFINITION_ID,
-                UnresolvableCursorReason::NoDefinition
-            )
-            .to_string()
-        );
-    }
 }

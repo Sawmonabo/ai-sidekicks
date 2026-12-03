@@ -71,6 +71,18 @@ async fn a_cancel_closes_the_lane_before_it_answers(#[case] has_sent: bool) {
     harness.script.prepare(feed);
     connection.client.send(&subscribe(1)).await;
     let subscription = connection.client.answer().await["result"]["subscriptionId"].clone();
+    let cancel = json!({ "subscriptionId": subscription });
+    if has_sent {
+        let mut other = harness.connect(64 * 1024);
+        other
+            .client
+            .send(&call(1, "$/subscription/cancel", &cancel))
+            .await;
+        assert_eq!(
+            other.client.answer().await["result"],
+            json!({ "canceled": false })
+        );
+    }
     let numbered = if has_sent {
         values.send(json!("value")).expect("the feed is held");
         Some(connection.client.notification().await.0)
@@ -78,7 +90,6 @@ async fn a_cancel_closes_the_lane_before_it_answers(#[case] has_sent: bool) {
         None
     };
 
-    let cancel = json!({ "subscriptionId": subscription });
     connection
         .client
         .send(&call(2, "$/subscription/cancel", &cancel))
@@ -92,6 +103,14 @@ async fn a_cancel_closes_the_lane_before_it_answers(#[case] has_sent: bool) {
     let answer = connection.client.answer().await;
     assert_eq!(answer["result"], json!({ "canceled": true }), "{answer}");
     assert!(values.is_closed(), "the feed was released");
+    connection
+        .client
+        .send(&call(3, "$/subscription/cancel", &cancel))
+        .await;
+    assert_eq!(
+        connection.client.answer().await["result"],
+        json!({ "canceled": false })
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -121,8 +140,12 @@ async fn a_stream_that_ended_first_closes_its_lane_then_its_cancel_answers_false
     assert!(!lane.is_control() && closes_lane);
     assert_eq!(end["method"], json!("$/subscription/end"));
     assert_eq!(end["params"]["reason"], json!("completed"));
+    assert_eq!(end["params"]["subscriptionId"], cancel["subscriptionId"]);
     let answer = connection.client.answer().await;
     assert_eq!(answer["result"], json!({ "canceled": false }), "{answer}");
+    let seen = connection.client.seen.len();
+    connection.client.read_until_quiet().await;
+    assert_eq!(connection.client.seen.len(), seen, "the stream ended once");
 }
 
 #[tokio::test(start_paused = true)]

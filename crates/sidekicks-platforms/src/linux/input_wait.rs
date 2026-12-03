@@ -74,9 +74,9 @@ pub async fn read_input_wait(
 ) -> io::Result<InputWaitReading> {
     // A wait needs nothing queued on the terminal (an absent count reads as not waiting), no thread
     // of the group running or stopped, and a thread blocked in `read`, `readv` or `pread64` on the
-    // terminal, in an epoll wait on a set holding the terminal for input, or in `select`,
-    // `pselect6`, `poll` or `ppoll` with the terminal in its read set. Where Yama refuses those
-    // reads, a thread sleeping where the line discipline or an epoll wait sleeps counts instead,
+    // terminal, in a `splice` reading the terminal, in an epoll wait on its input, or in
+    // `select`, `pselect6`, `poll` or `ppoll` with the terminal in its read set. Where Yama refuses
+    // those reads, a thread sleeping where the line discipline or an epoll wait sleeps counts instead,
     // and one sleeping where `select` and `poll` sleep with no other source to wait on is marked
     // as a `select` wait; a program whose descriptors or calls the daemon may not read, as `sudo`,
     // waits when the terminal is set as a password prompt and a member sleeps.
@@ -378,6 +378,12 @@ fn thread_wait(
     };
     let is_on_terminal = match read_system_call(number) {
         Some(SystemCall::Read) => process.terminal_reads.contains(&read_descriptor(*first)),
+        // A splice from the terminal can sleep waiting for its output pipe instead.
+        Some(SystemCall::Splice) => {
+            thread.state == 'S'
+                && process.terminal_reads.contains(&read_descriptor(*first))
+                && read_wait_channel(process, thread)?.as_deref() == Some(TERMINAL_WAIT_CHANNEL)
+        }
         Some(SystemCall::EpollWait) => {
             epoll_set_waits_on_terminal(process, read_descriptor(*first))?
         }
@@ -396,6 +402,8 @@ fn thread_wait(
 enum SystemCall {
     // `read`, `readv` or `pread64`, whose first argument is the descriptor.
     Read,
+    // `splice`: the source descriptor first, with input and output waits distinguished by channel.
+    Splice,
     // An epoll wait, whose first argument is the set's descriptor.
     EpollWait,
     // `select` or `pselect6`: the descriptor count, then the read set's address.
@@ -409,6 +417,7 @@ enum SystemCall {
 fn read_system_call(number: libc::c_long) -> Option<SystemCall> {
     match number {
         libc::SYS_read | libc::SYS_readv | libc::SYS_pread64 => Some(SystemCall::Read),
+        libc::SYS_splice => Some(SystemCall::Splice),
         libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2 => Some(SystemCall::EpollWait),
         libc::SYS_pselect6 => Some(SystemCall::Select),
         libc::SYS_ppoll => Some(SystemCall::Poll),
@@ -551,19 +560,10 @@ fn wait_channel_wait(
     thread: &ThreadReading,
     terminal: &InputTerminal,
 ) -> io::Result<ThreadWait> {
-    let Some(channel) = read_process_file(
-        process.process_id,
-        &format!("task/{}/wchan", thread.thread_id),
-    )?
-    else {
+    let Some(channel) = read_wait_channel(process, thread)? else {
         return Ok(ThreadWait::Elsewhere);
     };
-    let channel = String::from_utf8_lossy(&channel);
-    // A compiler clone of a function shows as its name with a suffix, as `name.constprop.0`.
-    let channel = channel.trim();
-    let channel = channel
-        .split_once('.')
-        .map_or(channel, |(name, _clone_suffix)| name);
+    let channel = channel.as_str();
     let is_terminal_alone_read = !process.terminal_reads.is_empty()
         && !process.holds_other_wait_source
         && terminal.master.unread_output_bytes == 0;
@@ -589,6 +589,25 @@ fn wait_channel_wait(
             ThreadWait::Elsewhere
         },
     )
+}
+
+// The wait-channel name, with a compiler clone's suffix, such as `.constprop.0`, dropped.
+fn read_wait_channel(
+    process: &ProcessReading,
+    thread: &ThreadReading,
+) -> io::Result<Option<String>> {
+    let channel = read_process_file(
+        process.process_id,
+        &format!("task/{}/wchan", thread.thread_id),
+    )?;
+    Ok(channel.map(|channel| {
+        let channel = String::from_utf8_lossy(&channel);
+        let channel = channel.trim();
+        channel
+            .split_once('.')
+            .map_or(channel, |(name, _clone_suffix)| name)
+            .to_owned()
+    }))
 }
 
 /// Whether Yama refuses the system-call and memory reads to every reader without the capability,
@@ -622,150 +641,72 @@ fn is_refusal(error: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
     use std::sync::Once;
-    use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use super::{
-        ProcessReading, ThreadWait, list_group_members, read_process, select_reads_terminal,
-        wait_channel_wait,
-    };
-    use crate::input_wait::{
-        InputTerminal, PIPE_HOLDING_SELECT_READER_SCRIPT, SELECT_READER_SCRIPT,
-    };
-    use crate::posix::memory::page_bytes;
+    use super::{InputTerminal, STATE_FIELD, read_input_wait, read_process_stat_fields};
     use crate::posix::terminal::inner::{
         end_inner_terminal, read_until_marker, start_test_terminal,
     };
     use crate::posix::terminal::read_terminal_master;
     use crate::posix::terminal::test_programs::shell_script;
-    use crate::terminal::InnerTerminal;
+    use crate::spawner::Spawner;
 
-    // How long a reader that must not read as in a `select` has its wait channel read.
-    const WAIT_BOUND: Duration = Duration::from_millis(500);
+    const READING_BOUND: Duration = Duration::from_secs(5);
 
-    // How long a command gets to print its marker.
-    const PROMPT_BOUND: Duration = Duration::from_secs(20);
-
-    // How long a reader that must read as in a `select` has its wait channel read before it fails.
-    // With three times `PROMPT_BOUND` and `TEARDOWN_READ_BOUND`, one of these and two `WAIT_BOUND`
-    // reads, the test ends within 111 s, short of nextest's 120 s kill.
-    const SELECT_WAIT_BOUND: Duration = Duration::from_secs(20);
-
-    // The terminal's descriptor the set marks, the last bit of the set's first byte.
-    const TERMINAL_DESCRIPTOR: i32 = 7;
-
-    // Fails when the `select` set is read to the length the call's own count names: the set's one
-    // byte ends a mapping, so a read past it finds no memory and the terminal is missed.
-    #[test]
-    fn a_select_set_is_read_only_up_to_the_terminal_s_descriptor() {
-        let page = usize::try_from(page_bytes().expect("the page size reads")).expect("a size");
-        // SAFETY: a private anonymous mapping of two fresh pages, aliasing nothing.
-        let pages = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                2 * page,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
+    // A terminal-to-pipe splice can sleep for the input or for space in the output pipe.
+    // Keep the latter false even though the source descriptor is the terminal in both cases.
+    #[tokio::test]
+    async fn a_splice_waits_for_terminal_input_only_when_its_output_can_accept_it() {
+        let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts");
+        let splice = |fill| {
+            format!(
+                r#"exec python3 -c 'import fcntl, os; read_end, write_end = os.pipe(); {fill}print("ready", flush=True); os.splice(0, write_end, 4096)'"#
             )
         };
-        assert_ne!(pages, libc::MAP_FAILED, "the pages are mapped");
-        // SAFETY: the second page lies inside the mapping just made, and nothing points into it.
-        let unmapped = unsafe { libc::munmap(pages.cast::<u8>().add(page).cast(), page) };
-        assert_eq!(unmapped, 0, "the second page is unmapped");
-        // SAFETY: the first page's last byte lies inside the mapping, which nothing else uses.
-        let set = unsafe {
-            let set = pages.cast::<u8>().add(page - 1);
-            set.write(1 << TERMINAL_DESCRIPTOR);
-            set
-        };
-        let process = ProcessReading {
-            process_id: std::process::id(),
-            threads: Vec::new(),
-            is_refused: false,
-            terminal_reads: vec![TERMINAL_DESCRIPTOR],
-            epoll_sets: Vec::new(),
-            holds_other_wait_source: false,
-            holds_select_source: false,
-        };
-
-        let reads = select_reads_terminal(&process, 0x7fff_ffff, set as u64);
-        // SAFETY: the first page is still mapped and nothing points into it any more.
-        unsafe { libc::munmap(pages, page) };
-
-        assert!(reads.expect("the set is read"));
-    }
-
-    // Fails when a `select` reader on the terminal alone is not marked where its wait channel is
-    // the only reading, when one holding a pipe open for reading is, or when one is marked while
-    // the master holds unread output, as a writer stalled on a full terminal sleeps there too.
-    #[test]
-    fn a_select_reader_s_wait_channel_marks_it_only_on_the_terminal_alone() {
-        let alone = read_select_wait(SELECT_READER_SCRIPT, 0, SELECT_WAIT_BOUND);
-        let pipe_holding = read_select_wait(PIPE_HOLDING_SELECT_READER_SCRIPT, 0, WAIT_BOUND);
-        let unread_output = read_select_wait(SELECT_READER_SCRIPT, 1, WAIT_BOUND);
-
-        assert!(
-            matches!(alone, ThreadWait::InSelect),
-            "on the terminal alone, never read as in a select within {SELECT_WAIT_BOUND:?}"
-        );
-        assert!(
-            matches!(pipe_holding, ThreadWait::Elsewhere),
-            "holding a pipe"
-        );
-        assert!(
-            matches!(unread_output, ThreadWait::Elsewhere),
-            "with unread output"
-        );
-    }
-
-    // Where the group of `script`'s terminal waits once it prints `ready`, as its threads' wait
-    // channels read with the master's unread output taken as `unread_output_bytes`: the first wait
-    // read within `bound`, or none.
-    fn read_select_wait(script: &str, unread_output_bytes: u32, bound: Duration) -> ThreadWait {
-        let terminal = start_test_terminal(&shell_script(script)).expect("the terminal starts");
-        let prompt = read_until_marker(&terminal.pty, "ready", PROMPT_BOUND);
-        let wait = prompt
-            .is_ok()
-            .then(|| read_group_wait(&terminal, unread_output_bytes, bound));
-        end_inner_terminal(terminal);
-        prompt.expect("the command prompts");
-        wait.expect("the command prompted")
-            .expect("the wait channels read")
-    }
-
-    fn read_group_wait(
-        terminal: &InnerTerminal,
-        unread_output_bytes: u32,
-        bound: Duration,
-    ) -> io::Result<ThreadWait> {
-        let peer_failure_noted = Once::new();
-        let window_start = Instant::now();
-        loop {
-            let mut master = read_terminal_master(&terminal.pty, &peer_failure_noted)?;
-            master.unread_output_bytes = unread_output_bytes;
-            let input_terminal = InputTerminal {
-                device: terminal.device,
-                master,
+        let empty_pipe = splice("");
+        let full_pipe =
+            splice("os.write(write_end, bytes(fcntl.fcntl(write_end, fcntl.F_GETPIPE_SZ))); ");
+        for (script, is_waiting) in [
+            ("echo ready; exec /usr/bin/cat", true),
+            (empty_pipe.as_str(), true),
+            (full_pipe.as_str(), false),
+        ] {
+            let terminal = start_test_terminal(&shell_script(script)).expect("the terminal starts");
+            let marker = read_until_marker(&terminal.pty, "ready", READING_BOUND);
+            let reading = if marker.is_ok() {
+                Some(
+                    tokio::time::timeout(READING_BOUND, async {
+                        loop {
+                            let state =
+                                read_process_stat_fields(terminal.process_id, [STATE_FIELD])?;
+                            if state.is_some_and(|[state]| state == "S") {
+                                let master = read_terminal_master(&terminal.pty, &Once::new())?;
+                                let device = terminal.device;
+                                return read_input_wait(
+                                    &spawner,
+                                    &InputTerminal { device, master },
+                                )
+                                .await;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await,
+                )
+            } else {
+                None
             };
-            for member in list_group_members(master.session_leader, master.foreground_group)? {
-                let Some(process) = read_process(&member, terminal.device, true)? else {
-                    continue;
-                };
-                for thread in &process.threads {
-                    let wait = wait_channel_wait(&process, thread, &input_terminal)?;
-                    if !matches!(wait, ThreadWait::Elsewhere) {
-                        return Ok(wait);
-                    }
-                }
-            }
-            if window_start.elapsed() >= bound {
-                return Ok(ThreadWait::Elsewhere);
-            }
-            thread::sleep(Duration::from_millis(5));
+            end_inner_terminal(terminal);
+
+            marker.expect("the command printed ready");
+            let reading = reading
+                .expect("the command prompted")
+                .expect("the command slept in the input or output wait")
+                .expect("the input wait reads");
+            assert!(reading.accepts_input, "{script}");
+            assert_eq!(reading.is_waiting, is_waiting, "{script}");
+            assert!(!reading.is_waiting_in_select, "{script}");
         }
     }
 }

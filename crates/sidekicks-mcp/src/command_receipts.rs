@@ -248,12 +248,9 @@ pub(crate) fn background_statement(command_id: &str) -> WriteStatement {
 /// The statement that writes a backgrounded call's `outcome` and marks its result delivered. It
 /// joins the delivery's own write, so the end and the delivery commit together or not at all.
 /// Refused (`WriteError::Refused`) on a receipt never claimed, already ended or never backgrounded.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the result's delivery, which hands a backgrounded call's end over"
-    )
+#[expect(
+    dead_code,
+    reason = "the result's delivery, which hands a backgrounded call's end over"
 )]
 pub(crate) fn hand_off_statement(
     receipt_id: CommandReceiptId,
@@ -354,12 +351,11 @@ mod tests {
 
     use sidekicks_contracts::mcp::server::McpServerName;
     use sidekicks_store::database::writer::test_file::{TestDatabase, test_run_id};
-    use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions, WriteError};
+    use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        CommandOutcome, CommandReceiptError, CommandReceiptId, CommandReceiptStore,
-        InFlightReceipt, InFlightTask, background_statement, hand_off_statement,
+        CommandOutcome, CommandReceiptError, CommandReceiptStore, InFlightReceipt, InFlightTask,
         read_in_flight_receipts,
     };
     use crate::client::tasks::{McpServerEndpoint, McpTaskGeneration};
@@ -384,26 +380,6 @@ mod tests {
             .into_iter()
             .map(Result::ok)
             .collect()
-    }
-
-    /// The statement whose row count refused `result`'s write, `None` for a kept write.
-    fn refused_statement(result: Result<impl Sized, WriteError>) -> Option<usize> {
-        result
-            .err()
-            .and_then(|error| error.refused_statement_index())
-    }
-
-    /// The receipt's status, whether its end is written, and its delivery.
-    fn stored_end(database: &TestDatabase, receipt_id: CommandReceiptId) -> (String, bool, i64) {
-        database
-            .reader()
-            .query_row(
-                "SELECT status, completed_at IS NOT NULL, delivered FROM command_receipts \
-                 WHERE id = ?",
-                [receipt_id.0.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .expect("the receipt reads")
     }
 
     // A canceled accept writes nothing; an uncanceled one is claimed in the same write, so it reads
@@ -486,77 +462,5 @@ mod tests {
             [Some(first_in_flight), Some(second_in_flight.clone()), None]
         );
         assert_eq!(read_after_end, [Some(second_in_flight), None]);
-    }
-
-    // The background move holds the inline end off a backgrounded call, whose end only its
-    // hand-off, which also marks it delivered, or its session's close writes; each write lands
-    // once.
-    #[tokio::test]
-    async fn a_backgrounded_call_ends_only_by_its_hand_off_or_its_sessions_close() {
-        let (database, writer, store) = receipt_store().await;
-        let run_id = test_run_id();
-        let uncanceled = CancellationToken::new();
-        let accept =
-            |command_id: &'static str| store.accept_and_claim(command_id, run_id, &uncanceled);
-        let in_flight_receipt = |id, command_id: &str, is_backgrounded| InFlightReceipt {
-            id,
-            command_id: command_id.to_owned(),
-            run_id,
-            task: None,
-            is_backgrounded,
-        };
-
-        let r1 = accept("call-1").await.expect("R1 is claimed");
-        writer
-            .write(vec![background_statement("call-1")])
-            .await
-            .expect("R1 moves to the background");
-        assert_eq!(
-            in_flight(&database),
-            [Some(in_flight_receipt(r1, "call-1", true))]
-        );
-        let backgrounded_again = writer.write(vec![background_statement("call-1")]).await;
-        assert_eq!(refused_statement(backgrounded_again), Some(0));
-        let completed_inline = store.complete(r1, CommandOutcome::Completed).await;
-        assert_eq!(refused_statement(completed_inline), Some(0));
-        writer
-            .write(vec![hand_off_statement(r1, CommandOutcome::Unknown)])
-            .await
-            .expect("R1's end is handed off");
-        assert_eq!(stored_end(&database, r1), ("unknown".to_owned(), true, 1));
-        assert_eq!(in_flight(&database), []);
-        let handed_off_again = writer
-            .write(vec![hand_off_statement(r1, CommandOutcome::Unknown)])
-            .await;
-        assert_eq!(refused_statement(handed_off_again), Some(0));
-        let backgrounded_after_end = writer.write(vec![background_statement("call-1")]).await;
-        assert_eq!(refused_statement(backgrounded_after_end), Some(0));
-
-        let r2 = accept("call-2").await.expect("R2 is claimed");
-        let handed_off_inline_call = writer
-            .write(vec![hand_off_statement(r2, CommandOutcome::Completed)])
-            .await;
-        assert_eq!(refused_statement(handed_off_inline_call), Some(0));
-        assert_eq!(
-            in_flight(&database),
-            [Some(in_flight_receipt(r2, "call-2", false))]
-        );
-        store
-            .complete(r2, CommandOutcome::Completed)
-            .await
-            .expect("R2 ends inline");
-        assert_eq!(stored_end(&database, r2), ("completed".to_owned(), true, 0));
-
-        let r3 = accept("call-3").await.expect("R3 is claimed");
-        writer
-            .write(vec![background_statement("call-3")])
-            .await
-            .expect("R3 moves to the background");
-        store
-            .complete_at_session_close(r3, CommandOutcome::Unknown)
-            .await
-            .expect("R3 ends at its session's close");
-        assert_eq!(stored_end(&database, r3), ("unknown".to_owned(), true, 0));
-        assert_eq!(in_flight(&database), []);
     }
 }

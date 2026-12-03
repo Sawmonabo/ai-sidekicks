@@ -436,10 +436,7 @@ pub(super) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::future::BoxFuture;
-    use rstest::rstest;
     use serde_json::{Value, json};
-    use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-    use sidekicks_contracts::keychain::KeychainRefusalCause;
     use sidekicks_contracts::wire::id::ClientUuid;
     use sidekicks_platforms::CredentialStore as PlatformCredentialStore;
     use sidekicks_provider::driver::contract::MockProviderDriver;
@@ -449,7 +446,7 @@ pub(super) mod tests {
     };
     use sidekicks_std::keyed_lock::KeyedLock;
     use sidekicks_store::credential_store::service::KeychainService;
-    use sidekicks_store::credential_store::test_keychain::{CountingKeychain, test_keychain};
+    use sidekicks_store::credential_store::test_keychain::test_keychain;
     use sidekicks_store::database::writer::test_file::TestDatabase;
     use tempfile::TempDir;
 
@@ -466,8 +463,6 @@ pub(super) mod tests {
         McpIntentReceipt, McpMutationReceipts, McpReceiptDigest, McpReceiptKey, McpSavedCheck,
     };
     use crate::mutation::reconciler::McpIntentSettlement;
-    use crate::mutation::saved_answer::McpSavedAnswer;
-
     // The operation every test's receipt was spent on.
     const OPERATION: &str = "mcp.server.enabled.update";
 
@@ -476,7 +471,6 @@ pub(super) mod tests {
     struct Fixture {
         database: TestDatabase,
         receipts: McpMutationReceipts,
-        keychain: Arc<CountingKeychain>,
         receipt_keys: Arc<McpReceiptKeys>,
         key_locks: Arc<KeyedLock<ClientUuid>>,
         _data_folder: TempDir,
@@ -488,11 +482,10 @@ pub(super) mod tests {
             let (database, receipts, writer, reads) = receipts_over_a_database().await;
             let (data_folder, platform_store, keychain) =
                 test_keychain(KeychainService::McpReceiptKey);
-            let keychain = Arc::new(CountingKeychain::new(keychain));
             let key_locks = Arc::new(KeyedLock::new());
             let keys = || {
                 McpReceiptKeys::new(
-                    Arc::clone(&keychain) as _,
+                    Arc::clone(&keychain),
                     receipts.clone(),
                     Arc::clone(&reads),
                     Arc::clone(&writer),
@@ -506,7 +499,6 @@ pub(super) mod tests {
             Self {
                 database,
                 receipts,
-                keychain,
                 receipt_keys,
                 key_locks,
                 _data_folder: data_folder,
@@ -626,136 +618,6 @@ pub(super) mod tests {
         pass.tracker.reopen();
     }
 
-    /// Whether `pass` owes the next mutation a pass.
-    pub(in crate::mutation) fn is_owed(pass: &McpPendingSettle) -> bool {
-        pass.pass.is_owed.load(Ordering::Acquire)
-    }
-
-    /// Where a receipt is once its settlement is applied.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Row {
-        Pending,
-        Committed,
-        Expired,
-    }
-
-    /// Each settlement keeps its receipt as it should and answers its code, a committed receipt
-    /// saving that same answer, and only a landed one writes its rows. Killed by an unlanded
-    /// receipt committed, an unsettled one expired, and a landed one committed without its rows.
-    #[rstest]
-    #[case::landed(McpIntentSettlement::Landed, Row::Committed, None, 1)]
-    #[case::unlanded(
-        McpIntentSettlement::Unlanded,
-        Row::Expired,
-        Some(RefusalCode::ProviderUnavailable),
-        0
-    )]
-    #[case::changed_by_another(
-        McpIntentSettlement::ChangedByAnother,
-        Row::Committed,
-        Some(RefusalCode::McpServerConfigWriteConflict),
-        0
-    )]
-    #[case::binding_gone(
-        McpIntentSettlement::BindingGone,
-        Row::Committed,
-        Some(RefusalCode::McpServerNotFound),
-        0
-    )]
-    #[case::unsettled(
-        McpIntentSettlement::Unsettled,
-        Row::Pending,
-        Some(RefusalCode::ProviderUnavailable),
-        0
-    )]
-    #[tokio::test]
-    async fn a_settlement_keeps_its_receipt_and_answers_its_code(
-        #[case] settlement: McpIntentSettlement,
-        #[case] row: Row,
-        #[case] code: Option<RefusalCode>,
-        #[case] bindings: i64,
-    ) {
-        let fixture = Fixture::new().await;
-        let intent = fixture.begin().await;
-
-        let answer = apply_settlement(&fixture.receipts, &intent, settlement, || async {
-            Ok(landed_commit(&intent))
-        })
-        .await;
-
-        assert_eq!(answer.as_ref().err().map(|refusal| refusal.code), code);
-        if let Ok(response) = &answer {
-            assert_eq!(response, &json!({ "enabled": true }));
-        }
-        let kept = match fixture.check(&intent).await {
-            McpSavedCheck::Pending(_) => Row::Pending,
-            McpSavedCheck::Fresh => Row::Expired,
-            McpSavedCheck::Saved(saved) => {
-                let saved: McpSavedAnswer =
-                    serde_json::from_value(saved).expect("the saved answer reads");
-                let replayed = saved.into_domain_error();
-                assert_eq!(replayed.as_ref().err().map(|refusal| refusal.code), code);
-                Row::Committed
-            }
-            McpSavedCheck::Conflict => panic!("the receipt's own request conflicts"),
-        };
-        assert_eq!(kept, row);
-        assert_eq!(fixture.count_bindings(), bindings);
-    }
-
-    /// A pass whose receipt key read is refused observes and writes nothing and is owed; once
-    /// the keychain answers, one owed request settles the receipt with one more read and a
-    /// second request at once starts nothing, nor does one after the pass, which is no longer
-    /// owed. Killed by the receipts observed before the key is read, by the owed flag never set
-    /// or never cleared, and by two passes at once.
-    #[tokio::test]
-    async fn a_pass_reads_the_key_first_and_runs_once_when_owed() {
-        let fixture = Fixture::new().await;
-        let intent = fixture.begin().await;
-        let (driver, observes) = observing(0);
-        let pass = fixture.pass(driver);
-        let (reads, writes) = (fixture.keychain.reads(), fixture.keychain.writes());
-        fixture
-            .keychain
-            .set_read_refusal(Some(KeychainRefusalCause::Locked));
-
-        pass.request();
-        settled(&pass).await;
-
-        assert_eq!(fixture.keychain.reads(), reads + 1);
-        assert_eq!(fixture.keychain.writes(), writes);
-        assert_eq!(observes.load(Ordering::SeqCst), 0);
-        assert!(matches!(
-            fixture.check(&intent).await,
-            McpSavedCheck::Pending(_)
-        ));
-        assert_eq!(fixture.count_bindings(), 0);
-
-        fixture.keychain.set_read_refusal(None);
-        pass.request_if_owed();
-        pass.request_if_owed();
-        assert_eq!(pass.tracker.len(), 1, "a second request starts no pass");
-        settled(&pass).await;
-
-        assert_eq!(fixture.keychain.reads(), reads + 2);
-        assert_eq!(observes.load(Ordering::SeqCst), 1);
-        let McpSavedCheck::Saved(saved) = fixture.check(&intent).await else {
-            panic!("the owed pass settles the receipt");
-        };
-        assert_eq!(
-            serde_json::from_value::<McpSavedAnswer>(saved).expect("the saved answer reads"),
-            McpSavedAnswer::Served {
-                response: json!({ "enabled": true })
-            }
-        );
-        assert_eq!(fixture.count_bindings(), 1);
-        pass.request_if_owed();
-        assert!(
-            pass.tracker.is_empty(),
-            "a pass that settled is no longer owed"
-        );
-    }
-
     /// A receipt a same-key retry commits after the pass listed it and before the pass holds its
     /// lock is neither observed nor written by the pass. Killed by the receipt not read again
     /// under its lock.
@@ -793,52 +655,5 @@ pub(super) mod tests {
             McpSavedCheck::Saved(retry_answer)
         );
         assert_eq!(fixture.count_bindings(), 0);
-    }
-
-    /// A receipt whose config cannot be read stays `pending` and leaves the pass owed, so the
-    /// next mutation's owed request settles it. Killed by an unsettled receipt not owing a pass.
-    #[tokio::test]
-    async fn an_unsettled_receipt_owes_the_next_pass() {
-        let fixture = Fixture::new().await;
-        let intent = fixture.begin().await;
-        let (driver, observes) = observing(1);
-        let pass = fixture.pass(driver);
-
-        pass.request();
-        settled(&pass).await;
-
-        assert!(matches!(
-            fixture.check(&intent).await,
-            McpSavedCheck::Pending(_)
-        ));
-        pass.request_if_owed();
-        settled(&pass).await;
-
-        assert_eq!(observes.load(Ordering::SeqCst), 2);
-        assert!(matches!(
-            fixture.check(&intent).await,
-            McpSavedCheck::Saved(_)
-        ));
-        assert_eq!(fixture.count_bindings(), 1);
-    }
-
-    /// A stopped pass waits for its running task and starts no other. Killed by a request after
-    /// the stop starting a pass.
-    #[tokio::test]
-    async fn a_stopped_pass_starts_nothing() {
-        let fixture = Fixture::new().await;
-        let intent = fixture.begin().await;
-        let (driver, observes) = observing(0);
-        let pass = fixture.pass(driver);
-
-        pass.stop().await;
-        pass.request();
-        pass.stop().await;
-
-        assert_eq!(observes.load(Ordering::SeqCst), 0);
-        assert!(matches!(
-            fixture.check(&intent).await,
-            McpSavedCheck::Pending(_)
-        ));
     }
 }

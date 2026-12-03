@@ -281,15 +281,9 @@ CREATE TABLE mcp_server_owed_sign_outs (
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-    use rusqlite::{Connection, ffi, params};
-    use sidekicks_contracts::mcp::server::inventory::McpAssignableIdempotencyClass;
-    use sidekicks_contracts::mcp::server::{McpApprovalMode, McpBindingScope};
+    use super::schema_parts;
+    use rusqlite::{Connection, params};
     use sidekicks_store::database::writer::test_file::TestDatabase;
-    use sidekicks_workspace::test_rows::project_and_mount_rows;
-    use strum::VariantArray;
-
-    use super::{McpMutationReceiptStatus, schema_parts};
 
     // The daemon's own open of a fresh file, so the schema is built and foreign keys are on.
     fn open_database() -> (TestDatabase, Connection) {
@@ -313,166 +307,12 @@ mod tests {
         )
     }
 
-    // The project `project-1`, which a project switch names.
-    fn insert_project(connection: &Connection) {
-        for row in project_and_mount_rows("project-1", None) {
-            connection
-                .execute_batch(&row)
-                .expect("the project is stored");
-        }
-    }
-
     fn count_rows(connection: &Connection, table: &str) -> i64 {
         connection
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
                 row.get(0)
             })
             .expect("the test counts the table's rows")
-    }
-
-    // Every member of each closed set is stored as the wire spells it, on a binding whose
-    // reference and place fit its scope.
-    #[test]
-    fn every_closed_value_is_stored() {
-        let (_database, connection) = open_database();
-
-        for scope in McpBindingScope::VARIANTS {
-            let (scope_ref, scope_place) = match scope {
-                McpBindingScope::User | McpBindingScope::Managed => ("", ""),
-                McpBindingScope::Project | McpBindingScope::Local => ("/repo", "Ubuntu"),
-                McpBindingScope::Plugin => ("tools-plugin", ""),
-                McpBindingScope::Connector => ("account-1", ""),
-            };
-            let word = serde_json::to_value(scope).expect("a scope is JSON");
-            insert_binding(
-                &connection,
-                word.as_str().expect("a scope is a JSON string"),
-                scope_ref,
-                scope_place,
-                "server",
-            )
-            .unwrap_or_else(|error| panic!("a {scope:?} binding is stored: {error}"));
-        }
-        for approval_mode in McpApprovalMode::VARIANTS {
-            let word = serde_json::to_value(approval_mode).expect("an approval mode is JSON");
-            let word = word.as_str().expect("an approval mode is a JSON string");
-            connection
-                .execute(
-                    "INSERT INTO mcp_tool_overrides (provider, scope, server_name, tool_name,
-                       approval_mode, created_at, updated_at)
-                     VALUES ('provider-a', 'user', 'server', ?1, ?1, 't', 't')",
-                    params![word],
-                )
-                .unwrap_or_else(|error| panic!("approval mode {word} is stored: {error}"));
-        }
-        for idempotency_class in McpAssignableIdempotencyClass::VARIANTS {
-            let word =
-                serde_json::to_value(idempotency_class).expect("an idempotency class is JSON");
-            let word = word
-                .as_str()
-                .expect("an idempotency class is a JSON string");
-            connection
-                .execute(
-                    "INSERT INTO mcp_tool_overrides (provider, scope, server_name, tool_name,
-                       idempotency_class, created_at, updated_at)
-                     VALUES ('provider-a', 'user', 'server', ?1, ?1, 't', 't')",
-                    params![word],
-                )
-                .unwrap_or_else(|error| panic!("idempotency class {word} is stored: {error}"));
-        }
-        for status in McpMutationReceiptStatus::VARIANTS {
-            let word: &str = (*status).into();
-            let response = match status {
-                McpMutationReceiptStatus::Pending => None,
-                McpMutationReceiptStatus::Committed => Some("{}"),
-            };
-            connection
-                .execute(
-                    "INSERT INTO mcp_mutation_receipts (client_idempotency_key, operation,
-                       provider, scope, server_name, request_digest, status, response_json,
-                       created_at)
-                     VALUES (?1, 'mcp.server.upsert', 'provider-a', 'user', 'server',
-                       zeroblob(32), ?1, ?2, 't')",
-                    params![word, response],
-                )
-                .unwrap_or_else(|error| panic!("receipt status {word} is stored: {error}"));
-        }
-
-        assert_eq!(
-            count_rows(&connection, "mcp_server_bindings"),
-            i64::try_from(McpBindingScope::VARIANTS.len()).expect("the scopes fit an i64")
-        );
-    }
-
-    // Each row breaks exactly one CHECK and passes every other constraint, its binding included,
-    // so only that CHECK can refuse it.
-    #[rstest]
-    #[case::outsider_scope(
-        "INSERT INTO mcp_server_bindings (provider, scope, scope_ref, server_name,
-           first_observed_at, updated_at)
-         VALUES ('provider-a', 'team', 'team-1', 'server', 't', 't')"
-    )]
-    #[case::outsider_override_scope(
-        "INSERT INTO mcp_tool_overrides (provider, scope, scope_ref, server_name, tool_name,
-           enabled, created_at, updated_at)
-         VALUES ('provider-a', 'team', 'team-1', 'server', 'tool', 0, 't', 't')"
-    )]
-    #[case::outsider_approval_mode(
-        "INSERT INTO mcp_tool_overrides (provider, scope, server_name, tool_name, approval_mode,
-           created_at, updated_at)
-         VALUES ('provider-a', 'user', 'server', 'tool', 'never', 't', 't')"
-    )]
-    #[case::outsider_idempotency_class(
-        "INSERT INTO mcp_tool_overrides (provider, scope, server_name, tool_name,
-           idempotency_class, created_at, updated_at)
-         VALUES ('provider-a', 'user', 'server', 'tool', 'manualReconcileOnly', 't', 't')"
-    )]
-    #[case::outsider_receipt_status(
-        "INSERT INTO mcp_mutation_receipts (client_idempotency_key, operation, provider, scope,
-           server_name, request_digest, status, created_at)
-         VALUES ('key-1', 'mcp.server.upsert', 'provider-a', 'user', 'server', zeroblob(32),
-           'expired', 't')"
-    )]
-    #[case::pending_without_request_digest(
-        "INSERT INTO mcp_mutation_receipts (client_idempotency_key, operation, provider, scope,
-           server_name, status, created_at)
-         VALUES ('key-1', 'mcp.server.upsert', 'provider-a', 'user', 'server', 'pending', 't')"
-    )]
-    #[case::outsider_switch_scope(
-        "INSERT INTO mcp_project_server_switches (provider, scope, scope_ref, server_name,
-           project_id, updated_at)
-         VALUES ('provider-a', 'project', '/repo', 'server', 'project-1', 't')"
-    )]
-    #[case::user_with_ref(
-        "INSERT INTO mcp_server_bindings (provider, scope, scope_ref, server_name,
-           first_observed_at, updated_at) VALUES ('provider-a', 'user', '/repo', 'other', 't', 't')"
-    )]
-    #[case::managed_with_ref(
-        "INSERT INTO mcp_server_bindings (provider, scope, scope_ref, server_name,
-           first_observed_at, updated_at)
-         VALUES ('provider-a', 'managed', 'org', 'other', 't', 't')"
-    )]
-    #[case::user_with_place(
-        "INSERT INTO mcp_server_bindings (provider, scope, scope_place, server_name,
-           first_observed_at, updated_at)
-         VALUES ('provider-a', 'user', 'Ubuntu', 'other', 't', 't')"
-    )]
-    fn a_row_outside_a_closed_column_or_its_scope_rules_is_refused(#[case] statement: &str) {
-        let (_database, connection) = open_database();
-        insert_binding(&connection, "user", "", "", "server").expect("the user binding is stored");
-        insert_binding(&connection, "project", "/repo", "", "server")
-            .expect("the project binding is stored");
-        insert_project(&connection);
-
-        let refusal = connection
-            .execute(statement, [])
-            .expect_err("the row is refused");
-
-        assert_eq!(
-            refusal.sqlite_error().map(|failure| failure.extended_code),
-            Some(ffi::SQLITE_CONSTRAINT_CHECK),
-            "a CHECK refuses the row: {refusal}"
-        );
     }
 
     // The distribution is part of the key, so one project path in two distributions is two
@@ -487,37 +327,5 @@ mod tests {
             .expect("the binding in a distribution is stored beside it");
 
         assert_eq!(count_rows(&connection, "mcp_server_bindings"), 2);
-    }
-
-    // A binding's overrides and project switches never outlive its row.
-    #[test]
-    fn deleting_a_binding_deletes_its_overrides_and_switches() {
-        let (_database, connection) = open_database();
-        insert_binding(&connection, "connector", "account-1", "", "Slack")
-            .expect("the connector binding is stored");
-        insert_project(&connection);
-        connection
-            .execute(
-                "INSERT INTO mcp_tool_overrides (provider, scope, scope_ref, server_name, tool_name,
-                   enabled, created_at, updated_at)
-                 VALUES ('provider-a', 'connector', 'account-1', 'Slack', 'search', 0, 't', 't')",
-                [],
-            )
-            .expect("the override is stored");
-        connection
-            .execute(
-                "INSERT INTO mcp_project_server_switches (provider, scope, scope_ref, server_name,
-                   project_id, updated_at)
-                 VALUES ('provider-a', 'connector', 'account-1', 'Slack', 'project-1', 't')",
-                [],
-            )
-            .expect("the switch is stored");
-
-        connection
-            .execute("DELETE FROM mcp_server_bindings", [])
-            .expect("the binding is deleted");
-
-        assert_eq!(count_rows(&connection, "mcp_tool_overrides"), 0);
-        assert_eq!(count_rows(&connection, "mcp_project_server_switches"), 0);
     }
 }

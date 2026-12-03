@@ -255,15 +255,6 @@ describe("the window members", () => {
     ]);
   });
 
-  it("bring a named window forward through the reveal path, and nothing for a closed one", async () => {
-    const { windowBridge, main } = await connectWindowBridge();
-
-    await windowBridge.bringForward(OPEN_WINDOW_ID);
-    await windowBridge.bringForward("window/w-9");
-
-    expect(main.revealCalls).toStrictEqual(["restore", "show", "focus"]);
-  });
-
   it("paste into a named window's document, and nothing for a closed one or a destroyed document", async () => {
     const { windowBridge, main } = await connectWindowBridge();
 

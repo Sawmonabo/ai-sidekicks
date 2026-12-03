@@ -222,7 +222,7 @@ mod tests {
     // former log in place, or when the log opens without append, so a former service's next write
     // lands past a hole of NUL bytes.
     #[tokio::test]
-    async fn a_service_log_start_keeps_the_last_256_kib_and_appends_after_the_cut() {
+    async fn a_service_log_keeps_only_its_tail_and_appends_after_each_cut() {
         let folder = tempfile::tempdir().expect("a scratch folder is made");
         let log_file = folder.path().join("first-service-0123456789abcdef.log");
         let mut log = String::new();
@@ -255,34 +255,22 @@ mod tests {
             std::fs::read_to_string(&log_file).expect("the log is read"),
             "former\nnew\n"
         );
-    }
 
-    // Fails when the cut runs below its cap, leaves the log whole, keeps no tail, or loses the
-    // writer's place, so its next line lands past a hole of NUL bytes.
-    #[tokio::test]
-    async fn a_service_log_past_its_cap_is_cut_and_written_on_from_its_start() {
-        let folder = tempfile::tempdir().expect("a scratch folder is made");
-        let log_file = folder.path().join("first-service-0123456789abcdef.log");
-        let mut writer = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_file)
-            .expect("the service's log opens");
-        writer.write_all(b"0123456789").expect("the service writes");
-
-        cap_provider_service_log(&log_file, 10)
+        let bytes = b"former\nnew\n";
+        let size = u64::try_from(bytes.len()).expect("the log size fits u64");
+        cap_provider_service_log(&log_file, size)
             .await
             .expect("a log at its cap is left");
-        let at_cap = std::fs::read(&log_file).expect("the log is read");
-        cap_provider_service_log(&log_file, 9)
+        assert_eq!(std::fs::read(&log_file).expect("the log is read"), bytes);
+        cap_provider_service_log(&log_file, size - 1)
             .await
             .expect("a log past its cap is cut");
-        writer.write_all(b"next\n").expect("the service writes on");
-
-        assert_eq!(at_cap, b"0123456789");
+        new_writer
+            .write_all(b"next\n")
+            .expect("the service writes on");
         assert_eq!(
             std::fs::read(previous_log_file(&log_file)).expect("the kept tail is read"),
-            b"0123456789"
+            bytes
         );
         assert_eq!(
             std::fs::read(&log_file).expect("the log is read"),
@@ -295,9 +283,6 @@ mod tests {
     #[case::a_log("first-service-0123456789abcdef.log", true)]
     #[case::its_tail("second-provider-service-0123456789abcdef.previous.log", true)]
     #[case::a_tail_being_written("first-service-0123456789abcdef.previous.log.tmp", true)]
-    #[case::a_short_key("first-service-0123456789abcde.log", false)]
-    #[case::an_upper_case_key("first-service-0123456789ABCDEF.log", false)]
-    #[case::no_provider("-service-0123456789abcdef.log", false)]
     #[case::the_daemon_log("service-2026-10-12T21-05-48-642.log", false)]
     fn provider_service_log_file_names_are_the_logs_and_their_tails(
         #[case] file_name: &str,

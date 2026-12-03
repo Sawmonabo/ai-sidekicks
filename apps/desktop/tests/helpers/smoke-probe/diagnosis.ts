@@ -2,16 +2,9 @@
 // bounded budget, and the failure classifier.
 
 import { spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
 import { availableParallelism, loadavg } from "node:os";
 
 import { TEST_TIMEOUT_SLACK_MS } from "../electron/child/spawner.js";
-import {
-  localDisplaySocketPath,
-  needsXvfb,
-  resolvedDisplay,
-  isXdpyinfoMissing,
-} from "../display-readiness.js";
 import type { SpawnResult } from "./harness.js";
 import { SMOKE_PROBE_TAG } from "#shared/probe-tags.js";
 
@@ -47,14 +40,15 @@ export function captureDiagnostics(
   label: string,
   child: ChildProcess | null,
   externalProbeDeadline: number | null,
+  childEnvironment?: Record<string, string>,
 ): string[] {
+  const display = childEnvironment?.["DISPLAY"];
   const readings = [
     `[${label}] platform=${process.platform} cpus=${String(availableParallelism())} ` +
       `loadavg=${loadavg()
         .map((value) => value.toFixed(2))
         .join("/")}`,
-    `[${label}] DISPLAY=${resolvedDisplay() ?? "<unset>"} ` +
-      `spawnPath=${needsXvfb() ? "xvfb-run -a" : "direct"}`,
+    `[${label}] display=${display ?? "<no X11 display>"}`,
   ];
   const remainingProbeBudgetMs = (): number =>
     externalProbeDeadline === null
@@ -79,33 +73,25 @@ export function captureDiagnostics(
     }
   }
 
-  const display = resolvedDisplay();
-  if (externalProbeDeadline !== null && display !== undefined && process.platform !== "win32") {
-    if (isXdpyinfoMissing()) {
-      // No `x11-utils` on the ubuntu-24.04 runner image, so read the display socket instead.
-      const socketPath = localDisplaySocketPath(display);
-      readings.push(
-        `[${label}] display socket ${socketPath ?? "<unprobeable display>"} ` +
-          `present=${socketPath === null ? "<unknown>" : String(existsSync(socketPath))} ` +
-          `(xdpyinfo unavailable)`,
-      );
+  if (externalProbeDeadline !== null && display !== undefined && process.platform === "linux") {
+    const budgetMs = remainingProbeBudgetMs();
+    if (budgetMs <= 0) {
+      readings.push(`[${label}] xdpyinfo skipped — diagnostic budget exhausted`);
     } else {
-      const budgetMs = remainingProbeBudgetMs();
-      if (budgetMs <= 0) {
-        readings.push(`[${label}] xdpyinfo skipped — diagnostic budget exhausted`);
-      } else {
-        const probe = spawnSync("xdpyinfo", ["-display", display], {
-          encoding: "utf8",
-          timeout: budgetMs,
-        });
-        const dimensions = /dimensions:\s+(\S+)/.exec(probe.stdout ?? "")?.[1];
-        readings.push(
-          `[${label}] xdpyinfo status=${String(probe.status)} ` +
-            `dimensions=${dimensions ?? "<none>"}`,
-        );
-      }
+      const probe = spawnSync("xdpyinfo", ["-display", display], {
+        env: childEnvironment,
+        encoding: "utf8",
+        timeout: budgetMs,
+      });
+      const dimensions = /dimensions:\s+(\S+)/.exec(probe.stdout ?? "")?.[1];
+      readings.push(
+        `[${label}] xdpyinfo status=${String(probe.status)} ` +
+          `dimensions=${dimensions ?? "<none>"}` +
+          (probe.error === undefined ? "" : ` error=${probe.error.message}`),
+      );
     }
   }
+
   return readings;
 }
 
@@ -126,18 +112,10 @@ function renderDiagnosticDump(result: SpawnResult): string {
   );
 }
 
-/**
- * Names the readiness signal that never arrived when no probe line was parsed. Every marker
- * match reads `combinedOutput`, because `xvfb-run` merges the child's stderr into stdout.
- */
+/** Names the readiness signal that never arrived when no probe line was parsed. */
 function diagnoseMissingProbe(result: SpawnResult): string {
-  if (result.combinedOutput.includes("did not answer within")) {
-    return (
-      "the X display named by `$DISPLAY` was not serving, so the spawn was " +
-      "refused before Electron was started. On CI the job-level Xvfb step " +
-      "owns this display; locally, either export a working `$DISPLAY` or " +
-      "unset it so the `xvfb-run` fallback takes over."
-    );
+  if (/private (Electron test|test) display/i.test(result.combinedOutput)) {
+    return "The launch requires the private display owned by the Electron test project.";
   }
   if (/SingletonLock|SingletonCookie|process_singleton/i.test(result.combinedOutput)) {
     return (

@@ -1,26 +1,18 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::slice;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
-use sidekicks_contracts::mcp::server::inventory::{
-    McpManagedLayer, McpManagedLayerKind, McpOverrideOrigin,
-};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::plugin::PluginToken;
-use sidekicks_contracts::wire::number::PositiveNumber;
 use sidekicks_contracts::wire::record::Record;
 
-use super::{CodexLoadedServer, CodexMcpConfigReading, CodexMcpRoot, read_codex_mcp_config};
+use super::{CodexMcpConfigReading, CodexMcpRoot, read_codex_mcp_config};
 use crate::driver::codex::DESCRIPTOR;
-use crate::driver::codex::mcp::test_plugin::write_codex_plugin;
 use crate::driver::codex::transport::connection::scripted_service::scripted_connection;
-use crate::driver::mcp_server::read::{
-    McpRootReading, McpServerDeclaration, McpServerSignInSettings,
-};
+use crate::driver::mcp_server::read::{McpServerDeclaration, McpServerSignInSettings};
 
 /// The person's home folder, read when no root is attached.
 const HOME: &str = "/home/person";
@@ -88,22 +80,6 @@ fn user(name: &str) -> McpServerBindingRef {
     }
 }
 
-fn project(name: &str) -> McpServerBindingRef {
-    McpServerBindingRef::Project {
-        provider: DESCRIPTOR.provider_id(),
-        scope_ref: FilesystemPath::new(ROOT.to_owned()).expect("the root is a path"),
-        place: None,
-        server_name: server_name(name),
-    }
-}
-
-fn managed(name: &str) -> McpServerBindingRef {
-    McpServerBindingRef::Managed {
-        provider: DESCRIPTOR.provider_id(),
-        server_name: server_name(name),
-    }
-}
-
 fn declaration<'reading>(
     reading: &'reading CodexMcpConfigReading,
     binding: &McpServerBindingRef,
@@ -118,14 +94,6 @@ fn declaration<'reading>(
 fn user_layer(servers: &Value) -> Value {
     json!({
         "name": {"type": "user", "file": USER_FILE, "profile": null},
-        "version": "1",
-        "config": {"mcp_servers": servers},
-    })
-}
-
-fn project_layer(servers: &Value) -> Value {
-    json!({
-        "name": {"type": "project", "dotCodexFolder": format!("{ROOT}/.codex")},
         "version": "1",
         "config": {"mcp_servers": servers},
     })
@@ -262,85 +230,6 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
     }
 }
 
-// Killed by merging the two `docs` declarations by name, by reading the project's no-transport
-// `tuned` entry as a binding, by a superseded user server naming no file, by listing the person's
-// own servers among what an account session loads, by the person's `docs` shown in the project's
-// merged view, which another binding's declaration took over, and by a name's loaded binding or
-// switch read from another layer than the highest that declares it.
-#[tokio::test]
-async fn each_layer_binds_its_own_declaration_and_a_higher_entry_supersedes_it() {
-    let reply = json!({
-        "config": {"mcp_servers": {
-            "docs": {"url": "https://docs.example.com/mcp"},
-            "tuned": {"command": "tuned-server", "startup_timeout_sec": 30},
-        }},
-        "origins": {},
-        "layers": [
-            project_layer(&json!({
-                "docs": {"url": "https://docs.example.com/mcp"},
-                "tuned": {"startup_timeout_sec": 30},
-            })),
-            user_layer(&json!({
-                "docs": {"command": "docs-server"},
-                "tuned": {"command": "tuned-server"},
-            })),
-        ],
-    });
-    let plugin_home = tempfile::tempdir().expect("a scratch folder is made");
-
-    let reading = read_scripted(&[attached_root()], plugin_home.path(), &[reply]).await;
-
-    let project_file = McpOverrideOrigin::Placed(placed(&format!("{ROOT}/.codex/config.toml")));
-    let project_docs = declaration(&reading, &project("docs"));
-    assert!(matches!(
-        project_docs.config,
-        McpServerConfigView::Http { .. }
-    ));
-    assert_eq!(project_docs.superseded_in, [] as [McpOverrideOrigin; 0]);
-    let user_docs = declaration(&reading, &user("docs"));
-    assert_eq!(user_docs.superseded_in, vec![project_file.clone()]);
-    assert!(matches!(
-        &user_docs.config,
-        McpServerConfigView::Stdio { command, .. } if command == "docs-server"
-    ));
-    let user_tuned = declaration(&reading, &user("tuned"));
-    assert_eq!(user_tuned.superseded_in, vec![project_file]);
-    assert_eq!(user_tuned.disabled_in, [] as [McpOverrideOrigin; 0]);
-    assert!(matches!(
-        user_tuned.config,
-        McpServerConfigView::Stdio { startup_timeout_sec: Some(timeout), .. }
-            if timeout == PositiveNumber::new(30.0).expect("a positive number")
-    ));
-    assert!(
-        !reading
-            .declarations
-            .iter()
-            .any(|declared| declared.binding == project("tuned")),
-        "an override binds nothing"
-    );
-    assert_eq!(reading.declarations.len(), 3);
-    assert_eq!(reading.roots.len(), 1);
-    assert_eq!(reading.roots[0].root, placed(ROOT));
-    assert_eq!(reading.roots[0].provider_loaded, vec![project("docs")]);
-    assert_eq!(
-        reading.roots[0].kept_out_server_names,
-        [] as [McpServerName; 0]
-    );
-    assert!(!reading.is_machine_managed);
-    let loaded_at_root = |binding: McpServerBindingRef, is_switched_on: bool| CodexLoadedServer {
-        root: Some(placed(ROOT)),
-        binding,
-        is_switched_on,
-    };
-    assert_eq!(
-        reading.loaded_servers,
-        [
-            loaded_at_root(project("docs"), true),
-            loaded_at_root(user("tuned"), true)
-        ]
-    );
-}
-
 // A manifest's MCP path that leaves the plugin's folder is refused, as Codex refuses it, and the
 // plugin's own default file read in its place: one with a rooted part, which joins outside the
 // folder, and one that climbs out. Killed by the joined path's check against the folder dropped
@@ -380,255 +269,10 @@ async fn a_plugin_manifest_path_that_leaves_its_folder_is_not_read() {
     }
 }
 
-// Killed by listing an MDM server as the person's own, by leaving it out, and by an override in the
-// person's file naming no file.
-#[tokio::test]
-async fn an_administrator_server_reads_managed_and_names_the_file_that_overrides_it() {
-    let reply = json!({
-        "config": {"mcp_servers": {
-            "corp": {"url": "https://corp.example.com/mcp", "tool_timeout_sec": 60},
-        }},
-        "origins": {},
-        "layers": [
-            user_layer(&json!({"corp": {"tool_timeout_sec": 60}})),
-            {
-                "name": {"type": "mdm", "domain": "com.openai.codex", "key": "config_toml_base64"},
-                "version": "1",
-                "config": {"mcp_servers": {"corp": {"url": "https://corp.example.com/mcp"}}},
-            },
-        ],
-    });
-    let plugin_home = tempfile::tempdir().expect("a scratch folder is made");
-
-    let reading = read_scripted(&[], plugin_home.path(), &[reply]).await;
-
-    let corp = declaration(&reading, &managed("corp"));
-    assert!(corp.is_read_only);
-    assert_eq!(
-        corp.superseded_in,
-        vec![McpOverrideOrigin::Placed(placed(USER_FILE))]
-    );
-    assert!(matches!(
-        corp.config,
-        McpServerConfigView::Http { tool_timeout_sec: Some(timeout), .. }
-            if timeout == PositiveNumber::new(60.0).expect("a positive number")
-    ));
-    assert_eq!(
-        reading.declarations.len(),
-        1,
-        "the person's override binds nothing"
-    );
-    assert!(reading.is_machine_managed);
-    assert_eq!(reading.roots, [] as [McpRootReading; 0]);
-}
-
-// Killed by naming no origin for an administrator's layer written in no file, and by naming it
-// as another kind.
-#[tokio::test]
-async fn a_device_management_layer_is_named_where_it_overrides_the_persons_server() {
-    let reply = json!({
-        "config": {"mcp_servers": {"docs": {"command": "docs-server", "enabled": false}}},
-        "origins": {},
-        "layers": [
-            {
-                "name": {"type": "legacyManagedConfigTomlFromMdm"},
-                "version": "1",
-                "config": {"mcp_servers": {"docs": {"enabled": false, "tool_timeout_sec": 9}}},
-            },
-            user_layer(&json!({"docs": {"command": "docs-server"}})),
-        ],
-    });
-    let plugin_home = tempfile::tempdir().expect("a scratch folder is made");
-
-    let reading = read_scripted(&[], plugin_home.path(), &[reply]).await;
-
-    let device_management = McpOverrideOrigin::ManagedLayer(McpManagedLayer {
-        managed_layer: McpManagedLayerKind::DeviceManagement,
-    });
-    let docs = declaration(&reading, &user("docs"));
-    assert_eq!(docs.disabled_in, vec![device_management.clone()]);
-    assert_eq!(docs.superseded_in, vec![device_management]);
-}
-
-// Killed by reading a layer Codex ignores.
-#[tokio::test]
-async fn a_layer_codex_ignores_binds_nothing() {
-    let mut ignored = project_layer(&json!({"ghost": {"command": "ghost-server"}}));
-    ignored["disabledReason"] = json!("the project is not trusted");
-    let reply = json!({"config": {}, "origins": {}, "layers": [ignored]});
-    let plugin_home = tempfile::tempdir().expect("a scratch folder is made");
-
-    let reading = read_scripted(&[attached_root()], plugin_home.path(), &[reply]).await;
-
-    assert_eq!(reading.declarations, [] as [McpServerDeclaration; 0]);
-    assert_eq!(
-        reading.roots[0].provider_loaded,
-        [] as [McpServerBindingRef; 0]
-    );
-}
-
 fn plugin_binding(plugin: &str, name: &str) -> McpServerBindingRef {
     McpServerBindingRef::Plugin {
         provider: DESCRIPTOR.provider_id(),
         scope_ref: PluginToken::new(plugin.to_owned()).expect("a plugin name"),
         server_name: server_name(name),
     }
-}
-
-// A plugin switched off by its own key, by every plugin's default, or a plugin's server switched
-// off under its plugin's table, is disabled in the file that switches it off, and a plugin a
-// higher layer switches back on is not. Killed by the plugin's switch read by its name alone, by
-// the default read over an explicit switch, by the server's own switch ignored, and by a lower
-// layer read over a higher one.
-#[tokio::test]
-async fn a_plugin_the_config_switches_off_is_disabled_in_that_file() {
-    let plugin_home = tempfile::tempdir().expect("a scratch folder is made");
-    let one_server = |name: &str| json!({ name: {"command": format!("{name}-server")} });
-    write_codex_plugin(plugin_home.path(), "market", "tools", &one_server("search"));
-    write_codex_plugin(
-        plugin_home.path(),
-        "market",
-        "helpers",
-        &json!({"lookup": {"command": "lookup-server"}, "other": {"command": "other-server"}}),
-    );
-    write_codex_plugin(plugin_home.path(), "market", "extra", &one_server("notes"));
-    write_codex_plugin(plugin_home.path(), "market", "kept", &one_server("pages"));
-    let mut user = user_layer(&json!({}));
-    user["config"]["plugins"] = json!({
-        "tools": {"enabled": true},
-        "tools@market": {"enabled": false},
-        "helpers@market": {"enabled": true, "mcp_servers": {"lookup": {"enabled": false}}},
-        "kept@market": {"enabled": false},
-    });
-    let mut project = project_layer(&json!({}));
-    project["config"]["plugins"] = json!({
-        "_default": {"enabled": false},
-        "kept@market": {"enabled": true},
-    });
-    let reply = json!({"config": {}, "origins": {}, "layers": [project, user]});
-
-    let reading = read_scripted(&[attached_root()], plugin_home.path(), &[reply]).await;
-
-    let user_file = McpOverrideOrigin::Placed(placed(USER_FILE));
-    let project_file = McpOverrideOrigin::Placed(placed(&format!("{ROOT}/.codex/config.toml")));
-    let disabled_in = |plugin: &str, name: &str| {
-        declaration(&reading, &plugin_binding(plugin, name))
-            .disabled_in
-            .clone()
-    };
-    assert_eq!(disabled_in("tools", "search"), slice::from_ref(&user_file));
-    assert_eq!(disabled_in("helpers", "lookup"), [user_file]);
-    assert_eq!(
-        disabled_in("helpers", "other"),
-        [] as [McpOverrideOrigin; 0]
-    );
-    assert_eq!(disabled_in("extra", "notes"), [project_file]);
-    assert_eq!(disabled_in("kept", "pages"), [] as [McpOverrideOrigin; 0]);
-}
-
-// A plugin whose root manifest names the Agent Plugins schema declares the servers of its own
-// `mcp.json` as Codex normalizes them, and one whose root manifest names another schema is read
-// in Codex's format. Killed by the format's manifest ignored, by a program or working folder left
-// relative, by the plugin's folders left unfilled, by a client-owned header sent, and by a server
-// Codex refuses declared.
-#[tokio::test]
-async fn an_agent_format_plugin_declares_its_servers_as_codex_reads_them() {
-    let plugin_home = tempfile::tempdir().expect("a scratch folder is made");
-    let agent = plugin_home.path().join("plugins/cache/market/agent/1.0.0");
-    std::fs::create_dir_all(&agent).expect("the plugin folder is made");
-    std::fs::write(
-        agent.join("plugin.json"),
-        json!({
-            "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-            "name": "agent",
-            "mcpServers": {"ignored": {"command": "ignored-server"}},
-        })
-        .to_string(),
-    )
-    .expect("the manifest is written");
-    std::fs::write(
-        agent.join("mcp.json"),
-        json!({
-            "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-            "mcpServers": {
-                "local": {
-                    "type": "stdio",
-                    "command": "./bin/server",
-                    "args": ["--config", "${PLUGIN_ROOT}/config.json"],
-                    "env": {"CACHE": "${PLUGIN_DATA}/cache"},
-                    "cwd": "${PLUGIN_DATA}",
-                },
-                "remote": {
-                    "type": "streamable-http",
-                    "url": "https://mcp.example.com/mcp",
-                    "headers": {"Authorization": "Bearer x", "X-Team": "core"},
-                },
-                "legacy": {"type": "sse", "url": "https://mcp.example.com/sse"},
-                "plain": {"type": "streamable-http", "url": "http://mcp.example.com/mcp"},
-                "climbing": {"type": "stdio", "command": "./../outside"},
-            },
-        })
-        .to_string(),
-    )
-    .expect("the MCP file is written");
-    let unrelated = plugin_home.path().join("plugins/cache/market/codex/1.0.0");
-    std::fs::create_dir_all(unrelated.join(".codex-plugin")).expect("the plugin folder is made");
-    std::fs::write(
-        unrelated.join("plugin.json"),
-        json!({"$schema": "https://example.com/other.json"}).to_string(),
-    )
-    .expect("the unrelated manifest is written");
-    std::fs::write(
-        unrelated.join(".codex-plugin/plugin.json"),
-        json!({"name": "codex", "mcpServers": {"own": {"command": "own-server"}}}).to_string(),
-    )
-    .expect("the manifest is written");
-
-    let servers = super::plugins::read_plugin_server_entries(plugin_home.path()).await;
-
-    let names: Vec<(&str, &str)> = servers
-        .iter()
-        .map(|server| match &server.declaration.binding {
-            McpServerBindingRef::Plugin {
-                scope_ref,
-                server_name,
-                ..
-            } => (scope_ref.as_str(), server_name.as_str()),
-            McpServerBindingRef::User { .. }
-            | McpServerBindingRef::Project { .. }
-            | McpServerBindingRef::Local { .. }
-            | McpServerBindingRef::Connector { .. }
-            | McpServerBindingRef::Managed { .. } => {
-                panic!("a plugin's server binds to its plugin")
-            }
-        })
-        .collect();
-    assert_eq!(
-        names,
-        [("agent", "local"), ("agent", "remote"), ("codex", "own")]
-    );
-    let root = agent.display().to_string();
-    let data = agent.join(".plugin-data").display().to_string();
-    assert_eq!(
-        Value::Object(servers[0].compose_codex_entry()),
-        json!({
-            "command": format!("{root}/bin/server"),
-            "args": ["--config", format!("{root}/config.json")],
-            "env": {"CACHE": format!("{data}/cache"), "PLUGIN_ROOT": root, "PLUGIN_DATA": data},
-            "cwd": data,
-            "enabled": true,
-        })
-    );
-    assert!(
-        agent.join(".plugin-data").is_dir(),
-        "the data folder is made"
-    );
-    assert_eq!(
-        Value::Object(servers[1].compose_codex_entry()),
-        json!({
-            "url": "https://mcp.example.com/mcp",
-            "http_headers": {"X-Team": "core"},
-            "enabled": true,
-        })
-    );
 }

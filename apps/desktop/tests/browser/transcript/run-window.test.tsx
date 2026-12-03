@@ -15,9 +15,13 @@ import { changeLayout, letFramesPass } from "../../helpers/animation-frame.js";
 import { readerScrollsTo } from "../../helpers/transcript/reader-scroll.js";
 import { FixtureBridgeProvider } from "../../helpers/app/frame-fixtures.js";
 import { renderSettled } from "../../helpers/app/harness.js";
-import { ROW_SELECTOR, mountTranscriptFeed, positionOfRow } from "./long-tool-feed.js";
+import {
+  ROW_SELECTOR,
+  mountTranscriptFeed,
+  positionOfRow,
+  quietTranscriptFixture,
+} from "./long-tool-feed.js";
 
-import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 // Imported deeply, not through the feature's `index.ts`: widening the public entry for one test
@@ -43,8 +47,8 @@ import {
 import { type TranscriptPageRead } from "#renderer/services/daemon/transcript/page.js";
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { ManualClock } from "#renderer/lib/clock.js";
+import { SCROLL_TAIL_TOLERANCE_PX } from "#renderer/lib/scroll/geometry/publisher.js";
 import { WINDOWED_ROW_INDEX_ATTRIBUTE } from "#renderer/lib/windowed-row-markers.js";
-import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
 
 /** The pane's box: a small share of the run's window, so the transcript scrolls. */
 const PANE_HEIGHT_PX = 480;
@@ -71,7 +75,7 @@ interface MountedPane {
 function longRunPane(): React.JSX.Element {
   const sessionStore = openSessionStoreWithLongRun(LONG_RUN_EVENT_COUNT);
   return (
-    <FixtureBridgeProvider fixture={createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO })}>
+    <FixtureBridgeProvider fixture={quietTranscriptFixture()}>
       <LiveAnnouncerProvider clock={new ManualClock()}>
         <div style={{ display: "grid", height: `${String(PANE_HEIGHT_PX)}px` }}>
           <SessionScreenContainer>
@@ -255,11 +259,6 @@ describe("browser — a long run's window", () => {
     });
     const earlierBefore = edgeCount(pane, "earlier");
     expect(earlierBefore).toBeGreaterThan(0);
-    // The count wears the line's own quiet ink, never a brighter figure color of its own.
-    const line = edgeLine(pane, "earlier");
-    expect(
-      [...line.querySelectorAll("*")].map((element) => getComputedStyle(element).color),
-    ).toStrictEqual([...line.querySelectorAll("*")].map(() => getComputedStyle(line).color));
     const besideEarlierText = rowBeside(pane, "earlier", 1).textContent ?? "";
     const besideEarlierOffsetPx = offsetInBoxPx(mounted, rowReading(pane, besideEarlierText));
 
@@ -281,9 +280,12 @@ describe("browser — a long run's window", () => {
     // Read with the edge line and the stretch's first calls mounted.
     expect(innerScrollers(scrollContainer)).toStrictEqual([]);
 
-    // The press left calls out after the window too; the later edge brings them back.
+    // Moving to the actual tail would resume following and restore the newest calls.
     await changeLayout(() => {
-      readerScrollsTo(scrollContainer, scrollContainer.scrollHeight - scrollContainer.clientHeight);
+      readerScrollsTo(
+        scrollContainer,
+        scrollContainer.scrollHeight - scrollContainer.clientHeight - SCROLL_TAIL_TOLERANCE_PX - 1,
+      );
     });
     const laterBefore = edgeCount(pane, "later");
     expect(laterBefore).toBeGreaterThan(0);

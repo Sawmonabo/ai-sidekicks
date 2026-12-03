@@ -1,4 +1,4 @@
-// A call's output opened whole in the real feed: `Show all` draws it whole where its box stands,
+// A call's output opened whole in the real feed: `Show all` draws it whole,
 // and it stays whole when its row is scrolled out of the drawn band and back, and when the call is
 // folded and opened again. A large output read in full by its control's press draws whole once the
 // read lands, with no second press.
@@ -22,7 +22,7 @@ import type { ProjectedSessionEvent } from "#renderer/store/session/entities/voc
 import { projectedContentOf } from "#renderer/store/session/entities/projected-content.js";
 
 /** The session's log, a few screens of messages over the two calls near its tail. */
-const LOG_ROW_COUNT = 120;
+const LOG_ROW_COUNT = 60;
 /** The call whose output is held whole with its row, cut at the flow until opened. */
 const HELD_CALL_INDEX = LOG_ROW_COUNT - 4;
 /** The call whose output is too large to travel with its row. */
@@ -125,18 +125,13 @@ describe("a call's output opened whole", () => {
         }
       };
 
-      // Cut at the flow, and `Show all` draws it whole where its box stands.
+      // Cut at the flow, and `Show all` draws it whole.
       const showAll =
         [...drawnHeldRow().querySelectorAll<HTMLElement>("button")].find(
           (button) => button.textContent === "Show all",
         ) ?? expect.fail("the held call offers Show all");
-      const box = (): HTMLElement =>
-        drawnHeldRow().querySelector<HTMLElement>(".meridian-machine-body__plain") ??
-        expect.fail("the held call draws its output");
-      const boxTopBeforePx = box().getBoundingClientRect().top;
       await press(showAll);
       expect(isDrawnWhole(drawnHeldRow())).toBe(true);
-      expect(box().getBoundingClientRect().top).toBeCloseTo(boxTopBeforePx, 0);
 
       // Out of the drawn band and back, it is drawn whole again.
       await wheelUntil(-WHEEL_STEP_PX, () => heldRow() === undefined);

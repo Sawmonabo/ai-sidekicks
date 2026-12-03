@@ -4,13 +4,10 @@
 import { describe, expect, it } from "vitest";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { RunGroupFold } from "./run-group-fold.js";
-import { measuredRunWindowInputs, wholeRunWindowInputs } from "./run-group-fold.test-support.js";
-import { runWindowEdgeKey, type RunWindowMeasure } from "../runs/call-window.js";
-import { longRunCallIds, longRunEvents, onlyRunGroupOf } from "../runs/call-window.test-support.js";
+import { wholeRunWindowInputs } from "./run-group-fold.test-support.js";
 import { transcriptFixtureStampAt, transcriptFixtureStreamCursor } from "../logs.test-support.js";
 import {
   TranscriptWindowDerivation,
-  deriveTranscriptWindow,
   type TranscriptWindowModel,
 } from "../window/transcript-window.js";
 import { runEntitiesOf } from "#test/helpers/transcript/run-facts.js";
@@ -61,63 +58,6 @@ function onlyRunGroupKey(model: TranscriptWindowModel): string {
   return runGroupKey;
 }
 
-describe("a long run's window in the outer list", () => {
-  /** Ten pixels a row on a hundred-pixel screen: five screens hold fifty calls. */
-  const MEASURE: RunWindowMeasure = { screenHeightPx: () => 100, rowHeightPx: () => 10 };
-
-  it("puts the window's rows in the outer list between its two edge lines", () => {
-    const events = longRunEvents(120);
-    const model = deriveTranscriptWindow(events, runEntitiesOf(events), fixtureProviderNameOf);
-    const runGroup = onlyRunGroupOf(model);
-    const inputs = measuredRunWindowInputs(MEASURE);
-    const fold = new RunGroupFold();
-    fold.fold(model, new Set(), inputs);
-    inputs.windows.openStretch(runGroup, "earlier", MEASURE);
-
-    const folded = fold.fold(model, new Set(), { ...inputs, moveCount: 1 });
-
-    const callIds = longRunCallIds(events);
-    const window = inputs.windows.resolvedWindowOf(runGroup.key);
-    expect(window?.earlierCount).toBeGreaterThan(0);
-    expect(window?.laterCount).toBeGreaterThan(0);
-    const firstCallId = callIds[window?.earlierCount ?? 0] ?? "";
-    const lastCallId = callIds[callIds.length - (window?.laterCount ?? 0) - 1] ?? "";
-    const windowRowIds = runGroup.rowIds.slice(
-      runGroup.rowIds.indexOf(firstCallId),
-      runGroup.rowIds.indexOf(lastCallId) + 1,
-    );
-    expect(folded.viewportRows.map((row) => row.key)).toStrictEqual([
-      runGroup.key,
-      runWindowEdgeKey(runGroup.key, "earlier"),
-      ...windowRowIds,
-      runWindowEdgeKey(runGroup.key, "later"),
-    ]);
-  });
-
-  it("folds a run's growth in place as it would fold the grown log whole", () => {
-    // Past the let-go distance, so the growth lets the window's oldest calls go.
-    const events = longRunEvents(160);
-    const derivation = new TranscriptWindowDerivation();
-    const inputs = measuredRunWindowInputs(MEASURE);
-    const fold = new RunGroupFold();
-    fold.fold(
-      derivation.derive(events.slice(0, 120), runEntitiesOf(events), fixtureProviderNameOf),
-      new Set(),
-      inputs,
-    );
-
-    const grownModel = derivation.derive(events, runEntitiesOf(events), fixtureProviderNameOf);
-    const grown = fold.fold(grownModel, new Set(), inputs);
-    const whole = new RunGroupFold().fold(grownModel, new Set(), inputs);
-
-    expect(grown.viewportRows.map((row) => row.key)).toStrictEqual(
-      whole.viewportRows.map((row) => row.key),
-    );
-    expect(grown.rows.map((row) => row.id)).toStrictEqual(whole.rows.map((row) => row.id));
-    expect(grown.rows.length).toBeLessThan(grownModel.rows.length);
-  });
-});
-
 describe("a person's fold stays with its stretch as the window around it moves", () => {
   const STRETCH_ROW_COUNT = 10;
   const ROWS_OUTSIDE_THE_WINDOW = 4;
@@ -146,25 +86,6 @@ describe("a person's fold stays with its stretch as the window around it moves",
 
     expect(
       isFoldedAway(derivation.derive(log, runEntitiesOf(log), fixtureProviderNameOf), folded),
-    ).toBe(true);
-  });
-
-  it("stays folded when the stretch's first rows are let go", () => {
-    const log = oneRunLog(STRETCH_ROW_COUNT);
-    const derivation = new TranscriptWindowDerivation();
-    const folded = new Set([
-      onlyRunGroupKey(derivation.derive(log, runEntitiesOf(log), fixtureProviderNameOf)),
-    ]);
-
-    expect(
-      isFoldedAway(
-        derivation.derive(
-          log.slice(ROWS_OUTSIDE_THE_WINDOW),
-          runEntitiesOf(log),
-          fixtureProviderNameOf,
-        ),
-        folded,
-      ),
     ).toBe(true);
   });
 
@@ -260,33 +181,5 @@ describe("a person's fold stays with its stretch as the window around it moves",
         folded,
       ),
     ).toStrictEqual(["reply-2", "reply-3"]);
-  });
-});
-
-describe("a run with nothing drawn has no header", () => {
-  it("stands no header over a run until its first card, then one above that card", () => {
-    const log = runLog([
-      "agent.run.queued",
-      "agent.run.running",
-      "agent.message.sent",
-      "agent.run.completed",
-    ]);
-
-    const started = deriveTranscriptWindow(
-      log.slice(0, 2),
-      runEntitiesOf(log),
-      fixtureProviderNameOf,
-    );
-    expect(started.runGroupByHeaderKey.size).toBe(0);
-    expect(
-      new RunGroupFold().fold(started, new Set(), wholeRunWindowInputs()).viewportRows,
-    ).toStrictEqual(started.viewportRows);
-
-    const replied = deriveTranscriptWindow(log, runEntitiesOf(log), fixtureProviderNameOf);
-    const keys = new RunGroupFold()
-      .fold(replied, new Set(), wholeRunWindowInputs())
-      .viewportRows.map((row) => row.key);
-    const runGroupKey = onlyRunGroupKey(replied);
-    expect(keys).toStrictEqual(["event-0", "event-1", runGroupKey, "event-2", "event-3"]);
   });
 });

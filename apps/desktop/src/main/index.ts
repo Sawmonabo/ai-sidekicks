@@ -53,7 +53,10 @@ import { isTokenPresented, startClientHelper } from "./services/daemon/client/st
 import { DaemonSupervisor } from "./services/daemon/supervisor.js";
 import { installQuitFlush } from "./services/daemon/quit-flush.js";
 import { resolveServiceProgram } from "./services/daemon/service/program.js";
-import { startServiceDetached } from "./services/daemon/service/start.js";
+import {
+  EXTERNALLY_MANAGED_SERVICE_ENV,
+  startServiceDetached,
+} from "./services/daemon/service/start.js";
 import { readServiceStatusFile } from "./services/daemon/service/status-file.js";
 import {
   createMainDiagnosticLog,
@@ -345,8 +348,10 @@ function startApplication(): void {
       const supervisor = new DaemonSupervisor({
         link: daemonLink,
         helper: helperProcess,
-        startService: () =>
-          startServiceDetached(resolveServiceProgram(installLocation), process.env),
+        startService:
+          __TEST_TIER_BUILD__ && process.env[EXTERNALLY_MANAGED_SERVICE_ENV] === "1"
+            ? undefined
+            : () => startServiceDetached(resolveServiceProgram(installLocation), process.env),
         readServiceStatus: async () => {
           const { statusFile } = await helperProcess.facts();
           if ("error" in statusFile) {
@@ -410,10 +415,9 @@ function startApplication(): void {
         },
       });
 
-      // A fixture launch plays its scenario against the fixture bridge, so no service is
-      // reached. Otherwise main looks for the service and starts it when none answers; a quit
-      // waits for the service's flush, within the client's flush bound, and leaves it, every run
-      // and every shell running.
+      // A fixture launch uses the fixture bridge. A live launch connects to the service and
+      // starts it when main manages its lifecycle. At quit, main waits for a bounded flush and
+      // leaves the service, runs and shells running.
       if (fixtureLaunch === undefined) {
         supervisor.start();
         installQuitFlush(app, () => supervisor.flushAtQuit(), {

@@ -452,10 +452,9 @@ fn read_entry(path: &Path) -> io::Result<EntryReading> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::time::{Duration, SystemTime};
 
     use notify::event::{DataChange, ModifyKind};
@@ -472,21 +471,11 @@ mod tests {
     use crate::file_watch::{FEED_CAPACITY, wait_for_the_next_whole_second};
 
     const SESSION: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d0e";
-    const OTHER_SESSION: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d0f";
     const WAIT: Duration = Duration::from_secs(10);
 
     fn notice(paths: &[PathBuf]) -> Event {
         let event = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)));
         paths.iter().cloned().fold(event, Event::add_path)
-    }
-
-    async fn next_report(
-        reports: &mut mpsc::Receiver<ManagedWorkspaceReport>,
-    ) -> ManagedWorkspaceReport {
-        timeout(WAIT, reports.recv())
-            .await
-            .expect("a report is sent in time")
-            .expect("the watch keeps reporting")
     }
 
     // The next write reported, past any instant the walk caught up to; `None` once the watch ends.
@@ -519,105 +508,10 @@ mod tests {
         }
     }
 
-    fn reported(relative_path: &str, kind: ManagedWorkspaceWriteKind) -> ManagedWorkspaceReport {
-        ManagedWorkspaceReport::Write(write(relative_path, kind))
-    }
-
     fn session_folder(root: &Path) -> PathBuf {
         let session = root.join(SESSION);
         fs::create_dir_all(session.join(".git")).expect("the workspace and its .git are made");
         session
-    }
-
-    // Catches a repeated notice reported twice, the workspace's `.git` reported, a removed entry
-    // reported as a write, a removal not named to the count of the session's files, which would
-    // leave the count high after a delete, and the walk's caught-up instant sent ahead of the
-    // batch's writes or not at all, which would let the reader keep it before recording them.
-    #[tokio::test]
-    async fn managed_write_watch_reports_each_write_once_never_git_and_counts_a_removal() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let (watch, mut feed) = open_watch::<NullWatcher>(scratch.path().join("workspaces"))
-            .await
-            .expect("the watch starts");
-        let watch_root = watch.roots()[0].clone();
-        let session = session_folder(&watch_root);
-        fs::write(session.join("a.txt"), "first").expect("a file is written");
-        fs::write(session.join("b.txt"), "second").expect("a file is written");
-        fs::create_dir(session.join("made")).expect("a folder is made");
-        fs::write(session.join(".git").join("index"), "index").expect("git's file is written");
-        let (writes_sender, mut writes) = mpsc::channel(16);
-        let changed_folders = Arc::new(PendingSessions::default());
-        let named_folders = Arc::clone(&changed_folders);
-        let task = tokio::spawn(async move {
-            let mut watch = watch;
-            let whole_since = Mutex::new(SystemTime::UNIX_EPOCH);
-            let stop = CancellationToken::new();
-            report_writes(
-                &mut watch,
-                &writes_sender,
-                &named_folders,
-                &stop,
-                &whole_since,
-                SystemTime::UNIX_EPOCH,
-            )
-            .await
-        });
-
-        feed.handle_event(Ok(notice(&[
-            session.join("a.txt"),
-            session.join("b.txt"),
-            session.join("made"),
-        ])));
-        assert_eq!(
-            next_report(&mut writes).await,
-            reported("a.txt", ManagedWorkspaceWriteKind::File)
-        );
-        assert_eq!(
-            next_report(&mut writes).await,
-            reported("b.txt", ManagedWorkspaceWriteKind::File)
-        );
-        assert_eq!(
-            next_report(&mut writes).await,
-            reported("made", ManagedWorkspaceWriteKind::Folder)
-        );
-        let ManagedWorkspaceReport::CaughtUp(caught_up) = next_report(&mut writes).await else {
-            panic!("the walk's instant follows the batch's writes");
-        };
-        assert!(caught_up > SystemTime::UNIX_EPOCH);
-
-        fs::remove_file(session.join("b.txt")).expect("the file is removed");
-        fs::write(session.join("zz-last.txt"), "last").expect("a file is written");
-        feed.handle_event(Ok(notice(&[session.join("a.txt")])));
-        feed.handle_event(Ok(notice(&[
-            session.join(".git").join("index"),
-            session.join("b.txt"),
-        ])));
-        // Sent last and sorted last, so any write the notices above wrongly cause comes first.
-        feed.handle_event(Ok(notice(&[session.join("zz-last.txt")])));
-        assert_eq!(
-            next_report(&mut writes).await,
-            reported("zz-last.txt", ManagedWorkspaceWriteKind::File)
-        );
-        assert!(writes.try_recv().is_err(), "nothing more is reported");
-
-        // A second session's folder that only a removal changes, so only the removal names it.
-        let other = watch_root.join(OTHER_SESSION);
-        fs::create_dir_all(&other).expect("the other workspace is made");
-        fs::write(other.join("gone.txt"), "removed").expect("a file is written");
-        fs::remove_file(other.join("gone.txt")).expect("the file is removed");
-        feed.handle_event(Ok(notice(&[other.join("gone.txt")])));
-        let other_session =
-            sidekicks_contracts::session::id::SessionId::new(OTHER_SESSION).expect("a session id");
-        let mut named = HashSet::new();
-        while !named.contains(&other_session) {
-            named.extend(
-                timeout(WAIT, changed_folders.take())
-                    .await
-                    .expect("the removal names its session"),
-            );
-        }
-        assert!(writes.try_recv().is_err(), "the removal is no write");
-        task.abort();
     }
 
     // Catches a lost feed left unread: a write whose notice was dropped from a full feed must

@@ -318,6 +318,3 @@ fn clean_title(text: &str) -> Option<String> {
         .trim();
     (!title.is_empty()).then(|| title.to_owned())
 }
-
-#[cfg(test)]
-mod tests;

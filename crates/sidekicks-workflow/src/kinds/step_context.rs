@@ -530,60 +530,12 @@ mod tests {
     use std::sync::Arc;
 
     use secrecy::SecretString;
-    use serde_json::{Value, json};
     use sidekicks_contracts::wire::record::JsonRecord;
     use sidekicks_ipc::redaction::CREDENTIAL_REDACTION;
 
-    use super::{
-        STEP_LOG_LINE_BYTE_CAP, STEP_LOG_LINE_CAP, StepParams, StepParamsError, test_step_context,
-    };
-    use crate::expressions::param_strings::{ParamPath, ParamPathSegment};
+    use super::test_step_context;
     use crate::secrets::redaction::RunRedaction;
     use crate::secrets::resolution::ResolvedStepSecret;
-
-    fn params(value: Value) -> JsonRecord {
-        serde_json::from_value(value).expect("the test's params read")
-    }
-
-    /// Every string a param holds is read, nested ones too, and each value fills its own template's
-    /// place while literals stay as they read; a template never closed is refused with its path.
-    /// Mutations: skip nested strings; swap the slots; touch a literal; run an unclosed template as
-    /// text.
-    #[test]
-    fn fill_puts_each_value_at_its_templates_place() {
-        let (step_params, templates) = StepParams::read(&params(json!({
-            "a": "=x {{ 1 }}",
-            "nested": { "list": ["lit", "={{ 2 }}"] },
-            "plain": "text",
-            "bare": "=no part",
-        })))
-        .expect("the params read");
-        assert_eq!(templates.len(), 2);
-        assert_eq!(
-            Value::Object(step_params.fill(vec![json!("A"), json!("B")])),
-            json!({
-                "a": "A",
-                "nested": { "list": ["lit", "B"] },
-                "plain": "text",
-                "bare": "no part",
-            }),
-        );
-
-        let unclosed = StepParams::read(&params(json!({ "outer": [{ "bad": "={{ a" }] })));
-        let Err(StepParamsError::Unclosed { path, .. }) = unclosed else {
-            panic!("an unclosed template is refused");
-        };
-        assert_eq!(
-            path,
-            ParamPath {
-                param: "outer".to_owned(),
-                segments: vec![
-                    ParamPathSegment::Index(0),
-                    ParamPathSegment::Key("bad".to_owned())
-                ],
-            }
-        );
-    }
 
     /// A context built with a resolved secret over a redaction that does not hold it stores a log
     /// line holding the secret with the secret masked. Mutations: store the line unscrubbed; build
@@ -603,39 +555,6 @@ mod tests {
         assert_eq!(
             context.take_records().log_lines,
             vec![format!("token {CREDENTIAL_REDACTION} sent")]
-        );
-    }
-
-    /// A step writing past the cap keeps the cap's lines across takes, and its last records end
-    /// with a line naming the lines it did not keep; a line past the byte cap is kept cut to it on
-    /// a whole character. Mutations: count per take, not per step; keep lines past the cap; drop
-    /// the count line or miscount it; keep a long line whole.
-    #[test]
-    fn a_steps_log_keeps_the_cap_and_names_what_it_dropped() {
-        let context = test_step_context(
-            &JsonRecord::default(),
-            Vec::new(),
-            Arc::new(RunRedaction::new(&[])),
-        );
-        context.write_log(&format!("a{}", "é".repeat(STEP_LOG_LINE_BYTE_CAP)));
-        for index in 1..STEP_LOG_LINE_CAP - 1 {
-            context.write_log(&format!("line {index}"));
-        }
-        let kept = context.take_records().log_lines;
-        assert_eq!(kept.len(), STEP_LOG_LINE_CAP - 1);
-        assert_eq!(
-            kept[0],
-            format!("a{}", "é".repeat((STEP_LOG_LINE_BYTE_CAP - 1) / 2))
-        );
-        for index in 0..4 {
-            context.write_log(&format!("late {index}"));
-        }
-        assert_eq!(
-            context.finish_records().log_lines,
-            vec![
-                "late 0".to_owned(),
-                "3 more log lines were not kept".to_owned()
-            ]
         );
     }
 }

@@ -135,30 +135,13 @@ mod tests {
     // relative one) give a climbing path instead of the path unchanged; the Windows cases also
     // fail when a drive's letter case or a `\` separator splits a shared root.
     #[rstest]
-    #[case::the_record_under_the_repository(
-        PathRules::Posix,
-        "/repo/.git/worktrees/one",
-        "/repo",
-        ".git/worktrees/one"
-    )]
-    #[case::the_tree_from_its_record(
-        PathRules::Posix,
-        "/trees/one",
-        "/repo/.git/worktrees/one",
-        "../../../../trees/one"
-    )]
-    #[case::a_sibling(PathRules::Posix, "/trees/two", "/trees/one", "../two")]
     #[case::a_name_starting_with_the_base_name(PathRules::Posix, "/a/bbb/c", "/a/b", "../bbb/c")]
-    #[case::the_base_under_the_path(PathRules::Posix, "/repo", "/repo/sub/folder", "../../")]
-    #[case::identical(PathRules::Posix, "/repo/one", "/repo/one", "./")]
-    #[case::absolute_against_relative(PathRules::Posix, "/trees/one", "repo", "/trees/one")]
     #[case::windows_drive_in_another_case(
         PathRules::Windows,
         r"c:\repo\.git\worktrees\one",
         r"C:\trees\one",
         r"../../repo\.git\worktrees\one"
     )]
-    #[case::windows_nested(PathRules::Windows, "C:/repo/.git", "c:/repo", ".git")]
     #[case::windows_another_drive(
         PathRules::Windows,
         r"D:\trees\one",

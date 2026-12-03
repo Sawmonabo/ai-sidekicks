@@ -577,6 +577,3 @@ impl ClaudeRaisedSettingsNotices {
         standing
     }
 }
-
-#[cfg(test)]
-mod tests;

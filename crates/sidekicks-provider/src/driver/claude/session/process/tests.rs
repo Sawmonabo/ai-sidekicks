@@ -63,10 +63,10 @@ impl DaemonChildRecords for RecordingChildren {
     }
 }
 
-// Killed by a Claude Code process started with no record, which the next start's sweep would
-// never end after a daemon crash, and by a record never retired at its reap.
+// Killed by a `stop` that asks no kill at `kill_at`: the process then ends only once the owner's
+// grace after the stop ask passes, 5 s on, past the deadline's margin.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_claude_code_process_is_recorded_from_its_start_to_its_reap() {
+async fn a_stop_with_a_deadline_kills_a_process_that_ignores_its_input_and_its_stop() {
     let folder = tempfile::tempdir().expect("a scratch folder is made");
     let nonce_file = folder.path().join("nonce");
     let records = Arc::new(RecordingChildren::default());
@@ -78,71 +78,15 @@ async fn a_claude_code_process_is_recorded_from_its_start_to_its_reap() {
             program: PathBuf::from("/bin/sh"),
             leading_arguments: Vec::new(),
         },
-        arguments: vec![
-            "-c".to_owned(),
-            format!(
-                "printf '%s' \"${SPAWN_NONCE_ENVIRONMENT_NAME}\" > '{}'",
-                nonce_file.display()
-            ),
-        ],
-        settings: ClaudeSpawnSettings::short_process(false),
-        environment: Vec::new(),
-        working_folder: folder.path().to_owned(),
-        provider_session_id: "conversation".to_owned(),
-        account: ClaudeProcessAccount::default(),
-        token: None,
-        telemetry_target: None,
-    };
-
-    let process = ClaudeCodeProcess::start(
-        &spawner,
-        &child_records,
-        &ProviderProcessRegistry::default(),
-        launch,
-        folder.path(),
-        Arc::new(NoSession::default()),
-        None,
-        DriverPorts::new().raw_provider_messages,
-    )
-    .await
-    .expect("the process starts");
-    let ended = tokio::time::timeout(Duration::from_secs(10), process.exited())
-        .await
-        .expect("the process ends in time");
-
-    assert!(ended.is_ok(), "{ended:?}");
-    assert_eq!(
-        *records.0.lock().expect("the calls are readable"),
-        [
-            ChildRecordCall::Prepared,
-            ChildRecordCall::Completed(NONCE.to_owned(), process.identity().process_id),
-            ChildRecordCall::Retired(NONCE.to_owned()),
-        ]
-    );
-    assert_eq!(
-        std::fs::read_to_string(&nonce_file).expect("the child wrote its nonce"),
-        NONCE
-    );
-}
-
-// Killed by a `stop` that asks no kill at `kill_at`: the process then ends only once the owner's
-// grace after the stop ask passes, 5 s on, past the deadline's margin.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stop_with_a_deadline_kills_a_process_that_ignores_its_input_and_its_stop() {
-    let folder = tempfile::tempdir().expect("a scratch folder is made");
-    let child_records: Arc<dyn DaemonChildRecords> = Arc::new(RecordingChildren::default());
-    let spawner =
-        Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts");
-    let launch = ClaudeProcessLaunch {
-        start: ProgramStart {
-            program: PathBuf::from("/bin/sh"),
-            leading_arguments: Vec::new(),
-        },
         // Ignores the stop ask, then says so in one frame, and never reads its input; each short
         // sleep keeps the error output held open at most briefly once the shell is killed.
         arguments: vec![
             "-c".to_owned(),
-            r#"trap '' TERM; echo '{"type":"system"}'; while :; do sleep 0.1; done"#.to_owned(),
+            format!(
+                r#"trap '' TERM; printf '%s' "${SPAWN_NONCE_ENVIRONMENT_NAME}" > '{}';
+                echo '{{"type":"system"}}'; while :; do sleep 0.1; done"#,
+                nonce_file.display()
+            ),
         ],
         settings: ClaudeSpawnSettings::short_process(false),
         environment: vec![("PATH".to_owned(), "/bin:/usr/bin".to_owned())],
@@ -189,6 +133,18 @@ async fn a_stop_with_a_deadline_kills_a_process_that_ignores_its_input_and_its_s
     assert!(
         matches!(&ended, Ok(ProcessExit::Signal(exit)) if exit.signal.as_str() == "SIGKILL"),
         "{ended:?}"
+    );
+    assert_eq!(
+        *records.0.lock().expect("the calls are readable"),
+        [
+            ChildRecordCall::Prepared,
+            ChildRecordCall::Completed(NONCE.to_owned(), process.identity().process_id),
+            ChildRecordCall::Retired(NONCE.to_owned()),
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(nonce_file).expect("the child wrote its nonce"),
+        NONCE
     );
 }
 

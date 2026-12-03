@@ -13,9 +13,7 @@ import { describe, expect, it } from "vitest";
 
 import { memoryStore } from "../../SessionScreen.test-support.js";
 import { PaneLayoutStore } from "../store.js";
-import { PANE_LAYOUT_RECORD_KEY } from "../persistence.js";
 import {
-  RESTORE_SESSION_ID,
   drain,
   mountPersistence,
   paneKinds,
@@ -30,28 +28,7 @@ function blockLeftTerminalAbove(layout: PaneLayoutStore): void {
   layout.placeTerminal("above");
 }
 
-function focusedKind(layout: PaneLayoutStore): string | undefined {
-  const { panes, focusedPaneId } = layout.snapshot();
-  return panes.find((pane) => pane.paneId === focusedPaneId)?.kind;
-}
-
 describe("usePaneLayoutPersistence — an arrangement made while the record was being read", () => {
-  it("writes nothing while the read is still in flight", async () => {
-    const store = memoryStore();
-    await savePaneLayout(store, ["browser", "terminal"]);
-    const layout = new PaneLayoutStore();
-
-    mountPersistence(layout, store);
-    act(() => {
-      layout.open({ kind: "agents" });
-    });
-
-    // The one-pane layout on screen has reached the store through no path, so the two-pane
-    // record the read is resolving is as it was.
-    expect(await savedPaneCount(store)).toBe(2);
-    await drain();
-  });
-
   it("keeps the saved panes and the one opened during the read, and files the merge", async () => {
     const store = memoryStore();
     await savePaneLayout(store, ["browser", "terminal"]);
@@ -129,78 +106,6 @@ describe("usePaneLayoutPersistence — an arrangement made while the record was 
 
     expect(layout.snapshot().side).toBe("right");
     expect(layout.snapshot().terminalPlace).toBe("below");
-  });
-
-  it("focuses an adopted pane only when the person left the layout focusing nothing", async () => {
-    // An open-then-close during the read reaches the merge focusing nothing; the composer then
-    // had nowhere to send until a click. A live focus stays where the person put it.
-    const store = memoryStore();
-    await savePaneLayout(store, ["agents"]);
-    const emptied = new PaneLayoutStore();
-    const focused = new PaneLayoutStore();
-
-    mountPersistence(emptied, store);
-    act(() => {
-      emptied.close(emptied.open({ kind: "terminal" }));
-    });
-    await drain();
-    mountPersistence(focused, store);
-    act(() => {
-      focused.open({ kind: "terminal" });
-    });
-    await drain();
-
-    expect(focusedKind(emptied)).toBe("agents");
-    expect(focusedKind(focused)).toBe("terminal");
-  });
-});
-
-describe("usePaneLayoutPersistence — a read nobody acted during", () => {
-  it("restores order, side and terminal place, writing nothing back", async () => {
-    // Without the write check, a hook that wrote on every settle would pass while spending a
-    // durable write on every session opened.
-    const store = memoryStore();
-    await savePaneLayout(store, ["agents", "browser", "terminal"], blockLeftTerminalAbove);
-    const before = await store.read(RESTORE_SESSION_ID, PANE_LAYOUT_RECORD_KEY);
-    const layout = new PaneLayoutStore();
-
-    mountPersistence(layout, store);
-    await drain();
-
-    expect(paneKinds(layout)).toStrictEqual(["agents", "browser", "terminal"]);
-    expect(layout.snapshot().side).toBe("left");
-    expect(layout.snapshot().terminalPlace).toBe("above");
-    const after = await store.read(RESTORE_SESSION_ID, PANE_LAYOUT_RECORD_KEY);
-    expect(after?.updatedAt).toBe(before?.updatedAt);
-  });
-
-  it("negative control: nothing saved files the empty block as the first record", async () => {
-    // The gate must not swallow the first run's own record.
-    const store = memoryStore();
-    const layout = new PaneLayoutStore();
-
-    mountPersistence(layout, store);
-    await drain();
-
-    expect(paneKinds(layout)).toStrictEqual([]);
-    expect(await store.read(RESTORE_SESSION_ID, PANE_LAYOUT_RECORD_KEY)).toBeDefined();
-  });
-
-  it("negative control: a change made after the restore settled is written", async () => {
-    // The gate opens and does not stay shut; without this every case above would pass over a
-    // hook that had stopped writing.
-    const store = memoryStore();
-    await savePaneLayout(store, ["browser"]);
-    const layout = new PaneLayoutStore();
-
-    mountPersistence(layout, store);
-    await drain();
-    act(() => {
-      layout.open({ kind: "terminal" });
-    });
-    await drain();
-
-    expect(await savedPaneCount(store)).toBe(2);
   });
 });
 

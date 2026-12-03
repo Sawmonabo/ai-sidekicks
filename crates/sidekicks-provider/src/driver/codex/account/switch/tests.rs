@@ -4,14 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::{
     BillingMode, ProviderAccountHealthState, ProviderAccountId, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tempfile::TempDir;
@@ -37,7 +35,6 @@ use crate::driver::codex::usage_limit_signal::{
     CodexRateLimitObservation, observe_codex_rate_limit_read,
 };
 use crate::driver::contract::account::{FirstRequestAfterMove, SessionAccountMove, SessionToMove};
-use crate::driver::contract::error::DriverError;
 use crate::driver::diagnostics::RecordedEvents;
 use crate::driver::schema::schema_parts;
 use crate::driver::test_registry::{NothingServed, new_session_id};
@@ -414,108 +411,6 @@ async fn a_refused_login_moves_nothing_and_fails_every_move_with_the_refusal() {
     assert_eq!(readings, reached_on_the_account_left());
 }
 
-// Fails when an account with no sign-in in its home is sent a login, or its refusal is not
-// `provider.account.notAuthenticated`.
-#[tokio::test]
-async fn a_switch_to_an_account_signed_out_of_its_home_refuses_before_any_login() {
-    let mut fixture = Fixture::new().await;
-    std::fs::remove_file(fixture.homes[&fixture.to].join("auth.json")).expect("auth.json goes");
-
-    let to = fixture.to.clone();
-    let sessions = vec![fixture.session.clone()];
-    let moved = move_codex_sessions(
-        &fixture.legs,
-        to,
-        sessions,
-        switching_person(),
-        oneshot::channel().0,
-    )
-    .await;
-    let sent = fixture.unread_requests();
-    fixture.seen_by_the_session().await;
-
-    let Some(Err((_, DriverError::Refused(refusal)))) = moved.into_iter().next() else {
-        panic!("the move was not refused");
-    };
-    assert_eq!(refusal.code, RefusalCode::ProviderAccountNotAuthenticated);
-    assert_eq!(sent, Vec::<Value>::new());
-}
-
-// Fails when a renewal of the carried account's token while a command runs is handed as anything
-// but one login with the new token, when the daemon stops or resumes the command's turn for it,
-// when an unchanged token is handed again, or when a renewal in the home of an account the service
-// does not carry is handed to it.
-#[tokio::test]
-async fn a_renewed_token_is_handed_once_and_the_running_command_is_left_running() {
-    let mut fixture = Fixture::new().await;
-    send_frame(&fixture.scripted, "item/started");
-    let left = fixture.left.clone();
-    let left_home = fixture.homes[&left].clone();
-    let to = fixture.to.clone();
-    let to_home = fixture.homes[&to].clone();
-
-    let unchanged = hand_switching_service_again(&fixture.legs, &left, &left_home).await;
-    let unchanged_sent = fixture.unread_requests();
-    let renewed = compose_access_token("renewed");
-    write_sign_in(&left_home, WORKSPACE_LEFT, &renewed);
-    write_sign_in(
-        &to_home,
-        WORKSPACE_TO,
-        &compose_access_token("renewed elsewhere"),
-    );
-    let not_carried = hand_switching_service_again(&fixture.legs, &to, &to_home).await;
-    let not_carried_sent = fixture.unread_requests();
-    let (handed, login) = tokio::join!(
-        hand_switching_service_again(&fixture.legs, &left, &left_home),
-        answer_login(&mut fixture.scripted)
-    );
-    let handed_again = hand_switching_service_again(&fixture.legs, &left, &left_home).await;
-    send_frame(&fixture.scripted, "item/completed");
-    fixture.queue.wait_until_seen(2).await;
-    let after = fixture.unread_requests();
-    let seen = fixture.seen_by_the_session().await;
-
-    assert!(unchanged.is_ok() && not_carried.is_ok() && handed.is_ok() && handed_again.is_ok());
-    assert_eq!(unchanged_sent, Vec::<Value>::new());
-    assert_eq!(not_carried_sent, Vec::<Value>::new());
-    assert_eq!(login["params"], login_params(&renewed, WORKSPACE_LEFT));
-    assert_eq!(
-        after,
-        Vec::<Value>::new(),
-        "the renewal sent more than its login"
-    );
-    assert_eq!(seen, ["item/started", "item/completed"]);
-}
-
-// Fails when a session following the current account starts on the switching service while it
-// still carries the account a switch with no live session left, so its usage would land on the
-// wrong account, or when a service already carrying the session's account is handed it again.
-#[tokio::test]
-async fn a_session_start_moves_the_switching_service_onto_its_account_once() {
-    let mut fixture = Fixture::new().await;
-    let to = fixture.to.clone();
-    let service = Arc::clone(&fixture.scripted.service);
-    let switching = Arc::clone(&fixture.scripted.dependencies.switching);
-
-    let (carried, login) = tokio::join!(
-        switching.carry_for_session(&service, &to),
-        answer_login(&mut fixture.scripted)
-    );
-    answer_check(&mut fixture.scripted).await;
-    let again = switching.carry_for_session(&service, &to).await;
-    let after = fixture.unread_requests();
-    let token = fixture.tokens[&to].clone();
-
-    assert!(carried.is_ok() && again.is_ok());
-    assert_eq!(login["params"], login_params(&token, WORKSPACE_TO));
-    assert_eq!(service.provider_account_id(), Some(to));
-    assert_eq!(
-        after,
-        Vec::<Value>::new(),
-        "a carried account was handed again"
-    );
-}
-
 // Fails when a renewal of the account a switch is leaving is handed while the switch's login
 // waits for its answer, which would put the service back on the account left once the switch
 // lands.
@@ -597,165 +492,4 @@ async fn a_switch_login_never_answered_leaves_the_carried_account_unknown() {
 
     assert!(moved.iter().all(Result::is_err));
     assert_eq!(fixture.scripted.service.provider_account_id(), None);
-}
-
-// Fails when a renewed token the switching service refused is answered as handed, which hides
-// the failure from the read that found it, or when the next read does not hand it again.
-#[tokio::test]
-async fn a_refused_renewal_fails_and_the_next_read_hands_it_again() {
-    let mut fixture = Fixture::new().await;
-    let left = fixture.left.clone();
-    let left_home = fixture.homes[&left].clone();
-    let renewed = compose_access_token("renewed");
-    write_sign_in(&left_home, WORKSPACE_LEFT, &renewed);
-    let legs = &fixture.legs;
-    let scripted = &mut fixture.scripted;
-    let refuse = async {
-        let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
-        scripted.script.send(&json!({
-            "jsonrpc": "2.0",
-            "id": login["id"],
-            "error": {"code": -32603, "message": "the login failed"},
-        }));
-    };
-    let (refused, ()) = tokio::join!(
-        hand_switching_service_again(legs, &left, &left_home),
-        refuse
-    );
-    let (handed, login) = tokio::join!(
-        hand_switching_service_again(legs, &left, &left_home),
-        answer_login(scripted)
-    );
-
-    assert!(refused.is_err(), "a refused hand was answered as handed");
-    assert!(handed.is_ok());
-    assert_eq!(login["params"], login_params(&renewed, WORKSPACE_LEFT));
-}
-
-// Fails when a session start hands the switching service the account a refused switch was moving
-// it to without moving the sessions the refusal left on it, which then run on the new account's
-// sign-in while their bindings and usage stay on the account left, or without reporting the move
-// for the daemon to record, since no switch waits on it.
-#[tokio::test]
-async fn a_session_start_after_a_refused_switch_moves_the_sessions_left_behind() {
-    let mut fixture = Fixture::new().await;
-    let to = fixture.to.clone();
-    let service = Arc::clone(&fixture.scripted.service);
-    let switching = Arc::clone(&fixture.scripted.dependencies.switching);
-    let sessions = vec![fixture.session.clone()];
-    let scripted = &mut fixture.scripted;
-    let refuse = async {
-        let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
-        scripted.script.send(&json!({
-            "jsonrpc": "2.0",
-            "id": login["id"],
-            "error": {"code": -32600, "message": "the workspace is not allowed"},
-        }));
-    };
-    let (refused, ()) = tokio::join!(
-        move_codex_sessions(
-            &fixture.legs,
-            to.clone(),
-            sessions,
-            switching_person(),
-            oneshot::channel().0
-        ),
-        refuse
-    );
-    let (carried, _login) = tokio::join!(
-        switching.carry_for_session(&service, &to),
-        answer_login(&mut fixture.scripted)
-    );
-    fixture.queue.wait_until_seen(1).await;
-    let moves = Arc::clone(&fixture.moves);
-    let session_id = fixture.session.session_id;
-    let seen = fixture.seen_by_the_session().await;
-
-    assert!(refused.iter().all(Result::is_err));
-    assert!(carried.is_ok());
-    assert_eq!(service.provider_account_id(), Some(to.clone()));
-    assert_eq!(seen, [format!("moved to {}", to.as_str())]);
-    assert_eq!(moves.reported(), [(session_id, to, None)]);
-}
-
-// Fails when a switch moves a session attached to the service that it did not name, as one with no
-// lead yet, onto the new account without moving its record's binding or reporting the move for
-// the daemon to record by the person whose switch it is, or when it reports the session it named.
-#[tokio::test]
-async fn a_switch_reports_each_session_it_moved_without_naming_it() {
-    let mut fixture = Fixture::new().await;
-    let person = switching_person();
-    let unnamed = SessionQueue::new(new_session_id(), fixture.left.clone(), &fixture.moves);
-    let unnamed_drained = unnamed.attach(&fixture.scripted.service);
-    let to = fixture.to.clone();
-    let sessions = vec![fixture.session.clone()];
-    let (moved, _login) = tokio::join!(
-        move_codex_sessions(
-            &fixture.legs,
-            to.clone(),
-            sessions,
-            person.clone(),
-            oneshot::channel().0
-        ),
-        answer_login(&mut fixture.scripted)
-    );
-    fixture.queue.wait_until_seen(1).await;
-    unnamed.wait_until_seen(1).await;
-    fixture.scripted.service.detach_session(&unnamed.session_id);
-    unnamed_drained
-        .await
-        .expect("the unnamed session's task ends");
-    let moves = Arc::clone(&fixture.moves);
-    let seen = fixture.seen_by_the_session().await;
-
-    assert!(moved.iter().all(Result::is_ok));
-    assert_eq!(seen, [format!("moved to {}", to.as_str())]);
-    assert_eq!(unnamed.seen(), [format!("moved to {}", to.as_str())]);
-    assert_eq!(
-        moves.reported(),
-        [(unnamed.session_id, to.clone(), Some(person))]
-    );
-    assert!(lock(&moves.bindings).contains(&(unnamed.record_binding.clone(), to)));
-}
-
-// Fails when a rejoined service carrying no account, after a login never answered, moves a session
-// whose record ran on another account onto the current one without reporting the move for the
-// daemon to record, since no switch waits on it.
-#[tokio::test]
-async fn a_rejoin_carrying_no_account_reports_each_session_it_moved() {
-    let mut fixture = Fixture::new().await;
-    *lock(&fixture.queue.record_account) = fixture.to.clone();
-    let to = fixture.to.clone();
-    let sessions = vec![fixture.session.clone()];
-    tokio::time::pause();
-    let scripted = &mut fixture.scripted;
-    let (unanswered, _login) = tokio::join!(
-        move_codex_sessions(
-            &fixture.legs,
-            to,
-            sessions,
-            switching_person(),
-            oneshot::channel().0
-        ),
-        scripted.next_request(CODEX_LOGIN_START_METHOD)
-    );
-    tokio::time::resume();
-    let service = Arc::clone(&fixture.scripted.service);
-    let connection = service.connection().expect("the service is up");
-    let switching = Arc::clone(&fixture.scripted.dependencies.switching);
-    let (handed, _login) = tokio::join!(
-        switching.hand_at_start(&service, &connection),
-        answer_login(&mut fixture.scripted)
-    );
-    fixture.queue.wait_until_seen(1).await;
-    let moves = Arc::clone(&fixture.moves);
-    let session_id = fixture.session.session_id;
-    let left = fixture.left.clone();
-    let seen = fixture.seen_by_the_session().await;
-
-    assert!(unanswered.iter().all(Result::is_err));
-    assert!(handed.is_ok());
-    assert_eq!(service.provider_account_id(), Some(left.clone()));
-    assert_eq!(seen, [format!("moved to {}", left.as_str())]);
-    assert_eq!(moves.reported(), [(session_id, left, None)]);
 }

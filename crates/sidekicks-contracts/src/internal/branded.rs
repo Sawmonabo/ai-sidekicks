@@ -100,24 +100,13 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-
     use crate::session::id::SessionId;
     use crate::wire::id::UuidTextForm;
 
-    #[rstest]
-    #[case(
-        "0190F1C4-7E3A-7B1C-9D2E-3F4A5B6C7D8E",
-        "0190f1c4-7e3a-7b1c-9d2e-3f4a5b6c7d8e"
-    )]
-    #[case(
-        "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
-        "ffffffff-ffff-ffff-ffff-ffffffffffff"
-    )]
-    fn an_uppercase_uuid_reads_back_lowercase_and_equals_its_lowercase_spelling(
-        #[case] upper: &str,
-        #[case] lower: &str,
-    ) {
+    #[test]
+    fn an_uppercase_uuid_reads_back_lowercase_and_equals_its_lowercase_spelling() {
+        let upper = "0190F1C4-7E3A-7B1C-9D2E-3F4A5B6C7D8E";
+        let lower = "0190f1c4-7e3a-7b1c-9d2e-3f4a5b6c7d8e";
         let read = |text: &str| -> SessionId {
             serde_json::from_value(serde_json::Value::from(text)).expect("a UUID id reads")
         };

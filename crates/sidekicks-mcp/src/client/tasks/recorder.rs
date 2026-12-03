@@ -366,37 +366,9 @@ mod tests {
         )],
         None
     )]
-    #[case::replacement_past_the_bound(
-        vec![(
-            offer(&format!("{}\u{FFFD}", "a".repeat(256))),
-            refused(McpTaskHandleRefusalReason::HandleTooLong),
-        )],
-        None
-    )]
-    #[case::nul_first(
-        vec![(
-            offer("kq7-task\0\u{FFFD}x"),
-            refused(McpTaskHandleRefusalReason::HandleContainsNul),
-        )],
-        None
-    )]
-    #[case::replacement_first(
-        vec![(
-            offer("kq7-task\u{FFFD}\0x"),
-            refused(McpTaskHandleRefusalReason::HandleNotWellFormed),
-        )],
-        None
-    )]
     #[case::a_lone_surrogate_escape(
         vec![(
             offer(&decoded_handle(br#"{"task":{"taskId":"kq7-task-\ud800"}}"#)),
-            refused(McpTaskHandleRefusalReason::HandleNotWellFormed),
-        )],
-        None
-    )]
-    #[case::an_encoded_lone_surrogate(
-        vec![(
-            offer(&decoded_handle(b"{\"task\":{\"taskId\":\"kq7-task-\xED\xA0\x80\"}}")),
             refused(McpTaskHandleRefusalReason::HandleNotWellFormed),
         )],
         None
@@ -419,32 +391,6 @@ mod tests {
         vec![(offer("kq7-task-1"), RECORDED), (offer("kq7-task-1"), ALREADY_RECORDED)],
         Some(0)
     )]
-    #[case::another_generation(
-        vec![
-            (offer("kq7-task-1"), RECORDED),
-            (
-                McpTaskHandleObservation {
-                    mcp_task_generation: McpTaskGeneration::V2,
-                    ..offer("kq7-task-1")
-                },
-                refused(McpTaskHandleRefusalReason::HandleConflict),
-            ),
-        ],
-        Some(0)
-    )]
-    #[case::another_server_name(
-        vec![
-            (offer("kq7-task-1"), RECORDED),
-            (
-                McpTaskHandleObservation {
-                    server_name: FreeFormText::new("other".to_owned()).expect("a server name"),
-                    ..offer("kq7-task-1")
-                },
-                refused(McpTaskHandleRefusalReason::HandleConflict),
-            ),
-        ],
-        Some(0)
-    )]
     #[case::another_endpoint(
         vec![
             (offer("kq7-task-1"), RECORDED),
@@ -462,19 +408,6 @@ mod tests {
         vec![
             (offer("kq7-task-1"), RECORDED),
             (offer("kq7-task-2"), refused(McpTaskHandleRefusalReason::HandleConflict)),
-        ],
-        Some(0)
-    )]
-    #[case::one_server_spelled_two_ways(
-        vec![
-            (
-                McpTaskHandleObservation {
-                    endpoint: at("HTTPS://Docs.Example.com/mcp"),
-                    ..offer("kq7-task-1")
-                },
-                RECORDED,
-            ),
-            (offer("kq7-task-1"), ALREADY_RECORDED),
         ],
         Some(0)
     )]

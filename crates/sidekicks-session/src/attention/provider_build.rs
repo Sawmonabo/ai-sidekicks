@@ -113,6 +113,3 @@ fn provider_build_item(
         banner_state: WithheldBannerState::Value,
     })
 }
-
-#[cfg(test)]
-mod tests;

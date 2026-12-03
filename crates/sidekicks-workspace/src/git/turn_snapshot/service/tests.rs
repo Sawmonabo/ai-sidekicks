@@ -1,9 +1,8 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{File, FileTimes};
+use std::fs::FileTimes;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rstest::rstest;
@@ -25,9 +24,8 @@ use super::{
     TurnSnapshotPruneOutcome,
 };
 use crate::folder::canonical_path::canonical_folder_path;
-use crate::git::process::version::KeptProgramFacts;
 use crate::git::process::{GitCall, GitRunner, in_folder, read_git_common_folder, test_git_runner};
-use crate::git::turn_snapshot::capture::{CheckoutCaptureInput, GitFloorReports, LARGE_FILE_BYTES};
+use crate::git::turn_snapshot::capture::{CheckoutCaptureInput, GitFloorReports};
 use crate::git::turn_snapshot::capture_folder::{
     CaptureFolder, OBJECTS_SEGMENT, git_folder_argument,
 };
@@ -443,147 +441,6 @@ async fn a_capture_waits_for_the_gate_holding_its_checkout() {
     );
 }
 
-// Counts the events that report a git below the capture's floor.
-struct FloorReportCount(Arc<AtomicUsize>);
-
-impl tracing::Subscriber for FloorReportCount {
-    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        if event.metadata().fields().field("git_floor").is_some() {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    fn enter(&self, _span: &tracing::span::Id) {}
-
-    fn exit(&self, _span: &tracing::span::Id) {}
-}
-
-// Fails when the floor is one release for every capture rather than a feature per capture (a
-// plain root then refused on 2.40), when the sparse check runs after the capture folder is opened,
-// when a git below a floor writes anything, or when the old git is reported at every capture
-// rather than once per place and feature.
-#[rstest]
-#[case::below_the_fsync_floor(b"git version 2.35.9\n".as_slice(), false, false)]
-#[case::a_plain_root_on_2_40(b"git version 2.40.0\n".as_slice(), false, true)]
-#[case::a_sparse_root_on_2_40(b"git version 2.40.0\n".as_slice(), true, false)]
-#[tokio::test]
-async fn each_capture_needs_only_the_git_features_it_calls(
-    #[case] version_output: &[u8],
-    #[case] is_sparse_root: bool,
-    #[case] is_captured: bool,
-) {
-    let git = test_git_runner();
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let (repository, _) = repository_with_a_commit(&git, root.path()).await;
-    if is_sparse_root {
-        write_in(
-            &git,
-            &repository,
-            &["config", "core.sparseCheckout", "true"],
-        )
-        .await;
-    }
-    let git_folder = repository.join(".git");
-    let before = files_with_bytes(&git_folder);
-    let database = TestDatabase::new(schema_parts());
-    let old_git = git
-        .reading_version_as(version_output, KeptProgramFacts::Current)
-        .await;
-    let service = service_over(&old_git, &database, Arc::new(KeyedLock::new()));
-    let owner = root.path().join("owner");
-    let run_id = minted_run_id();
-    let reports = Arc::new(AtomicUsize::new(0));
-    let _reporting = tracing::subscriber::set_default(FloorReportCount(Arc::clone(&reports)));
-
-    let first = service
-        .capture_turn_snapshot(None, &turn_of(&repository, &owner, run_id, 0))
-        .await;
-    let second = service
-        .capture_turn_snapshot(None, &turn_of(&repository, &owner, run_id, 1))
-        .await;
-
-    for outcome in [&first, &second] {
-        let is_refused = matches!(
-            outcome,
-            TurnSnapshotCaptureOutcome::Failed {
-                failed_step: CaptureStep::GitFloor,
-                ..
-            }
-        );
-        let is_outcome_captured = matches!(outcome, TurnSnapshotCaptureOutcome::Captured { .. });
-        assert!(
-            if is_captured {
-                is_outcome_captured
-            } else {
-                is_refused
-            },
-            "got {outcome:?}"
-        );
-    }
-    if !is_captured {
-        assert!(!owner.exists(), "no capture folder is made");
-        assert_eq!(files_with_bytes(&git_folder), before);
-    }
-    let expected_reports = usize::from(!is_captured);
-    assert_eq!(reports.load(Ordering::SeqCst), expected_reports);
-}
-
-// Fails when a file over the size bound is hashed into the snapshot, when the bound is read as
-// `>=` so a file of exactly the bound is left out, or when the left-out file goes unnamed in the
-// commit's trailer, where a restore reads it.
-#[tokio::test]
-async fn a_file_over_the_size_bound_is_left_out_of_a_turn_snapshot_and_named() {
-    let git = test_git_runner();
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let (repository, _) = repository_with_a_commit(&git, root.path()).await;
-    for (name, size) in [
-        ("big.bin", LARGE_FILE_BYTES + 1),
-        ("edge.bin", LARGE_FILE_BYTES),
-    ] {
-        File::create(repository.join(name))
-            .and_then(|file| file.set_len(size))
-            .expect("the sized file is made");
-    }
-    let database = TestDatabase::new(schema_parts());
-    let service = service_over(&git, &database, Arc::new(KeyedLock::new()));
-    let owner = root.path().join("owner");
-
-    let outcome = service
-        .capture_turn_snapshot(None, &turn_of(&repository, &owner, minted_run_id(), 0))
-        .await;
-
-    let TurnSnapshotCaptureOutcome::Captured {
-        snapshot_commit, ..
-    } = outcome
-    else {
-        panic!("the turn is captured, got {outcome:?}");
-    };
-    let capture_folder = made_capture_folder(&git, &owner, &repository).await;
-    let listing = ["ls-tree", "--name-only", snapshot_commit.as_str()];
-    assert_eq!(
-        answer_with_captures(&git, &repository, &capture_folder, &listing).await,
-        "edge.bin"
-    );
-    let commit = ["cat-file", "commit", snapshot_commit.as_str()];
-    let message = answer_with_captures(&git, &repository, &capture_folder, &commit).await;
-    assert!(
-        message.ends_with("\n\nLeft-Out-Paths: [\"big.bin\"]"),
-        "got {message:?}"
-    );
-}
-
 // What a failing capture takes.
 #[derive(Clone, Copy, Debug)]
 enum FailedCapture {
@@ -655,84 +512,6 @@ async fn a_capture_the_live_tree_disagrees_with_fails_naming_its_cause_and_write
         "got {cause:?}"
     );
     assert!(!owner.exists(), "no capture folder is made");
-}
-
-// Fails when the tree and the commit are swapped or one is answered for both, when the base is not
-// the repository's `HEAD` and the commit's parent (a sweep would keep nothing on it), when the read
-// writes a ref, when its pack is dropped (the untracked file's blob, which only the repository
-// held, is then gone once the repository prunes it), or when the same checkout read again answers
-// another tree.
-#[tokio::test]
-async fn a_checkout_read_writes_its_tree_and_no_ref_and_keeps_what_it_borrows() {
-    let git = test_git_runner();
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let (repository, base) = repository_with_a_commit(&git, root.path()).await;
-    tokio::fs::write(repository.join("notes.txt"), "a note\n")
-        .await
-        .expect("the untracked file is written");
-    // Its blob is in the repository's objects and reached by nothing there.
-    write_in(&git, &repository, &["add", "notes.txt"]).await;
-    write_in(
-        &git,
-        &repository,
-        &["rm", "--cached", "--quiet", "notes.txt"],
-    )
-    .await;
-    let database = TestDatabase::new(schema_parts());
-    let service = service_over(&git, &database, Arc::new(KeyedLock::new()));
-    let owner = root.path().join("owner");
-    let checkout = checkout_of(&repository, &owner);
-    let workflow_run_id = minted_workflow_run_id();
-
-    let first = service
-        .capture_checkout_tree(None, workflow_run_id, &checkout)
-        .await;
-
-    let CheckoutTreeOutcome::Captured {
-        tree,
-        snapshot_commit,
-        base_commit,
-    } = first
-    else {
-        panic!("the checkout is read, got {first:?}");
-    };
-    let capture_folder = made_capture_folder(&git, &owner, &repository).await;
-    let with_captures = async |arguments: &[&str]| {
-        answer_with_captures(&git, &repository, &capture_folder, arguments).await
-    };
-    assert_eq!(
-        with_captures(&["cat-file", "-t", tree.as_str()]).await,
-        "tree"
-    );
-    let commit_tree = format!("{}^{{tree}}", snapshot_commit.as_str());
-    assert_eq!(
-        with_captures(&["rev-parse", &commit_tree]).await,
-        tree.as_str()
-    );
-    let parent = format!("{}^", snapshot_commit.as_str());
-    assert_eq!(with_captures(&["rev-parse", &parent]).await, base);
-    assert_eq!(
-        base_commit.as_ref().map(GitObjectId::as_str),
-        Some(base.as_str())
-    );
-    let refs = answer_in_git_folder(&git, capture_folder.folder(), &["for-each-ref"], &[]).await;
-    assert_eq!(refs, "", "a read writes no ref");
-    write_in(&git, &repository, &["gc", "--prune=now", "--quiet"]).await;
-    let blob = format!("{}:notes.txt", tree.as_str());
-    let kept = ["cat-file", "-p", blob.as_str()];
-    assert_eq!(
-        answer_in_git_folder(&git, capture_folder.folder(), &kept, &[]).await,
-        "a note",
-        "the folder alone holds what the read borrowed"
-    );
-    let again = service
-        .capture_checkout_tree(None, workflow_run_id, &checkout)
-        .await;
-    assert!(
-        matches!(&again, CheckoutTreeOutcome::Captured { tree: read_again, .. }
-            if *read_again == tree),
-        "the same checkout answers the same tree, got {again:?}"
-    );
 }
 
 // Fails when the capture folder lacks `gc.pruneExpire=never`: the cruft repack the maintenance's

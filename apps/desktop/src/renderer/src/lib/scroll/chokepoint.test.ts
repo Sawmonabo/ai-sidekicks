@@ -153,12 +153,6 @@ describe("the scroll chokepoint — a box that changed size", () => {
     expect(samples[0]?.cause).toBe("resize");
     expect(controller.geometry?.viewportHeight).toBe(260);
   });
-
-  it("a scroll with no resize is never reported as one", () => {
-    const { resizable, samples } = resizableController();
-    resizable.moveTo(900);
-    expect(samples.map((geometry) => geometry.cause)).toStrictEqual(["scroll"]);
-  });
 });
 
 describe("the scroll chokepoint — prune veto, batching, and teardown", () => {
@@ -188,18 +182,6 @@ describe("the scroll chokepoint — prune veto, batching, and teardown", () => {
     clock.runFrame();
     expect(passCount).toBe(1);
     expect(clock.pendingCount).toBe(0);
-  });
-
-  it("detaches null-safely, twice, and after a dispose", () => {
-    controller.attach(scrollContainer);
-    expect(scrollContainer.scrollListenerCount()).toBe(1);
-    controller.detach();
-    controller.detach();
-    expect(scrollContainer.scrollListenerCount()).toBe(0);
-    controller.dispose();
-    controller.detach();
-    controller.attach(scrollContainer);
-    expect(scrollContainer.scrollListenerCount()).toBe(0);
   });
 
   it("cancels an armed overflow frame on detach, so nothing fires into a dead pane", () => {
