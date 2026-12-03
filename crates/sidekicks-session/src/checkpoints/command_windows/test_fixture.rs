@@ -192,10 +192,11 @@ impl Fixture {
         }
     }
 
-    /// Closes `window` as `end` says and waits for every close under way to be written.
+    /// Closes `window` as `end` says and waits for every close under way before the next open.
     pub(crate) async fn close(&self, window: PortWindowId, end: CommandWindowEnd) {
         self.windows.close_window(window, end).await;
         self.windows.stop().await;
+        self.windows.recorder.tasks.reopen();
     }
 
     /// `relative` under the checkout's real path, as the rows record it.
