@@ -3,11 +3,7 @@
 //! reader's threads wait through Apple's `sample`, since macOS copies a thread's wait reason out to
 //! no other process. A thread's run state only rules a wait out; it never shows one.
 
-#[cfg(test)]
-use std::cell::RefCell;
 use std::io::{self, ErrorKind};
-#[cfg(test)]
-use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -58,13 +54,6 @@ const SAMPLE_INTERVAL_MILLISECONDS: &str = "10";
 // after each failed run: on a loaded machine it fails now and then on a process it can read.
 const SAMPLE_TRIES: u32 = 3;
 const SAMPLE_RETRY_GAP: Duration = Duration::from_millis(50);
-
-// The program a test runs in `sample`'s place on its own thread, so a test can make `sample` fail
-// as a loaded machine does; unset, `SAMPLE_PROGRAM` runs.
-#[cfg(test)]
-thread_local! {
-    static SAMPLE_STAND_IN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-}
 
 // The process state reader that runs as root, which shows a process of another user, and the
 // status it exits with when a process it was asked for is missing.
@@ -636,17 +625,9 @@ async fn sample_innermost_calls(
     spawner: &Spawner,
     process_id: u32,
 ) -> io::Result<Option<Vec<Vec<String>>>> {
-    #[cfg(test)]
-    let program = SAMPLE_STAND_IN
-        .with_borrow(Clone::clone)
-        .unwrap_or_else(|| SAMPLE_PROGRAM.into());
-    #[cfg(test)]
-    let program = program.as_path();
-    #[cfg(not(test))]
-    let program = SAMPLE_PROGRAM;
     let mut tries = 0;
     let output = loop {
-        let mut command = Command::new(program);
+        let mut command = Command::new(SAMPLE_PROGRAM);
         command.args([
             &process_id.to_string(),
             SAMPLE_SECONDS,

@@ -29,6 +29,16 @@ pub(crate) fn run_test_on_scratch_volume(
     test_name: &str,
     mount_at: &Path,
 ) -> Option<ScratchVolume> {
+    run_test_with_scratch_volumes(test_name, mount_at, &[], &[])
+}
+
+// Runs the test with other tmpfs mounts and bind aliases of the first mount when requested.
+fn run_test_with_scratch_volumes(
+    test_name: &str,
+    mount_at: &Path,
+    additional_mounts: &[&Path],
+    bind_aliases: &[&Path],
+) -> Option<ScratchVolume> {
     if let Some(root) = std::env::var_os(ROOT_VARIABLE) {
         let root = PathBuf::from(root);
         return Some(ScratchVolume {
@@ -41,10 +51,20 @@ pub(crate) fn run_test_on_scratch_volume(
         return None;
     }
     let root = tempfile::tempdir().expect("the volume's root folder is made");
-    let mount_point = root.path().join(mount_at);
-    std::fs::create_dir_all(&mount_point).expect("the mount folder is made");
-    let mount_point = CString::new(mount_point.as_os_str().as_bytes())
-        .expect("a temporary folder's path holds no NUL");
+    let make_mount_point = |relative: &Path| {
+        let path = root.path().join(relative);
+        std::fs::create_dir_all(&path).expect("the mount folder is made");
+        CString::new(path.as_os_str().as_bytes()).expect("a temporary folder's path holds no NUL")
+    };
+    let first = make_mount_point(mount_at);
+    let additional: Vec<_> = additional_mounts
+        .iter()
+        .map(|path| make_mount_point(path))
+        .collect();
+    let aliases: Vec<_> = bind_aliases
+        .iter()
+        .map(|path| make_mount_point(path))
+        .collect();
     let (user_map, group_map) = own_id_maps();
     let mut command = Command::new(std::env::current_exe().expect("the test program names itself"));
     command
@@ -56,13 +76,25 @@ pub(crate) fn run_test_on_scratch_volume(
         command.pre_exec(move || {
             enter_own_user_namespace(&user_map, &group_map)?;
             check_step(libc::unshare(libc::CLONE_NEWNS))?;
-            check_step(libc::mount(
-                MEMORY_FILE_SYSTEM.as_ptr(),
-                mount_point.as_ptr(),
-                MEMORY_FILE_SYSTEM.as_ptr(),
-                0,
-                std::ptr::null(),
-            ))
+            for mount in std::iter::once(&first).chain(&additional) {
+                check_step(libc::mount(
+                    MEMORY_FILE_SYSTEM.as_ptr(),
+                    mount.as_ptr(),
+                    MEMORY_FILE_SYSTEM.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                ))?;
+            }
+            for alias in &aliases {
+                check_step(libc::mount(
+                    first.as_ptr(),
+                    alias.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                ))?;
+            }
+            Ok(())
         });
     }
     let output = command
@@ -75,4 +107,37 @@ pub(crate) fn run_test_on_scratch_volume(
         String::from_utf8_lossy(&output.stderr)
     );
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::run_test_with_scratch_volumes;
+    use crate::{harness_test_name, read_volume, real_path};
+
+    // Separate tmpfs mounts can have exactly the same source, root and file system type.
+    #[test]
+    fn separate_tmpfs_volumes_differ_and_a_bind_alias_keeps_its_identity() {
+        let name = harness_test_name(
+            module_path!(),
+            "separate_tmpfs_volumes_differ_and_a_bind_alias_keeps_its_identity",
+        );
+        let second = Path::new("second");
+        let alias = Path::new("alias");
+        let Some(volume) =
+            run_test_with_scratch_volumes(&name, Path::new("first"), &[second], &[alias])
+        else {
+            return;
+        };
+        let root = real_path(volume.root()).expect("the scratch root resolves");
+        let first = real_path(volume.mount_point()).expect("the first mount resolves");
+        let first = read_volume(&first).expect("the first tmpfs reads");
+        let second = read_volume(&root.join(second)).expect("the second tmpfs reads");
+        let alias = read_volume(&root.join(alias)).expect("the alias reads");
+
+        assert_ne!(first.id, second.id, "separate tmpfs mounted volumes differ");
+        assert_eq!(first.id, alias.id, "a bind mount shares its volume");
+        assert_ne!(first.top, alias.top, "the alias has its own mount point");
+    }
 }

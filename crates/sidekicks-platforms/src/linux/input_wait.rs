@@ -74,9 +74,9 @@ pub async fn read_input_wait(
 ) -> io::Result<InputWaitReading> {
     // A wait needs nothing queued on the terminal (an absent count reads as not waiting), no thread
     // of the group running or stopped, and a thread blocked in `read`, `readv` or `pread64` on the
-    // terminal, in an epoll wait on a set holding the terminal for input, or in `select`,
-    // `pselect6`, `poll` or `ppoll` with the terminal in its read set. Where Yama refuses those
-    // reads, a thread sleeping where the line discipline or an epoll wait sleeps counts instead,
+    // terminal, in a `splice` reading the terminal, in an epoll wait on its input, or in
+    // `select`, `pselect6`, `poll` or `ppoll` with the terminal in its read set. Where Yama refuses
+    // those reads, a thread sleeping where the line discipline or an epoll wait sleeps counts instead,
     // and one sleeping where `select` and `poll` sleep with no other source to wait on is marked
     // as a `select` wait; a program whose descriptors or calls the daemon may not read, as `sudo`,
     // waits when the terminal is set as a password prompt and a member sleeps.
@@ -378,6 +378,12 @@ fn thread_wait(
     };
     let is_on_terminal = match read_system_call(number) {
         Some(SystemCall::Read) => process.terminal_reads.contains(&read_descriptor(*first)),
+        // A splice from the terminal can sleep waiting for its output pipe instead.
+        Some(SystemCall::Splice) => {
+            thread.state == 'S'
+                && process.terminal_reads.contains(&read_descriptor(*first))
+                && read_wait_channel(process, thread)?.as_deref() == Some(TERMINAL_WAIT_CHANNEL)
+        }
         Some(SystemCall::EpollWait) => {
             epoll_set_waits_on_terminal(process, read_descriptor(*first))?
         }
@@ -396,6 +402,8 @@ fn thread_wait(
 enum SystemCall {
     // `read`, `readv` or `pread64`, whose first argument is the descriptor.
     Read,
+    // `splice`: the source descriptor first, with input and output waits distinguished by channel.
+    Splice,
     // An epoll wait, whose first argument is the set's descriptor.
     EpollWait,
     // `select` or `pselect6`: the descriptor count, then the read set's address.
@@ -409,6 +417,7 @@ enum SystemCall {
 fn read_system_call(number: libc::c_long) -> Option<SystemCall> {
     match number {
         libc::SYS_read | libc::SYS_readv | libc::SYS_pread64 => Some(SystemCall::Read),
+        libc::SYS_splice => Some(SystemCall::Splice),
         libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2 => Some(SystemCall::EpollWait),
         libc::SYS_pselect6 => Some(SystemCall::Select),
         libc::SYS_ppoll => Some(SystemCall::Poll),
@@ -551,19 +560,10 @@ fn wait_channel_wait(
     thread: &ThreadReading,
     terminal: &InputTerminal,
 ) -> io::Result<ThreadWait> {
-    let Some(channel) = read_process_file(
-        process.process_id,
-        &format!("task/{}/wchan", thread.thread_id),
-    )?
-    else {
+    let Some(channel) = read_wait_channel(process, thread)? else {
         return Ok(ThreadWait::Elsewhere);
     };
-    let channel = String::from_utf8_lossy(&channel);
-    // A compiler clone of a function shows as its name with a suffix, as `name.constprop.0`.
-    let channel = channel.trim();
-    let channel = channel
-        .split_once('.')
-        .map_or(channel, |(name, _clone_suffix)| name);
+    let channel = channel.as_str();
     let is_terminal_alone_read = !process.terminal_reads.is_empty()
         && !process.holds_other_wait_source
         && terminal.master.unread_output_bytes == 0;
@@ -589,6 +589,25 @@ fn wait_channel_wait(
             ThreadWait::Elsewhere
         },
     )
+}
+
+// The wait-channel name, with a compiler clone's suffix, such as `.constprop.0`, dropped.
+fn read_wait_channel(
+    process: &ProcessReading,
+    thread: &ThreadReading,
+) -> io::Result<Option<String>> {
+    let channel = read_process_file(
+        process.process_id,
+        &format!("task/{}/wchan", thread.thread_id),
+    )?;
+    Ok(channel.map(|channel| {
+        let channel = String::from_utf8_lossy(&channel);
+        let channel = channel.trim();
+        channel
+            .split_once('.')
+            .map_or(channel, |(name, _clone_suffix)| name)
+            .to_owned()
+    }))
 }
 
 /// Whether Yama refuses the system-call and memory reads to every reader without the capability,
@@ -618,4 +637,76 @@ fn note_weaker_reading() {
 // Whether `error` is the kernel refusing a read this user has no right to.
 fn is_refusal(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Once;
+    use std::time::Duration;
+
+    use super::{InputTerminal, STATE_FIELD, read_input_wait, read_process_stat_fields};
+    use crate::posix::terminal::inner::{
+        end_inner_terminal, read_until_marker, start_test_terminal,
+    };
+    use crate::posix::terminal::read_terminal_master;
+    use crate::posix::terminal::test_programs::shell_script;
+    use crate::spawner::Spawner;
+
+    const READING_BOUND: Duration = Duration::from_secs(5);
+
+    // A terminal-to-pipe splice can sleep for the input or for space in the output pipe.
+    // Keep the latter false even though the source descriptor is the terminal in both cases.
+    #[tokio::test]
+    async fn a_splice_waits_for_terminal_input_only_when_its_output_can_accept_it() {
+        let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts");
+        let splice = |fill| {
+            format!(
+                r#"exec python3 -c 'import fcntl, os; read_end, write_end = os.pipe(); {fill}print("ready", flush=True); os.splice(0, write_end, 4096)'"#
+            )
+        };
+        let empty_pipe = splice("");
+        let full_pipe =
+            splice("os.write(write_end, bytes(fcntl.fcntl(write_end, fcntl.F_GETPIPE_SZ))); ");
+        for (script, is_waiting) in [
+            ("echo ready; exec /usr/bin/cat", true),
+            (empty_pipe.as_str(), true),
+            (full_pipe.as_str(), false),
+        ] {
+            let terminal = start_test_terminal(&shell_script(script)).expect("the terminal starts");
+            let marker = read_until_marker(&terminal.pty, "ready", READING_BOUND);
+            let reading = if marker.is_ok() {
+                Some(
+                    tokio::time::timeout(READING_BOUND, async {
+                        loop {
+                            let state =
+                                read_process_stat_fields(terminal.process_id, [STATE_FIELD])?;
+                            if state.is_some_and(|[state]| state == "S") {
+                                let master = read_terminal_master(&terminal.pty, &Once::new())?;
+                                let device = terminal.device;
+                                return read_input_wait(
+                                    &spawner,
+                                    &InputTerminal { device, master },
+                                )
+                                .await;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await,
+                )
+            } else {
+                None
+            };
+            end_inner_terminal(terminal);
+
+            marker.expect("the command printed ready");
+            let reading = reading
+                .expect("the command prompted")
+                .expect("the command slept in the input or output wait")
+                .expect("the input wait reads");
+            assert!(reading.accepts_input, "{script}");
+            assert_eq!(reading.is_waiting, is_waiting, "{script}");
+            assert!(!reading.is_waiting_in_select, "{script}");
+        }
+    }
 }

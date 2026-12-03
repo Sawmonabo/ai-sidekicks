@@ -112,7 +112,10 @@ fn deserialize_process_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use crate::{ProcessRecord, pin_child_process};
+    use sidekicks_contracts::process_identity::ProcessIdentity;
+    use sidekicks_contracts::wire::text::BoundedText;
+
+    use crate::{ProcessRecord, pin_child_process, pin_identified_process, process_identity};
 
     // Fails when a record naming the id 0, which no process has, reads as a process to re-pin.
     #[test]
@@ -143,6 +146,15 @@ mod tests {
         let stored = serde_json::to_string(&record).expect("the record writes as JSON");
         let read: ProcessRecord = serde_json::from_str(&stored).expect("the record reads back");
         let re_pinned = read.pin().expect("the re-pin reads");
+        let identity = process_identity(child.id())
+            .expect("the identity reads")
+            .expect("the child runs");
+        let other_start = format!("{}0", identity.process_start_time.as_str());
+        let other_identity = ProcessIdentity {
+            process_start_time: BoundedText::new(other_start).expect("the start is in bounds"),
+            ..identity
+        };
+        let other_process = pin_identified_process(&other_identity).expect("the pin answers");
         let changed = |change: &dyn Fn(&mut ProcessRecord)| {
             let mut other = record.clone();
             change(&mut other);
@@ -168,6 +180,10 @@ mod tests {
         child.wait().expect("the child is reaped");
         assert_eq!(re_pinned.map(|process| process.id()), Some(child.id()));
         assert_eq!(re_pinned_others, vec![false; others.len()]);
+        assert!(
+            other_process.is_none(),
+            "the running child has a different start time"
+        );
     }
 
     // The entry every survivor of a test's group carries, and one no process here carries.
