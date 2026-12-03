@@ -763,13 +763,8 @@ impl PartyProgram {
         })
     }
 
-    fn matches(&self, image: EntryIdentity, path: &Path, name: &OsStr) -> bool {
-        // Unix reports the resolved executable, which can be the target of a symbolic link.
-        let invoked_as = !cfg!(windows)
-            || path
-                .file_stem()
-                .is_some_and(|stem| stem.eq_ignore_ascii_case(&self.name));
-        self.image == image && self.name == name && invoked_as
+    fn matches(&self, image: EntryIdentity, name: &OsStr) -> bool {
+        self.image == image && self.name == name
     }
 }
 
@@ -786,17 +781,14 @@ fn inspect_party(
     programs: &[PartyProgram; 2],
 ) -> io::Result<Option<InspectedParty>> {
     let images = programs.each_ref().map(|program| program.image);
-    let Some((path, image, [Some(name), Some(key), first_argument])) =
+    let Some((image, name, [Some(key), first_argument])) =
         read_verified_helper_arguments(process, &images)?
     else {
         return Ok(None);
     };
-    let Some(name) = Path::new(&name).file_stem() else {
-        return Ok(None);
-    };
     let [can_wrap_command, can_ask] = programs
         .each_ref()
-        .map(|program| program.matches(image, &path, name));
+        .map(|program| program.matches(image, &name));
     if !can_wrap_command && !can_ask {
         return Ok(None);
     }
