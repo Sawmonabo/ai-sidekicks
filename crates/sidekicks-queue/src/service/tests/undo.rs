@@ -313,8 +313,6 @@ struct SteerScene {
     opening_message_id: QueueItemId,
     /// The opening message's checkpoint.
     opening: SessionRestoreTarget,
-    /// The queue item of O3, which opened the run's next turn.
-    later_message_id: QueueItemId,
     /// The queue item of S2 and its checkpoint.
     second_steer: (QueueItemId, SessionRestoreTarget),
 }
@@ -431,7 +429,7 @@ async fn steer_scene(answer: RewindAnswer, landing: SteerLanding, opening: Form)
     fixture
         .append_turn_event(run_id, "agent.turn.completed", TARGET_TURN_NUMBER)
         .await;
-    let (later_message_id, later_sequence) = fixture
+    let (_, later_sequence) = fixture
         .insert_sent_message(run_id, Form::Words(LATER_WORDS))
         .await;
     fixture
@@ -453,14 +451,12 @@ async fn steer_scene(answer: RewindAnswer, landing: SteerLanding, opening: Form)
         scene,
         opening_message_id,
         opening,
-        later_message_id,
         second_steer,
     }
 }
 
-/// The steer scene, its steers landing as `is_cut_at_turns` says, with a turn after it
-/// that no new message of the person's opened, opened as `opening` says; it edits
-/// [`ANSWER_EDIT`], takes the steer S3, edits [`ANSWER_STEER_EDIT`] and ends.
+/// The steer scene with an agent turn after it. The turn edits [`ANSWER_EDIT`], takes the steer
+/// S3, edits [`ANSWER_STEER_EDIT`] and ends.
 struct DaemonTurnScene {
     /// The scene, its `target` and `target_message_id` naming S3.
     scene: Scene,

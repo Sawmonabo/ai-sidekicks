@@ -19,6 +19,7 @@
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
 use sidekicks_contracts::daemon::secrets_place::SecretsMoveDestination;
@@ -90,7 +91,7 @@ async fn move_secrets(
             Err(refusal) => store_unavailable(refusal),
         }
     };
-    let Some(sign_in_move) = sign_in_move() else {
+    let Some(sign_in_move) = sign_in_move().map(Arc::new) else {
         return move_secret_items.await;
     };
     let (spawner, sign_ins) = match name_keychain_sign_ins(&folders).await {
