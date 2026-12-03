@@ -14,7 +14,8 @@ import { crossMacrotaskBoundary } from "../helpers/macrotask-boundary.js";
 import type { ProviderAccountRegisterResponse } from "@ai-sidekicks/contracts/provider/account/sign-in";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
-import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
+import { withAnnouncer } from "#test/helpers/app/frame-fixtures.js";
+import { ServedProviderSections } from "#renderer/store/providers/ServedProviderSections.test-support.js";
 import { TokenRegistrationForm } from "#renderer/features/settings/pages/providers/components/Token/TokenRegistrationForm.js";
 import type { ProviderAccountRegisterCall } from "#renderer/features/settings/pages/providers/sign-in/flow.js";
 import { account } from "#renderer/lib/provider-binding/account/reading.test-support.js";
@@ -39,16 +40,14 @@ describe("browser — the provider-account token field is write-only in the engi
     register: ProviderAccountRegisterCall,
   ): Promise<HTMLElement> {
     const { container } = render(
-      <LiveAnnouncerProvider>
-        <TokenRegistrationForm
-          register={register}
-          provider={PROVIDER}
-          accounts={[]}
-          secretsPlace="keychain"
-        />
-      </LiveAnnouncerProvider>,
+      <TokenRegistrationForm
+        register={register}
+        provider={PROVIDER}
+        accounts={[]}
+        secretsPlace="keychain"
+      />,
+      { wrapper: withAnnouncer(ServedProviderSections) },
     );
-    document.body.append(container);
     const open = [...container.querySelectorAll("button")].find(
       (candidate) => candidate.textContent === "Paste a token instead",
     );

@@ -20,7 +20,6 @@
 // shows: a table wraps its cells to the column rather than scrolling, so a real Tab press passes
 // over it.
 
-import { START_OF_LOG_POSITION } from "@ai-sidekicks/contracts/session/id";
 import { act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { userEvent } from "vitest/browser";
@@ -77,9 +76,8 @@ const NO_CODE_SPANS: CodeSpanReader = {
  */
 function openStoreOnScenario(scenario: Scenario): SessionStore {
   const sessionStore = new SessionStore({ sessionId: scenario.sessionId });
-  // `composeScriptBeats` numbers beats from 0, as the daemon numbers a log, so the store starts
-  // before the first: a base of 0 would refuse beat 0 as one it already holds.
-  sessionStore.initialize({ shape: "project", cursor: START_OF_LOG_POSITION, entities: [] });
+  // Without a cursor the store admits the scenario from its first event.
+  sessionStore.initialize({ shape: "project", entities: [] });
   if (scenario.beats.length > 0) {
     sessionStore.applyBatch(scenario.beats.map((beat) => beat.event));
   }

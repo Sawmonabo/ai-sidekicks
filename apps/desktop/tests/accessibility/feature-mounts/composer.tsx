@@ -1,7 +1,6 @@
 // Mount the working lead's composer on the app's event projection and settle its reads
 // before inspecting its controls.
 
-import { START_OF_LOG_POSITION } from "@ai-sidekicks/contracts/session/id";
 import type { ReactElement } from "react";
 
 import { renderSettled } from "../../helpers/app/harness.js";
@@ -29,7 +28,7 @@ function composerSessionStore(): SessionStore {
     projectors: COMPOSED_ENTITY_PROJECTORS,
   });
   // The scenario numbers its beats from 0, so the store starts before the first.
-  store.initialize({ shape: "project", cursor: START_OF_LOG_POSITION, entities: [] });
+  store.initialize({ shape: "project", entities: [] });
   const lastIndex = WAITING_FOR_INPUT_SCENARIO.beats.findLastIndex(
     (beat) => beat.event.kind === "agent.run.running",
   );
