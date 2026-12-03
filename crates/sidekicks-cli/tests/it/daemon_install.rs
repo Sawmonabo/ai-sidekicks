@@ -35,8 +35,11 @@ impl Drop for AgentBootOut {
         reason = "a drop cannot fail the test, so a failed removal is said on its output"
     )]
     fn drop(&mut self) {
-        let registration = service_registration().expect("macOS registers the service");
-        if let Err(error) = registration.uninstall() {
+        if let Err(error) = service_registration()
+            .as_ref()
+            .expect("the tested service registration is available")
+            .uninstall()
+        {
             eprintln!("the test's login agent could not be removed: {error}");
         }
     }
