@@ -138,19 +138,6 @@ export function renderAgentLibrary(stub: RegistryStub): { readonly container: HT
   return { container };
 }
 
-/** The page over the stub's bridge, inside the announcer it speaks through. */
-export function AgentLibraryOverStub(props: { readonly stub: RegistryStub }): React.JSX.Element {
-  return (
-    <PlatformBridgeProvider bridge={props.stub.bridge} clock={props.stub.clock}>
-      <ServedProviderSections>
-        <LiveAnnouncerProvider clock={new ManualClock()}>
-          <AgentLibrary bridge={props.stub.bridge} calls={props.stub.calls} />
-        </LiveAnnouncerProvider>
-      </ServedProviderSections>
-    </PlatformBridgeProvider>
-  );
-}
-
 /** The saved agents region; throws where the page rendered none. */
 export function savedRegionOf(container: HTMLElement): Element {
   const region = container.querySelector('[aria-label="Saved sidekicks"]');
@@ -185,6 +172,19 @@ export async function press(
 export function confirmDeleteIn(container: HTMLElement): HTMLButtonElement | undefined {
   return [...container.querySelectorAll<HTMLButtonElement>("button")].find(
     (control) => control.textContent === "Delete" && control.getAttribute("aria-label") === null,
+  );
+}
+
+/** The page over the stub's bridge, inside the announcer it speaks through. */
+function AgentLibraryOverStub(props: { readonly stub: RegistryStub }): React.JSX.Element {
+  return (
+    <PlatformBridgeProvider bridge={props.stub.bridge} clock={props.stub.clock}>
+      <ServedProviderSections>
+        <LiveAnnouncerProvider clock={new ManualClock()}>
+          <AgentLibrary bridge={props.stub.bridge} calls={props.stub.calls} />
+        </LiveAnnouncerProvider>
+      </ServedProviderSections>
+    </PlatformBridgeProvider>
   );
 }
 

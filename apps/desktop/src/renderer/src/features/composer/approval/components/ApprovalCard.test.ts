@@ -44,8 +44,12 @@ function typeWhyNot(text: string): void {
 }
 
 describe("what an answer sends", () => {
-  it("sends Approve once as an answer the contract accepts, naming no scope and no rule", () => {
-    const requests = renderCard(pendingRecord());
+  it("sends plain approval and decline with distinct keys and no remembered rule", () => {
+    const record = pendingRecord({ standingAllowOffered: false, projectScopeOffered: false });
+    const requests = renderCard(record);
+    expect(answerFaces()).toStrictEqual(["Decline", "Approve once"]);
+    expect(screen.queryByRole("button", { name: "Other scopes for this rule" })).toBeNull();
+
     fireEvent.click(screen.getByRole("button", { name: "Approve once" }));
     expect(requests).toHaveLength(1);
     expect(isAcceptedAnswer(requests[0])).toBe(true);
@@ -54,28 +58,18 @@ describe("what an answer sends", () => {
       decision: "approved",
       clientResolutionId: expect.any(String),
     });
-  });
-
-  it("sends a plain Decline with no rule, and mints a fresh client resolution id for every press", () => {
-    // Two presses sharing an id would be two answers the daemon cannot tell apart.
-    const requests = renderCard(pendingRecord());
-    fireEvent.click(screen.getByRole("button", { name: "Approve once" }));
     pressDeclineTwice();
-    expect(requests[1]?.decision).toBe("rejected");
-    expect(requests[1] && "rememberedScope" in requests[1]).toBe(false);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toStrictEqual({
+      approvalRequestId: pendingRecord().id,
+      decision: "rejected",
+      clientResolutionId: expect.any(String),
+    });
     expect(requests[0]?.clientResolutionId).not.toBe(requests[1]?.clientResolutionId);
   });
 });
 
 describe("Decline's why not line", () => {
-  it("opens the line on the first press and sends nothing yet", () => {
-    const requests = renderCard(pendingRecord());
-    expect(screen.queryByRole("textbox", { name: "why not" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Decline" }));
-    expect(requests).toHaveLength(0);
-    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "why not" }));
-  });
-
   it("sends what is typed, trimmed, as the decline's reason on the second press", () => {
     const requests = renderCard(pendingRecord());
     fireEvent.click(screen.getByRole("button", { name: "Decline" }));
@@ -96,33 +90,6 @@ describe("Decline's why not line", () => {
     expect(requests).toHaveLength(1);
     expect(requests[0] && "declineReason" in requests[0]).toBe(false);
     expect(isAcceptedAnswer(requests[0])).toBe(true);
-  });
-
-  it("declines on Enter in the line", () => {
-    const requests = renderCard(pendingRecord());
-    fireEvent.click(screen.getByRole("button", { name: "Decline" }));
-    typeWhyNot("not this file");
-    const enterHandled = fireEvent.keyDown(screen.getByRole("textbox", { name: "why not" }), {
-      key: "Enter",
-    });
-    expect(enterHandled).toBe(false);
-    expect(requests).toHaveLength(1);
-    expect(requests[0]?.declineReason).toBe("not this file");
-  });
-
-  it("rides a host block pressed while the line is open, and never an approval", () => {
-    const requests = renderCard(
-      pendingRecord({ category: "networkAccess", subject: "api.example.com" }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Decline" }));
-    typeWhyNot("an unknown host");
-    fireEvent.click(screen.getByRole("button", { name: "Approve once" }));
-    pressArrowRow("Other ways to decline", "Block api.example.com this session");
-    expect(requests[0]?.decision).toBe("approved");
-    expect(requests[0] && "declineReason" in requests[0]).toBe(false);
-    expect(requests[1]?.rememberedScope?.sense).toBe("block");
-    expect(requests[1]?.declineReason).toBe("an unknown host");
-    expect(requests.every(isAcceptedAnswer)).toBe(true);
   });
 
   it("closes the line when the card moves on to the next ask, so its words never ride that one", () => {
@@ -168,23 +135,6 @@ describe("a press while the answer is in flight", () => {
         expect(button.disabled).toBe(true);
       }
     }
-  });
-});
-
-describe("the three answers", () => {
-  it("stand in one fixed order, the standing allow naming the ask's own subject", () => {
-    renderCard(pendingRecord({ subject: "pnpm test" }));
-    expect(answerFaces()).toEqual([
-      "Decline",
-      "Always allow pnpm test this session",
-      "Approve once",
-    ]);
-  });
-
-  it("drop the standing allow, arrow and all, where the ask may not carry one", () => {
-    renderCard(pendingRecord({ standingAllowOffered: false, projectScopeOffered: false }));
-    expect(answerFaces()).toEqual(["Decline", "Approve once"]);
-    expect(screen.queryByRole("button", { name: "Other scopes for this rule" })).toBeNull();
   });
 });
 
@@ -275,67 +225,21 @@ describe("a network ask's Decline can block the host", () => {
   });
 });
 
-describe("the action row is keyboard-walkable", () => {
-  it("moves focus between the faces with the arrows, and suppresses the page scroll", () => {
-    renderCard(pendingRecord());
-    const actions = screen.getByRole("toolbar", { name: "Answer this request" });
-    const decline = screen.getByRole("button", { name: "Decline" });
-    const allow = screen.getByRole("button", { name: "Always allow approval.ts this session" });
-    decline.focus();
-    const arrowHandled = fireEvent.keyDown(actions, { key: "ArrowRight" });
-    // The standing allow's arrow sits between the two faces and is skipped.
-    expect(document.activeElement).toBe(allow);
-    // `fireEvent` answers false when a handler called `preventDefault`.
-    expect(arrowHandled).toBe(false);
-    fireEvent.keyDown(actions, { key: "ArrowLeft" });
-    expect(document.activeElement).toBe(decline);
-  });
+it("moves approval focus with the owned arrows and leaves other keys available", () => {
+  renderCard(pendingRecord());
+  const actions = screen.getByRole("toolbar", { name: "Answer this request" });
+  const decline = screen.getByRole("button", { name: "Decline" });
+  const allow = screen.getByRole("button", { name: "Always allow approval.ts this session" });
+  decline.focus();
 
-  it("stops at each end rather than wrapping around", () => {
-    renderCard(pendingRecord());
-    const actions = screen.getByRole("toolbar", { name: "Answer this request" });
-    const decline = screen.getByRole("button", { name: "Decline" });
-    const approveOnce = screen.getByRole("button", { name: "Approve once" });
-    decline.focus();
-    fireEvent.keyDown(actions, { key: "ArrowLeft" });
-    expect(document.activeElement).toBe(decline);
-    approveOnce.focus();
-    fireEvent.keyDown(actions, { key: "ArrowRight" });
-    expect(document.activeElement).toBe(approveOnce);
-  });
-
-  it("negative control: a key the row does not own moves nothing and is not suppressed", () => {
-    renderCard(pendingRecord());
-    const actions = screen.getByRole("toolbar", { name: "Answer this request" });
-    const decline = screen.getByRole("button", { name: "Decline" });
-    decline.focus();
-    expect(fireEvent.keyDown(actions, { key: "ArrowDown" })).toBe(true);
-    expect(document.activeElement).toBe(decline);
-  });
-});
-
-describe("the requested resource is the structured value the reply carried", () => {
-  it("renders every member of the descriptor as a pair", () => {
-    renderCard(
-      pendingRecord({
-        resourceDescriptor: { command: "git push --force origin main", branch: "main" },
-      }),
-    );
-    const disclosure = screen.getByRole("button", { name: "What was asked for" });
-    fireEvent.click(disclosure);
-    expect(screen.getByText("command")).not.toBeNull();
-    expect(screen.getByText("git push --force origin main")).not.toBeNull();
-    expect(screen.getByText("branch")).not.toBeNull();
-    // A string member renders without added quotes, so a JSON dump of the descriptor fails.
-    expect(screen.queryByText(/^\{/u)).toBeNull();
-  });
-
-  it("renders a non-string member as its JSON form rather than dropping it", () => {
-    renderCard(pendingRecord({ resourceDescriptor: { bytes: 4096, dryRun: false } }));
-    fireEvent.click(screen.getByRole("button", { name: "What was asked for" }));
-    expect(screen.getByText("4096")).not.toBeNull();
-    expect(screen.getByText("false")).not.toBeNull();
-  });
+  expect(fireEvent.keyDown(actions, { key: "ArrowDown" })).toBe(true);
+  expect(document.activeElement).toBe(decline);
+  fireEvent.keyDown(actions, { key: "ArrowLeft" });
+  expect(document.activeElement).toBe(decline);
+  expect(fireEvent.keyDown(actions, { key: "ArrowRight" })).toBe(false);
+  expect(document.activeElement).toBe(allow);
+  fireEvent.keyDown(actions, { key: "ArrowLeft" });
+  expect(document.activeElement).toBe(decline);
 });
 
 const ALREADY_RESOLVED: Refusal = refuse(

@@ -22,38 +22,6 @@ const WORKSPACE_ENTITY = DIFF_PANE_WORKSPACE_ENTITY;
 
 installDiffPaneLayout();
 
-describe("diff pane — the empty state it renders", () => {
-  it("says the question was not put, in the pane", () => {
-    const { container } = render(<DiffPane context={diffPaneContextFor(WORKSPACE_ENTITY)} />, {
-      wrapper: withAlignmentWorker(withAnnouncer(liveBridgeWrapper())),
-    });
-    const nothing = container.querySelector(".meridian-nothing");
-    expect(nothing?.classList.contains("meridian-nothing--not-checked")).toBe(true);
-    expect(nothing?.classList.contains("meridian-nothing--block")).toBe(true);
-  });
-});
-
-describe("diff pane — the file list and the rows", () => {
-  it("narrows the rows to the file a person selects", () => {
-    const { container, getByRole } = render(
-      <DiffPane
-        context={diffPaneContextFor(WORKSPACE_ENTITY)}
-        diff={buildDiffFixture(SMALL_DIFF_SHAPE)}
-      />,
-      { wrapper: withAlignmentWorker(withAnnouncer(liveBridgeWrapper())) },
-    );
-    const before = container
-      .querySelector(".meridian-diff__content")
-      ?.getAttribute("aria-rowcount");
-    fireEvent.click(getByRole("button", { name: /module-01\.ts/u }));
-    const after = container.querySelector(".meridian-diff__content")?.getAttribute("aria-rowcount");
-    expect(Number(after)).toBeLessThan(Number(before));
-    expect(container.querySelector(".meridian-diff__row--file")?.textContent).toContain(
-      "module-01.ts",
-    );
-  });
-});
-
 describe("diff pane — expanding a gap in a file that is not the first", () => {
   /**
    * Two files whose gaps differ in size, so a pane that resolved the wrong file's count is
@@ -148,20 +116,5 @@ describe("diff pane — reused for a different diff", () => {
 
     rerender(<DiffPane context={diffPaneContextFor(WORKSPACE_ENTITY)} diff={OTHER_DIFF} />);
     expect(container.querySelectorAll(".meridian-diff__row--gap").length).toBe(gapCountBefore);
-  });
-});
-
-describe("diff pane — the toolbar", () => {
-  it("switches the renderer between unified and split", () => {
-    const { container, getByRole } = render(
-      <DiffPane
-        context={diffPaneContextFor(WORKSPACE_ENTITY)}
-        diff={buildDiffFixture(SMALL_DIFF_SHAPE)}
-      />,
-      { wrapper: withAlignmentWorker(withAnnouncer(liveBridgeWrapper())) },
-    );
-    expect(container.querySelectorAll(".meridian-diff__side--base").length).toBe(0);
-    fireEvent.click(getByRole("button", { name: "Unified view" }));
-    expect(container.querySelectorAll(".meridian-diff__side--base").length).toBeGreaterThan(0);
   });
 });

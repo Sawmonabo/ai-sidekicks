@@ -7,7 +7,7 @@
 // over those rows is `@tanstack/react-virtual`'s and is asserted against the DOM in
 // `DiffRenderer.test.ts`.
 //
-// It asserts four things the small-diff cases in `flat-index.test.ts` cannot:
+// The workload exercises four limits:
 //
 // 1. Cost does not scale with the diff. Flattening is paid once per expansion, and a scroll
 //    costs a handful of `rowAt` reads bounded by the viewport; a `rowAt` that walked from the

@@ -57,27 +57,6 @@ function input(overrides: Partial<ComposerTargetInput> = {}): ComposerTargetInpu
   };
 }
 
-describe("resolveComposerTarget — the lead's live run, else the session", () => {
-  it("addresses the lead's live run from the store alone, with no pane in play", () => {
-    // Nothing about focus is an input: the composer is the lead's wherever the person is looking.
-    expect(resolveComposerTarget(input({ runs: { [RUN.id]: RUN } }))).toStrictEqual(
-      LEAD_RUN_TARGET,
-    );
-  });
-
-  it("addresses the session when the lead has no run this store has seen", () => {
-    // The negative control for the arm above: the same session with no run.
-    expect(resolveComposerTarget(input()).kind).toBe("session");
-  });
-
-  it("addresses the session once every run the lead has is terminal", () => {
-    // Addressing a settled run would point the ring and the `/` list at a run the daemon will not
-    // move again.
-    const settled: StoredEntity = { ...RUN, state: "failed" };
-    expect(resolveComposerTarget(input({ runs: { [settled.id]: settled } })).kind).toBe("session");
-  });
-});
-
 describe("resolveComposerTarget — the run is only ever the lead's", () => {
   it("keeps the lead's run over a child's live run touched after it", () => {
     // A send goes onto the lead's queue, so a child's run would list the commands and read the

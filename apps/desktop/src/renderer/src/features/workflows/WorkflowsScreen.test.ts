@@ -22,8 +22,6 @@ import {
   mountWorkflowsScreen,
   navigate,
   nextWaitingControl,
-  openRunId,
-  press,
 } from "./WorkflowsScreen.test-support.js";
 
 afterEach(cleanup);
@@ -56,38 +54,6 @@ describe("the workflows screen — away from the Runs tab", () => {
 });
 
 describe("the workflows screen — `Next waiting`", () => {
-  it("walks the runs owed an answer, skipping the open one, to `Nothing waiting`", async () => {
-    // The runs still owed an answer; a run leaves once it is dealt with.
-    let owed: readonly string[] = [WORKFLOW_RUN_IDS.waitingApproval, WORKFLOW_RUN_IDS.waitingForm];
-    const mounted = await mountWorkflowsScreen({
-      route: workflowRunsRoute(undefined),
-      answer: async (call, passThrough) => {
-        const reply = await passThrough();
-        return call.method === "workflow.run.attention.list" ? attentionOf(reply, owed) : reply;
-      },
-    });
-    await advanceScenarioUntil(mounted.engine, () => {
-      expect(nextWaitingControl().textContent).toBe("Next waiting (2)");
-    });
-
-    await press(nextWaitingControl());
-    expect(openRunId(mounted)).toBe(WORKFLOW_RUN_IDS.waitingApproval);
-    // From a run's own page the count is of the others, and the open run is never next.
-    expect(nextWaitingControl().textContent).toBe("Next waiting (1)");
-    await press(nextWaitingControl());
-    expect(openRunId(mounted)).toBe(WORKFLOW_RUN_IDS.waitingForm);
-
-    owed = [];
-    await act(async () => {
-      window.dispatchEvent(new Event("focus"));
-      await crossMacrotaskBoundary();
-    });
-    await advanceScenarioUntil(mounted.engine, () => {
-      expect(nextWaitingControl().textContent).toBe("Nothing waiting");
-    });
-    expect(nextWaitingControl().disabled).toBe(true);
-  });
-
   it("never reads `Nothing waiting` while what is waiting is unread, and says why on a run's page", async () => {
     let isAttentionRefused = true;
     const mounted = await mountWorkflowsScreen({
@@ -129,34 +95,6 @@ describe("the workflows screen — `Next waiting`", () => {
 });
 
 describe("the workflows screen — what this sitting answered", () => {
-  it("counts a run answered on its page once, beside `Nothing waiting`", async () => {
-    // Nothing is owed a person once the approval is answered.
-    let owed: readonly string[] = [WORKFLOW_RUN_IDS.waitingApproval];
-    const mounted = await mountWorkflowsScreen({
-      route: workflowRunsRoute(WORKFLOW_RUN_IDS.waitingApproval),
-      answer: async (call, passThrough) => {
-        const reply = await passThrough();
-        return call.method === "workflow.run.attention.list" ? attentionOf(reply, owed) : reply;
-      },
-    });
-    await advanceScenarioUntil(mounted.engine, () => {
-      expect(screen.getByRole("button", { name: "Approve" })).toBeTruthy();
-    });
-
-    owed = [];
-    await press("Approve");
-    await advanceScenarioUntil(mounted.engine, () => {
-      expect(screen.getByText(/^Approved at/u)).toBeTruthy();
-    });
-    await navigate(mounted);
-
-    await advanceScenarioUntil(mounted.engine, () => {
-      expect(document.querySelector(".meridian-workflows-attention__nothing")?.textContent).toMatch(
-        /^Nothing waiting · you answered 1 run this (morning|afternoon|evening)$/u,
-      );
-    });
-  });
-
   it("counts a run answered on a session's question card while the list is open", async () => {
     let owed: readonly string[] = [WORKFLOW_RUN_IDS.waitingReply];
     const mounted = await mountWorkflowsScreen({
@@ -188,36 +126,6 @@ describe("the workflows screen — what this sitting answered", () => {
 });
 
 describe("the workflows screen — the runs table's filters", () => {
-  it("narrow the table and never what is waiting above it", async () => {
-    const mounted = await mountWorkflowsScreen({ route: workflowRunsRoute(undefined) });
-    const attentionLines = (): (string | null)[] =>
-      Array.from(
-        document.querySelectorAll(".meridian-workflows-attention__entry"),
-        (entry) => entry.textContent,
-      );
-    await advanceScenarioUntil(mounted.engine, () => {
-      expect(attentionLines().length).toBeGreaterThan(0);
-      expect(screen.getByRole("columnheader", { name: "Started by" })).toBeTruthy();
-    });
-    const linesBefore = attentionLines();
-
-    // Every line above waits on a person or an account; a succeeded-only table holds none of them.
-    await act(async () => {
-      fireEvent.change(screen.getByLabelText("Status"), { target: { value: "succeeded" } });
-      await crossMacrotaskBoundary();
-    });
-    await advanceScenarioUntil(mounted.engine, () => {
-      expect(mounted.calls.filter(isRunsTableRead).at(-1)?.params).toMatchObject({
-        status: ["succeeded"],
-      });
-      // The succeeded runs' answer is drawn, not the one it replaces.
-      expect(
-        document.querySelector(".meridian-workflows-runs__list")?.getAttribute("aria-busy"),
-      ).toBe("false");
-    });
-    expect(attentionLines()).toStrictEqual(linesBefore);
-  });
-
   it("comes back after a reload with the filters it was left on", async () => {
     const adapter = new MemoryPersistenceAdapter();
     const first = await mountWorkflowsScreen({

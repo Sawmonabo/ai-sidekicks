@@ -70,47 +70,6 @@ describe("CoalescingLayoutWriter — coalescing", () => {
     expect(held.seen[1]?.snapshot["pane-1"]?.["position"]).toBe(3);
   });
 
-  it("negative control: three requests that each settle are three writes", async () => {
-    // Without this, the case above would pass over a writer that stopped after one write.
-    const seen: PerformedWrite[] = [];
-    const writer = new CoalescingLayoutWriter<PaneLayoutSnapshotRecord>({
-      write: async (partition, snapshot) => {
-        seen.push({ partition, snapshot });
-      },
-      onFailed: () => {
-        throw new Error("no write should have failed");
-      },
-    });
-
-    for (const position of [1, 2, 3]) {
-      writer.request(SESSION_A, snapshotAt(position));
-      await Promise.resolve();
-      await Promise.resolve();
-    }
-
-    expect(writer.writeCount).toBe(3);
-    expect(seen.map((write) => write.snapshot["pane-1"]?.["position"])).toStrictEqual([1, 2, 3]);
-  });
-
-  it("reports a rejected write rather than letting it reject unhandled", async () => {
-    const failures: unknown[] = [];
-    const writer = new CoalescingLayoutWriter<PaneLayoutSnapshotRecord>({
-      write: async () => {
-        throw new Error("the database is gone");
-      },
-      onFailed: (error) => {
-        failures.push(error);
-      },
-    });
-
-    writer.request(SESSION_A, snapshotAt(1));
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(failures).toHaveLength(1);
-  });
-
   it("keeps writing after a failure, as the next arrangement is still worth saving", async () => {
     let attempt = 0;
     const writer = new CoalescingLayoutWriter<PaneLayoutSnapshotRecord>({

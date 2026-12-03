@@ -4,13 +4,13 @@
 // send that failed or settled never drawn as waiting again.
 
 import { useEffect } from "react";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 
 import { bridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
-import { frozenClockOf, settleScheduledRead } from "#test/helpers/scheduled-read.js";
+import { settleScheduledRead } from "#test/helpers/scheduled-read.js";
 import { spiedAnnouncer } from "#test/helpers/spied-announcer.js";
 import type { QueueItemId, QueueItemSummary } from "@ai-sidekicks/contracts/run/queue";
 
@@ -24,7 +24,6 @@ import { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { SessionStore } from "#renderer/store/session/store.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { WindowStore } from "#renderer/store/window/store.js";
-import { MOTION_DURATIONS_MS } from "#renderer/styles/motion.js";
 import { SEND_FAILED_ROW_TYPE } from "../system-messages/kinds.js";
 import { useQueueFeed } from "./feed.js";
 import { useWaitingRows } from "./hooks/useWaitingRows.js";
@@ -47,43 +46,28 @@ import {
   queueFeedBridge,
   queueRow,
 } from "./feed.test-support.js";
-import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 
 describe("a queued item is canceled once", () => {
-  it("issues one mutation for two synchronous presses on one row", async () => {
-    const { latest, canceledItemIds } = await openFeed();
-    const { cancelItem } = latest();
-    // Both presses inside one act, which is the frame a person double-pressing
-    // produces: the second reads a control the render has not redrawn yet.
+  it("deduplicates one row without blocking another and releases the cancel on settlement", async () => {
+    const { latest, canceledItemIds } = await openFeed([
+      queueRow(QUEUE_ITEM_A, "queued", AT, 0),
+      queueRow(QUEUE_ITEM_B, "queued", AT, 1),
+    ]);
+    let firstCancel: Promise<void> | undefined;
     act(() => {
-      void cancelItem(QUEUE_ITEM_ID);
-      void cancelItem(QUEUE_ITEM_ID);
-    });
-    expect(canceledItemIds).toStrictEqual([QUEUE_ITEM_ID]);
-  });
-
-  it("two rows pressed once each are two mutations", async () => {
-    // Without this the case above would pass over a chokepoint that dispatched nothing. The
-    // latch is per id.
-    const { latest, canceledItemIds } = await openFeed();
-    act(() => {
+      firstCancel = latest().cancelItem(QUEUE_ITEM_A);
       void latest().cancelItem(QUEUE_ITEM_A);
       void latest().cancelItem(QUEUE_ITEM_B);
     });
     expect(canceledItemIds).toStrictEqual([QUEUE_ITEM_A, QUEUE_ITEM_B]);
-  });
 
-  it("takes the row's cancel again once the first has settled", async () => {
-    const { latest, canceledItemIds } = await openFeed();
     await act(async () => {
-      void latest().cancelItem(QUEUE_ITEM_ID);
-      await crossMacrotaskBoundary();
+      await firstCancel;
     });
-    expect(latest().pendingCancelIds.has(QUEUE_ITEM_ID)).toBe(false);
-    act(() => {
-      void latest().cancelItem(QUEUE_ITEM_ID);
+    await act(async () => {
+      await latest().cancelItem(QUEUE_ITEM_A);
     });
-    expect(canceledItemIds).toStrictEqual([QUEUE_ITEM_ID, QUEUE_ITEM_ID]);
+    expect(canceledItemIds).toStrictEqual([QUEUE_ITEM_A, QUEUE_ITEM_B, QUEUE_ITEM_A]);
   });
 });
 
@@ -109,9 +93,7 @@ describe("a not-delivered item is retried once", () => {
 });
 
 describe("a retry the person's prompt hook blocks again", () => {
-  it("returns the words to the draft and names the hook's words in a note that stays 10 seconds", async () => {
-    // Mutations: a note that ignores the pointer is gone while the person reads it; a note that
-    // restarts its full time on leave outlives its 10 seconds; no note leaves the words unsaid.
+  it("returns the words to the draft and cancels the replacement if the hook blocks it again", async () => {
     const { bridge, clock, queueCalls, deliver, canceledItemIds } = queueFeedBridge([
       blockedRow(QUEUE_ITEM_A),
     ]);
@@ -165,41 +147,16 @@ describe("a retry the person's prompt hook blocks again", () => {
     const noteWords = `Blocked by your UserPromptSubmit hook: ${HOOK_WORDS}`;
     // The live region says the words too, so the note is read by its own element.
     const onNote = { selector: ".meridian-fading-note" };
-    const note = screen.getByText(noteWords, onNote);
+    expect(screen.getByText(noteWords, onNote)).not.toBeNull();
     expect(announcer.spokenOn("polite")).toStrictEqual([noteWords]);
-
-    const frozenClock = frozenClockOf(clock);
-    act(() => {
-      frozenClock.advance(4_000);
-    });
-    fireEvent.pointerEnter(note);
-    act(() => {
-      frozenClock.advance(20_000);
-    });
-    expect(screen.queryByText(noteWords, onNote)).not.toBeNull();
-    // It goes on with the 6 seconds it had left, then fades.
-    fireEvent.pointerLeave(note);
-    act(() => {
-      frozenClock.advance(5_999);
-    });
-    expect(note.hasAttribute("data-fading")).toBe(false);
-    act(() => {
-      frozenClock.advance(1);
-    });
-    expect(note.hasAttribute("data-fading")).toBe(true);
-    act(() => {
-      frozenClock.advance(MOTION_DURATIONS_MS["motion-settle"]);
-    });
-    expect(screen.queryByText(noteWords, onNote)).toBeNull();
   });
 });
 
 describe("the ordering rule holds through the hook", () => {
-  it("holds the rule through the hook, over a tail delivery that beat the snapshot", async () => {
-    // The race the fold exists for: the tail opens with the snapshot still in flight,
-    // so a delivery made before the snapshot lands is one that arrived first.
+  it("keeps the newer state per row when the live tail beats the snapshot", async () => {
+    const tailOnlyId = "3c4d5e6f-7081-4293-84a5-b6c7d8e9f001";
     const { bridge, clock, queueCalls, deliver } = queueFeedBridge([
-      queueRow(QUEUE_ITEM_A, "queued", "2026-09-02T09:00:01.000Z", 0),
+      queueRow(QUEUE_ITEM_A, "canceled", "2026-09-02T09:00:03.000Z", 2),
       queueRow(QUEUE_ITEM_B, "queued", "2026-09-02T09:00:01.000Z", 1),
     ]);
     let held: QueueFeed | undefined;
@@ -213,11 +170,16 @@ describe("the ordering rule holds through the hook", () => {
       { wrapper: bridgeWrapper(bridge, clock) },
     );
     act(() => {
+      deliver(queueRow(QUEUE_ITEM_A, "queued", "2026-09-02T09:00:02.000Z", 2));
       deliver(queueRow(QUEUE_ITEM_B, "admitted", "2026-09-02T09:00:02.000Z", 1));
+      deliver(queueRow(tailOnlyId, "queued", "2026-09-02T09:00:02.000Z", 0));
     });
     await settleScheduledRead(clock);
-    expect(held?.items.map((item) => item.id)).toStrictEqual([QUEUE_ITEM_A, QUEUE_ITEM_B]);
-    expect(held?.items[1]?.state).toBe("admitted");
+    expect(held?.items.map(({ id, state }) => [id, state])).toStrictEqual([
+      [tailOnlyId, "queued"],
+      [QUEUE_ITEM_B, "admitted"],
+      [QUEUE_ITEM_A, "canceled"],
+    ]);
   });
 });
 

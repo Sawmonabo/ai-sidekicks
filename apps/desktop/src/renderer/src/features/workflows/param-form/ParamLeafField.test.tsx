@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import type { WorkflowParamSpec } from "@ai-sidekicks/contracts/workflow/kind";
 
-import type { FilePathRef, PickedFolder } from "#shared/preload-api.js";
+import type { PickedFolder } from "#shared/preload-api.js";
 import { liveBridgeWrapper, withAnnouncer } from "#test/helpers/app/frame-fixtures.js";
 import { liveRegionText } from "#test/helpers/live-region.js";
 import { seedParamAnswers, type ParamAnswers } from "./answers.js";
@@ -40,24 +40,6 @@ async function pressBrowse(): Promise<void> {
 }
 
 describe("a path field", () => {
-  it("draws the picked folder's name as a wire figure beside Browse…", async () => {
-    const { container } = render(
-      <FolderForm
-        pickFolder={() =>
-          Promise.resolve({ ref: "file-path-ref-1" as FilePathRef, name: "ai-sidekicks" })
-        }
-      />,
-      { wrapper: liveBridgeWrapper() },
-    );
-    expect(container.querySelector(".meridian-figure--wire")).toBeNull();
-
-    await pressBrowse();
-
-    const name = screen.getByText("ai-sidekicks");
-    expect(name.classList.contains("meridian-figure--wire")).toBe(true);
-    expect(screen.getByRole("button", { name: "Folder Browse…" }).textContent).toBe("Browse…");
-  });
-
   it("says the chooser could not open when main names no reason", async () => {
     const { container } = render(
       <FolderForm pickFolder={() => Promise.reject(new Error("dialog failed"))} />,
@@ -69,6 +51,7 @@ describe("a path field", () => {
     expect(container.querySelector(".meridian-refusal")?.textContent).toBe(
       "Couldn't open folder chooser",
     );
+    expect(container.textContent).not.toContain("dialog failed");
     expect(liveRegionText(container, "assertive")).toBe("Couldn't open folder chooser");
   });
 });

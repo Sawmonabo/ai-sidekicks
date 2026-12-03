@@ -1,7 +1,6 @@
 // A send that settles after the composer has been re-addressed. Drives the real hook over a
 // real `DraftStore`, one store per session kept across visits as the window keeps them, and calls
-// that settle when the case says so, since the rules are about timing across a re-address;
-// `send/settlement.test.ts` states them over literals.
+// that settle when the case says so to reproduce a re-address with a send outstanding.
 
 import { act, render } from "@testing-library/react";
 import { useMemo } from "react";

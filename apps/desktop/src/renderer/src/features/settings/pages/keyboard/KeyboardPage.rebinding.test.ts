@@ -1,6 +1,5 @@
 // What the keyboard page changes and refuses to change: recording a chord onto the frame's own
-// seam, the collision it refuses by naming the holder, and the reset to the shipped chord. Reads
-// are in `KeyboardPage.reading.test.tsx`.
+// seam, the collision it refuses by naming the holder, and the reset to the shipped chord.
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";

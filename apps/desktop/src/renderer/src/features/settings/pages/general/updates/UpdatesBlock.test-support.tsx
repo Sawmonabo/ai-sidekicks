@@ -46,51 +46,6 @@ export function noHandlerFor(channel: string): Error {
   );
 }
 
-/** Machine settings read as the defaults with nothing chosen; a press reaches `choose`. */
-export function preferencesAtDefaults(
-  choose: UpdatesBlockProps["preferences"]["choose"] = () => undefined,
-): UpdatesBlockProps["preferences"] {
-  return {
-    snapshot: {
-      reading: { settings: MACHINE_SETTINGS_DEFAULTS },
-      pendingMembers: new Set(),
-      refusalByMember: new Map(),
-      readRefusal: undefined,
-    },
-    settings: MACHINE_SETTINGS_DEFAULTS,
-    isPending: () => false,
-    refusalFor: () => undefined,
-    choose,
-    retry: () => undefined,
-    readAgain: () => undefined,
-  };
-}
-
-/**
- * The service's `machineSettings`, whose feed refuses to open for the first `failedOpenCount`
- * opens and then delivers the defaults; it takes no writes.
- */
-export function machineSettingsUnreadable(
-  failedOpenCount: number,
-): PlatformBridge["machineSettings"] & { readonly opens: number } {
-  let opens = 0;
-  return {
-    get opens(): number {
-      return opens;
-    },
-    read: () => Promise.resolve({ settings: MACHINE_SETTINGS_DEFAULTS }),
-    write: () => Promise.reject(new Error("no write is expected")),
-    subscribe: (deliver) => {
-      opens += 1;
-      if (opens <= failedOpenCount) {
-        throw new Error("The background service is not connected.");
-      }
-      deliver({ settings: MACHINE_SETTINGS_DEFAULTS });
-      return () => undefined;
-    },
-  };
-}
-
 /**
  * The service's `machineSettings`, whose feed delivers the defaults once and whose writes are
  * rejected with the message `refusal` for the first `refusedWriteCount` and then answered with
@@ -167,6 +122,26 @@ export async function renderOnMachineSettings(
     <UpdatesBlockOnMachineSettings updater={updater} bridge={bridge} />,
     announcerClock,
   );
+}
+
+/** Machine settings read as the defaults with nothing chosen; a press reaches `choose`. */
+function preferencesAtDefaults(
+  choose: UpdatesBlockProps["preferences"]["choose"] = () => undefined,
+): UpdatesBlockProps["preferences"] {
+  return {
+    snapshot: {
+      reading: { settings: MACHINE_SETTINGS_DEFAULTS },
+      pendingMembers: new Set(),
+      refusalByMember: new Map(),
+      readRefusal: undefined,
+    },
+    settings: MACHINE_SETTINGS_DEFAULTS,
+    isPending: () => false,
+    refusalFor: () => undefined,
+    choose,
+    retry: () => undefined,
+    readAgain: () => undefined,
+  };
 }
 
 /** The block as a page mounts it: its preferences bound to the window's machine settings. */
