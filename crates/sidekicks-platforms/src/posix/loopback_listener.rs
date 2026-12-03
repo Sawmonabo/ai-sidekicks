@@ -24,6 +24,13 @@ pub fn bind_loopback_listener(
     port: u16,
     passes_closing_connections: bool,
 ) -> io::Result<TcpListener> {
+    #[cfg(target_os = "linux")]
+    if passes_closing_connections
+        && let Some(listener) =
+            crate::linux::loopback_listener::rebind_mapped(port, LISTEN_BACKLOG)?
+    {
+        return Ok(listener);
+    }
     let socket = TcpSocket::new_v4()?;
     socket.set_reuseaddr(passes_closing_connections)?;
     socket.bind((Ipv4Addr::LOCALHOST, port).into())?;

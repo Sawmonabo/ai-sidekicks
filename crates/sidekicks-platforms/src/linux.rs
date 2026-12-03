@@ -15,6 +15,7 @@ pub(crate) mod address_opening;
 pub(crate) mod caller_process;
 pub(crate) mod descriptor_path;
 pub(crate) mod input_wait;
+pub(crate) mod loopback_listener;
 pub(crate) mod memory;
 pub(crate) mod mount_info;
 pub(crate) mod pinned_process;
