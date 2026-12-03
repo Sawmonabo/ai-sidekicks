@@ -14,9 +14,9 @@ use std::time::Duration;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    CloneRefusal, FileFacts, RegularFileOpen, Volume, VolumeId, create_missing_private_folders,
-    create_private_folder, create_volume_folder, file_facts, file_facts_of, open_regular_file,
-    read_volume, real_path,
+    CloneRefusal, FILE_CHANGE_TIME_CAN_BE_COARSE, FileFacts, RegularFileOpen, Volume, VolumeId,
+    create_missing_private_folders, create_private_folder, create_volume_folder, file_facts,
+    file_facts_of, open_regular_file, read_volume, real_path,
 };
 use sidekicks_std::file::clone_open_file::{CloneOpenFileError, clone_open_file};
 use sidekicks_std::file::time_precision::{COARSEST_TIME_PRECISION, probe_time_precision};
@@ -372,10 +372,14 @@ pub fn compare_shadow(shadow: &Shadow, now: Option<FileFacts>) -> ShadowComparis
     let (Some(then), Some(now)) = (shadow.facts, now) else {
         return ShadowComparison::Changed;
     };
-    let is_racy = |time: i128| {
-        let precision = i128::try_from(shadow.time_precision.as_nanos()).unwrap_or(i128::MAX);
-        shadow.taken_at.as_nanosecond().saturating_sub(time) < precision
+    // Measuring settable mtime precision does not measure the kernel's automatic inode updates.
+    let precision = if FILE_CHANGE_TIME_CAN_BE_COARSE {
+        shadow.time_precision.max(COARSEST_TIME_PRECISION)
+    } else {
+        shadow.time_precision
     };
+    let precision = i128::try_from(precision.as_nanos()).unwrap_or(i128::MAX);
+    let is_racy = |time: i128| shadow.taken_at.as_nanosecond().saturating_sub(time) < precision;
     if then != now || is_racy(then.modified) || is_racy(then.changed) {
         ShadowComparison::Changed
     } else {

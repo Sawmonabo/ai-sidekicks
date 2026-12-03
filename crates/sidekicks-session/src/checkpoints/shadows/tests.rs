@@ -6,7 +6,9 @@ use std::time::Duration;
 use rstest::rstest;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::{EntryIdentity, FileFacts, VolumeId, file_facts};
+use sidekicks_platforms::{
+    EntryIdentity, FILE_CHANGE_TIME_CAN_BE_COARSE, FileFacts, VolumeId, file_facts,
+};
 use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
 
 use super::{ShadowComparison, ShadowPlaces, compare_shadow};
@@ -108,6 +110,54 @@ fn a_shadow_is_unchanged_only_when_every_fact_holds_and_none_is_racy(
     };
 
     assert_eq!(compare_shadow(&shadow, now(facts, other)), expected);
+}
+
+#[test]
+fn coarse_inode_times_cannot_hide_a_write_during_capture_or_invalidate_an_older_shadow() {
+    if !FILE_CHANGE_TIME_CAN_BE_COARSE {
+        return;
+    }
+    let scratch = tempfile::tempdir().expect("a scratch folder");
+    let path = scratch.path().join("large");
+    fs::write(&path, b"before").expect("the original bytes are written");
+    let before = file_facts(&path).expect("the original facts read");
+    let taken_at = jiff::Timestamp::from_nanosecond(TAKEN_AT_NANOSECONDS).expect("an instant");
+    let same_tick = |facts| FileFacts {
+        modified: RACY,
+        changed: RACY,
+        ..facts
+    };
+    let mut shadow = Shadow {
+        shadow_id: ShadowId::mint(),
+        session_id: session_id(),
+        path: recorded(&path),
+        content: ShadowContent::Cloned {
+            clone_path: recorded(scratch.path().join("clone")),
+            volume_id: None,
+        },
+        facts: Some(same_tick(before)),
+        taken_at,
+        time_precision: Duration::from_nanos(1),
+    };
+
+    fs::write(&path, b"latest").expect("different bytes of the same size are written");
+    let after = same_tick(file_facts(&path).expect("the current facts read"));
+    assert_eq!(
+        shadow.facts,
+        Some(after),
+        "the modeled inode times collided"
+    );
+    assert_eq!(
+        compare_shadow(&shadow, Some(after)),
+        ShadowComparison::Changed
+    );
+
+    let stable = settled(after);
+    shadow.facts = Some(stable);
+    assert_eq!(
+        compare_shadow(&shadow, Some(stable)),
+        ShadowComparison::Unchanged
+    );
 }
 
 // The capture's clock a few seconds ahead, past every time the test's writes set, so a file not
