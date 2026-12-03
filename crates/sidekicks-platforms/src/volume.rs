@@ -20,7 +20,7 @@ pub struct Volume {
 
 /// What tells one volume from another across mounts and restarts, as text a stored row keeps: on
 /// macOS the volume's UUID, uppercase and hyphenated; on Linux the mount's source, root and file
-/// system type as the mount table writes them, joined by spaces; on Windows the volume GUID path
+/// system type, plus the instance id for tmpfs; on Windows the volume GUID path
 /// (`\\?\Volume{…}\`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VolumeId(String);
@@ -68,8 +68,8 @@ pub enum VolumeIdentity {
 
 /// What tells the disk holding `path`, a real path as [`real_path`](crate::real_path) gives it,
 /// from another: its volume's id as [`read_volume`](crate::read_volume) reads it, or the share's
-/// root where the volume is a network share with no id (macOS and Windows; on Linux every volume
-/// has an id). Two paths read the same identity when they sit on one volume or one share. Fails as
+/// root where the volume is a network share with no id on macOS or Windows. Two paths read the
+/// same identity when they sit on one volume or one share. Fails as
 /// `read_volume` does, but never with `Unsupported` for a share.
 pub fn read_volume_identity(path: &Path) -> io::Result<VolumeIdentity> {
     match crate::read_volume(path) {

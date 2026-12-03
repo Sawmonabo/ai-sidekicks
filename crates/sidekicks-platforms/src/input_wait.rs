@@ -46,9 +46,3 @@ pub struct InputWaitReading {
 #[cfg(any(test, feature = "test-support"))]
 pub const SELECT_READER_SCRIPT: &str = "exec python3 -c \"import select, sys; \
      print('ready', flush=True); select.select([sys.stdin], [], [])\"";
-
-/// The same reader holding a pipe open for reading, which its wait may be on instead.
-#[cfg(all(test, unix))]
-pub(crate) const PIPE_HOLDING_SELECT_READER_SCRIPT: &str = "exec python3 -c \"import os, select, \
-     sys; read_end, write_end = os.pipe(); print('ready', flush=True); \
-     select.select([sys.stdin], [], [])\"";
