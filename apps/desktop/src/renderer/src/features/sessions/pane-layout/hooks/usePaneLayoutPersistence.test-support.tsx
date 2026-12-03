@@ -15,7 +15,7 @@ import { PANE_LAYOUT_RECORD_KEY } from "../persistence.js";
 import { usePaneLayoutPersistence } from "./usePaneLayoutPersistence.js";
 
 /** The one session every case here arranges, saves, and restores. */
-export const RESTORE_SESSION_ID = "session-restore";
+const RESTORE_SESSION_ID = "session-restore";
 
 /**
  * A saved arrangement, written through the grammar that reads it back: the kinds opened in order,

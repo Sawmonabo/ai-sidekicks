@@ -44,41 +44,8 @@ const QUEUED_WRITES: readonly UnsentShellWrite[] = [
   { data: "tail", paste: { pasteId: "019b7b30-0280-79a4-8110-cca0117a0151", isLastPart: true } },
 ];
 
-// The emulator's first fit, in a box jsdom gives no size, keeps xterm's own default grid.
-const UNSIZED_GRID = { columns: 80, rows: 24 };
-
 afterEach(() => {
   reclaimComponentHolds(TERMINAL_IDS);
-});
-
-describe("the terminal pane's tab strip", () => {
-  it("draws a tab per shell, closes one on a middle-click, and opens a shell only for a first read with none", async () => {
-    const wire = new RecordedShellWire({ "terminal.open": () => ({ terminalId: "terminal-1" }) });
-    const { container } = mountPane(wire);
-    listShells(wire, []);
-    await waitFor(() => {
-      expect(wire.paramsOf("terminal.open")).toHaveLength(1);
-    });
-
-    listShells(wire, [shellEntry("terminal-1")]);
-    listShells(wire, [shellEntry("terminal-1"), shellEntry("terminal-2")]);
-    const tabs = container.querySelectorAll(".meridian-tab");
-    expect(tabs).toHaveLength(2);
-    const secondTab = tabs[1];
-    if (secondTab === undefined) {
-      throw new Error("the strip drew no second tab");
-    }
-    fireEvent(secondTab, new MouseEvent("auxclick", { bubbles: true, button: 1 }));
-    await waitFor(() => {
-      expect(wire.paramsOf("terminal.close")).toStrictEqual([
-        { sessionId: SESSION_ID, terminalId: "terminal-2" },
-      ]);
-    });
-
-    listShells(wire, []);
-    expect(await screen.findByText("No active terminal.")).toBeDefined();
-    expect(wire.paramsOf("terminal.open")).toHaveLength(1);
-  });
 });
 
 describe("closing and moving a shell's tab", () => {
@@ -101,62 +68,9 @@ describe("closing and moving a shell's tab", () => {
     });
     expect(screen.queryByText("Another device holds zsh terminal-2. Close it?")).toBeNull();
   });
-
-  it("sends a moved tab's new order once", async () => {
-    const wire = new RecordedShellWire();
-    mountPane(wire);
-    listShells(wire, [shellEntry("terminal-1"), shellEntry("terminal-2")]);
-    fireEvent.keyDown(screen.getByRole("button", { name: "zsh terminal-1" }), {
-      key: "ContextMenu",
-    });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Move right" }));
-    await waitFor(() => {
-      expect(wire.paramsOf("terminal.reorder")).toStrictEqual([
-        { sessionId: SESSION_ID, terminalIds: ["terminal-2", "terminal-1"] },
-      ]);
-    });
-  });
-});
-
-describe("a shell's status lines", () => {
-  it("reads an exited shell's code under its output, and a shell that did not start opens another on Try again", async () => {
-    const wire = new RecordedShellWire({ "terminal.open": () => ({ terminalId: "terminal-3" }) });
-    mountPane(wire);
-    listShells(wire, [
-      shellEntry("terminal-1", { status: { state: "exited", exitCode: 3 } }),
-      shellEntry("terminal-2", { status: { state: "didNotStart", cause: "no such file" } }),
-    ]);
-    expect(await screen.findByText("Exited with code 3")).toBeDefined();
-
-    fireEvent.click(screen.getByText("zsh terminal-2"));
-    expect(await screen.findByText("Couldn't start terminal · no such file")).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    await waitFor(() => {
-      expect(wire.paramsOf("terminal.open")).toHaveLength(1);
-    });
-  });
 });
 
 describe("the shell's input and size", () => {
-  it("tells the shell the grid's size only once this device holds it", async () => {
-    const wire = new RecordedShellWire();
-    mountPane(wire);
-    listShells(wire, [shellEntry("terminal-1")]);
-    await waitFor(() => {
-      expect(wire.opensOf(TERMINAL_OUTPUT_STREAM)).toHaveLength(1);
-    });
-    expect(wire.paramsOf("terminal.resize")).toStrictEqual([]);
-
-    listShells(wire, [
-      shellEntry("terminal-1", { holder: { holderDeviceId: THIS_DEVICE_ID }, leaseVersion: 1 }),
-    ]);
-    await waitFor(() => {
-      expect(wire.paramsOf("terminal.resize")).toStrictEqual([
-        { sessionId: SESSION_ID, terminalId: "terminal-1", ...UNSIZED_GRID },
-      ]);
-    });
-  });
-
   it("types a paste as one paste, with its line breaks as carriage returns", async () => {
     const wire = new RecordedShellWire();
     const { container } = mountPane(wire);

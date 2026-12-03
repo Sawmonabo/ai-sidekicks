@@ -1,5 +1,4 @@
-// When the section reads, what makes it read again, and which answers it drops. What a served
-// answer means is in `services/reads.test.ts`, so nothing here asserts a row's members.
+// When the artifact list reads, what makes it read again, and which answers it drops.
 
 import { describe, expect, it } from "vitest";
 

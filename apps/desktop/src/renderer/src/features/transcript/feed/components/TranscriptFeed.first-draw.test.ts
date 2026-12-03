@@ -17,7 +17,11 @@ import {
 import { SessionStore } from "#renderer/store/session/store.js";
 import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
 import { TYPEFACE_WAIT_MS } from "../../hooks/useTypefacesSettled.js";
-import { SESSION_ID, openSessionStoreWithGeneralLog } from "../../logs.test-support.js";
+import {
+  SESSION_ID,
+  openSessionStoreWithGeneralLog,
+  transcriptFixtureEventId,
+} from "../../logs.test-support.js";
 import { withLaidOutViewport } from "../../viewport/controller.test-support.js";
 import {
   RowIdBody,
@@ -123,13 +127,15 @@ describe("the transcript feed — its first draw", () => {
   it("shows an already-read session with its rows, opened and switched back to", () => {
     withLaidOutViewport();
     handDocumentFonts("loaded");
-    const sessionStore = openSessionStoreWithGeneralLog(SHORT_LOG_EVENT_COUNT);
+    const sessionStore = openSessionStoreWithGeneralLog(5);
+    const undrawnRowId = transcriptFixtureEventId(2);
     // Every commit, as the mount makes it: none may show the viewport without its rows.
     const commits: { readonly isShown: boolean; readonly rowCount: number }[] = [];
     const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
     const mount = (): HTMLElement =>
       renderFeed(sessionStore, undefined, RowIdBody, {
         fixture,
+        drawsBody: (row) => row.id !== undrawnRowId,
         onCommit: (feed) => {
           commits.push({
             isShown: isShown(feed),
@@ -145,8 +151,22 @@ describe("the transcript feed — its first draw", () => {
     const switchedBackRowCount = shownRowCount(switchedBackFeed);
     advance(fixture, LOADING_NOTICE_DELAY_MS);
 
-    expect(openedRowCount).toBeGreaterThan(0);
+    expect(openedRowCount).toBe(4);
     expect(switchedBackRowCount).toBe(openedRowCount);
+    const articles = switchedBackFeed.querySelectorAll('[role="article"]');
+    expect(Array.from(articles, (row) => row.getAttribute("aria-setsize"))).toStrictEqual([
+      "4",
+      "4",
+      "4",
+      "4",
+    ]);
+    expect(Array.from(articles, (row) => row.getAttribute("aria-posinset"))).toStrictEqual([
+      "1",
+      "2",
+      "3",
+      "4",
+    ]);
+    expect(switchedBackFeed.querySelector(`[data-row-id="${undrawnRowId}"]`)).toBeNull();
     expect(commits.filter((commit) => commit.isShown && commit.rowCount === 0)).toEqual([]);
     expect(saysLoading(switchedBackFeed)).toBe(false);
   });

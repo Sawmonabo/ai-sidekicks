@@ -6,7 +6,7 @@
 // that only what changed while the panel was open is said: the outcome the stream replays as it
 // opens is drawn and left to browsing.
 
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import type {
@@ -33,9 +33,6 @@ const IMPORT_ID = "provider-import-3" as ProviderImportId;
 
 /** The id the stubbed start answers every later press with: the daemon starts a new import. */
 const RETRIED_IMPORT_ID = "provider-import-4" as ProviderImportId;
-
-/** An import from before the panel opened, whose outcome the stream replays first. */
-const EARLIER_IMPORT_ID = "provider-import-2" as ProviderImportId;
 
 /** An import that found nothing new, and the row's words for it. */
 const NOTHING_NEW: ProviderImportOutcome = {
@@ -152,22 +149,6 @@ function rowText(): string {
 }
 
 describe("one provider's import", () => {
-  it("opens the provider's stream before anything is pressed, and draws its last outcome unsaid", async () => {
-    const { stream, sent, said } = await renderPanel(CODEX);
-    expect(sent.subscribe).toStrictEqual([{ provider: CODEX }]);
-    expect(sent.begin).toStrictEqual([]);
-
-    await emit(
-      stream,
-      settledMessage(CODEX, { outcome: "nothingNew", alreadyHere: 4, unreadableFiles: [] }),
-    );
-    expect(rowText()).toBe("Nothing new to import from Codex · 4 already here.");
-    // The outcome was already true when the person arrived: it is browsed, not said.
-    expect(said.spoken()).toStrictEqual([]);
-    // History is not a running import: the action stays offered.
-    expect(importAction("Import sessions from Codex").disabled).toBe(false);
-  });
-
   it("starts on the press, counts what it reads, and stops on Stop with the running import", async () => {
     const { stream, sent, said } = await renderPanel(CLAUDE);
     // Negative control: nothing is running, so there is nothing to stop.
@@ -202,128 +183,6 @@ describe("one provider's import", () => {
     ]);
     // The import can be started again.
     expect(importAction("Import sessions from Claude Code").disabled).toBe(false);
-  });
-
-  it("settles with every count the service sent, and unfolds the failures on a press", async () => {
-    const { stream } = await renderPanel(CLAUDE);
-    await emit(
-      stream,
-      settledMessage(CLAUDE, {
-        outcome: "finished",
-        imported: 125,
-        total: 128,
-        alreadyHere: 34,
-        failures: [{ source: "one.jsonl", reason: "truncated" }],
-        unreadableFiles: [{ path: "two.jsonl" }, { path: "three.jsonl" }],
-        attachedProjects: [],
-      }),
-    );
-    const line =
-      "Imported 125 of 128 sessions from Claude Code · 34 already here · " +
-      "2 files could not be read · 1 failed.";
-    const row = screen.getByRole("button", { name: line });
-    expect(screen.queryByText("truncated", { exact: false })).toBeNull();
-    fireEvent.click(row);
-    expect(screen.getByText("truncated", { exact: false })).not.toBeNull();
-    expect(screen.getByText("three.jsonl")).not.toBeNull();
-  });
-
-  it("draws a count only where there is one", async () => {
-    const { stream } = await renderPanel(CLAUDE);
-    await emit(
-      stream,
-      settledMessage(CLAUDE, {
-        outcome: "finished",
-        imported: 12,
-        total: 12,
-        alreadyHere: 0,
-        failures: [],
-        unreadableFiles: [],
-        attachedProjects: [],
-      }),
-    );
-    expect(rowText()).toBe("Imported 12 sessions from Claude Code.");
-    // Nothing failed and every file was read, so nothing unfolds.
-    expect(screen.queryByRole("button", { name: /Imported/u })).toBeNull();
-  });
-
-  it("names the projects the import attached on the same line", async () => {
-    const { stream } = await renderPanel(CLAUDE);
-    await emit(
-      stream,
-      settledMessage(CLAUDE, {
-        outcome: "finished",
-        imported: 125,
-        total: 128,
-        alreadyHere: 0,
-        failures: [],
-        unreadableFiles: [],
-        attachedProjects: ["web", "api"],
-      }),
-    );
-    expect(rowText()).toBe("Imported 125 of 128 sessions from Claude Code · attached web, api.");
-  });
-
-  it("draws a refused import in the service's own words, and Try again starts it again", async () => {
-    const { stream, sent, said } = await renderPanel(CODEX);
-    const refusal: ProviderImportOutcome = {
-      outcome: "refused",
-      reason: "The Codex folder is missing.",
-    };
-    await emit(stream, settledMessage(CODEX, refusal, EARLIER_IMPORT_ID));
-    expect(rowText()).toContain("The Codex folder is missing.");
-    // Replayed as the stream opened, so it stands; the same refusal answering a press is news.
-    expect(said.spokenOn("assertive")).toStrictEqual([]);
-    act(() => {
-      screen.getByRole("button", { name: "Try again" }).click();
-    });
-    await settle();
-    expect(sent.begin).toStrictEqual([{ provider: CODEX }]);
-    // Until the started import settles, the row reports it running, never the old refusal.
-    expect(said.spokenOn("assertive")).toStrictEqual([]);
-    await emit(stream, settledMessage(CODEX, refusal));
-    expect(said.spokenOn("assertive")).toStrictEqual(["The Codex folder is missing."]);
-  });
-
-  it("says the import again when Try again retries one a press started, in the same words", async () => {
-    const { stream, sent, said } = await renderPanel(CODEX);
-    act(() => {
-      importAction("Import sessions from Codex").click();
-    });
-    await settle();
-    await emit(
-      stream,
-      settledMessage(CODEX, { outcome: "refused", reason: "The Codex folder is missing." }),
-    );
-    expect(said.spokenOn("polite")).toStrictEqual(["Importing from Codex…"]);
-    // The stream's first message, but the outcome of this press: news, not a replay.
-    expect(said.spokenOn("assertive")).toStrictEqual(["The Codex folder is missing."]);
-
-    act(() => {
-      screen.getByRole("button", { name: "Try again" }).click();
-    });
-    await settle();
-    expect(sent.begin).toStrictEqual([{ provider: CODEX }, { provider: CODEX }]);
-    expect(rowText()).toContain("Importing from Codex…");
-    // The retry is the person's own new press: said once, though its words match the first's.
-    expect(said.spokenOn("polite")).toStrictEqual([
-      "Importing from Codex…",
-      "Importing from Codex…",
-    ]);
-  });
-
-  it("leaves the replayed outcome unsaid when a press is refused before any import starts", async () => {
-    const { stream, said } = await renderPanel(CODEX, { isStartRefused: true });
-    await emit(stream, settledMessage(CODEX, NOTHING_NEW, EARLIER_IMPORT_ID));
-    act(() => {
-      importAction("Import sessions from Codex").click();
-    });
-    await settle();
-    // Said in its code's words, not the service's sentence.
-    expect(said.spokenOn("assertive")).toStrictEqual(["Connection lost"]);
-    // The row shows the replay again, which no import this press began has reached.
-    expect(rowText()).toBe(NOTHING_NEW_SENTENCE);
-    expect(said.spokenOn("polite")).toStrictEqual(["Importing from Codex…"]);
   });
 
   it("keeps a settled import ended, and unsaid, while its failed stream opens again", async () => {

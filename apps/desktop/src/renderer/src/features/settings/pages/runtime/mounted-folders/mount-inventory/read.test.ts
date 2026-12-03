@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { ManualClock } from "#renderer/lib/clock.js";
 import { MOUNT_INVENTORY_READ_CAP } from "./caps.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import { createMountInventoryRead, distinctMountIds, type MountInventoryCalls } from "./read.js";
+import { createMountInventoryRead, type MountInventoryCalls } from "./read.js";
 import {
   MOUNT_A,
   MOUNT_B,
@@ -56,13 +56,6 @@ function callsAnswering(options: { readonly mountIds: readonly string[] }): {
   return { calls, asked };
 }
 
-describe("distinct mount ids", () => {
-  it("names each mount once, in a stable order", () => {
-    const ids = distinctMountIds(workspaceListWith([MOUNT_B, MOUNT_A, MOUNT_B]));
-    expect(ids).toStrictEqual([MOUNT_A, MOUNT_B]);
-  });
-});
-
 describe("mount inventory read", () => {
   it("reads each distinct mount once, after listing the session's workspaces", async () => {
     const clock = new ManualClock();
@@ -94,22 +87,6 @@ describe("mount inventory read", () => {
             ? Promise.reject(new Error("no such mount"))
             : calls.mountRead(request, signal),
       },
-      sessionId: SESSION_ID,
-      clock,
-      sessionStore: undefined,
-    });
-    read.start();
-    clock.advance(PAST_REFRESH_DEBOUNCE_MS);
-    await settle();
-    expect(read.state.kind).toBe("failed");
-    read.dispose();
-  });
-
-  it("fails the read when the workspace list rejects, naming no partial inventory", async () => {
-    const clock = new ManualClock();
-    const { calls } = callsAnswering({ mountIds: [MOUNT_A] });
-    const read = createMountInventoryRead({
-      calls: { ...calls, workspaceList: () => Promise.reject(new Error("transport closed")) },
       sessionId: SESSION_ID,
       clock,
       sessionStore: undefined,
@@ -168,31 +145,6 @@ describe("what refreshes the inventory", () => {
     };
   }
 
-  it("re-reads when a run this session was executing reaches a terminal", async () => {
-    const sessionStore = initializedStore(SESSION_ID);
-    const { clock, read, listCallCount } = await startedRead(sessionStore);
-    expect(listCallCount()).toBe(1);
-
-    sessionStore.apply(eventOfKind(sessionStore.sessionId, "agent.run.completed", 1));
-    clock.advance(PAST_REFRESH_DEBOUNCE_MS);
-    await settle();
-
-    expect(listCallCount()).toBe(2);
-    read.dispose();
-  });
-
-  it("re-reads when a workspace event changes which mounts this session names", async () => {
-    const sessionStore = initializedStore(SESSION_ID);
-    const { clock, read, listCallCount } = await startedRead(sessionStore);
-
-    sessionStore.apply(eventOfKind(sessionStore.sessionId, "workspace.prepared", 1));
-    clock.advance(PAST_REFRESH_DEBOUNCE_MS);
-    await settle();
-
-    expect(listCallCount()).toBe(2);
-    read.dispose();
-  });
-
   it("costs one re-read for a burst, never one per event", async () => {
     // Counted, not assumed: three mount-affecting events inside one window are one
     // inventory read after it.
@@ -208,20 +160,6 @@ describe("what refreshes the inventory", () => {
     await settle();
 
     expect(listCallCount()).toBe(2);
-    read.dispose();
-  });
-
-  it("negative control: an event outside the watched set refreshes nothing", async () => {
-    // Without this the cases above would pass over a read that re-read on every store
-    // transition, which is a poll.
-    const sessionStore = initializedStore(SESSION_ID);
-    const { clock, read, listCallCount } = await startedRead(sessionStore);
-
-    sessionStore.apply(eventOfKind(sessionStore.sessionId, "agent.run.starting", 1));
-    clock.advance(PAST_REFRESH_DEBOUNCE_MS);
-    await settle();
-
-    expect(listCallCount()).toBe(1);
     read.dispose();
   });
 

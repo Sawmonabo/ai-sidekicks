@@ -1,11 +1,3 @@
-// Transcript-row builders for this subtree's co-located tests. Every row is a real
-// `ProjectedTranscriptRow` under the contract's discriminated union, so a test never asserts
-// against a shape the daemon cannot send.
-
-import {
-  TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE,
-  TRANSCRIPT_RUN_LIFECYCLE_CATEGORY,
-} from "@ai-sidekicks/contracts/transcript/row";
 import type { EventCategory } from "@ai-sidekicks/contracts/event/envelope";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { EventCursor, SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -52,36 +44,6 @@ export function userMessageRow(input: {
     category: "interactiveRequest",
     payload: { sessionId: FIXTURE_SESSION_ID, actor: "user", message: input.message },
   });
-}
-
-/** The `rollbackBoundary` arm, whose payload is the typed `AgentRunRolledBackEvent`. */
-export function rollbackBoundaryRow(
-  input: Omit<FixtureRowInput, "type" | "category"> & {
-    readonly runId: string;
-    readonly position: number;
-    readonly runVersion?: number;
-    /**
-     * The rewind cutoff, which is not the boundary row's own position. Defaults to the row's
-     * position; cases override it where the boundary sits later than the turn it rewound to.
-     */
-    readonly targetPosition?: number;
-  },
-): ProjectedTranscriptRow {
-  return {
-    ...commonFields({ ...input, type: TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE }),
-    category: TRANSCRIPT_RUN_LIFECYCLE_CATEGORY,
-    type: TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE,
-    kind: "rollbackBoundary",
-    runId: input.runId as RunId,
-    position: input.position,
-    epoch: 0,
-    payload: {
-      sessionId: FIXTURE_SESSION_ID,
-      runId: input.runId as RunId,
-      runVersion: input.runVersion ?? 1,
-      targetPosition: input.targetPosition ?? input.position,
-    },
-  };
 }
 
 /** What every builder takes, beyond what its own arm requires. */

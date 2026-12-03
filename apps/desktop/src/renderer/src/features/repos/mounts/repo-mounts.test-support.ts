@@ -23,24 +23,6 @@ import type { RepoWorkspaceRow } from "./reading.js";
 
 const trackedReaders: RepoMountsReader[] = [];
 
-/** The accessible names of one confirmation's trigger and its two answers. */
-export interface ConfirmationButtonNames {
-  readonly trigger: string;
-  readonly confirm: string;
-  readonly cancel: string;
-}
-
-/**
- * The presses one alert-dialog confirmation takes, read off `document` (the popup is portaled).
- */
-export interface ConfirmationPresses {
-  /** The card's own trigger, which the sent state disables. */
-  readonly trigger: () => HTMLButtonElement | null;
-  readonly pressOpen: () => Promise<void>;
-  readonly pressConfirm: () => Promise<void>;
-  readonly pressCancel: () => Promise<void>;
-}
-
 /** The presses of the confirmation whose buttons carry these names. */
 export function confirmationPresses(names: ConfirmationButtonNames): ConfirmationPresses {
   const button = (name: string): HTMLButtonElement | null =>
@@ -62,12 +44,6 @@ export function confirmationPresses(names: ConfirmationButtonNames): Confirmatio
       await press(names.cancel);
     },
   };
-}
-
-/** Hold a reader a case built itself, so the teardown reaches it too. */
-export function trackReader(reader: RepoMountsReader): RepoMountsReader {
-  trackedReaders.push(reader);
-  return reader;
 }
 
 /** Dispose every reader this file's cases opened. One `afterEach` per suite. */
@@ -103,6 +79,30 @@ export async function settle(clock: ManualClock, reader: RepoMountsReader): Prom
   }
 }
 
+/** The accessible names of one confirmation's trigger and its two answers. */
+interface ConfirmationButtonNames {
+  readonly trigger: string;
+  readonly confirm: string;
+  readonly cancel: string;
+}
+
+/**
+ * The presses one alert-dialog confirmation takes, read off `document` (the popup is portaled).
+ */
+interface ConfirmationPresses {
+  /** The card's own trigger, which the sent state disables. */
+  readonly trigger: () => HTMLButtonElement | null;
+  readonly pressOpen: () => Promise<void>;
+  readonly pressConfirm: () => Promise<void>;
+  readonly pressCancel: () => Promise<void>;
+}
+
+/** Hold a reader a case built itself, so the teardown reaches it too. */
+function trackReader(reader: RepoMountsReader): RepoMountsReader {
+  trackedReaders.push(reader);
+  return reader;
+}
+
 /**
  * Overrides as a case writes them. Wire ids are branded and tests never mint one, so this
  * loosens the branded ids to `string` alone; every union member and nested shape stays exact.
@@ -114,15 +114,25 @@ type WireOverrides<TRecord> = { readonly [Member in keyof TRecord]?: Unbranded<T
 export const SESSION_ID = "session-repos";
 
 /** The root a mount resolves to. */
-export const CANONICAL_ROOT = "/Users/dev/code/ai-sidekicks";
+const CANONICAL_ROOT = "/Users/dev/code/ai-sidekicks";
 
 /** The deeper path a user entered, which resolves to the canonical root. */
 const ENTERED_PATH = "/Users/dev/code/ai-sidekicks/packages/contracts";
 
+/** One workspace row as the workspace list reads it, in the mode most cases want. */
+export function workspaceRow(overrides: WireOverrides<RepoWorkspaceRow> = {}): RepoWorkspaceRow {
+  return {
+    id: "workspace-sidekicks",
+    repoMountId: "mount-sidekicks",
+    executionMode: "boundRoot",
+    state: "ready",
+    fsRoot: CANONICAL_ROOT,
+    ...overrides,
+  } as RepoWorkspaceRow;
+}
+
 /** One mount as the wire reads it, healthy and attached unless a case says otherwise. */
-export function buildMount(
-  overrides: WireOverrides<RepoMountReadResponse> = {},
-): RepoMountReadResponse {
+function buildMount(overrides: WireOverrides<RepoMountReadResponse> = {}): RepoMountReadResponse {
   return {
     id: "mount-sidekicks",
     machineId: "machine-workstation",
@@ -139,20 +149,8 @@ export function buildMount(
   } as RepoMountReadResponse;
 }
 
-/** One workspace row as the workspace list reads it, in the mode most cases want. */
-export function workspaceRow(overrides: WireOverrides<RepoWorkspaceRow> = {}): RepoWorkspaceRow {
-  return {
-    id: "workspace-sidekicks",
-    repoMountId: "mount-sidekicks",
-    executionMode: "boundRoot",
-    state: "ready",
-    fsRoot: CANONICAL_ROOT,
-    ...overrides,
-  } as RepoWorkspaceRow;
-}
-
 /** One worktree the app made, as the wire reads it. */
-export function worktreeRecord(overrides: WireOverrides<AppMadeWorktree> = {}): AppMadeWorktree {
+function worktreeRecord(overrides: WireOverrides<AppMadeWorktree> = {}): AppMadeWorktree {
   return {
     madeBy: "app",
     worktreeId: "worktree-01",
@@ -187,19 +185,19 @@ export const DRIFTED_MOUNT_ID = "mount-drifted";
 export const HEALTHY_WORKSPACE_ID = "workspace-sidekicks";
 
 /** The project the healthy mount belongs to. */
-export const HEALTHY_PROJECT_ID = "project-sidekicks";
+const HEALTHY_PROJECT_ID = "project-sidekicks";
 
 /** The project the unreachable mount belongs to. */
-export const UNREACHABLE_PROJECT_ID = "project-notes";
+const UNREACHABLE_PROJECT_ID = "project-notes";
 
 /** The project the drifted mount belongs to. */
-export const DRIFTED_PROJECT_ID = "project-moved";
+const DRIFTED_PROJECT_ID = "project-moved";
 
 /**
  * The three mounts a session holds, each of its own project: healthy, unreachable, and no longer
  * the repository.
  */
-export const MOUNTS: readonly RepoMountReadResponse[] = [
+const MOUNTS: readonly RepoMountReadResponse[] = [
   buildMount({ id: HEALTHY_MOUNT_ID }),
   buildMount({
     id: UNREACHABLE_MOUNT_ID,

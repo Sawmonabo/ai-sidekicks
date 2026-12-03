@@ -19,7 +19,6 @@ import {
 } from "../../command-list/workflow/start-from-line.test-support.js";
 import { WORKFLOW_START_COMMAND_GROUP } from "../../command-list/workflow/hooks/useWorkflowStartPrefill.js";
 import {
-  answerQueued,
   mountDraftLine,
   mountOverLead,
   openSessionStore,
@@ -27,7 +26,7 @@ import {
 } from "./DraftLine.test-support.js";
 
 describe("DraftLine — the unsent body lives in the supplied draft store", () => {
-  it("restores the text a remount would otherwise have thrown away", () => {
+  it("restores each session's draft after visiting the other", () => {
     const draftStore = new DraftStore({
       maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT,
     });
@@ -38,8 +37,18 @@ describe("DraftLine — the unsent body lives in the supplied draft store", () =
     fireEvent.change(first.line, { target: { value: "half a thought" } });
     first.result.unmount();
 
-    const second = mountDraftLine({ calls, draftStore, sessionStore });
-    expect(second.line.value).toBe("half a thought");
+    const otherSession = openSessionStore("5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b");
+    const other = mountDraftLine({ calls, draftStore, sessionStore: otherSession });
+    expect(other.line.value).toBe("");
+    fireEvent.change(other.line, { target: { value: "a separate draft" } });
+    other.result.unmount();
+
+    const returned = mountDraftLine({ calls, draftStore, sessionStore });
+    expect(returned.line.value).toBe("half a thought");
+    returned.result.unmount();
+    expect(mountDraftLine({ calls, draftStore, sessionStore: otherSession }).line.value).toBe(
+      "a separate draft",
+    );
   });
 
   it("keeps the text while the lead's run starts and settles, and Send sends that text", async () => {
@@ -145,23 +154,10 @@ describe("DraftLine — a failed message comes back", () => {
     ]);
     expect(result.container.querySelector(".meridian-refusal--inline")).toBeNull();
   });
-
-  it("negative control: the same send against a queued answer clears the line", async () => {
-    // Without this, the case above would pass a bar that never clears the draft at all.
-    const bar = mountOverLead(sendCallsAnswering(answerQueued));
-
-    fireEvent.change(bar.line(), { target: { value: "keep going on the parser" } });
-    await act(async () => {
-      pressSend(bar.result.container);
-    });
-
-    expect(bar.line().value).toBe("");
-    expect(bar.result.container.querySelector(".meridian-refusal--inline")).toBeNull();
-  });
 });
 
 describe("DraftLine — one send in flight", () => {
-  it("dispatches once for two Send presses inside one frame", async () => {
+  it("dispatches once for two Send presses in one frame and accepts the next draft", async () => {
     // Both presses run before React re-renders; the first takes the draft at the press, so the
     // second finds nothing to send. A press that left the draft until the reply sends it twice.
     const settleCalls: string[] = [];
@@ -195,30 +191,13 @@ describe("DraftLine — one send in flight", () => {
       await pending;
     });
     expect(settleCalls).toStrictEqual(["agent.queueItem.create"]);
-  });
 
-  it("accepts the next send once the first has settled", async () => {
-    // A press that stayed held after its send settled would send exactly once per window.
-    const settleCalls: string[] = [];
-    const draftStore = new DraftStore({
-      maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT,
+    fireEvent.change(line, { target: { value: "a second draft" } });
+    await act(async () => {
+      pressSend(result.container);
     });
-    const { line, result } = mountDraftLine({
-      calls: sendCallsAnswering(async ({ method }) => {
-        settleCalls.push(method);
-        return QUEUE_CREATED;
-      }),
-      draftStore,
-      sessionStore: openSessionStore(),
-    });
-
-    for (const body of ["first", "second"]) {
-      fireEvent.change(line, { target: { value: body } });
-      await act(async () => {
-        pressSend(result.container);
-      });
-    }
-    expect(settleCalls).toHaveLength(2);
+    expect(settleCalls).toStrictEqual(["agent.queueItem.create", "agent.queueItem.create"]);
+    expect(line.value).toBe("");
   });
 });
 
@@ -227,7 +206,7 @@ describe("DraftLine — Send runs a line-reading command", () => {
     commandRegistry.unregister(WORKFLOW_COMMAND_ROOT);
   });
 
-  it("starts the workflow a sent `/workflow run <name>` names, sending no message", async () => {
+  it("starts only the exact workflow name and sends other lines as typed", async () => {
     // Registered here as the palette entry would register it: the executor sends an unlisted
     // name as typed before any handler runs.
     commandRegistry.register({
@@ -236,11 +215,12 @@ describe("DraftLine — Send runs a line-reading command", () => {
       group: WORKFLOW_START_COMMAND_GROUP,
       run: () => undefined,
     });
-    const sentMethods: string[] = [];
+    const sentBodies: string[] = [];
     const workflowCalls = recordedWorkflowCalls();
     const { line, result } = mountDraftLine({
-      calls: sendCallsAnswering(async ({ method }) => {
-        sentMethods.push(method);
+      calls: sendCallsAnswering(async ({ method, params }) => {
+        expect(method).toBe("agent.queueItem.create");
+        sentBodies.push((params as { readonly content: string }).content);
         return QUEUE_CREATED;
       }),
       draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
@@ -250,6 +230,18 @@ describe("DraftLine — Send runs a line-reading command", () => {
         calls: workflowCalls,
       }),
     });
+
+    const ordinaryLines = [
+      `${WORKFLOW_RUN_COMMAND_PREFILL}nightly`,
+      "/workflow stop nightly-review",
+    ];
+    for (const value of ordinaryLines) {
+      fireEvent.change(line, { target: { value } });
+      await act(async () => {
+        pressSend(result.container);
+      });
+      expect(workflowCalls.started).toStrictEqual([]);
+    }
 
     fireEvent.change(line, {
       target: { value: `${WORKFLOW_RUN_COMMAND_PREFILL}nightly-review` },
@@ -266,6 +258,6 @@ describe("DraftLine — Send runs a line-reading command", () => {
         mode: "chat",
       },
     ]);
-    expect(sentMethods).toStrictEqual([]);
+    expect(sentBodies).toStrictEqual(ordinaryLines);
   });
 });

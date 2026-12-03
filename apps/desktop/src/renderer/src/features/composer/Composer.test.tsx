@@ -20,7 +20,7 @@ afterEach(() => {
   commandRegistry.unregister(WORKFLOW_COMMAND_ROOT);
 });
 
-function mountComposerWithLine(text: string): HTMLTextAreaElement {
+function mountComposerLine(): HTMLTextAreaElement {
   const draftStore = new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT });
   const bridge = inertBridge();
   const { container } = render(
@@ -37,39 +37,28 @@ function mountComposerWithLine(text: string): HTMLTextAreaElement {
   if (!(line instanceof HTMLTextAreaElement)) {
     throw new Error("the composer drew no draft line");
   }
-  fireEvent.change(line, { target: { value: text } });
-  act(() => {
-    readComposerCommands(DEFAULT_ROUTE).invoke(WORKFLOW_COMMAND_ROOT);
-  });
   return line;
 }
 
 describe("the palette's workflow entry over unsent words", () => {
-  it("asks above the draft and replaces the words only once the person says so", () => {
-    const line = mountComposerWithLine("ship the parser fix");
-
-    expect(line.value).toBe("ship the parser fix");
+  it("protects the text typed just before the command until replacement is confirmed", () => {
+    const line = mountComposerLine();
+    act(() => {
+      fireEvent.change(line, { target: { value: "ship the parser fix" } });
+      readComposerCommands(DEFAULT_ROUTE).invoke(WORKFLOW_COMMAND_ROOT);
+    });
     const question = screen.getByRole("group", { name: "Replace the draft" });
-    expect(question.querySelector("p")?.textContent).toBe(
-      "Replace the unsent message with /workflow run?",
-    );
-    expect(
-      within(question)
-        .getAllByRole("button")
-        .map((button) => button.textContent),
-    ).toEqual(["Cancel", "Replace"]);
-    fireEvent.click(within(question).getByRole("button", { name: "Replace" }));
-
-    expect(line.value).toBe("/workflow run ");
-    expect(screen.queryByRole("group", { name: "Replace the draft" })).toBeNull();
-  });
-
-  it("keeps the words when the person cancels", () => {
-    const line = mountComposerWithLine("ship the parser fix");
-
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-
     expect(line.value).toBe("ship the parser fix");
+    fireEvent.click(within(question).getByRole("button", { name: "Cancel" }));
+    expect(line.value).toBe("ship the parser fix");
+    expect(screen.queryByRole("group", { name: "Replace the draft" })).toBeNull();
+
+    act(() => {
+      readComposerCommands(DEFAULT_ROUTE).invoke(WORKFLOW_COMMAND_ROOT);
+    });
+    const reopened = screen.getByRole("group", { name: "Replace the draft" });
+    fireEvent.click(within(reopened).getByRole("button", { name: "Replace" }));
+    expect(line.value).toBe("/workflow run ");
     expect(screen.queryByRole("group", { name: "Replace the draft" })).toBeNull();
   });
 });

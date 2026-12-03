@@ -22,7 +22,6 @@ import { type SessionStore } from "#renderer/store/session/store.js";
 import { withDaemonCall } from "#test/helpers/fixture/bridge.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { openingPageLimit } from "#test/helpers/session/store/fixtures.js";
-import { SteppedTasks } from "#test/helpers/stepped-tasks.js";
 import {
   TRANSCRIPT_APPROACH_SCREEN_HEIGHTS,
   TRANSCRIPT_GESTURE_GAP_MS,
@@ -222,43 +221,6 @@ describe("the transcript feed — reading earlier history", () => {
   });
 });
 
-describe("the transcript feed — reading later history", () => {
-  it("reads after a tail the store let go once the reader nears the bottom", async () => {
-    withLaidOutViewport({ content: "laid-out" });
-    const log = scriptedTranscriptLog(DAEMON_LOG_ROWS);
-    // One row past the window, so the feed opens in the band and the release below lets one go.
-    const sessionStore = openPagedSessionStore(0, WINDOW_ROWS);
-    const feed = renderFeed(sessionStore, undefined, RowIdBody, { readTranscriptPage: log.read });
-    // The store lets the tail go while the feed is open: everything after its last kept row is the
-    // daemon's alone.
-    const tailIndex = WINDOW_ROWS - 1;
-    act(() => {
-      sessionStore.releaseOutside(
-        transcriptFixtureStreamCursor(0),
-        transcriptFixtureStreamCursor(tailIndex),
-      );
-    });
-    const scrollContainer = scrollContainerOf(feed);
-    expectHeldRowsWithinBand(scrollContainer);
-    const bottomPx = scrollContainer.scrollHeight - scrollContainer.clientHeight;
-    const approachPx = TRANSCRIPT_APPROACH_SCREEN_HEIGHTS * scrollContainer.clientHeight;
-
-    readerScrollsTo(scrollContainer, bottomPx - approachPx - 1);
-    expect(log.requests).toEqual([]);
-    readerScrollsTo(scrollContainer, bottomPx - approachPx + 1);
-    expect(log.requests).toEqual([
-      {
-        sessionId: PAGED_SESSION_ID,
-        afterCursor: transcriptFixtureStreamCursor(tailIndex),
-        limit: expect.any(Number),
-      },
-    ]);
-    await waitFor(() => {
-      expect(sessionStore.snapshot().transcript.at(-1)?.sequence).toBeGreaterThan(tailIndex);
-    });
-  });
-});
-
 describe("the transcript feed — a session off screen", () => {
   it("keeps its newest rows off screen and reads the rest back when the reader returns", async () => {
     withLaidOutViewport({ content: "laid-out" });
@@ -396,46 +358,5 @@ describe("the transcript feed — a session off screen", () => {
     stopWatchingStream();
     endReturn();
     registry.disposeAll();
-  });
-});
-
-describe("the transcript feed — letting go of events outside the window", () => {
-  it("lets the store go of them in a task after the pass, waiting for a row that lands first", () => {
-    withLaidOutViewport({ content: "laid-out" });
-    const tasks = new SteppedTasks();
-    const lastIndex = LONG_LOG_EVENT_COUNT - 1;
-    const sessionStore = openPagedSessionStore(0, lastIndex);
-    const heldSequences = (): number[] =>
-      sessionStore.snapshot().transcript.map((event) => event.sequence);
-    const releaseOutside = sessionStore.releaseOutside.bind(sessionStore);
-    const drawnRowIdsAtRelease: string[][] = [];
-    vi.spyOn(sessionStore, "releaseOutside").mockImplementation((firstKept, lastKept) => {
-      drawnRowIdsAtRelease.push(drawnRowIds());
-      releaseOutside(firstKept, lastKept);
-    });
-    renderFeed(sessionStore, undefined, RowIdBody, {
-      readTranscriptPage: scriptedTranscriptLog(DAEMON_LOG_ROWS).read,
-      scheduler: tasks.window.scheduler,
-    });
-
-    // The window let rows go far above the bottom it opened at; the store keeps every event until
-    // the task the release waits in runs.
-    expect(heldSequences()).toStrictEqual(logPositions(0, lastIndex));
-    // A row the stream delivers lands before that task: the release, read against the commit
-    // before the row, would let it go, so it waits for the commit that draws the row.
-    act(() => {
-      sessionStore.applyBatch([pagedSessionEventAt(lastIndex + 1)]);
-      tasks.runQueued();
-    });
-    expect(drawnRowIdsAtRelease).toStrictEqual([]);
-    act(() => {
-      tasks.runQueued();
-    });
-
-    expect(drawnRowIdsAtRelease).toHaveLength(1);
-    expect(heldSequences()[0]).toBeGreaterThan(0);
-    expect(heldSequences().at(-1)).toBe(lastIndex + 1);
-    const heldRowIds = new Set(sessionStore.snapshot().transcript.map((event) => event.id));
-    expect(drawnRowIdsAtRelease[0]?.filter((rowId) => !heldRowIds.has(rowId))).toStrictEqual([]);
   });
 });

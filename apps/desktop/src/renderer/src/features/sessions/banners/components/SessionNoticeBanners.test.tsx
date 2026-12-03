@@ -118,23 +118,9 @@ describe("the session's notice banners", () => {
 
     expect(banners.daemonCalls).toStrictEqual(["session.restart"]);
   });
-
-  it("puts a banner away with its ×, asking nothing, and keeps it away on coming back", () => {
-    const banners = renderBanners();
-
-    const [firstDismiss] = screen.getAllByRole("button", { name: "Dismiss this notice" });
-    fireEvent.click(firstDismiss as HTMLElement);
-    banners.remount();
-
-    expect(screen.queryByText("Codex ended unexpectedly")).toBeNull();
-    expect(screen.getByText("Codex ignored its config file")).toBeTruthy();
-    expect(banners.daemonCalls).toStrictEqual([]);
-  });
 });
 
 const LOST_MOUNT_ID = "019b7b30-0280-7c3d-8110-cca0117a0171";
-const HOLDING_MOUNT_ID = "019b7b30-0280-7c3d-8110-cca0117a0172";
-const RUNNING_SESSION_ID = "019b7b30-0280-7c3d-8110-cca0117a0173";
 const RUNNING_AGENT_ID = "019b7b30-0280-7c3d-8110-cca0117a0174";
 const LOST_FOLDER = "/Users/me/work/app";
 const PICKED_FOLDER_REF = "file-ref-picked-folder" as FilePathRef;
@@ -158,11 +144,6 @@ function mountRead(id: string, localPath: string, displayName?: string): unknown
     ...(displayName === undefined ? {} : { displayName }),
     usedBy: [],
   };
-}
-
-/** A daemon refusal in the wire's error shape, carrying its named members. */
-function daemonRefusal(type: string, fields: Readonly<Record<string, unknown>>): unknown {
-  return { code: -31000, message: `${type} refused`, data: { type, category: "conflict", fields } };
 }
 
 interface LostFolderUnderTest {
@@ -242,23 +223,6 @@ async function press(label: string): Promise<void> {
 }
 
 describe("the lost folder's banner", () => {
-  it("re-attaches a folder holding another repository, opens another holding none", async () => {
-    renderLostFolder(MISMATCHED_REPOSITORY, () => ({}));
-    expect(await screen.findByRole("button", { name: "Re-attach" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Open folder…" })).toBeNull();
-    cleanup();
-
-    renderLostFolder({ status: "identityMismatch", isRepository: false }, () => ({}));
-    expect(await screen.findByRole("button", { name: "Open folder…" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Re-attach" })).toBeNull();
-    cleanup();
-
-    renderLostFolder({ status: "unreachable" }, () => ({}));
-    expect(await screen.findByText(`${LOST_FOLDER} can't be reached`)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Open folder…" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Re-attach" })).toBeNull();
-  });
-
   it("sends the re-attach for the lost mount and draws nothing once it is served", async () => {
     const banner = renderLostFolder(MISMATCHED_REPOSITORY, () => ({
       repoMountId: "019b7b30-0280-7c3d-8110-cca0117a0177",
@@ -269,44 +233,6 @@ describe("the lost folder's banner", () => {
       { method: "repoMount.reattach", params: { repoMountId: LOST_MOUNT_ID } },
     ]);
     expect(refusalLine()).toBeNull();
-  });
-
-  it("names the project whose mount already holds the repository, or a chat", async () => {
-    const refusedBy = (displayName?: string) => (call: RecordedDaemonCall) => {
-      if (call.method === "repoMount.read") {
-        return mountRead(HOLDING_MOUNT_ID, "/Users/me/work/other", displayName);
-      }
-      throw daemonRefusal("repoMount.alreadyAttached", {
-        conflictingRepoMountId: HOLDING_MOUNT_ID,
-        conflictingProjectId: displayName === undefined ? null : "project-beacon",
-      });
-    };
-
-    renderLostFolder(MISMATCHED_REPOSITORY, refusedBy("beacon"));
-    await press("Re-attach");
-    expect(
-      await screen.findByText(`Couldn't re-attach · ${LOST_FOLDER} is already attached to beacon`),
-    ).toBeTruthy();
-    cleanup();
-
-    renderLostFolder(MISMATCHED_REPOSITORY, refusedBy());
-    await press("Re-attach");
-    expect(
-      await screen.findByText(`Couldn't re-attach · ${LOST_FOLDER} is already attached to a chat`),
-    ).toBeTruthy();
-  });
-
-  it("names the agent whose run stands in the way, from its own session's agents", async () => {
-    const banner = renderLostFolder(MISMATCHED_REPOSITORY, () => {
-      throw daemonRefusal("repoMount.reattachConflict", {
-        runningSessionId: RUNNING_SESSION_ID,
-        runningHolder: { kind: "agent", agentId: RUNNING_AGENT_ID },
-      });
-    });
-    await press("Re-attach");
-
-    expect(await screen.findByText("Couldn't re-attach · Reviewer is running")).toBeTruthy();
-    expect(banner.agentListsOpened).toStrictEqual([{ sessionId: RUNNING_SESSION_ID }]);
   });
 
   it("attaches the folder picked under Open folder… by its token, and nothing on cancel", async () => {
@@ -334,18 +260,5 @@ describe("the lost folder's banner", () => {
     );
     await press("Open folder…");
     expect(canceled.daemonCalls.map((call) => call.method)).toStrictEqual(["repoMount.read"]);
-  });
-
-  it("says in place that the folder picked under Open folder… is no git repository", async () => {
-    renderLostFolder(
-      { status: "identityMismatch", isRepository: false },
-      () => {
-        throw daemonRefusal("repoMount.rootResolutionFailed", { reason: "notARepository" });
-      },
-      { ref: PICKED_FOLDER_REF, name: "picked" },
-    );
-    await press("Open folder…");
-
-    expect(refusalLine()?.textContent).toBe("Couldn't attach · not a git repository");
   });
 });

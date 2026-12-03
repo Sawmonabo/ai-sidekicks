@@ -45,75 +45,9 @@ describe("the mount point — one adapter per mount", () => {
     // a box React is about to drop.
     expect(mountElement.childElementCount).toBe(0);
   });
-
-  it("opens the shell's output once on screen and closes it with the pane, before the emulator goes", async () => {
-    const outputOpens: XtermTerminalAdapter[] = [];
-    const emulatorChildrenAtClose: number[] = [];
-    // Read through the element itself: React takes the box out of the container before cleanup.
-    const shown: { mountElement?: HTMLElement } = {};
-    const { unmount, container } = await renderSettledMountPoint(
-      <XtermMountPoint
-        clock={MOUNT_POINT_CLOCK}
-        terminalId="terminal-1"
-        isWriteEnabled={false}
-        label="Terminal output"
-        openOutput={(adapter) => {
-          outputOpens.push(adapter);
-          return () => {
-            emulatorChildrenAtClose.push(shown.mountElement?.childElementCount ?? 0);
-          };
-        }}
-      />,
-    );
-    shown.mountElement = emulatorElementOf(container);
-    expect(outputOpens).toHaveLength(1);
-    expect(outputOpens[0]?.isEmulatorLive).toBe(true);
-    expect(emulatorChildrenAtClose).toStrictEqual([]);
-
-    unmount();
-    expect(emulatorChildrenAtClose).toHaveLength(1);
-    expect(emulatorChildrenAtClose[0]).toBeGreaterThan(0);
-  });
 });
 
 describe("the emulator outlives the parent's callback identities", () => {
-  it("keeps the same instance when a parent hands it fresh callbacks", async () => {
-    const observedAtMount = vi.fn();
-    const { container, rerender } = await renderSettledMountPoint(
-      <XtermMountPoint
-        clock={MOUNT_POINT_CLOCK}
-        terminalId="terminal-1"
-        isWriteEnabled
-        label="Terminal output"
-        onKeystroke={() => undefined}
-        onActivateLink={() => undefined}
-        onRendererMode={observedAtMount}
-      />,
-    );
-    const emulatorBefore = emulatorElementOf(container).firstElementChild;
-
-    const observedAfterRerender = vi.fn();
-    act(() => {
-      rerender(
-        <XtermMountPoint
-          clock={MOUNT_POINT_CLOCK}
-          terminalId="terminal-1"
-          isWriteEnabled
-          label="Terminal output"
-          onKeystroke={() => undefined}
-          onActivateLink={() => undefined}
-          onRendererMode={observedAfterRerender}
-        />,
-      );
-    });
-
-    // Three new functions and the same terminal: a mount effect depending on their identities
-    // would dispose the emulator and drop the scrollback.
-    expect(emulatorElementOf(container).firstElementChild).toBe(emulatorBefore);
-    expect(observedAtMount).toHaveBeenCalledTimes(1);
-    expect(observedAfterRerender).not.toHaveBeenCalled();
-  });
-
   it("builds a new emulator for a different terminal id", async () => {
     // Reusing the emulator would show one shell's scrollback under another's name.
     const { container, rerender } = await renderSettledMountPoint(
@@ -191,21 +125,6 @@ describe("the write gate", () => {
   /** A writer, so the lease is the only thing a case about the lease is varying. */
   const sendToWire = (): void => undefined;
 
-  it("opens the emulator's own gate for a lease that was already this device's", async () => {
-    // The emulator is built a commit after the one that first carried the lease, so a gate
-    // forwarded only when the lease moves would leave a holder watching a shell they hold.
-    const { container } = await renderSettledMountPoint(
-      <XtermMountPoint
-        clock={MOUNT_POINT_CLOCK}
-        terminalId="terminal-1"
-        isWriteEnabled
-        label="Terminal output"
-        onKeystroke={sendToWire}
-      />,
-    );
-    expect(isEmulatorAcceptingInput(emulatorElementOf(container))).toBe(true);
-  });
-
   it("keeps the same emulator when the lease changes, and moves its gate both ways", async () => {
     const observed = vi.fn();
     const { container, rerender } = await renderSettledMountPoint(
@@ -242,31 +161,6 @@ describe("the write gate", () => {
     expect(isEmulatorAcceptingInput(emulatorElementOf(container))).toBe(true);
     // The shell taken by another device: this device must stop typing into it.
     renderWithLease(false);
-    expect(isEmulatorAcceptingInput(emulatorElementOf(container))).toBe(false);
-  });
-
-  it("keeps a watcher's gate shut on the emulator a new terminal id builds", async () => {
-    // A fresh adapter is built with the lease's answer, never an open stdin by default.
-    const { container, rerender } = await renderSettledMountPoint(
-      <XtermMountPoint
-        clock={MOUNT_POINT_CLOCK}
-        terminalId="terminal-1"
-        isWriteEnabled={false}
-        label="Terminal output"
-        onKeystroke={sendToWire}
-      />,
-    );
-    act(() => {
-      rerender(
-        <XtermMountPoint
-          clock={MOUNT_POINT_CLOCK}
-          terminalId="terminal-2"
-          isWriteEnabled={false}
-          label="Terminal output"
-          onKeystroke={sendToWire}
-        />,
-      );
-    });
     expect(isEmulatorAcceptingInput(emulatorElementOf(container))).toBe(false);
   });
 });

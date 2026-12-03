@@ -18,7 +18,6 @@ import {
 } from "./element-motion.test-support.js";
 import { PaneGeometryPublisher } from "./publisher.js";
 import { PAGE_HOST_REFUSAL_ORIGIN, type PageHost } from "./page-host.js";
-import type { PaneRect } from "./pane.js";
 import {
   elementWithRect,
   moveElementRect,
@@ -118,45 +117,31 @@ describe("PaneGeometryPublisher — the theme source", () => {
   });
 });
 
-// Which ancestors clip is `lib/clipping-ancestors.ts`'s suite; this is what the publisher does
-// with one.
-describe("PaneGeometryPublisher — a clipping ancestor narrows the published rect", () => {
+describe("PaneGeometryPublisher — clipping the native view", () => {
   afterEach(() => {
-    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  /**
-   * Reports one computed `overflow` for one element and `visible` for every other. Scoped,
-   * because the walk runs to the document root and a blanket answer would make `body` clip too,
-   * to the zero box an unlaid-out environment reports.
-   */
-  function withComputedOverflow(clipper: Element, overflow: string): void {
+  it("publishes the intersection of both clipping ancestors", () => {
+    const widthClip = elementWithRect(rect(0, 0, 50, 100));
+    const heightClip = elementWithRect(rect(0, 0, 100, 60));
+    const host = elementWithRect(rect(0, 0, 100, 100));
+    widthClip.append(heightClip);
+    heightClip.append(host);
     vi.spyOn(window, "getComputedStyle").mockImplementation(
-      (subject: Element) =>
-        (subject === clipper
-          ? { overflowX: overflow, overflowY: overflow }
+      (element) =>
+        (element === widthClip || element === heightClip
+          ? { overflowX: "hidden", overflowY: "hidden" }
           : { overflowX: "visible", overflowY: "visible" }) as CSSStyleDeclaration,
     );
-  }
 
-  /** The published rectangle under one half-width ancestor reporting the named `overflow`. */
-  function publishedRectUnder(overflow: string): PaneRect | undefined {
-    const clipper = elementWithRect(rect(0, 0, 50, 100));
-    const hostElement = elementWithRect(rect(0, 0, 100, 100));
-    clipper.append(hostElement);
-    withComputedOverflow(clipper, overflow);
     const pageHost = new RecordingPageHost();
     const { publisher, clock } = publisherOver(pageHost);
-    publisher.observe(hostElement);
+    publisher.observe(host);
     clock.runFrame();
+    expect(pageHost.samples[0]?.rect).toStrictEqual(rect(0, 0, 50, 60));
     publisher.dispose();
-    clipper.remove();
-    return pageHost.samples[0]?.rect;
-  }
-
-  it("subtracts the ancestor's box from what it publishes", () => {
-    expect(publishedRectUnder("hidden")).toStrictEqual(rect(0, 0, 50, 100));
+    widthClip.remove();
   });
 });
 

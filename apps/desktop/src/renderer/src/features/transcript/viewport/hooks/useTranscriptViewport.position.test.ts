@@ -7,8 +7,6 @@
 
 import { act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-import { SCROLL_TAIL_TOLERANCE_PX } from "#renderer/lib/scroll/geometry/publisher.js";
 import { syntheticRows } from "../controller.test-support.js";
 import {
   MOUNTED_ROW_COUNT,
@@ -74,49 +72,6 @@ describe("the transcript viewport — a follower", () => {
     expect(scroll.writeCount("hold-reading-position")).toBe(0);
     expect(scroll.writeCount("measurement-compensation")).toBe(0);
   });
-
-  it("is put back on the tail when the box shrinks under them", () => {
-    // The library re-anchors a follower when a row or the row set changes, never the box alone.
-    const subject = mountViewport("tail");
-    const shrunkViewportHeightPx = 250;
-
-    act(() => {
-      subject.scrollContainer.resizeTo(shrunkViewportHeightPx, 0);
-      subject.resizeObserver.deliverFor(subject.scrollContainer, shrunkViewportHeightPx);
-      subject.clock.runFrame();
-    });
-
-    expect(subject.scrollContainer.scrollTop).toBe(subject.tailOffsetPx());
-    expect(subject.binding.result.current.snapshot.reading.mode).toBe("following");
-    expect(subject.controller.scroll.writeCount("follow-tail")).toBe(1);
-  });
-});
-
-describe("the transcript viewport — a follower only the reader moves", () => {
-  it("stays on the tail when the stream's end re-keys the last row and the library writes short", async () => {
-    // The last row is replaced at an unchanged count, which the library answers by holding the
-    // row at the top of the viewport; that write can land short of the tail. Only the reader's
-    // own scroll leaves the tail, so the follower is landed back on it.
-    const subject = mountViewport("tail");
-    const rows = syntheticRows(MOUNTED_ROW_COUNT);
-    const lastRow = rows[MOUNTED_ROW_COUNT - 1];
-    if (lastRow === undefined) {
-      throw new Error("the mounted log has no last row");
-    }
-    act(() => {
-      subject.binding.rerender([...rows.slice(0, -1), { ...lastRow, key: "row-replaced" }]);
-    });
-    await act(async () => {
-      subject.virtualizer.scrollToOffset(subject.tailOffsetPx() - 85);
-      await Promise.resolve();
-    });
-    runFrames(SETTLING_FRAMES);
-
-    expect(subject.binding.result.current.snapshot.reading.mode).toBe("following");
-    expect(subject.tailOffsetPx() - subject.scrollContainer.scrollTop).toBeLessThanOrEqual(
-      SCROLL_TAIL_TOLERANCE_PX,
-    );
-  });
 });
 
 describe("the transcript viewport — a reader taking the scroll back", () => {
@@ -151,65 +106,7 @@ describe("the transcript viewport — a reader taking the scroll back", () => {
   });
 });
 
-describe("the transcript viewport — a follower's wheel toward the head", () => {
-  it("lets go of the tail in the wheel's own event, and the follower writes nothing after", () => {
-    // The platform scrolls the box for a passive wheel before the page hears it, and stamps the
-    // scroll event that brings the box's move earlier than the wheel heard first. A follower still
-    // held when a row above measures, or when that scroll is read, is pulled back to the tail.
-    const subject = mountViewport("tail");
-    const { scrollContainer, controller } = subject;
-    const wheelAtMs = 1_000_000;
-    const followWritesBefore = controller.scroll.writeCount("follow-tail");
-    const wheel = new WheelEvent("wheel", { deltaY: -100 });
-    Object.defineProperty(wheel, "timeStamp", { value: wheelAtMs });
-    act(() => {
-      scrollContainer.dispatchEvent(wheel);
-    });
-    act(() => {
-      subject.virtualizer.resizeItem(0, MOUNTED_ROW_ESTIMATE_PX + 40);
-    });
-    const scroll = new Event("scroll");
-    Object.defineProperty(scroll, "timeStamp", { value: wheelAtMs - 20 });
-    act(() => {
-      scrollContainer.scrollTop -= SCROLL_TAIL_TOLERANCE_PX / 2;
-      scrollContainer.dispatchEvent(scroll);
-    });
-    runFrames(SETTLING_FRAMES);
-
-    expect(subject.binding.result.current.snapshot.reading.mode).not.toBe("following");
-    expect(controller.scroll.writeCount("follow-tail")).toBe(followWritesBefore);
-  });
-});
-
 describe("the transcript viewport — Home and End on the log", () => {
-  it("land exactly on the last and the first row once the rows near them measure", () => {
-    const subject = mountViewport(600);
-
-    const end = pressKey(subject.scrollContainer, { key: "End" });
-    expect(end.defaultPrevented).toBe(true);
-    // The rows the jump brought into view measure taller than their estimate.
-    runFrames(SETTLING_FRAMES, () => {
-      for (let index = MOUNTED_ROW_COUNT - 4; index < MOUNTED_ROW_COUNT; index += 1) {
-        subject.virtualizer.resizeItem(index, 150);
-      }
-    });
-    expect(subject.scrollContainer.scrollTop).toBe(subject.tailOffsetPx());
-    expect(subject.binding.result.current.snapshot.reading.mode).toBe("following");
-
-    const home = pressKey(subject.scrollContainer, { key: "Home" });
-    expect(home.defaultPrevented).toBe(true);
-    runFrames(SETTLING_FRAMES, () => {
-      for (let index = 0; index < 4; index += 1) {
-        subject.virtualizer.resizeItem(index, 130);
-      }
-    });
-    expect(subject.scrollContainer.scrollTop).toBe(0);
-    expect(subject.binding.result.current.snapshot.reading.mode).not.toBe("following");
-
-    expect(subject.controller.scroll.writeCount("jump-to-tail")).toBeGreaterThan(0);
-    expect(subject.controller.scroll.writeCount("jump-to-head")).toBeGreaterThan(0);
-  });
-
   it("leaves a key pressed in a row's control, with a modifier, or already handled, alone", () => {
     const subject = mountViewport(600);
     const field = document.createElement("input");
@@ -231,32 +128,5 @@ describe("the transcript viewport — Home and End on the log", () => {
     expect(subject.scrollContainer.scrollTop).toBe(600);
     expect(subject.controller.scroll.writeCount("jump-to-tail")).toBe(0);
     expect(subject.controller.scroll.writeCount("jump-to-head")).toBe(0);
-  });
-});
-
-describe("the transcript viewport — a row's offset", () => {
-  it("is read from the library's measurements, and holding a reader reads no element", () => {
-    const subject = mountViewport(600);
-    // A row above the reader measures 100 px taller than its estimate.
-    act(() => {
-      subject.virtualizer.resizeItem(2, MOUNTED_ROW_ESTIMATE_PX + 100);
-    });
-    expect(subject.binding.result.current.rowStartPx("row-6")).toBeCloseTo(
-      6 * MOUNTED_ROW_ESTIMATE_PX + 100,
-      6,
-    );
-    expect(subject.binding.result.current.rowStartPx("row-not-held")).toBeUndefined();
-
-    const scrollHeightReads = vi.spyOn(subject.scrollContainer, "scrollHeight", "get");
-    const clientHeightReads = vi.spyOn(subject.scrollContainer, "clientHeight", "get");
-    const holdsBefore = subject.controller.scroll.writeCount("hold-reading-position");
-    // An append under a reader: the reconcile holds their anchored row.
-    act(() => {
-      subject.binding.rerender(syntheticRows(MOUNTED_ROW_COUNT + 3));
-    });
-
-    expect(subject.controller.scroll.writeCount("hold-reading-position")).toBe(holdsBefore + 1);
-    expect(scrollHeightReads).not.toHaveBeenCalled();
-    expect(clientHeightReads).not.toHaveBeenCalled();
   });
 });

@@ -18,16 +18,21 @@ const CLOSE_TAB_MODIFIER =
   HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta" ? { metaKey: true } : { ctrlKey: true };
 
 describe("preview pane address field", () => {
-  it("refuses a filesystem destination without dispatching a navigation", async () => {
+  it("refuses pasted filesystem destinations and still navigates to a web destination", async () => {
     const navigations: string[] = [];
     await renderPreviewPane(undefined, recordingActs(navigations));
     const field = addressField();
-    fireEvent.change(field, { target: { value: "/etc/hosts" } });
+    for (const value of ["  /etc/hosts  ", "file:///etc/hosts", "C:\\Windows\\System32"]) {
+      fireEvent.change(field, { target: { value } });
+      fireEvent.submit(field.closest("form") as HTMLFormElement);
+      expect(navigations).toStrictEqual([]);
+      expect((await findRefusalBanner()).textContent).toContain("takes web destinations only");
+      expect(addressField().value).toBe(value);
+    }
+
+    fireEvent.change(field, { target: { value: "  https://example.invalid/page  " } });
     fireEvent.submit(field.closest("form") as HTMLFormElement);
-    expect(navigations).toStrictEqual([]);
-    expect((await findRefusalBanner()).textContent).toContain("takes web destinations only");
-    // The draft survives the refusal, because the person has to be able to fix it.
-    expect(addressField().value).toBe("/etc/hosts");
+    expect(navigations).toStrictEqual(["https://example.invalid/page"]);
   });
 });
 

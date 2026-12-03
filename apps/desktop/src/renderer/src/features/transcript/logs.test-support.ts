@@ -76,25 +76,6 @@ export const TERMINAL_RUN_ID = "019b793b-7b60-740e-8110-d1a4c1150111";
 /** A run still going, so a case can tell an open run group from a closed one. */
 export const LIVE_RUN_ID = "019b793b-7b60-740e-8120-d1a4c1150112";
 
-/** A real store holding a log of `count` run events, oldest first. */
-export function openSessionStoreWithFeedLog(count: number): SessionStore {
-  const sessionStore = new SessionStore({ sessionId: SESSION_ID });
-  sessionStore.initialize({ shape: "project", cursor: -1, entities: [] });
-  sessionStore.applyBatch(
-    Array.from({ length: count }, (_unused, index) => ({
-      id: transcriptFixtureEventId(index),
-      sessionId: SESSION_ID,
-      sequence: index,
-      cursor: transcriptFixtureStreamCursor(index),
-      kind: "agent.run.running",
-      occurredAt: transcriptFixtureStampAt(index),
-      payload: { sessionId: SESSION_ID, runId: TERMINAL_RUN_ID },
-      runStamp: { position: index, epoch: 0 },
-    })),
-  );
-  return sessionStore;
-}
-
 /**
  * A log of tool rows outside any run, each named `tool_<position>`, so no run group clips them
  * and a case can read a drawn row's place in the log from its name. Each counts a body the log has

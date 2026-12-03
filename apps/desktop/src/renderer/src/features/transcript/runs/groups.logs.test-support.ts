@@ -143,7 +143,7 @@ export function openSessionStoreWithSystemMessage(): SessionStore {
  * three messages, a run still going, and three messages, so either run's header can be pressed
  * near the tail and a message stands between the two runs at the middle of the view.
  */
-export const RUNS_AMONG_MESSAGES = {
+const RUNS_AMONG_MESSAGES = {
   endedRunFirst: 6,
   endedRunLast: 14,
   betweenRunsFirst: 15,
