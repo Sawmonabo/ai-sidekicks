@@ -117,9 +117,8 @@ export interface LaunchAppOptions {
    */
   readonly isPreciseHeapReadingRequired?: boolean;
   /**
-   * Whether the window is put on screen and brought forward, for a test that presses it with the
-   * system's own pointer. Off by default: an automated launch asks for an unobtrusive window,
-   * which on macOS is never shown and never takes focus.
+   * Whether to show and activate the window for native transitions such as macOS fullscreen.
+   * By default, the harness requests an unobtrusive window.
    */
   readonly isWindowOnScreen?: boolean;
   /** A `sidekicks://` link on the command line, as a link that launches the app hands it over. */

@@ -129,8 +129,8 @@
       "ignoreExportsUsedInFile": true,
 
       // xauth prepares the private display's authority, and setpriv ties its processes to Vitest.
-      // Smoke diagnostics use xdpyinfo. The macOS pointer case compiles its helper with swiftc.
-      "ignoreBinaries": ["xauth", "setpriv", "xdpyinfo", "swiftc"],
+      // Smoke diagnostics use xdpyinfo.
+      "ignoreBinaries": ["xauth", "setpriv", "xdpyinfo"],
 
       // Libraries installed ahead of the code that imports them, each with what will import it.
       "ignoreDependencies": [
