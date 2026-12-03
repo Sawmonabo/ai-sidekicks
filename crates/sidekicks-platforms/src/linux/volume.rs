@@ -23,8 +23,8 @@ const DEVICES_BY_UUID_FOLDER: &str = "/dev/disk/by-uuid";
 /// the mount point of the mount a lookup of the path ends in, and its id that mount's source, root
 /// and file system type as the mount table writes them, a device node's source written as
 /// `UUID=<its file system's UUID>` where udev names one, so a disk plugged in again under another
-/// node keeps its id. A tmpfs also names its filesystem instance. A bind mount of the same root
-/// shares that identity. Fails with `NotFound` when no mount holds the path or its tmpfs mount
+/// node keeps its id. A tmpfs uses its filesystem instance ID, shared by binds of any of its folders.
+/// Fails with `NotFound` when no mount holds the path or its tmpfs mount
 /// changes during the read, `Unsupported` when tmpfs reports no instance id, and other system
 /// errors as the reads fail.
 pub fn read_volume(path: &Path) -> io::Result<Volume> {
@@ -83,10 +83,7 @@ fn read_tmpfs_volume(path: &Path) -> io::Result<Volume> {
         ));
     }
     Ok(Volume {
-        id: VolumeId::new(format!(
-            "{} {} {} {first:08x}{second:08x}",
-            mount.source, mount.written_root, mount.file_system_type
-        )),
+        id: VolumeId::new(format!("tmpfs {first:08x}{second:08x}")),
         top: mount.mount_point,
     })
 }
