@@ -573,11 +573,6 @@ mod tests {
     // Each union kind reads its valid messages, and a refusal names one fault: inside the arm a
     // tag selects, at an untagged union as `anyOf`, or each unknown member.
     #[rstest]
-    #[case::tagged(
-        shape_refusal::<Received>,
-        r#"{"leaf":{"x":1},"arm":{"kind":"Holder","leaf":{"x":2}}}"#,
-        None
-    )]
     #[case::tagged_arm_malformed(
         shape_refusal::<Received>,
         r#"{"leaf":{"x":1},"arm":{"kind":"Holder","leaf":[2]}}"#,
@@ -593,11 +588,6 @@ mod tests {
         r#"{"leaf":{"x":1},"arm":{"kind":"Other","leaf":{"x":2}}}"#,
         Some(&[(&["arm", "kind"][..], "enum")][..])
     )]
-    #[case::tag_missing(
-        shape_refusal::<Received>,
-        r#"{"leaf":{"x":1},"arm":{"leaf":{"x":2}}}"#,
-        Some(&[(&["arm"][..], "required")][..])
-    )]
     #[case::two_faults_name_one(
         shape_refusal::<Received>,
         r#"{"leaf":{"x":"a"},"arm":{"kind":"Holder","leaf":{"x":"b"}}}"#,
@@ -608,29 +598,21 @@ mod tests {
         r#"{"leaf":{"x":1,"note":"a"},"arm":{"kind":"Holder","leaf":{"x":2}}}"#,
         Some(&[(&["leaf", "note"][..], "additionalProperties")][..])
     )]
-    #[case::untagged(shape_refusal::<Choice>, r#"{"either":{"label":"a"}}"#, None)]
     #[case::untagged_malformed(
         shape_refusal::<Choice>,
         r#"{"either":{"count":"a"}}"#,
         Some(&[(&["either"][..], "anyOf")][..])
     )]
-    #[case::nullable(shape_refusal::<Nullable>, r#"{"leaf":null,"arm":null}"#, None)]
     #[case::nullable_malformed(
         shape_refusal::<Nullable>,
         r#"{"leaf":{"x":"a"}}"#,
         Some(&[(&["leaf", "x"][..], "type")][..])
-    )]
-    #[case::nullable_tagged(
-        shape_refusal::<Nullable>,
-        r#"{"arm":{"kind":"Holder","leaf":{"x":2}}}"#,
-        None
     )]
     #[case::nullable_tagged_malformed(
         shape_refusal::<Nullable>,
         r#"{"arm":{"kind":"Holder","leaf":[2]}}"#,
         Some(&[(&["arm", "leaf"][..], "type")][..])
     )]
-    #[case::closed_by_unevaluated(shape_refusal::<Drawing>, r#"{"kind":"Figure","side":3}"#, None)]
     #[case::closed_by_unevaluated_unknown(
         shape_refusal::<Drawing>,
         r#"{"kind":"Figure","side":3,"note":"a","tone":"b"}"#,

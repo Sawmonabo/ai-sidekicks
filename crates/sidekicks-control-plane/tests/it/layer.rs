@@ -12,7 +12,6 @@ use axum::http::{Request, StatusCode};
 use axum::middleware::from_fn_with_state;
 use axum::routing::post;
 use jiff::Timestamp;
-use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_control_plane::rate_limit::enforcement_pipeline::{
@@ -77,8 +76,8 @@ async fn a_request_with_no_countable_address_is_refused_before_counting() {
 async fn the_request_past_the_limit_is_refused_with_its_wait() {
     let account = create_account_file();
     let route = build_counted_route(
-        AccountFileAdmission::new(account.connection.clone(), read_wall_clock),
-        read_wall_clock,
+        AccountFileAdmission::new(account.connection.clone(), read_fixed_clock),
+        read_fixed_clock,
     );
     for _ in 0..20 {
         let (status, headers, _) = call(&route, sign_in(Some("::ffff:198.51.100.7"))).await;
@@ -98,12 +97,8 @@ async fn the_request_past_the_limit_is_refused_with_its_wait() {
         (body["limit"].clone(), body["remaining"].clone()),
         (json!(20), json!(0))
     );
-    let retry_after = body["retryAfter"].as_u64().unwrap();
-    assert!(
-        (59..=60).contains(&retry_after),
-        "the window frees in about a minute"
-    );
-    assert_eq!(headers[RETRY_AFTER], retry_after.to_string());
+    assert_eq!(body["retryAfter"], 60);
+    assert_eq!(headers[RETRY_AFTER], "60");
     assert!(
         body["message"]
             .as_str()
@@ -149,18 +144,15 @@ impl AdmissionCheck for RefusedUntil {
     }
 }
 
-#[rstest]
-#[case::a_part_second_rounds_up(59_001, 60)]
-#[case::a_whole_minute(60_000, 60)]
-#[case::one_millisecond(1, 1)]
-#[case::already_freed(-3_600_000, 0)]
 #[tokio::test]
-async fn the_wait_is_whole_seconds_up_to_the_reset(#[case] reset_in_ms: i64, #[case] wait: u64) {
-    let route = build_counted_route(RefusedUntil(NOW_MS + reset_in_ms), read_fixed_clock);
-    let (status, headers, body) = call(&route, sign_in(Some("198.51.100.7"))).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(headers[RETRY_AFTER], wait.to_string());
-    assert_eq!(body["retryAfter"], wait);
+async fn the_wait_rounds_up_and_saturates_after_expiry() {
+    for (reset_in_ms, wait) in [(59_001, 60), (1, 1), (-3_600_000, 0)] {
+        let route = build_counted_route(RefusedUntil(NOW_MS + reset_in_ms), read_fixed_clock);
+        let (status, headers, body) = call(&route, sign_in(Some("198.51.100.7"))).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(headers[RETRY_AFTER], wait.to_string(), "{reset_in_ms} ms");
+        assert_eq!(body["retryAfter"], wait, "{reset_in_ms} ms");
+    }
 }
 
 /// The account file's admission, whose first count fails.

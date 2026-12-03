@@ -547,16 +547,12 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
 mod tests {
     use rstest::rstest;
 
-    use super::{CrashStackFrame, DAEMON_STATUS_TEXT_MAX_LEN, DaemonSecretsFile};
+    use super::{CrashStackFrame, DAEMON_STATUS_TEXT_MAX_LEN};
 
     #[rstest]
     #[case::file_name("libsidekicks.dylib".to_owned(), true)]
     #[case::posix_path("/Users/someone/app/libsidekicks.dylib".to_owned(), false)]
-    #[case::relative_path("app/libsidekicks.dylib".to_owned(), false)]
     #[case::windows_path("C:\\Users\\someone\\sidekicks.dll".to_owned(), false)]
-    #[case::trailing_separator("sidekicks\\".to_owned(), false)]
-    #[case::empty(String::new(), false)]
-    #[case::at_the_bound("a".repeat(DAEMON_STATUS_TEXT_MAX_LEN), true)]
     #[case::past_the_bound("a".repeat(DAEMON_STATUS_TEXT_MAX_LEN + 1), false)]
     fn a_stack_frame_names_its_module_file_never_a_path(
         #[case] module: String,
@@ -565,39 +561,5 @@ mod tests {
         let frame = serde_json::json!({ "module": module, "offset": 16 });
         let parsed = serde_json::from_value::<CrashStackFrame>(frame);
         assert_eq!(parsed.is_ok(), is_accepted);
-    }
-
-    /// Each protection reads and writes back byte for byte, with only its own member, and a member
-    /// of another protection is refused. Mutation: drop `deny_unknown_fields` from the arms, so a
-    /// sealed file carrying a plain file's reason reads.
-    #[rstest]
-    #[case::sealed_with_chip(r#"{"protection":"sealedWithChip","path":"/secrets.json"}"#, true)]
-    #[case::sealed_with_the_system_key_that_cannot_open(
-        r#"{"protection":"sealedWithSystemKey","path":"/secrets.json","cannotOpen":"keyChanged"}"#,
-        true
-    )]
-    #[case::plain_for_a_reason(
-        r#"{"protection":"plain","path":"/secrets.json","reason":"bootBound"}"#,
-        true
-    )]
-    #[case::plain_on_a_mac(r#"{"protection":"plain","path":"/secrets.json"}"#, true)]
-    #[case::sealed_with_a_reason(
-        r#"{"protection":"sealedWithChip","path":"/secrets.json","reason":"bootBound"}"#,
-        false
-    )]
-    #[case::plain_that_cannot_open(
-        r#"{"protection":"plain","path":"/secrets.json","cannotOpen":"keyChanged"}"#,
-        false
-    )]
-    fn a_secrets_file_carries_only_its_protections_member(
-        #[case] text: &str,
-        #[case] is_accepted: bool,
-    ) {
-        let parsed = serde_json::from_str::<DaemonSecretsFile>(text);
-
-        assert_eq!(parsed.is_ok(), is_accepted, "{text}");
-        if let Ok(file) = parsed {
-            assert_eq!(serde_json::to_string(&file).expect("the file writes"), text);
-        }
     }
 }

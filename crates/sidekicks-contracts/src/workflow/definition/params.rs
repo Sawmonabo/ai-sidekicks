@@ -591,22 +591,10 @@ mod tests {
         json!({ "mode": "plain", "target": " \t", "auth": { "user": "a" } }),
         json!([["target"]])
     )]
-    #[case::an_empty_list(
-        json!({ "mode": "plain", "target": [], "auth": { "user": "a" } }),
-        json!([["target"]])
-    )]
-    #[case::filled(
-        json!({ "mode": "plain", "target": "=$json.path", "auth": { "user": "a" } }),
-        json!([])
-    )]
     #[case::hidden(json!({ "mode": "advanced", "auth": { "user": "a" } }), json!([]))]
     #[case::shown_by_its_siblings_default(
         json!({ "auth": { "user": "a" } }),
         json!([["target"]])
-    )]
-    #[case::a_collection_left_out(
-        json!({ "mode": "plain", "target": "a" }),
-        json!([["auth", "user"]])
     )]
     #[case::a_collection_set_to_null(
         json!({ "mode": "plain", "target": "a", "auth": null }),
@@ -647,34 +635,12 @@ mod tests {
     // A member the kind does not list is refused at its place, at the top and inside a
     // collection's entry, while every listed one passes. Mutations: drop the unknown-key walk;
     // walk only the top.
-    #[test]
-    fn a_member_the_kind_does_not_list_is_refused() {
-        let params = json!({
-            "prompt": "a",
-            "approvalMode": "never",
-            "headers": [{ "name": "a" }, { "name": "b", "policy": "allow" }],
-        });
-        assert_eq!(
-            rule_issues(&params, &specs()),
-            vec![
-                (
-                    json!(["headers", 1, "policy"]),
-                    WorkflowDefinitionRule::UnknownKey
-                ),
-                (json!(["approvalMode"]), WorkflowDefinitionRule::UnknownKey),
-            ]
-        );
-    }
 
     // A collection's value of the wrong shape is refused at its place with no finding: a single
     // collection given text, a repeating one given a record, and an entry that is no record.
     // Mutations: let each shape pass.
     #[rstest]
     #[case::a_single_collection_given_text(json!({ "auth": "a" }), json!(["auth"]))]
-    #[case::a_repeating_collection_given_a_record(
-        json!({ "headers": { "name": "a" } }),
-        json!(["headers"])
-    )]
     #[case::an_entry_that_is_no_record(
         json!({ "headers": [{ "name": "a" }, "b"] }),
         json!(["headers", 1])

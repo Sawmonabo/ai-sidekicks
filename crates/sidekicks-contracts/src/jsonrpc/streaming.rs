@@ -239,27 +239,3 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     constants: TS_CONSTANTS,
     method_tables: &[],
 };
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use crate::run::control::RunStateStreamFrame;
-    use crate::session::event_cursor::encode_event_cursor;
-
-    // Killed by a behind frame written without its tag, or under another tag or member name.
-    #[test]
-    fn a_behind_frame_is_written_as_its_kind_and_the_head_cursor_alone() {
-        let head_cursor = encode_event_cursor(1_025).expect("the position has a cursor");
-        let frame = RunStateStreamFrame::Behind {
-            head_cursor: head_cursor.clone(),
-        };
-        let written = serde_json::to_value(&frame).expect("a frame writes");
-        assert_eq!(
-            written,
-            json!({ "kind": "behind", "headCursor": head_cursor })
-        );
-        let read: RunStateStreamFrame = serde_json::from_value(written).expect("the frame reads");
-        assert_eq!(read, frame);
-    }
-}

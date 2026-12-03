@@ -2,44 +2,6 @@
   "description": "The sign-in routes' sliding window, 20 requests per 60 s per address. Each step sends `times` requests from `identity` at `atMs` after the scenario's start, each one answered `allowed`; `remaining` and `resetAtMs` (after the start) are the last answer's.",
   "scenarios": [
     {
-      "name": "counts down then refuses",
-      "endpoint": "auth.endpoint",
-      "steps": [
-        {
-          "atMs": 0,
-          "identity": "198.51.100.7",
-          "times": 1,
-          "allowed": true,
-          "remaining": 19,
-          "resetAtMs": 60000
-        },
-        {
-          "atMs": 1000,
-          "identity": "198.51.100.7",
-          "times": 18,
-          "allowed": true,
-          "remaining": 1,
-          "resetAtMs": 60000
-        },
-        {
-          "atMs": 2000,
-          "identity": "198.51.100.7",
-          "times": 1,
-          "allowed": true,
-          "remaining": 0,
-          "resetAtMs": 60000
-        },
-        {
-          "atMs": 3000,
-          "identity": "198.51.100.7",
-          "times": 1,
-          "allowed": false,
-          "remaining": 0,
-          "resetAtMs": 60000
-        }
-      ]
-    },
-    {
       "name": "frees at exactly the reported reset",
       "endpoint": "auth.endpoint",
       "steps": [

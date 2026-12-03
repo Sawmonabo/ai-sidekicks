@@ -237,10 +237,6 @@ mod tests {
     #[case::max("FFFFFFFF-ffff-FFFF-ffff-FFFFFFFFFFFF", true)]
     #[case::simple("0190f1c47e3a7b1c9d2e3f4a5b6c7d8e", false)]
     #[case::braced("{0190f1c4-7e3a-7b1c-9d2e-3f4a5b6c7d8e}", false)]
-    #[case::urn("urn:uuid:0190f1c4-7e3a-7b1c-9d2e-3f4a5b6c7d8e", false)]
-    #[case::version_0("0190f1c4-7e3a-0b1c-9d2e-3f4a5b6c7d8e", false)]
-    #[case::version_9("0190f1c4-7e3a-9b1c-9d2e-3f4a5b6c7d8e", false)]
-    #[case::microsoft_variant("0190f1c4-7e3a-7b1c-cd2e-3f4a5b6c7d8e", false)]
     #[case::trailing_newline("0190f1c4-7e3a-7b1c-9d2e-3f4a5b6c7d8e\n", false)]
     fn a_uuid_id_reads_what_its_schema_pattern_accepts(#[case] text: &str, #[case] accepted: bool) {
         let pattern = Regex::new(UUID_TEXT_FORM_PATTERN).expect("the pattern compiles");

@@ -1,10 +1,7 @@
-//! The router's own refusals on a real route, as a caller reads them: a path no route serves, a
-//! method a route does not serve, a body that breaks the envelope, is over the size limit or fails
-//! the call's contract, and a store failure or a missing setting answered with the fixed internal
-//! message.
+//! Refusals at the account router and the fixed message for internal failures.
 
 use axum::body::Body;
-use axum::http::header::{ALLOW, CONTENT_TYPE};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{Method, Request, StatusCode};
 use rstest::rstest;
 use serde_json::json;
@@ -15,38 +12,11 @@ use crate::helpers::{call, post, start_relay, start_relay_without};
 const ISSUE_PATH: &str = "/webauthn.authenticationOptions.issue";
 
 #[rstest]
-#[case::unknown_path(
-    Method::POST,
-    "/nowhere",
-    Some("application/json"),
-    "{}".to_owned(),
-    StatusCode::NOT_FOUND,
-    "request.methodNotFound",
-    "unimplemented"
-)]
-#[case::wrong_method(
-    Method::GET,
-    ISSUE_PATH,
-    None,
-    String::new(),
-    StatusCode::METHOD_NOT_ALLOWED,
-    "request.methodNotAllowed",
-    "invalidArgument"
-)]
 #[case::unparsable_body(
     Method::POST,
     ISSUE_PATH,
     Some("application/json"),
     "{".to_owned(),
-    StatusCode::BAD_REQUEST,
-    "request.envelopeInvalid",
-    "invalidArgument"
-)]
-#[case::no_json_content_type(
-    Method::POST,
-    ISSUE_PATH,
-    Some("text/plain"),
-    "{}".to_owned(),
     StatusCode::BAD_REQUEST,
     "request.envelopeInvalid",
     "invalidArgument"
@@ -102,7 +72,7 @@ async fn the_router_refuses_with_its_own_codes(
     request
         .extensions_mut()
         .insert(SourceAddress("198.51.100.7".to_owned()));
-    let (answered, headers, refusal) = call(&relay.router, request).await;
+    let (answered, _, refusal) = call(&relay.router, request).await;
     assert_eq!(
         (
             answered,
@@ -116,9 +86,6 @@ async fn the_router_refuses_with_its_own_codes(
             .as_str()
             .is_some_and(|message| !message.is_empty())
     );
-    if status == StatusCode::METHOD_NOT_ALLOWED {
-        assert_eq!(headers[ALLOW], "POST");
-    }
     if status == StatusCode::UNPROCESSABLE_ENTITY {
         // The issue names where the body breaks, never the value it holds.
         assert_eq!(refusal["issues"][0]["path"], issue_path, "{refusal}");

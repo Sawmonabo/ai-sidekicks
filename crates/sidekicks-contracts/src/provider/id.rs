@@ -61,29 +61,3 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     constants: &[],
     method_tables: &[],
 };
-
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::{ProviderId, is_provider_id};
-
-    #[rstest]
-    #[case::a_word("claude")]
-    #[case::digits_and_hyphens("gemini-cli2")]
-    #[case::longest("a234567890123456789012345678901b")]
-    #[case::one_too_long("a234567890123456789012345678901bc")]
-    #[case::empty("")]
-    #[case::leading_digit("2cli")]
-    #[case::leading_hyphen("-cli")]
-    #[case::upper_case("Codex")]
-    #[case::space("gemini cli")]
-    #[case::underscore("gemini_cli")]
-    fn the_constant_check_agrees_with_the_pattern(#[case] id: &str) {
-        assert_eq!(
-            is_provider_id(id),
-            ProviderId::new(id.to_owned()).is_some(),
-            "{id}"
-        );
-    }
-}

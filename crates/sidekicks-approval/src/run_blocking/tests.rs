@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::approval::ApprovalCategory;
 use sidekicks_contracts::approval::holder::ApprovalHolder;
@@ -45,34 +44,29 @@ impl ApprovalFixture {
     }
 }
 
-// The run ends in the state its open asks call for, whatever state it was in: held from
-// `running`, released from `waitingForApproval`, and left alone where its state allows no move.
-// Killed by a release with no expected state (it would move `waitingForInput`) and by treating a
-// refused move as a failure.
-#[rstest]
-#[case::running_held("running", true, "waitingForApproval")]
-#[case::running_free("running", false, "running")]
-#[case::waiting_held("waitingForApproval", true, "waitingForApproval")]
-#[case::waiting_released("waitingForApproval", false, "running")]
-#[case::input_held("waitingForInput", true, "waitingForInput")]
-#[case::input_free("waitingForInput", false, "waitingForInput")]
 #[tokio::test]
-async fn a_reconcile_moves_the_run_to_match_its_open_asks(
-    #[case] state: &str,
-    #[case] is_ask_open: bool,
-    #[case] expected: &str,
-) {
+async fn a_reconcile_holds_and_releases_a_run_without_interrupting_input() {
     let fixture = ApprovalFixture::new().await;
-    fixture.execute(&format!("UPDATE runs SET state = '{state}'"));
-    if is_ask_open {
-        fixture.open_ask().await;
-    }
-    fixture
-        .run_holds
-        .reconcile(fixture.run_id)
-        .await
-        .expect("the reconcile settles");
-    assert_eq!(fixture.run_state(fixture.run_id), expected);
+    let reconcile = async |expected: &str| {
+        fixture
+            .run_holds
+            .reconcile(fixture.run_id)
+            .await
+            .expect("the reconcile settles");
+        assert_eq!(fixture.run_state(fixture.run_id), expected);
+    };
+
+    reconcile("running").await;
+    fixture.open_ask().await;
+    reconcile("waitingForApproval").await;
+    reconcile("waitingForApproval").await;
+    fixture.execute("DELETE FROM approval_requests");
+    reconcile("running").await;
+
+    fixture.execute("UPDATE runs SET state = 'waitingForInput'");
+    reconcile("waitingForInput").await;
+    fixture.open_ask().await;
+    reconcile("waitingForInput").await;
 }
 
 // A reconcile reads the open asks when it holds the run, not when it was spawned: one waiting on

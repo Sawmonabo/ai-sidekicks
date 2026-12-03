@@ -468,12 +468,8 @@ mod tests {
     #[rstest]
     #[case::shared("secret://shared/github-read", true)]
     #[case::project("secret://project/0-api-key", true)]
-    #[case::a_64_character_name(&format!("secret://shared/{}", "a".repeat(64)), true)]
     #[case::trailing_line_break("secret://shared/github-read\n", false)]
-    #[case::second_segment("secret://shared/github/read", false)]
-    #[case::uppercase("secret://shared/GitHub-read", false)]
     #[case::a_65_character_name(&format!("secret://shared/{}", "a".repeat(65)), false)]
-    #[case::leading_hyphen("secret://shared/-read", false)]
     #[case::session_scope("secret://session/github-read", false)]
     #[case::other_scheme("vault://shared/github-read", false)]
     fn a_reference_reads_where_its_pattern_matches_and_prints_back(

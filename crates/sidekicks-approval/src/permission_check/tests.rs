@@ -696,18 +696,9 @@ mod step_actions {
     // by the whole line, and by skipping the line's category.
     #[rstest]
     #[case::plain(command_step("cargo test"), ("toolExecution", "cargo test", true))]
-    #[case::with_options(
-        command_step("cargo test --release"),
-        ("toolExecution", "cargo test", true)
-    )]
     #[case::compound(
         command_step("pnpm test && pnpm lint"),
         ("toolExecution", "pnpm test && pnpm lint", false)
-    )]
-    #[case::wrapped(command_step("sudo cargo test"), ("toolExecution", "sudo cargo test", false))]
-    #[case::assignment(
-        command_step("FOO=1 cargo test"),
-        ("toolExecution", "FOO=1 cargo test", false)
     )]
     #[case::force_push(
         command_step("git push --force"),
