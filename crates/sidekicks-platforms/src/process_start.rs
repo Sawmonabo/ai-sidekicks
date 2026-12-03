@@ -37,6 +37,9 @@ pub(crate) struct ProcessImage {
     pub(crate) path: Option<PathBuf>,
 }
 
+/// The verified helper's executable identity, invocation stem, and first two argument positions.
+pub type VerifiedHelperArguments = (EntryIdentity, OsString, [Option<String>; 2]);
+
 /// Reads the image identity, the verified invocation stem, and the first two arguments from a
 /// pinned process running one of the expected files. It reads no arguments of a different image.
 /// Returns `None` for an exited process or an invocation that does not match. Unavailable or
@@ -45,7 +48,7 @@ pub(crate) struct ProcessImage {
 pub fn read_verified_helper_arguments(
     process: &PinnedProcess,
     expected_images: &[EntryIdentity],
-) -> io::Result<Option<(EntryIdentity, OsString, [Option<String>; 2])>> {
+) -> io::Result<Option<VerifiedHelperArguments>> {
     let Some(image) = read_process_image(process)? else {
         return Ok(None);
     };

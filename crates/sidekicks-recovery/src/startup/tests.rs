@@ -229,7 +229,7 @@ async fn a_session_whose_log_cannot_be_rebuilt_opens_at_its_last_good_point_alon
         &DAEMON_SCOPE_SENTINEL_SESSION_ID,
         SessionEventType::DaemonRecoveryFailed,
     );
-    assert!(!failed.is_empty());
+    assert_ne!(failed, Vec::<Value>::new());
     assert!(
         failed
             .iter()

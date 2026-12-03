@@ -1,10 +1,5 @@
 //! Process identity data available on a pinned Windows process handle.
 
-pub(crate) mod attributes;
-pub(crate) mod environment;
-pub(crate) mod handles;
-pub(crate) mod launch;
-
 use std::ffi::{OsStr, c_void};
 use std::io::{self, ErrorKind};
 use std::os::windows::io::AsRawHandle as _;
@@ -19,12 +14,18 @@ use windows_sys::Win32::Foundation::{
     LocalFree, NTSTATUS, RtlNtStatusToDosError, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL,
     STATUS_INFO_LENGTH_MISMATCH, STATUS_PROCESS_IS_TERMINATING, UNICODE_STRING,
 };
+use windows_sys::Win32::Globalization::lstrlenW;
 use windows_sys::Win32::System::Threading::PROCESS_BASIC_INFORMATION;
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
 use crate::path::rules::windows::command_line::COMMAND_LINE_UNITS;
 use crate::process_start::ProcessStart;
 use crate::windows::pinned_process::PinnedProcess;
+
+pub(crate) mod attributes;
+pub(crate) mod environment;
+pub(crate) mod handles;
+pub(crate) mod launch;
 
 /// Whether the kernel-reported program was opened under the helper mode declared by its arguments.
 pub(crate) fn matches_helper_image_alias(path: &Path, invocation_stem: &OsStr) -> bool {
@@ -101,7 +102,7 @@ pub(crate) fn read_process_arguments(process: &PinnedProcess) -> io::Result<Opti
     // buffer. Derive the pointer from the allocation rather than the returned integer address.
     let units = unsafe {
         std::slice::from_raw_parts(
-            buffer.as_ptr().cast::<u8>().add(offset).cast::<u16>(),
+            buffer.as_ptr().cast::<u16>().byte_add(offset),
             length / size_of::<u16>(),
         )
     };
@@ -163,15 +164,14 @@ fn split_command_line(command_line: &[u16]) -> io::Result<Vec<String>> {
         return Err(io::Error::last_os_error());
     }
     let count = usize::try_from(count).expect("the system returned a nonnegative argument count");
-    // SAFETY: the system returned count live pointers. String scanning stops at each terminator.
+    // SAFETY: the system returned count live pointers to NUL-terminated strings in its allocation.
     let result = unsafe {
         std::slice::from_raw_parts(arguments, count)
             .iter()
-            .map(|argument| {
-                let length = (0..)
-                    .take_while(|offset| *argument.add(*offset) != 0)
-                    .count();
-                String::from_utf16_lossy(std::slice::from_raw_parts(*argument, length))
+            .map(|&argument| {
+                let length = usize::try_from(lstrlenW(argument))
+                    .expect("the argument length fits in a usize");
+                String::from_utf16_lossy(std::slice::from_raw_parts(argument, length))
             })
             .collect()
     };

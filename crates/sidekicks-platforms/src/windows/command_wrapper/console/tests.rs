@@ -1,4 +1,4 @@
-//! Native console exercise using an outer ConPTY and child stand-ins.
+//! Native console exercise using an outer `ConPTY` and child stand-ins.
 
 use std::ffi::OsStr;
 use std::io::{self, BufRead as _, PipeWriter, Read as _, Write as _};
@@ -176,10 +176,8 @@ fn the_outer_job_ends_a_nested_command_that_ignores_ctrl_c() {
     read_through(&chunks, &mut transcript, "interrupt-ignored", deadline);
     assert!(!wait_handle(child.as_raw_handle(), 0).expect("inner command is still alive"));
     // SAFETY: this privately owned job contains only the test's wrapper and its descendants.
-    assert_ne!(
-        unsafe { TerminateJobObject(launch.job.as_raw_handle(), 1) },
-        FALSE
-    );
+    let terminated = unsafe { TerminateJobObject(launch.job.as_raw_handle(), 1) };
+    assert_ne!(terminated, FALSE);
     assert!(wait_handle(launch.process.as_raw_handle(), 3_000).expect("wait for the wrapper"));
     assert!(wait_handle(child.as_raw_handle(), 3_000).expect("wait for the inner command"));
     drop(input);
@@ -276,7 +274,7 @@ fn the_wrapper_stand_in() {
         .current_dir(&expected_folder)
         .env("SIDEKICKS_TEST_CONSOLE_ARG", "é\t\"quoted\"")
         .env_remove("SIDEKICKS_TEST_CONSOLE_REMOVED")
-        .args(["--", "", r#"C:\a b\"#, "a\"b", "ひらがな"]);
+        .args(["--", "", r"C:\a b\", "a\"b", "ひらがな"]);
     let exit = run_command_console(
         &child,
         Some(OsStr::new("argv zero")),
@@ -307,7 +305,7 @@ fn the_inner_command_stand_in() {
     assert_eq!(args[0], "argv zero");
     assert_eq!(
         args[6..],
-        ["", r#"C:\a b\"#, "a\"b", "ひらがな"].map(std::ffi::OsString::from)
+        ["", r"C:\a b\", "a\"b", "ひらがな"].map(std::ffi::OsString::from)
     );
     let expected_folder =
         std::env::var_os("SIDEKICKS_TEST_CONSOLE_CWD").expect("fixture directory");
@@ -435,12 +433,10 @@ fn start_outer_console(wrapper_fixture: &str) -> OuterConsole {
     wrapper
         .env("SIDEKICKS_TEST_CONSOLE_CWD", directory.path())
         .env("SIDEKICKS_TEST_CONSOLE_REMOVED", "removed before start");
-    let launch = launch::start(&wrapper, None, &console.handle).expect("outer command attaches");
+    let launch = launch::start(&wrapper, None, console.handle).expect("outer command attaches");
     // SAFETY: the handle names the primary thread of the suspended wrapper stand-in.
-    assert_ne!(
-        unsafe { ResumeThread(launch.thread.as_raw_handle()) },
-        u32::MAX
-    );
+    let resumed = unsafe { ResumeThread(launch.thread.as_raw_handle()) };
+    assert_ne!(resumed, u32::MAX);
     console.close_attachment_pipes();
     OuterConsole {
         launch,
@@ -504,10 +500,8 @@ fn wait_for_interrupt(prompt: &str) {
     // SAFETY: a null callback enables Ctrl+C delivery even if the test runner ignored it.
     assert_ne!(unsafe { SetConsoleCtrlHandler(None, FALSE) }, FALSE);
     // SAFETY: the operating system calls the static function with a native console event code.
-    assert_ne!(
-        unsafe { SetConsoleCtrlHandler(Some(receive_interrupt), TRUE) },
-        FALSE
-    );
+    let installed = unsafe { SetConsoleCtrlHandler(Some(receive_interrupt), TRUE) };
+    assert_ne!(installed, FALSE);
     write_prompt(prompt);
     let bound = Instant::now() + BOUND;
     while !RECEIVED_INTERRUPT.load(Ordering::Acquire) {

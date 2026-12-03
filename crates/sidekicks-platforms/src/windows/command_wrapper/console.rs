@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind, PipeReader, PipeWriter, Write as _};
 use std::os::windows::io::{
-    AsHandle as _, AsRawHandle as _, FromRawHandle as _, OwnedHandle, RawHandle,
+    AsHandle as _, AsRawHandle, FromRawHandle as _, OwnedHandle, RawHandle,
 };
 use std::os::windows::process::ExitStatusExt as _;
 use std::process::{Command, ExitStatus};
@@ -51,6 +51,7 @@ const COPY_BYTES: usize = 4096;
 const IO_CANCEL_CHECK_MS: u32 = 10;
 const OUTPUT_DRAIN: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy)]
 enum RelayEnd<'a> {
     Process(RawHandle),
     Output(&'a OutputWrites),
@@ -87,7 +88,7 @@ struct ConsoleMode {
 
 type ReleasePseudoConsole = unsafe extern "system" fn(HPCON) -> i32;
 
-/// Runs an executable in a private ConPTY sized to the outer console. Reports the native
+/// Runs an executable in a private `ConPTY` sized to the outer console. Reports the native
 /// command id, the command's exit status, and when forwarded input or output reaches its
 /// destination. The relay can stay open after reporting the initial process's exit.
 /// Fails with a native error when the console, process or byte relay cannot run.
@@ -162,7 +163,7 @@ fn relay(
         thread,
         job,
         id,
-    } = launch::start(command, argument_zero, &console.handle)?;
+    } = launch::start(command, argument_zero, console.handle)?;
     let mut input = start_input()?;
     on_started(id);
     // SAFETY: the thread is the main thread of our suspended command.
@@ -216,8 +217,8 @@ fn wait_for_relay(
         let mut handles = [std::ptr::null_mut(); 3];
         let mut count = 0;
         // The process comes first, so simultaneous exit and I/O completion handles exit first.
-        let input_handle = input.thread.as_ref().map(|thread| thread.as_raw_handle());
-        let output_handle = output.thread.as_ref().map(|thread| thread.as_raw_handle());
+        let input_handle = input.thread.as_ref().map(AsRawHandle::as_raw_handle);
+        let output_handle = output.thread.as_ref().map(AsRawHandle::as_raw_handle);
         let progress = writes.map(|writes| writes.changed.as_raw_handle());
         for handle in [process, input_handle, output_handle, progress]
             .into_iter()
@@ -285,10 +286,11 @@ impl OutputWrites {
     fn set_writing(&self, writing: bool) -> io::Result<()> {
         // Either the relay sees the state on entering the wait or this write wakes it.
         self.writing.store(writing, Ordering::SeqCst);
+        if !self.observing.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         // SAFETY: this event belongs to the copier and its waiting relay.
-        if self.observing.load(Ordering::SeqCst)
-            && unsafe { SetEvent(self.changed.as_raw_handle()) } == FALSE
-        {
+        if unsafe { SetEvent(self.changed.as_raw_handle()) } == FALSE {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -397,9 +399,10 @@ fn drain_and_close(console: PseudoConsole, mut output: CopyThread) -> io::Result
             "the command's pseudo console did not close",
         ));
     }
-    closer
-        .join()
-        .map_err(|_| io::Error::other("the command's console close thread panicked"))?;
+    // A thread's panic payload can be any type and need not be displayable.
+    closer.join().map_err(|_panic_payload| {
+        io::Error::other("the command's console close thread panicked")
+    })?;
     drain
 }
 
@@ -482,7 +485,7 @@ impl Drop for CopyThread {
 fn join_copy(thread: JoinHandle<io::Result<()>>) -> io::Result<()> {
     thread
         .join()
-        .map_err(|_| io::Error::other("a command console copy thread panicked"))?
+        .map_err(|_panic_payload| io::Error::other("a command console copy thread panicked"))?
 }
 
 fn wait_handle(handle: RawHandle, milliseconds: u32) -> io::Result<bool> {
@@ -551,8 +554,8 @@ impl PseudoConsole {
 
 impl Drop for PseudoConsole {
     fn drop(&mut self) {
-        // SAFETY: this is the one owned console handle, freed exactly once.
         self.close_attachment_pipes();
+        // SAFETY: this is the one owned console handle, freed exactly once.
         unsafe { ClosePseudoConsole(self.handle) };
     }
 }

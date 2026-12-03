@@ -67,7 +67,8 @@ pub(super) fn run_in_terminal(
             })
         }),
     };
-    match run_relayed_terminal(request, Arc::clone(&channel) as _) {
+    let observer: Arc<dyn RelayedTerminalObserver> = channel.clone();
+    match run_relayed_terminal(request, &observer) {
         Ok(Some(status)) => end_as_command_ended(status),
         Ok(None) => ExitCode::FAILURE,
         Err(error) => {

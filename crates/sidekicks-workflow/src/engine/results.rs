@@ -297,7 +297,7 @@ mod tests {
             refused,
             Err(Unfinished { workflow_run_id }) if workflow_run_id == run_id()
         ));
-        assert!(posted_events(&rows).is_empty());
+        assert_eq!(posted_events(&rows), [] as [(String, Value); 0]);
 
         rows.execute(
             "UPDATE workflow_runs SET finished_at = ?1 WHERE id = ?2",

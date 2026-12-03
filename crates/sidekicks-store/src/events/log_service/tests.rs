@@ -46,7 +46,7 @@ async fn a_malformed_second_file_leaves_no_completion_or_patch_in_the_log() {
     let (envelope, options) = patch_bearing_completion(
         &session_id,
         &mint_uuid_v7().to_string(),
-        json!({ "path": "/repo/b.rs", "patch": 5, "additions": 0, "deletions": 0 }),
+        &json!({ "path": "/repo/b.rs", "patch": 5, "additions": 0, "deletions": 0 }),
     );
 
     let refused = service.append(envelope, options).await;
@@ -95,7 +95,7 @@ async fn every_committed_event_is_published_in_commit_order_though_its_caller_le
             patch_bearing_completion(
                 &session_id,
                 &run_id,
-                json!({ "path": "/repo/b.rs", "unavailable": "absent" }),
+                &json!({ "path": "/repo/b.rs", "unavailable": "absent" }),
             )
         } else {
             (
@@ -630,7 +630,7 @@ fn tool_invoked(session_id: &SessionId, run_id: &str) -> UnsequencedEventEnvelop
 fn patch_bearing_completion(
     session_id: &SessionId,
     run_id: &str,
-    second_file: serde_json::Value,
+    second_file: &serde_json::Value,
 ) -> (UnsequencedEventEnvelope, EventLogAppendOptions) {
     let event = serde_json::from_value(json!({
         "type": "agent.toolCall.completed",

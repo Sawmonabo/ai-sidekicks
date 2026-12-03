@@ -83,14 +83,18 @@ pub(crate) unsafe fn launch_extended_process(
     flags: PROCESS_CREATION_FLAGS,
     standard_handles: Option<[BorrowedHandle<'_>; 3]>,
 ) -> io::Result<LaunchedProcess> {
-    if !launch.program.ends_with(&[0])
-        || !launch.command_line.ends_with(&[0])
-        || launch
-            .environment
-            .is_some_and(|block| !block.ends_with(&[0, 0]))
-        || launch
-            .working_folder
-            .is_some_and(|folder| !folder.ends_with(&[0]))
+    let ProcessLaunch {
+        program,
+        command_line,
+        environment,
+        working_folder,
+        process_security,
+        thread_security,
+    } = launch;
+    if !program.ends_with(&[0])
+        || !command_line.ends_with(&[0])
+        || environment.is_some_and(|block| !block.ends_with(&[0, 0]))
+        || working_folder.is_some_and(|folder| !folder.ends_with(&[0]))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -114,28 +118,22 @@ pub(crate) unsafe fn launch_extended_process(
         startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
     }
     let mut information = PROCESS_INFORMATION::default();
-    // SAFETY: the caller supplies the terminated strings and writable command line. The
-    // startup record, attribute list and handles remain live until the call completes.
+    // SAFETY: the strings are checked above and the command line is writable. The startup record,
+    // attribute list, handles and caller's security descriptors remain live through the call.
     let started = unsafe {
         CreateProcessW(
-            launch.program.as_ptr(),
-            launch.command_line.as_mut_ptr(),
-            launch
-                .process_security
-                .map_or(ptr::null(), std::ptr::from_ref),
-            launch
-                .thread_security
-                .map_or(ptr::null(), std::ptr::from_ref),
+            program.as_ptr(),
+            command_line.as_mut_ptr(),
+            process_security.map_or(ptr::null(), std::ptr::from_ref),
+            thread_security.map_or(ptr::null(), std::ptr::from_ref),
             if attributes.has_handle_list() {
                 TRUE
             } else {
                 FALSE
             },
             flags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-            launch
-                .environment
-                .map_or(ptr::null(), |block| block.as_ptr().cast()),
-            launch.working_folder.map_or(ptr::null(), <[u16]>::as_ptr),
+            environment.map_or(ptr::null(), |block| block.as_ptr().cast()),
+            working_folder.map_or(ptr::null(), <[u16]>::as_ptr),
             &raw const startup.StartupInfo,
             &raw mut information,
         )

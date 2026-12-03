@@ -12,20 +12,21 @@ use tokio::net::TcpSocket;
 pub(crate) fn exclude_wildcard_holder(port: u16) -> io::Result<TcpSocket> {
     let guard = TcpSocket::new_v4()?;
     if let Err(error) = guard.bind((Ipv4Addr::new(127, 0, 0, 2), port).into()) {
-        match error.kind() {
-            io::ErrorKind::AddrInUse | io::ErrorKind::AddrNotAvailable => {
-                guard
-                    .bind((Ipv4Addr::new(127, 0, 0, 3), port).into())
-                    .map_err(|error| {
-                        if error.kind() == io::ErrorKind::AddrNotAvailable {
-                            io::Error::new(io::ErrorKind::AddrInUse, error)
-                        } else {
-                            error
-                        }
-                    })?;
-            }
-            _ => return Err(error),
+        if !matches!(
+            error.kind(),
+            io::ErrorKind::AddrInUse | io::ErrorKind::AddrNotAvailable
+        ) {
+            return Err(error);
         }
+        guard
+            .bind((Ipv4Addr::new(127, 0, 0, 3), port).into())
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::AddrNotAvailable {
+                    io::Error::new(io::ErrorKind::AddrInUse, error)
+                } else {
+                    error
+                }
+            })?;
     }
     Ok(guard)
 }

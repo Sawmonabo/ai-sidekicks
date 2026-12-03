@@ -44,7 +44,7 @@ pub(crate) fn read_console_input_wait(pid: u32) -> io::Result<ConsoleInputObserv
         let wait = (|| {
             let members = command.pin_members(console_process_ids(None)?)?;
             let waiting = thread::has_pending_console_read(command, &members)?;
-            command.check_members(&members, &console_process_ids(None)?)?;
+            command::OwnedCommand::check_members(&members, &console_process_ids(None)?)?;
             Ok(waiting)
         })();
         Ok(ConsoleInputObservation { mode, wait })

@@ -148,7 +148,7 @@ impl DirectoryRead {
                 FALSE,
                 FILE_NOTIFY_CHANGE_FILE_NAME,
                 ptr::null_mut(),
-                &mut *self.overlapped,
+                &raw mut *self.overlapped,
                 None,
             )
         };
@@ -174,7 +174,7 @@ impl DirectoryRead {
         let complete = unsafe {
             GetOverlappedResult(
                 self.directory.as_raw_handle(),
-                &*self.overlapped,
+                &raw const *self.overlapped,
                 &raw mut bytes,
                 i32::from(wait),
             )
@@ -197,7 +197,7 @@ impl Drop for DirectoryRead {
         if self.pending {
             // SAFETY: this handle and OVERLAPPED name this watch's only outstanding operation.
             // A cancellation miss is possible if the arrival already completed the read.
-            unsafe { CancelIoEx(self.directory.as_raw_handle(), &*self.overlapped) };
+            unsafe { CancelIoEx(self.directory.as_raw_handle(), &raw const *self.overlapped) };
             // An aborted read is expected. Wait for completion before releasing the buffers.
             drop(self.finish(true));
         }

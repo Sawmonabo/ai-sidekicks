@@ -310,7 +310,7 @@ mod tests {
         let last = queued(pastes.encode_part(part("b\x1b[201~c\x1b[20x", true), true));
 
         assert_eq!(first, b"\x1b[200~a");
-        assert!(middle.is_empty());
+        assert_eq!(middle, b"");
         assert_eq!(last, b"bc\x1b[20x\x1b[201~\x1b[1;1R");
         assert_eq!(pastes.hold_answer(answer.clone()), Some(answer));
     }
