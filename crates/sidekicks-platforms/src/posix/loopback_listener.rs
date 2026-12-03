@@ -8,6 +8,10 @@ use tokio::net::{TcpListener, TcpSocket};
 /// How many connections the listener queues before it accepts them, as Tokio's own bind does.
 const LISTEN_BACKLOG: u32 = 1024;
 
+/// Whether reusing a closing port needs a separate connection probe. On Linux, the reusable
+/// bind itself refuses a listener or a wildcard socket already holding the port.
+pub const NEEDS_LOOPBACK_HOLDER_PROBE: bool = cfg!(target_os = "macos");
+
 /// A listener on `127.0.0.1:<port>`, `0` for a port the system picks. Bound without reusing the
 /// address, the system refuses the bind wherever any socket holds the port, a wildcard holder
 /// among them; with `passes_closing_connections` it reuses the address, which passes the port's

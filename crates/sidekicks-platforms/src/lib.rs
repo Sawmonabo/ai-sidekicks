@@ -396,7 +396,7 @@ pub use posix::file_system::{
 #[cfg(unix)]
 pub use posix::login_shell::{login_shell, name_as_login_shell};
 #[cfg(unix)]
-pub use posix::loopback_listener::bind_loopback_listener;
+pub use posix::loopback_listener::{NEEDS_LOOPBACK_HOLDER_PROBE, bind_loopback_listener};
 #[cfg(unix)]
 pub use posix::null_device::NULL_DEVICE_PATH;
 #[cfg(all(unix, any(test, feature = "test-support")))]
@@ -643,7 +643,7 @@ pub use windows::lasting_child::spawn_lasting_child;
 #[cfg(target_os = "windows")]
 pub use windows::login_shell::{login_shell, name_as_login_shell};
 #[cfg(target_os = "windows")]
-pub use windows::loopback_listener::bind_loopback_listener;
+pub use windows::loopback_listener::{NEEDS_LOOPBACK_HOLDER_PROBE, bind_loopback_listener};
 #[cfg(target_os = "windows")]
 pub use windows::machine_name::machine_name;
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
