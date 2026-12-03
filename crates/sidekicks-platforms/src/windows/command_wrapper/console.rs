@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::event::WindowSize;
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_INVALID_HANDLE, ERROR_NO_DATA, ERROR_NOT_FOUND,
-    ERROR_OPERATION_ABORTED, FALSE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_OPERATION_ABORTED, FALSE, INVALID_HANDLE_VALUE, S_OK, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{
     CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, COORD, ClosePseudoConsole, CreatePseudoConsole,
@@ -51,15 +52,15 @@ const IO_CANCEL_CHECK_MS: u32 = 10;
 const OUTPUT_DRAIN: Duration = Duration::from_secs(2);
 
 /// Runs an executable in a private ConPTY sized to the outer console. Reports the native
-/// command id, the command's exit status, and each output piece once. While an attached client
-/// can still use the console, the relay stays open after reporting the initial process's exit.
+/// command id, the command's exit status, and when forwarded input or output reaches its
+/// destination. The relay can stay open after reporting the initial process's exit.
 /// Fails with a native error when the console, process or byte relay cannot run.
 pub(crate) fn run_command_console(
     command: &Command,
     argument_zero: Option<&OsStr>,
     on_started: impl FnOnce(u32),
     on_ended: impl FnOnce(ExitStatus),
-    on_output: impl FnMut(&[u8]) + Send + 'static,
+    on_activity: impl Fn() + Send + Sync + 'static,
 ) -> io::Result<ExitStatus> {
     let reporter = take_command_party_exit_reporter()?;
     let report_exit = |status| {
@@ -78,8 +79,10 @@ pub(crate) fn run_command_console(
     let (mut console, input, output) = PseudoConsole::open(size)?;
 
     // The output pipe is serviced even while CreateProcess and ClosePseudoConsole are working.
+    let on_activity = Arc::new(on_activity);
+    let output_activity = Arc::clone(&on_activity);
     let thread = CopyThread::spawn("command output", move |stop| {
-        copy_output(output, stop, &tracked_writes, on_output)
+        copy_output(output, stop, &tracked_writes, output_activity.as_ref())
     })?;
     let mut output = OutputCopy { thread, writes };
     let result = relay(
@@ -88,7 +91,11 @@ pub(crate) fn run_command_console(
         on_started,
         report_exit,
         &mut console,
-        input,
+        || {
+            CopyThread::spawn("command input", move |stop| {
+                copy_input(input, stop, on_activity.as_ref())
+            })
+        },
         &mut output,
     );
     let drained = drain_and_close(console, output.thread);
@@ -107,7 +114,7 @@ fn relay(
     on_started: impl FnOnce(u32),
     report_exit: impl FnOnce(ExitStatus) -> io::Result<()>,
     console: &mut PseudoConsole,
-    input: PipeWriter,
+    start_input: impl FnOnce() -> io::Result<CopyThread>,
     output: &mut OutputCopy,
 ) -> io::Result<(ExitStatus, OwnedHandle)> {
     let launch::ConsoleCommand {
@@ -116,7 +123,7 @@ fn relay(
         job,
         id,
     } = launch::start(command, argument_zero, &console.handle)?;
-    let mut input = CopyThread::spawn("command input", move |stop| copy_input(input, stop))?;
+    let mut input = start_input()?;
     on_started(id);
     // SAFETY: the thread is the main thread of our suspended command.
     if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
@@ -125,7 +132,7 @@ fn relay(
     drop(thread);
 
     let result = (|| {
-        let releases_on_last_client = console.finish_attachment()?;
+        let releases_on_last_client = console.finish_attachment();
         wait_for_relay(
             RelayEnd::Process(process.as_raw_handle()),
             &mut input,
@@ -264,12 +271,20 @@ impl OutputWrites {
     }
 }
 
-fn copy_input(mut destination: PipeWriter, stop: &AtomicBool) -> io::Result<()> {
+fn copy_input(
+    mut destination: PipeWriter,
+    stop: &AtomicBool,
+    on_activity: &impl Fn(),
+) -> io::Result<()> {
     let result = if let Some((handle, _)) = console_mode(STD_INPUT_HANDLE)? {
-        input::copy_console_input(handle, &mut destination, stop)
+        input::copy_console_input(handle, &mut destination, stop, on_activity)
     } else {
         let mut source = io::stdin().lock();
-        copy_until_end(&mut source, stop, |piece| destination.write_all(piece))
+        copy_until_end(&mut source, stop, |piece| {
+            destination.write_all(piece)?;
+            on_activity();
+            Ok(())
+        })
     };
     match result {
         Err(error) if is_closed_pipe(&error) || is_canceled(&error, stop) => Ok(()),
@@ -281,7 +296,7 @@ fn copy_output(
     mut source: PipeReader,
     stop: &AtomicBool,
     writes: &OutputWrites,
-    mut on_output: impl FnMut(&[u8]),
+    on_activity: &impl Fn(),
 ) -> io::Result<()> {
     let mut destination = io::stdout().lock();
     copy_until_end(&mut source, stop, |piece| {
@@ -291,7 +306,7 @@ fn copy_output(
             .and_then(|()| destination.flush());
         writes.set_writing(false)?;
         forwarded?;
-        on_output(piece);
+        on_activity();
         Ok(())
     })
 }
@@ -497,17 +512,22 @@ impl PseudoConsole {
             output,
         ))
     }
-    fn finish_attachment(&mut self) -> io::Result<bool> {
+    fn finish_attachment(&mut self) -> bool {
         self.close_attachment_pipes();
         let Some(release) = release_pseudo_console() else {
-            return Ok(false);
+            return false;
         };
         // SAFETY: the original handle is live; the release call keeps it valid for final close.
         let status = unsafe { release(self.handle) };
-        if status < 0 {
-            return Err(console_status_error("release", status));
+        if status != S_OK {
+            let error = console_status_error("release", status);
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the command console will close through its original handle"
+            );
+            return false;
         }
-        Ok(true)
+        true
     }
 
     fn close_attachment_pipes(&mut self) {

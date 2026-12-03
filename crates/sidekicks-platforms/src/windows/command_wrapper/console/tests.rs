@@ -218,7 +218,7 @@ fn the_wrapper_launching_the_requested_shell() {
         .env("PATH", Path::new(&system).join("System32"))
         .env("PATHEXT", ".EXE")
         .args(["/d", "/c", "fixture.cmd", "fixture-argument"]);
-    let status = run_command_console(&shell, None, |_| {}, |_| {}, |_| {})
+    let status = run_command_console(&shell, None, |_| {}, |_| {}, || {})
         .expect("run the requested shell in the native console");
     assert_eq!(status.code(), Some(37));
 }
@@ -249,7 +249,7 @@ fn the_wrapper_with_stalled_output() {
             std::fs::write(Path::new(&folder).join("command-exit"), status.to_string())
                 .expect("publish the fixture command status");
         },
-        |_| {},
+        || {},
     )
     .expect_err("the unread output should time out");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
@@ -366,7 +366,7 @@ fn the_wrapper_stand_in() {
             std::fs::write(folder.join("command-exit"), status.to_string())
                 .expect("publish the fixture command status");
         },
-        |_| {},
+        || {},
     )
     .expect("nested console runs");
     assert_eq!(exit.code(), Some(CHILD_EXIT));
@@ -473,7 +473,7 @@ fn the_wrapper_with_a_resistant_command() {
         None,
         publish_command_id,
         |_| {},
-        |_| {},
+        || {},
     )
     .expect("run the resistant command");
     panic!("the fixture should have ended the whole job");
