@@ -466,26 +466,10 @@ struct DaemonTurnScene {
     scene: Scene,
     /// The checkpoint the turn's start wrote.
     turn_start: Checkpoint,
-    /// The queue item the turn was opened with.
-    opening_id: Option<QueueItemId>,
-}
-
-/// What the run engine opens the daemon-turn scene's turn with.
-enum DaemonTurnOpening {
-    /// No queue item, as Codex's answer turn.
-    None,
-    /// A review admitted to the run.
-    Review,
-    /// O3, which opened the turn before, as Codex's faster-model retry turn sends it again.
-    Retry,
 }
 
 /// The daemon-turn scene, its provider answering every cut with `answer`.
-async fn daemon_turn_scene(
-    answer: RewindAnswer,
-    is_cut_at_turns: bool,
-    opening: DaemonTurnOpening,
-) -> DaemonTurnScene {
+async fn daemon_turn_scene(answer: RewindAnswer, is_cut_at_turns: bool) -> DaemonTurnScene {
     let landing = if is_cut_at_turns {
         SteerLanding::AtTurns
     } else {
@@ -495,25 +479,10 @@ async fn daemon_turn_scene(
     let mut scene = steer.scene;
     let fixture = &scene.fixture;
     let run_id = scene.run_id;
-    let opening_id = match opening {
-        DaemonTurnOpening::None => None,
-        DaemonTurnOpening::Review => {
-            let queue_item_id = fixture.queue_form(run_id, Form::Review).await;
-            fixture.admit(queue_item_id, run_id).await;
-            Some(queue_item_id)
-        }
-        DaemonTurnOpening::Retry => Some(steer.later_message_id),
-    };
-    let started = RunHost::start_turn(
-        fixture.queue.engine.as_ref(),
-        run_id,
-        None,
-        None,
-        opening_id,
-    )
-    .await
-    .expect("the turn's start is written")
-    .expect("the run is live");
+    let started = RunHost::start_turn(fixture.queue.engine.as_ref(), run_id, None, None, None)
+        .await
+        .expect("the turn's start is written")
+        .expect("the run is live");
     let turn_start = newest_checkpoint(&fixture.database.reader(), fixture.session_id)
         .expect("the checkpoints read")
         .expect("the session holds a checkpoint")
@@ -545,11 +514,7 @@ async fn daemon_turn_scene(
         .await;
     scene.target = steer;
     scene.target_message_id = steer_message_id;
-    DaemonTurnScene {
-        scene,
-        turn_start,
-        opening_id,
-    }
+    DaemonTurnScene { scene, turn_start }
 }
 
 impl Fixture {

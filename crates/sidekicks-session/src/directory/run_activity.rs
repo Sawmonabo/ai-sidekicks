@@ -327,24 +327,3 @@ fn project_session_facts_of(row: &Row<'_>) -> rusqlite::Result<ProjectSessionFac
         activity: text_column(row, 2, closed_word)?,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use rusqlite::{Connection, params};
-    use sidekicks_contracts::run::state::RunState;
-    use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_contracts::wire::id::mint_uuid_v7;
-    use sidekicks_workspace::project::records::ProjectSessionActivity as _;
-    fn store_run(connection: &Connection, session_id: SessionId, state: RunState) {
-        connection
-            .execute(
-                "INSERT INTO runs (run_id, session_id, state, run_version) VALUES (?1, ?2, ?3, 0)",
-                params![
-                    mint_uuid_v7().to_string(),
-                    session_id.text().as_str(),
-                    <&'static str>::from(state)
-                ],
-            )
-            .expect("the test stores the run");
-    }
-}

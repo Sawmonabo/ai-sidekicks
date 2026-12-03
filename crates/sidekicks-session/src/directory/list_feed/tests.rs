@@ -18,7 +18,6 @@ use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_envelope, test_session_id};
 use sidekicks_store::events::log_service::EventLogAppendOptions;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
-use sidekicks_workspace::managed::service::SessionListRefresh as _;
 use tokio::time::timeout;
 
 use crate::directory::list_feed::subscriber::SessionListSubscriber;
@@ -199,12 +198,5 @@ async fn a_slow_subscriber_sends_the_newest_entry_once_and_a_purge_removes_it() 
         other @ (SessionListChange::Page { .. } | SessionListChange::Upsert { .. }) => {
             panic!("a purged session leaves the list, not {other:?}")
         }
-    }
-}
-
-fn activity_of(entry: &SessionListEntry) -> SessionActivity {
-    match entry {
-        SessionListEntry::Project(project) => project.activity,
-        SessionListEntry::Chat(chat) => chat.activity,
     }
 }

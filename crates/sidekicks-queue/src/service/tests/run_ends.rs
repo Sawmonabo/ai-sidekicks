@@ -28,7 +28,6 @@ use sidekicks_store::events::session::followers::CommittedEvent;
 use tokio::time::{sleep, timeout};
 
 use super::{DriverCalls, Fixture, HELD_WATCH, WAIT, fixture, recording_driver};
-use crate::provider_session::held_run_continue::OrphanedAnswerSource as _;
 /// How the session's lead runs stand when one of them ends with a message waiting.
 #[derive(Clone, Copy, Debug)]
 enum EndedRun {

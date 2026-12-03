@@ -1,7 +1,6 @@
 use crate::attention::test_log::AttentionTestLog;
 use serde_json::json;
 
-const WORKFLOW_RUN: &str = "018f0000-0000-7000-8000-000000000004";
 /// Mutations: drop the banner-state guard from the withdraw; drop the `merged_into` clause from
 /// the hand-back.
 #[tokio::test]

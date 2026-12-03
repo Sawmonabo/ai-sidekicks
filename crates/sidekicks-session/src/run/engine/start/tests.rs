@@ -1,4 +1,3 @@
-use futures::FutureExt;
 use rusqlite::params;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::run::id::RunId;

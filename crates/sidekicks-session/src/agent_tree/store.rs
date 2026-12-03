@@ -271,38 +271,3 @@ fn node_of_row(row: &Row<'_>) -> rusqlite::Result<AgentTreeNode> {
         updated_at: text_column(row, 12, WireInstant::try_from)?,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use rusqlite::{Connection, params};
-    use sidekicks_contracts::provider::id::ProviderId;
-    use sidekicks_contracts::run::id::RunId;
-    use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_store::database::writer::test_file::{TestDatabase, test_run_id};
-
-    use crate::agent_tree::schema::schema_parts;
-
-    // A database on the agent tree's schema and a connection opened as the daemon opens its own, so
-    // foreign keys are on.
-    fn open() -> (TestDatabase, Connection) {
-        let database = TestDatabase::new(schema_parts());
-        let connection = database.opener()().expect("the test opens its database");
-        (database, connection)
-    }
-
-    fn insert_run(connection: &Connection, session_id: SessionId) -> RunId {
-        let run_id = test_run_id();
-        connection
-            .execute(
-                "INSERT INTO runs (run_id, session_id, state, run_version)
-             VALUES (?1, ?2, 'running', 1)",
-                params![run_id.text().as_str(), session_id.text().as_str()],
-            )
-            .expect("the test writes the run");
-        run_id
-    }
-
-    fn provider() -> ProviderId {
-        ProviderId::new("test-provider".to_owned()).expect("a provider id")
-    }
-}

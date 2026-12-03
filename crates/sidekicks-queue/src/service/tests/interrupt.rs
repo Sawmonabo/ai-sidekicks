@@ -19,11 +19,9 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
-use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::run_control::InterruptPendingChoice;
 use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
-use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_session::interventions::interrupt_queue::{
     InterruptChoice, InterruptQueue, SendNow, SendNowOutcome,
 };
@@ -32,9 +30,8 @@ use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord, RecordedQ
 use sidekicks_std::keyed_lock::KeyedLock;
 use tokio::time::timeout;
 
-use super::{DriverCalls, Fixture, WAIT, client_key, fixture, queue_over, recording_driver};
+use super::{DriverCalls, Fixture, WAIT, client_key, fixture, recording_driver};
 use crate::error::QueueError;
-use crate::service::RunQueue;
 use crate::test_items::Form;
 
 fn new_intervention_id() -> InterventionId {
@@ -248,26 +245,6 @@ impl Fixture {
             )
             .expect("the test records the interrupt");
         intervention_id
-    }
-
-    /// A run queue built again over the fixture's record, as the daemon's next start builds it,
-    /// the session's process opened again, as the start's recovery resumes it before the queue's.
-    fn restart(&self, driver: MockProviderDriver) -> Arc<RunQueue> {
-        let restarted = queue_over(
-            &self.database,
-            &self.log,
-            &self.home,
-            driver,
-            Arc::clone(&self.process) as _,
-            CurrentProviderAccount::Current(test_provider_account_id()),
-            Arc::clone(&self.halted_runs) as _,
-            &self.orphaned_approvals,
-            &self.resumed_runs,
-        );
-        restarted
-            .provider_sessions
-            .record_test_opening(self.session_id);
-        restarted
     }
 }
 

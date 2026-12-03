@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use rstest::rstest;
 use rusqlite::params;
 use serde_json::Value;
 use sidekicks_contracts::agent::definition::AgentId;
@@ -48,14 +47,14 @@ use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id
 use sidekicks_store::events::log_service::test_fixture::open_projected_log;
 use tempfile::TempDir;
 
-use super::{USAGE_RECORD_STATEMENT_CAPACITY, UsageRecord, UsageRecordError};
+use super::{USAGE_RECORD_STATEMENT_CAPACITY, UsageRecord};
 use crate::questions::schema::schema_parts;
 use crate::run::engine::RunEngine;
 use crate::run::engine::test_fixture::{append, insert_run, test_choices, test_engine};
 use crate::run::engine::usage_tallies::TokenLimitStop;
 use crate::run::epochs::{EpochBinding, ExecutionEpochs};
+use crate::run::inbound::RunInboundDispatch;
 use crate::run::inbound::tests::UnreadRunStates;
-use crate::run::inbound::{InboundDispatchError, RunInboundDispatch};
 use crate::run::limit_interrupter::{HandedCut, LimitInterruptFailure, LimitInterrupter};
 
 const ACCOUNT: &str = "account-1";
@@ -95,7 +94,6 @@ struct Harness {
     interrupts: Arc<CountedInterrupts>,
     record: UsageRecord,
     // The store writer's count of committed batches.
-    commits: tokio::sync::watch::Receiver<u64>,
 }
 
 impl Harness {
@@ -182,7 +180,6 @@ impl Harness {
             log.service,
             test_choices(&database, &engine),
         ));
-        let commits = log.writer.follow_commits();
         let record = UsageRecord::new(
             Arc::new(DatabaseReadPool::new(
                 database.path(),
@@ -202,7 +199,6 @@ impl Harness {
             engine,
             interrupts,
             record,
-            commits,
         }
     }
 

@@ -537,7 +537,7 @@ fn stored_binding(row: &Row<'_>, first: usize) -> rusqlite::Result<AgentProvider
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use sidekicks_contracts::agent::definition::AgentId;
     use sidekicks_contracts::agent::provider_binding::{
         AgentBindingSwitchBoundary, AgentBindingSwitchPending, AgentBindingSwitchTarget,

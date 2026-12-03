@@ -12,7 +12,7 @@ use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
 
 use super::{DeliveryDecision, decide, read_notification_settings, write_decisions};
-use crate::attention::changes::{AttentionChanges, attention_changes_after_commits};
+use crate::attention::changes::attention_changes_after_commits;
 use crate::attention::schema::schema_parts;
 
 const MUTED_AT: &str = "2026-10-28T12:00:00.000Z";
@@ -22,13 +22,12 @@ const MUTED_AT: &str = "2026-10-28T12:00:00.000Z";
 struct Harness {
     database: TestDatabase,
     writer: DatabaseWriter,
-    changes: AttentionChanges,
 }
 
 impl Harness {
     async fn new() -> Self {
         let database = TestDatabase::new(schema_parts());
-        let (after_commit, changes) = attention_changes_after_commits();
+        let (after_commit, _changes) = attention_changes_after_commits();
         let writer = DatabaseWriter::open(
             database.opener(),
             DatabaseWriterOptions {
@@ -38,11 +37,7 @@ impl Harness {
         )
         .await
         .expect("the writer opens its database");
-        Self {
-            database,
-            writer,
-            changes,
-        }
+        Self { database, writer }
     }
 
     /// An open entry `id` of `session_id` raised by `trigger`.
