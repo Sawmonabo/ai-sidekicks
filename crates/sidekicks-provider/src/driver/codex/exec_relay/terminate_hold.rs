@@ -61,7 +61,8 @@ impl CodexExecRelay {
         forward(&executor, line).await;
     }
 
-    /// Has every party under the wrapper of `command`, the call `call`, end, then the wrapper end
+    /// Where Codex does not own the command tree, has every party under the wrapper of
+    /// `command`, the call `call`, end, then the wrapper end
     /// its command's whole session, and waits up to `wait`, the parties' ends included, for the
     /// executor to report the command ended; answers how it went, with the parties the stop
     /// reached once it reached them all within the wait. The stop runs on a task of its own, so

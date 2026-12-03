@@ -163,6 +163,10 @@ pub(crate) fn run_command_wrapper_with(
         );
         return ExitCode::from(64);
     };
+    if !RUNS_COMMAND_WRAPPER && !matches!(form, WrapperForm::Relayed { is_tty: true, .. }) {
+        write_error_line("sidekicks-command-wrapper takes only relayed terminal commands here");
+        return ExitCode::from(64);
+    }
     match form {
         WrapperForm::Line(line) => {
             let agent_command = std::env::var(COMMAND_PROVIDER_VARIABLE)
@@ -531,8 +535,8 @@ fn run_child(
     }
 }
 
-/// Runs a relayed command: told to the daemon by its process handle, then run as the wrapper's
-/// child or, with a terminal, in a terminal of its own; the daemon's stop ends it.
+/// Reports a relayed command by its process handle, then runs it in the requested terminal or
+/// directly as the wrapper's child.
 fn run_relayed_command(
     process_arguments: &[OsString],
     inner_program: fn() -> io::Result<PathBuf>,
