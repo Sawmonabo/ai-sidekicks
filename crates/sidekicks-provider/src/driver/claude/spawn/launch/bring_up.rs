@@ -313,7 +313,8 @@ mod tests {
 
     use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
     use sidekicks_platforms::{
-        PathRules, ProgramStart, Spawner, StandInAnswer, StandInProgram, write_stand_in_program,
+        PathRules, RUNS_COMMAND_WRAPPER, Spawner, StandInAnswer, StandInProgram, link_program,
+        this_process, write_stand_in_program,
     };
     use sidekicks_std::port_registration::PortRegistration;
     use tokio::runtime::Handle;
@@ -323,9 +324,11 @@ mod tests {
         ClaudeSpawnBoundLegs, bring_up_claude_process,
     };
     use crate::background_work::BackgroundWorkForms;
+    use crate::command::askpass::command_askpass_program_path;
     use crate::command::channel::records::LineCapture;
     use crate::command::running_set::unbound_running_command_sets;
     use crate::command::waiting_checks::SystemInputWaitReader;
+    use crate::command::wrapper::command_wrapper_program_path;
     use crate::driver::CurrentProviderAccount;
     use crate::driver::PROVIDERS;
     use crate::driver::child_records::UnrecordedChildren;
@@ -342,7 +345,7 @@ mod tests {
     use crate::driver::test_registry::registered_test_accounts;
     use crate::process_registry::ProviderProcessRegistry;
     use crate::runtime_binding::test_store::test_provider_account_id;
-    use crate::spawned_version::ResolvedProviderExecutable;
+    use crate::spawned_version::{ResolvedProviderExecutable, start_resolved_build};
 
     struct NoSession;
 
@@ -363,7 +366,15 @@ mod tests {
     // the channel itself.
     #[tokio::test]
     async fn a_fork_that_fails_before_adoption_leaves_the_channel_on_its_predecessor() {
+        if !RUNS_COMMAND_WRAPPER {
+            return;
+        }
         let folder = tempfile::tempdir().expect("a test folder");
+        let fixture = std::env::current_exe().expect("the fixture program");
+        let wrapper_program = command_wrapper_program_path(folder.path());
+        let askpass_program = command_askpass_program_path(folder.path());
+        link_program(&fixture, &wrapper_program).expect("the wrapper fixture is linked");
+        link_program(&fixture, &askpass_program).expect("the askpass fixture is linked");
         let spawner = Spawner::new(Handle::current()).expect("a spawner");
         let command_output = Arc::new(PortRegistration::new("running commands"));
         command_output
@@ -372,8 +383,8 @@ mod tests {
         let channels = ClaudeCommandChannels::new(
             folder.path(),
             ClaudeCommandPrograms {
-                wrapper_program: folder.path().join("wrapper"),
-                askpass_program: folder.path().join("askpass"),
+                wrapper_program,
+                askpass_program,
             },
             Arc::new(ProcessTableReader::for_this_program().expect("the reader builds")),
             Arc::new(SystemInputWaitReader {
@@ -386,12 +397,14 @@ mod tests {
             },
         );
         let session_id = new_session_id();
-        let Some(opened) = channels.open(session_id).await.expect("the channel opens") else {
-            // A system that runs no command wrapper opens no channel to keep.
-            return;
-        };
+        let opened = channels
+            .open(session_id)
+            .await
+            .expect("the channel opens")
+            .expect("the wrapper has a channel");
         let channel = Arc::clone(opened.channel());
-        let predecessor = std::process::id();
+        let predecessor = this_process();
+        let predecessor_id = predecessor.id();
         channel.follow(predecessor);
         let program = write_stand_in_program(
             folder.path(),
@@ -411,10 +424,7 @@ mod tests {
         let executable = ResolvedProviderExecutable {
             requested_command: "claude".to_owned(),
             resolved_executable_path: program.clone(),
-            start: ProgramStart {
-                program,
-                leading_arguments: Vec::new(),
-            },
+            start: start_resolved_build(&program, &[]).expect("the stand-in can start"),
             environment: Vec::new(),
         };
         let legs = ClaudeSpawnBoundLegs {
@@ -476,7 +486,7 @@ mod tests {
         .await;
 
         assert!(brought_up.is_err(), "a process that answers nothing fails");
-        assert_eq!(channel.bound_process_id(), Some(predecessor));
+        assert_eq!(channel.bound_process_id(), Some(predecessor_id));
         channels
             .close(session_id)
             .await

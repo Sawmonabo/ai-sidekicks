@@ -1,5 +1,5 @@
 use std::io::{BufRead as _, BufReader};
-use std::process::{Child, Command};
+use std::process::Child;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -149,8 +149,7 @@ async fn only_an_owned_helper_under_the_bound_provider_is_admitted() {
         .expect("the party starts");
     let mut lines = BufReader::new(party.stdout.take().expect("its output")).lines();
     let party_id = ready_parties(&mut lines, 1)[0];
-    let mut outsider = Command::new("/bin/sleep")
-        .arg("30")
+    let outsider = party_command(&new_party_keys(), None)
         .spawn()
         .expect("a process outside the party's tree starts");
     for (provider, is_admitted) in [
@@ -189,8 +188,7 @@ async fn only_an_owned_helper_under_the_bound_provider_is_admitted() {
     );
     assert!(names_in(&channel.requests_folder()).is_empty());
     end_party(party);
-    outsider.kill().expect("the test's own child ends");
-    outsider.wait().expect("it is reaped");
+    end_party(outsider);
 }
 
 // Fails when a party started under another party speaks for a command: its exit would settle a
@@ -318,11 +316,10 @@ async fn a_stop_reaches_the_wrapper_and_each_nested_party() {
         Vec::new()
     );
     assert!(!stopping.is_finished());
-    let killed = Command::new("/bin/kill")
-        .args(["-KILL", &nested_id.to_string()])
-        .status()
-        .expect("kill runs");
-    assert!(killed.success());
+    let nested = pin_running_process(nested_id)
+        .expect("the nested fixture process can be pinned")
+        .expect("the nested fixture process is live");
+    assert!(nested.kill().expect("the nested fixture process is killed"));
     let parties = tokio::time::timeout(Duration::from_secs(5), stopping)
         .await
         .expect("the stop answers once the nested party ended")
