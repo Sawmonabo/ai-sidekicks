@@ -21,6 +21,11 @@ ignored = [
 name = "sidekicks"
 path = "src/main.rs"
 
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+required-features = ["test-support"]
+
 [dependencies]
 # Whether each output stream shows styles: `anstream`'s own choice for a stream, the rule clap's
 # output follows, picked over writing that rule again with `anstyle-query`; `anstyle-query` turns on
@@ -57,6 +62,10 @@ tempfile.workspace = true
 [target."cfg(false)".dependencies]
 fast_qr.workspace = true
 rpassword.workspace = true
+
+[features]
+# Enables the isolated CLI scope used with the daemon's test-support build.
+test-support = []
 
 [lints]
 workspace = true

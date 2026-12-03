@@ -23,10 +23,10 @@ pub(crate) mod stall_watch;
 pub const WRITE_AHEAD_LOG_SUFFIX: &str = "-wal";
 
 /// The suffix of the shared-memory index SQLite keeps beside a database in write-ahead-log mode.
-pub(crate) const SHARED_MEMORY_SUFFIX: &str = "-shm";
+pub const SHARED_MEMORY_SUFFIX: &str = "-shm";
 
 /// The suffix of the rollback journal SQLite keeps beside a database.
-pub(crate) const ROLLBACK_JOURNAL_SUFFIX: &str = "-journal";
+pub const ROLLBACK_JOURNAL_SUFFIX: &str = "-journal";
 
 /// How long a read of the database file, the check's or a shell's, waits out another connection's
 /// lock before it fails busy.

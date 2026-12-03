@@ -92,7 +92,7 @@ sidekicks-artifact.workspace = true
 sidekicks-contracts.workspace = true
 sidekicks-ipc.workspace = true
 sidekicks-mcp.workspace = true
-sidekicks-platforms.workspace = true
+sidekicks-platforms = { workspace = true, features = ["crash-handler"] }
 sidekicks-policy.workspace = true
 sidekicks-provider.workspace = true
 sidekicks-queue.workspace = true
@@ -177,6 +177,9 @@ pasetors.workspace = true
 rquickjs.workspace = true
 snow.workspace = true
 web-push-native.workspace = true
+
+[features]
+test-support = []
 
 [lints]
 workspace = true

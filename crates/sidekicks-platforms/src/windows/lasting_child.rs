@@ -1,9 +1,6 @@
-//! A child that outlives its starter on Windows, started with `CreateProcessW` itself, since std's
-//! process attributes are not stable: it breaks away from any job its starter runs in, joins a new
-//! job of its own whose random name its record keeps, so a later daemon can end its whole tree,
-//! and inherits no handle but the standard ones it is given. That job lets a child leave it, since
-//! the daemon the `sidekicks` command starts is itself a lasting child and starts lasting children
-//! of its own with `CREATE_BREAKAWAY_FROM_JOB`, which a job without that allowance refuses.
+//! Starts lasting children with `CreateProcessW` and passes only the supplied standard handles.
+//! Each child gets a named job so a later daemon can end its tree. The account service may leave
+//! the starter's job. An isolated service stays in its caller's job.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -44,6 +41,12 @@ const JOB_NAME_PREFIX: &str = "ai-sidekicks-lasting-";
 // The random bytes in a job name.
 const JOB_NAME_RANDOM_BYTES: usize = 16;
 
+#[derive(Clone, Copy)]
+enum ParentJobPolicy {
+    BreakAway,
+    Inherit,
+}
+
 /// Starts `command` as a child that outlives its starter, then pins it and reads its record: it
 /// breaks away from any job its starter runs in and joins a new job of its own, named at random in
 /// its record and open only to this user, with no kill on its handle's close, so a later daemon
@@ -55,18 +58,37 @@ const JOB_NAME_RANDOM_BYTES: usize = 16;
 /// and a start on another thread meanwhile would inherit them. Fails with the system's error from
 /// the start, a refused breakaway among them, never retried inside the daemon's job; with
 /// `AlreadyExists` when a job of the drawn name exists; or from the pin, which ends the job first.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "every system takes the command by value, and the macOS and Linux start consumes it"
-)]
 pub fn spawn_lasting_child(command: LastingCommand) -> io::Result<LastingChild> {
-    let (job, job_name) = create_named_job()?;
+    spawn_in_job(command, ParentJobPolicy::BreakAway)
+}
+
+/// Starts `command` in its own job inside the caller's containment, with the same private
+/// handles and hidden console as [`spawn_lasting_child`]. Fails if the system refuses the start
+/// or the child cannot be pinned.
+pub fn spawn_isolated_lasting_child(command: LastingCommand) -> io::Result<LastingChild> {
+    spawn_in_job(command, ParentJobPolicy::Inherit)
+}
+
+/// Whether `name` has the shape every lasting child's job name has: the prefix, then the random
+/// bytes as lowercase hex.
+pub(crate) fn is_lasting_job_name(name: &str) -> bool {
+    name.strip_prefix(JOB_NAME_PREFIX).is_some_and(|random| {
+        random.len() == 2 * JOB_NAME_RANDOM_BYTES
+            && random
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn spawn_in_job(command: LastingCommand, policy: ParentJobPolicy) -> io::Result<LastingChild> {
+    let (job, job_name) = create_named_job(policy)?;
     let null_device = OpenOptions::new()
         .read(true)
         .write(true)
         .open(NULL_DEVICE_PATH)?;
     let standard_stream = duplicate_inheritable(null_device.as_handle())?;
     let error_output = duplicate_inheritable(command.error_output.as_handle())?;
+    drop(command.error_output);
     let mut program = wide_text(command.program.as_os_str())?;
     let mut command_line = compose_checked_command_line(
         command.program.as_os_str(),
@@ -84,7 +106,7 @@ pub fn spawn_lasting_child(command: LastingCommand) -> io::Result<LastingChild> 
     attributes.update(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?;
 
     let mut flags = CREATE_NO_WINDOW;
-    if is_process_in_job(current_process(), None)? {
+    if matches!(policy, ParentJobPolicy::BreakAway) && is_process_in_job(current_process(), None)? {
         flags |= CREATE_BREAKAWAY_FROM_JOB;
     }
     // SAFETY: neither start supplies raw security attributes.
@@ -146,21 +168,9 @@ pub fn spawn_lasting_child(command: LastingCommand) -> io::Result<LastingChild> 
     })
 }
 
-/// Whether `name` has the shape every lasting child's job name has: the prefix, then the random
-/// bytes as lowercase hex.
-pub(crate) fn is_lasting_job_name(name: &str) -> bool {
-    name.strip_prefix(JOB_NAME_PREFIX).is_some_and(|random| {
-        random.len() == 2 * JOB_NAME_RANDOM_BYTES
-            && random
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    })
-}
-
-// Makes a new job named at random, open only to this user, that lets a child started with
-// `CREATE_BREAKAWAY_FROM_JOB` leave it, so a lasting daemon in it can start lasting children of its
-// own; refuses a name that already exists, which a job of another owner could hold.
-fn create_named_job() -> io::Result<(OwnedHandle, String)> {
+// An account daemon can launch lasting children outside its job. An isolated daemon's job also
+// holds its descendants.
+fn create_named_job(policy: ParentJobPolicy) -> io::Result<(OwnedHandle, String)> {
     let mut random = [0_u8; JOB_NAME_RANDOM_BYTES];
     getrandom::fill(&mut random).map_err(io::Error::other)?;
     let mut name = JOB_NAME_PREFIX.to_owned();
@@ -197,7 +207,9 @@ fn create_named_job() -> io::Result<(OwnedHandle, String)> {
             "a job of the drawn name already exists",
         ));
     }
-    set_job_limits(job.as_handle(), JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
+    if matches!(policy, ParentJobPolicy::BreakAway) {
+        set_job_limits(job.as_handle(), JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
+    }
     Ok((job, name))
 }
 

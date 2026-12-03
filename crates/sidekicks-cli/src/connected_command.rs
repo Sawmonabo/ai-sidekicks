@@ -5,22 +5,22 @@
 use anyhow::Context as _;
 use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint};
 use sidekicks_client::error::ClientError;
-use sidekicks_platforms::{CtrlCListener, ctrl_c};
+use sidekicks_platforms::{CtrlCListener, DaemonInstance, ctrl_c};
 use tokio_util::sync::CancellationToken;
 
 use crate::exit_codes::{ProcessEnding, exit_code_for_failure};
 
-/// Runs `body` connected to this machine's daemon, with a token the person's first Ctrl-C
+/// Runs `body` connected to the instance's daemon, with a token the person's first Ctrl-C
 /// cancels, so each call the body makes through `call_until` settles as canceled. A Ctrl-C while
 /// the connection opens, or a second one while the body waits on its cancel's answer, ends the
 /// command as a canceled call. Fails as the connect or the body does, and `ClientError::Canceled`
 /// after such a Ctrl-C.
 pub(crate) fn run_connected<T>(
+    instance: &DaemonInstance,
     body: impl AsyncFnOnce(&DaemonConnection, &CancellationToken) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     run_listening_for_ctrl_c(async |ctrl_c| {
-        let endpoint = DaemonEndpoint::this_machine()
-            .context("could not find where the background service listens")?;
+        let endpoint = daemon_endpoint(instance)?;
         let connection = tokio::select! {
             connected = DaemonConnection::connect(endpoint) => connected?,
             _ = ctrl_c.recv() => return Err(ClientError::Canceled.into()),
@@ -33,6 +33,14 @@ pub(crate) fn run_connected<T>(
         connection.close().await;
         outcome
     })
+}
+
+/// Resolves the run folder and connection address for the given daemon instance.
+pub(crate) fn daemon_endpoint(instance: &DaemonInstance) -> anyhow::Result<DaemonEndpoint> {
+    instance
+        .run_folder()
+        .map(DaemonEndpoint::new)
+        .context("could not find where the background service listens")
 }
 
 /// Runs `body` on the command's own runtime with the person's Ctrl-C taken first, so a Ctrl-C

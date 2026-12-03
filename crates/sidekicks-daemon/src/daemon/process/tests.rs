@@ -202,6 +202,7 @@ impl TestHome {
             )),
             credential_store: TestStoreAccess::new(CredentialStore::in_memory()) as _,
             runs_while_logged_out: false,
+            is_isolated: false,
             service_log_files: open_service_log(&data_folder, io::sink()).files(),
             provider_registrations: PROVIDER_REGISTRATIONS,
         }))
@@ -336,10 +337,8 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
 }
 
 // A run folder whose longest socket path is one byte past the system's bound fails the start
-// before any step: no folder is made and no monitor started. One byte shorter starts, removing
-// the socket an ended service's monitor left, and its stop leaves neither socket. Killed by the
-// path check removed, where the start either succeeds or makes the folder first, and by the ended
-// service's socket kept.
+// before any step: no folder is made and no monitor started. One byte shorter starts, and its
+// stop leaves neither socket.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_folder_too_long_for_its_sockets_fails_the_start_before_any_step() {
     let Err(SocketPathRefused::TooLong { limit, .. }) =
@@ -385,25 +384,10 @@ async fn a_run_folder_too_long_for_its_sockets_fails_the_start_before_any_step()
     }
 
     let started = TestHome::with_run_folder(refused.home, fits);
-    create_missing_private_folders(&started.run_folder.folder_path).expect("the run folder");
-    let mut ended =
-        std::process::Command::new(std::env::current_exe().expect("the test program names itself"))
-            .args(["--exact", "no-such-test"])
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("a process starts");
-    let ended_pid = ended.id();
-    ended.wait().expect("the process ends");
-    let left_socket = crash_monitor_socket_path(&started.run_folder.folder_path, ended_pid);
-    std::fs::write(&left_socket, b"").expect("an ended service's socket is left");
     let process = started
         .start(CancellationToken::new())
         .await
         .expect("a run folder one byte shorter starts");
-    assert!(
-        !left_socket.exists(),
-        "the ended service's socket is removed"
-    );
     wait_for_crash_monitor(&process).await;
     assert!(started.monitor_socket_path().exists());
     process

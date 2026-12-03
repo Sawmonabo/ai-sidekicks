@@ -369,7 +369,7 @@ pub fn registrations_of_first_providers(
         .iter()
         .map(|registration| ProviderRegistration {
             build: take_next_driver,
-            stop_recorded_services: None,
+            recorded_services: None,
             ..*registration
         })
         .collect();
@@ -384,7 +384,7 @@ pub fn registrations_of_mock_drivers() -> Vec<ProviderRegistration> {
         .iter()
         .map(|registration| ProviderRegistration {
             build: |_| Arc::new(MockProviderDriver::new()),
-            stop_recorded_services: None,
+            recorded_services: None,
             ..*registration
         })
         .collect()

@@ -3,25 +3,26 @@
 //! private before a client writes its first byte, since a folder another account could write to
 //! could hold a token of its own.
 
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io;
+use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest as _, Sha256};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_READ_ATTRIBUTES, READ_CONTROL,
 };
 use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
 
-use crate::run_folder::{
-    DaemonRunFolder, RUN_FOLDER_NAME, RunFolderRefused, SERVICE_STATUS_FILE_NAME,
-    SESSION_TOKEN_FILE_NAME,
-};
+use crate::entry_identity::EntryIdentity;
+use crate::run_folder::{DaemonRunFolder, RUN_FOLDER_NAME, RunFolderRefused};
 use crate::windows::folder_security::{FolderSecurity, is_admitted};
-use crate::windows::known_folder::known_folder;
+use crate::windows::known_folder::{known_folder, native_local_application_data};
 use crate::windows::private_folder::create_private_folder;
 use crate::windows::process_user::{ProcessUser, read_user_sid_text};
+use crate::windows::volume::is_local_drive_path;
 
 // The run folder's name inside the application's own folder.
 const RUN_SUBFOLDER_NAME: &str = "run";
@@ -40,6 +41,61 @@ pub fn daemon_run_folder() -> io::Result<DaemonRunFolder> {
     ))
 }
 
+/// The configured `LocalAppData` run path an isolated home must avoid, even before it exists.
+pub(crate) fn account_run_paths(account_home: &Path) -> io::Result<[PathBuf; 1]> {
+    let local_app_data = native_local_application_data()?;
+    if !is_local_drive_path(account_home) || !is_local_drive_path(&local_app_data) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the account's profile and local application data must be on local drives",
+        ));
+    }
+    Ok([account_run_path(&local_app_data)])
+}
+
+/// Resolves the private run folder and a separate local named pipe for a fixture home.
+pub(crate) fn isolated_run_folder(
+    home: &Path,
+    identity: EntryIdentity,
+) -> io::Result<DaemonRunFolder> {
+    let folder_path = home.join(RUN_SUBFOLDER_NAME);
+    let mut hash = Sha256::new();
+    hash.update(read_user_sid_text()?.as_bytes());
+    hash.update([0]);
+    hash.update(identity.volume.to_le_bytes());
+    hash.update(identity.file.to_le_bytes());
+    for code_unit in home.as_os_str().encode_wide() {
+        hash.update(code_unit.to_le_bytes());
+    }
+    let name = base16ct::lower::encode_string(&hash.finalize());
+    let socket_path = PathBuf::from(format!(r"\\.\pipe\{RUN_FOLDER_NAME}-isolated-{name}"));
+    Ok(DaemonRunFolder::with_socket(folder_path, socket_path))
+}
+
+/// Refuses network paths and reparse points before resolving an isolated daemon home.
+pub(crate) fn check_isolated_path(home: &Path) -> io::Result<()> {
+    if !is_local_drive_path(home) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the isolated daemon home must be on a local drive",
+        ));
+    }
+    let ancestors: Vec<_> = home.ancestors().collect();
+    for folder in ancestors.into_iter().rev() {
+        let metadata = fs::symlink_metadata(folder)?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the isolated daemon home passes through a reparse point at {}",
+                    folder.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Makes the run folder at `folder` and every missing folder above it; the run folder's check
 /// refuses a reparse point, so a link is refused there. Fails with the system's error from the
 /// make.
@@ -50,15 +106,8 @@ pub fn create_private_run_folder(folder: &Path) -> io::Result<()> {
 /// The run folder under the local application data folder `local_app_data`, and the named pipe of
 /// the user whose id, as SDDL text, is `user_sid`.
 pub(crate) fn resolve_daemon_run_folder(local_app_data: &Path, user_sid: &str) -> DaemonRunFolder {
-    let folder_path = local_app_data
-        .join(RUN_FOLDER_NAME)
-        .join(RUN_SUBFOLDER_NAME);
-    DaemonRunFolder {
-        socket_path: PathBuf::from(format!(r"\\.\pipe\{RUN_FOLDER_NAME}-{user_sid}")),
-        token_path: folder_path.join(SESSION_TOKEN_FILE_NAME),
-        status_path: folder_path.join(SERVICE_STATUS_FILE_NAME),
-        folder_path,
-    }
+    let socket_path = PathBuf::from(format!(r"\\.\pipe\{RUN_FOLDER_NAME}-{user_sid}"));
+    DaemonRunFolder::with_socket(account_run_path(local_app_data), socket_path)
 }
 
 /// Checks that the run folder at `folder` is private: opened without following a link, it is a
@@ -96,6 +145,12 @@ pub fn check_private_run_folder(folder: &Path) -> Result<(), RunFolderRefused> {
             account,
         }),
     }
+}
+
+fn account_run_path(local_app_data: &Path) -> PathBuf {
+    local_app_data
+        .join(RUN_FOLDER_NAME)
+        .join(RUN_SUBFOLDER_NAME)
 }
 
 #[cfg(test)]

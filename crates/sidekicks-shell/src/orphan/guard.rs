@@ -56,6 +56,13 @@ pub async fn sweep_left_orphans(data_folder: &Path) -> Result<OrphanSweepResult,
     Ok(sweep)
 }
 
+/// Whether the folder has children left to settle or a record that could not be understood.
+/// Fails when the record cannot be read.
+pub async fn has_orphan_records(data_folder: &Path) -> Result<bool, OrphanGuardError> {
+    let leftover = OrphanRegistry::new(data_folder).read_leftover().await?;
+    Ok(!leftover.entries.is_empty() || leftover.unreadable_cause.is_some())
+}
+
 impl DaemonChildRecords for OrphanGuard {
     fn prepare_spawn(&self) -> BoxFuture<'_, Result<String, Box<dyn Error + Send + Sync>>> {
         // The random bytes in a nonce, so no other process carries it by chance.

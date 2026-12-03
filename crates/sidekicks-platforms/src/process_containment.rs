@@ -8,6 +8,7 @@
 use std::io;
 use std::path::PathBuf;
 
+use crate::DaemonInstance;
 #[cfg(target_os = "linux")]
 use crate::linux::process_containment as system;
 #[cfg(target_os = "windows")]
@@ -34,11 +35,15 @@ pub struct ShellContainment {
 /// Puts the daemon's own process under its hold of every process it starts: on Windows a new job
 /// that ends every process in it once its last handle closes and lets a child that asks leave it,
 /// unless an outer job refuses it; on Linux a child subreaper that no other process of the account
-/// may read, and its delegated cgroup taken for the shells' cgroups where it has one; nothing on
-/// macOS. A hold the system leaves out is logged once. Called once, before the first child starts.
-/// Fails with the system's error.
-pub fn contain_daemon_descendants() -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+/// may read, and its delegated cgroup taken for this instance's shells where it has one; nothing
+/// on macOS. A hold the system leaves out is logged once. Called once before the first child
+/// starts. Fails with the system's error.
+pub fn contain_daemon_descendants(instance: &DaemonInstance) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return system::contain_daemon_descendants(instance);
+    #[cfg(not(target_os = "linux"))]
+    let _ = instance;
+    #[cfg(target_os = "windows")]
     return system::contain_daemon_descendants();
     #[cfg(target_os = "macos")]
     Ok(())
@@ -94,9 +99,9 @@ impl ShellContainment {
 }
 
 /// Ends what a previous run left of its shells' own holds, before any shell of this run starts: on
-/// Linux every `shell-*` cgroup in the daemon's delegated cgroup, killing what still runs in one
-/// and removing it; nothing elsewhere, where a shell's hold ends with the daemon. Blocking; a
-/// failure is logged.
+/// Linux every cgroup named for this instance's shells in the delegated cgroup, killing what
+/// still runs in one and removing it; nothing elsewhere, where a shell's hold ends with the
+/// daemon. Blocking; a failure is logged.
 pub fn end_leftover_shell_containments() {
     #[cfg(target_os = "linux")]
     system::end_leftover_shell_cgroups();

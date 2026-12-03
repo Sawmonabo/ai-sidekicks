@@ -53,8 +53,8 @@ use crate::database_file::newest_backup::find_newest_backup_database;
 use crate::database_file::sqlite_shell::{SqliteRecoveryError, SqliteShell};
 use crate::database_file::{ROLLBACK_JOURNAL_SUFFIX, store_folder};
 
-// The fresh file a repair recovers into, beside the database file.
-const FRESH_FILE_SUFFIX: &str = ".recovered";
+/// The fresh file a repair recovers into, beside the database file.
+pub const FRESH_FILE_SUFFIX: &str = ".recovered";
 
 // The marker that says the fresh file is ready to replace the database file.
 const READY_MARKER_SUFFIX: &str = ".recovered-ready";

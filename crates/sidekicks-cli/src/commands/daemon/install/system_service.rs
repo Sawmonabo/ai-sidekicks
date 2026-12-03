@@ -464,6 +464,7 @@ impl Takeover {
     ) -> anyhow::Result<()> {
         // A service that is not running is already stopped.
         let ended = end_running_daemon(
+            &sidekicks_platforms::DaemonInstance::Account,
             DaemonEndingVerb::Stop,
             "could not stop the background service before replacing it",
             ctrl_c,
@@ -471,6 +472,7 @@ impl Takeover {
         .await?;
         *is_service_left_stopped = !self.was_agent_loaded && ended != DaemonEnd::NotRunning;
         let moved = run_offline_mode(
+            &sidekicks_platforms::DaemonInstance::Account,
             &self.program,
             secrets_move_arguments(SecretsMoveDestination::LoggedOutServiceFile),
         )
@@ -523,6 +525,7 @@ impl Takeover {
     /// [`Self::restore_agent`] does.
     async fn put_back(&self, is_service_left_stopped: &mut bool) -> anyhow::Result<()> {
         run_offline_mode(
+            &sidekicks_platforms::DaemonInstance::Account,
             &self.program,
             secrets_move_arguments(SecretsMoveDestination::OperatingSystem),
         )
@@ -779,6 +782,7 @@ mod tests {
             is_bootstrapped: Cell::new(false),
         };
         let mut context = CommandContext {
+            instance: sidekicks_platforms::DaemonInstance::Account,
             stdout: Vec::new(),
             stderr: Vec::new(),
             is_stdout_styled: false,

@@ -11,7 +11,7 @@ use sidekicks_contracts::daemon::lifecycle::DAEMON_STOP_DRAIN_BOUND_MS;
 use sidekicks_contracts::daemon::service_status::{
     DaemonCannotStart, DaemonCannotStop, DaemonStopping, ServiceStatusFile,
 };
-use sidekicks_platforms::{daemon_run_folder, pin_identified_process};
+use sidekicks_platforms::{DaemonInstance, pin_identified_process};
 
 use crate::commands::daemon::status::ended_lines;
 
@@ -28,13 +28,15 @@ pub(crate) enum StopRecordReader {
     Stop,
 }
 
-/// The status file in this machine's run folder; `None` where there is none or its bytes do not
+/// The status file in the instance's run folder; `None` where there is none or its bytes do not
 /// parse, which a power loss can leave and which writes a warning to `stderr`. Fails as the run
 /// folder's lookup, the file's read other than a missing file, or that warning's write does.
 pub(crate) fn read_status_file(
+    instance: &DaemonInstance,
     stderr: &mut impl Write,
 ) -> anyhow::Result<Option<ServiceStatusFile>> {
-    let run_folder = daemon_run_folder()
+    let run_folder = instance
+        .run_folder()
         .context("could not find where the background service records its status")?;
     read_status_file_at(&run_folder.status_path, stderr)
 }
@@ -57,9 +59,10 @@ pub(crate) fn read_status_file_at(
 /// Why the service's last start failed, from its status file; `None` where it wrote none or the
 /// file holds another fact. Fails as [`read_status_file`] does.
 pub(crate) fn read_cannot_start(
+    instance: &DaemonInstance,
     stderr: &mut impl Write,
 ) -> anyhow::Result<Option<DaemonCannotStart>> {
-    Ok(match read_status_file(stderr)? {
+    Ok(match read_status_file(instance, stderr)? {
         Some(ServiceStatusFile::CannotStart(cannot_start)) => Some(cannot_start),
         Some(ServiceStatusFile::Stopping(_) | ServiceStatusFile::CannotStop(_)) | None => None,
     })

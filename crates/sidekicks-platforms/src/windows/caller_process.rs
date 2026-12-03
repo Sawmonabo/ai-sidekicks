@@ -1,7 +1,5 @@
-//! Which process is at the other end of a local connection, a process's parent and the program a
-//! process runs, on Windows: the peer of an `AF_UNIX` connection is read from the socket and a
-//! pinned process's program through its handle, while the daemon's named pipe, the listener of a
-//! socket path and a process's parent are not read yet.
+//! Which process is at the other end of a local connection, its parent and the program it runs.
+//! Windows names the peers of an `AF_UNIX` socket or named pipe through their process ids.
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
@@ -13,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use interprocess::local_socket::tokio::Stream;
+use interprocess::local_socket::traits::StreamCommon as _;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FALSE};
 use windows_sys::Win32::Networking::WinSock::{
     SIO_AF_UNIX_GETPEERPID, SOCKET, SOCKET_ERROR, WSAGetLastError, WSAIoctl,
@@ -26,14 +25,30 @@ use crate::caller_process::ParentProcess;
 use crate::windows::error_codes::win32_code;
 use crate::windows::pinned_process::{PinnedProcess, open_process};
 use crate::windows::process_start::read_parent_id;
+use crate::windows::process_user::ProcessUser;
 use crate::windows::socket::unix_domain::UnixDomainStream;
 
-/// Reads no peer: Windows has no caller check yet. Always fails with `Unsupported`.
-pub fn read_peer_process(_stream: &Stream) -> io::Result<Option<PinnedProcess>> {
-    Err(io::Error::new(
-        ErrorKind::Unsupported,
-        "Windows reads no local connection's peer process yet",
-    ))
+/// Pins the named pipe's peer and checks that its process token names this account. Returns
+/// `None` for a peer that cannot be pinned, has exited or is no longer named by the pipe. Fails
+/// with `PermissionDenied` for another account, or with the system's error on a refused read.
+pub fn read_peer_process(stream: &Stream) -> io::Result<Option<PinnedProcess>> {
+    let Some(process_id) = stream.peer_creds()?.pid() else {
+        return Ok(None);
+    };
+    let Some(process) = pin_process_for_inspection(process_id)? else {
+        return Ok(None);
+    };
+    let peer_user = ProcessUser::of_process(process.handle())?;
+    if !ProcessUser::of_this_process()?.has_sid(peer_user.sid()) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "the named pipe peer belongs to another account",
+        ));
+    }
+    if process.wait_for_exit(Duration::ZERO)? || stream.peer_creds()?.pid() != Some(process_id) {
+        return Ok(None);
+    }
+    Ok(Some(process))
 }
 
 /// The process at the other end of the `AF_UNIX` `stream`, as the socket names it, pinned by an

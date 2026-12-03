@@ -6,8 +6,8 @@
 //! `data erase`, `secrets move files|keychain`, `secrets check keychain` or `database shell`; with
 //! no words it is the service in the person's login session, with `system-service` it is the Mac's
 //! system service, which runs while the person is logged out, and with `isolated-service` it is the
-//! service apart from the account it runs as, as a test on a temporary home starts it. The `hook`,
-//! `wsl` and `banners` modes are their own features' to add here.
+//! service on its own private home. Test builds also accept that home for offline erase and
+//! restore.
 
 use std::ffi::{CString, OsString, c_int};
 use std::io;
@@ -18,7 +18,9 @@ use sidekicks_contracts::daemon::backup::DATABASE_RESTORE_MODE;
 use sidekicks_contracts::daemon::data::DATA_ERASE_MODE;
 use sidekicks_contracts::daemon::lifecycle::SYSTEM_SERVICE_MODE;
 use sidekicks_contracts::daemon::secrets_place::{SECRETS_KEYCHAIN_CHECK_MODE, SECRETS_MOVE_MODE};
-use sidekicks_platforms::run_command_console_helper;
+#[cfg(feature = "test-support")]
+use sidekicks_platforms::ISOLATED_HOME_OPTION;
+use sidekicks_platforms::{DaemonInstance, ISOLATED_SERVICE_MODE, run_command_console_helper};
 use sidekicks_provider::command::askpass::{COMMAND_ASKPASS_PROGRAM_NAME, run_command_askpass};
 use sidekicks_provider::command::wrapper::{COMMAND_WRAPPER_PROGRAM_NAME, run_command_wrapper};
 use sidekicks_recovery::database_file::copy::{DATABASE_COPY_MODE, run_database_copy};
@@ -35,11 +37,11 @@ use sidekicks_workspace::clone::askpass::program::{GIT_ASKPASS_PROGRAM_NAME, run
 use crate::daemon::crash::monitor::{CRASH_MONITOR_MODE, run_crash_monitor};
 use crate::daemon::login_shell_environment::printing::{ENVIRONMENT_MODE, run_environment_mode};
 use crate::daemon::schema::schema_parts;
+#[cfg(feature = "test-support")]
+use crate::daemon::start::check_isolated_data_folder;
 use crate::daemon::start::{ServiceStart, run_service};
 use crate::data_acts::erase::mode::run_data_erase_mode;
 use crate::data_acts::secrets_move::{run_keychain_check_mode, run_secrets_move_mode};
-
-pub use crate::daemon::process::start::options::ISOLATED_SERVICE_MODE;
 
 /// SQLite's own shell, run with C arguments, its first the program's name; it answers the shell's
 /// exit code. `main` supplies it, since the shell is a C function only `main` may call.
@@ -65,15 +67,29 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
     if program_stem.is_some_and(|stem| stem == COMMAND_WRAPPER_PROGRAM_NAME) {
         return run_command_wrapper();
     }
+    if let [mode, home] = arguments.as_slice()
+        && mode == ISOLATED_SERVICE_MODE
+    {
+        return with_isolated_home(Path::new(home), |instance| {
+            run_service(&ServiceStart::Isolated(instance))
+        });
+    }
+    #[cfg(feature = "test-support")]
+    if let [option, home, tail @ ..] = arguments.as_slice()
+        && option == ISOLATED_HOME_OPTION
+    {
+        return with_isolated_home(Path::new(home), |instance| {
+            run_isolated_offline_mode(&instance, tail)
+        });
+    }
     let words: Vec<String> = arguments
         .iter()
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words.as_slice() {
-        [] => run_service(ServiceStart::LoginSession),
-        [SYSTEM_SERVICE_MODE] => run_service(ServiceStart::SystemService),
-        [ISOLATED_SERVICE_MODE] => run_service(ServiceStart::Isolated),
+        [] => run_service(&ServiceStart::LoginSession),
+        [SYSTEM_SERVICE_MODE] => run_service(&ServiceStart::SystemService),
         [SHELL_MODE, daemon_pid] => run_shell_mode(daemon_pid),
         [CONSOLE_MODE, rest @ ..] => run_console_mode(rest),
         [ENVIRONMENT_MODE, marker] => run_environment_mode(marker),
@@ -81,9 +97,9 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         [CRASH_MONITOR_MODE, ..] => run_crash_monitor(&arguments[1..]),
         [first, second, ..] if [*first, *second] == DATABASE_COPY_MODE => run_database_copy(),
         [first, second, ..] if [*first, *second] == DATABASE_RESTORE_MODE => {
-            run_database_restore(&arguments[2..], &schema_parts().into_schema())
+            run_database_restore(&arguments[2..], &schema_parts().into_schema(), None)
         }
-        [first, second] if [*first, *second] == DATA_ERASE_MODE => run_data_erase_mode(),
+        [first, second] if [*first, *second] == DATA_ERASE_MODE => run_data_erase_mode(None),
         [first, second, destination] if [*first, *second] == SECRETS_MOVE_MODE => {
             run_secrets_move_mode(destination)
         }
@@ -105,6 +121,52 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
 /// and this answer change together.
 pub(crate) const fn dispatches_hook_mode() -> bool {
     false
+}
+
+fn with_isolated_home(home: &Path, run: impl FnOnce(DaemonInstance) -> ExitCode) -> ExitCode {
+    match DaemonInstance::isolated(home) {
+        Ok(instance) => run(instance),
+        Err(error) => {
+            write_error_line(&format!(
+                "the isolated home {} cannot be used: {error}",
+                home.display()
+            ));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn run_isolated_offline_mode(instance: &DaemonInstance, arguments: &[OsString]) -> ExitCode {
+    let home = instance
+        .isolated_home()
+        .expect("the isolated instance has a home");
+    let data_folder = sidekicks_store::data_folder::data_folder(home);
+    if let Err(error) = check_isolated_data_folder(&data_folder) {
+        write_error_line(&format!(
+            "the isolated data folder {} cannot be used: {error}",
+            data_folder.display()
+        ));
+        return ExitCode::FAILURE;
+    }
+    match arguments {
+        [first, second] if first == DATA_ERASE_MODE[0] && second == DATA_ERASE_MODE[1] => {
+            run_data_erase_mode(Some(home))
+        }
+        [first, second, backup]
+            if first == DATABASE_RESTORE_MODE[0] && second == DATABASE_RESTORE_MODE[1] =>
+        {
+            run_database_restore(
+                std::slice::from_ref(backup),
+                &schema_parts().into_schema(),
+                Some(home),
+            )
+        }
+        _ => {
+            write_error_line("an isolated home is supported for offline erase and restore");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 // Runs SQLite's shell with the program's name and `arguments`, each passed as the system's own

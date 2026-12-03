@@ -207,6 +207,11 @@ pub(super) fn stop_recorded_services(
     .boxed()
 }
 
+/// Whether the data folder holds a lasting service record. Fails when it cannot be listed.
+pub(super) fn has_recorded_services(data_folder: &Path) -> io::Result<bool> {
+    service::record::one_recorded_file_per_folder(data_folder).map(|files| !files.is_empty())
+}
+
 /// Builds Codex's helper-mode account legs over `services`; they hold handles and do no I/O.
 pub(super) fn helper_mode_account_legs(
     services: &HelperModeServices,

@@ -177,7 +177,9 @@ pub use caller_process::unix_domain_listener_process;
 pub use caller_process::{ParentProcess, ResponsibleProcess};
 #[cfg(not(target_os = "linux"))]
 pub use child_command::leave_daemon_scope;
-pub use child_command::{ChildEnd, ChildExit, exit_code_from_status, read_child_exit};
+pub use child_command::{
+    ChildEnd, ChildExit, exit_code_from_status, prepare_windowless_command, read_child_exit,
+};
 pub use child_tree::{
     ChildTree, ChildTreeOutput, ChildTreeOutputError, read_bounded_to_end,
     read_stderr_left_at_exit, start_child_tree,
@@ -344,6 +346,8 @@ pub use posix::allocator::{
 #[cfg(unix)]
 pub use posix::askpass::askpass_listener;
 #[cfg(unix)]
+pub use posix::child_command::spawn_lasting_child as spawn_isolated_lasting_child;
+#[cfg(unix)]
 pub use posix::child_command::{
     CAN_LINK_A_SOCKET, CAN_SIGNAL_A_STOP, ask_child_to_stop, lasting_child_asked_end,
     prepare_child_command, spawn_lasting_child, wrap_child_command, wrap_group_child_command,
@@ -459,7 +463,10 @@ pub use posix::socket::listener::bind_socket_listener;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use posix::socket::path::short_socket_folder;
 #[cfg(unix)]
-pub use posix::socket::path::{check_socket_path, read_socket_path_entry};
+pub use posix::socket::path::{
+    check_socket_path, check_socket_path as check_unix_domain_socket_path, read_socket_path_entry,
+    read_socket_path_entry as read_unix_domain_socket_path_entry,
+};
 #[cfg(unix)]
 pub use posix::stop_request::StopRequest;
 #[cfg(unix)]
@@ -504,7 +511,10 @@ pub use program_link::{ProgramLinkError, link_program};
 pub use program_start::{ProgramStart, program_start};
 pub use recreate_link::recreate_link;
 pub use regular_file_open::RegularFileOpen;
-pub use run_folder::{DaemonRunFolder, RunFolderRefused, askpass_socket_path};
+pub use run_folder::{
+    DaemonInstance, DaemonRunFolder, ISOLATED_HOME_OPTION, ISOLATED_SERVICE_MODE,
+    IsolatedDaemonHome, RunFolderRefused, askpass_socket_path,
+};
 #[cfg(not(target_os = "linux"))]
 pub(crate) use running_program::replaced_mark::is_program_path_marked_replaced;
 pub use running_program::{
@@ -655,7 +665,7 @@ pub use windows::file_system::{
 #[cfg(target_os = "windows")]
 pub use windows::input_wait::{may_wait_for_input, read_input_wait};
 #[cfg(target_os = "windows")]
-pub use windows::lasting_child::spawn_lasting_child;
+pub use windows::lasting_child::{spawn_isolated_lasting_child, spawn_lasting_child};
 #[cfg(target_os = "windows")]
 pub use windows::login_shell::{login_shell, name_as_login_shell};
 #[cfg(target_os = "windows")]
@@ -724,9 +734,13 @@ pub use windows::socket::listener::bind_socket_listener;
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
 pub use windows::socket::path::short_socket_folder;
 #[cfg(target_os = "windows")]
-pub use windows::socket::path::{check_socket_path, read_socket_path_entry};
+pub use windows::socket::path::{
+    check_socket_path, check_unix_domain_socket_path, read_socket_path_entry,
+};
 #[cfg(target_os = "windows")]
-pub use windows::socket::unix_domain::{UnixDomainStream, connect_unix_domain_socket};
+pub use windows::socket::unix_domain::{
+    UnixDomainStream, connect_unix_domain_socket, read_unix_domain_socket_path_entry,
+};
 #[cfg(target_os = "windows")]
 pub use windows::stop_request::StopRequest;
 #[cfg(target_os = "windows")]

@@ -1,5 +1,5 @@
 //! The start's sweep over what a previous run of the daemon left: first the shells' own holds the
-//! system keeps (Linux's `shell-*` cgroups), then the orphan registry, where every child still
+//! system keeps (this instance's shell cgroups on Linux), then the orphan registry, where a child
 //! running from that run is killed with its group and everything under it, and every other entry
 //! is discarded. A kill needs proof the process is the child or its own: the recorded process,
 //! pinned by its boot, id and start, or the child's nonce in its environment, which a descendant

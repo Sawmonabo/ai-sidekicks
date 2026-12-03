@@ -1,7 +1,7 @@
 // The Rust background service runs on a private home and endpoint before Electron starts.
 // Its isolated mode uses file-backed credentials and skips the account's login shell.
 
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import path from "node:path";
 
 import { DAEMON_READY_LINE } from "@ai-sidekicks/contracts/daemon/lifecycle";
@@ -46,9 +46,7 @@ export type SpawnHarnessService = IsolatedService | { readonly failure: string }
  */
 export async function startIsolatedService(readyWithinMs: number): Promise<IsolatedService> {
   if (process.platform === "win32") {
-    throw new Error(
-      "The isolated service needs a private run folder. Windows uses the account's known folder and named pipe.",
-    );
+    throw new Error("The desktop test harness starts an isolated service only on macOS and Linux.");
   }
 
   const { command, args } = resolveDevelopmentServiceProgram(path.dirname(MAIN_ENTRY_PATH));
@@ -60,9 +58,10 @@ export async function startIsolatedService(readyWithinMs: number): Promise<Isola
   }
 
   // Darwin places its sockets under HOME and limits the full path to 104 bytes.
-  const root = mkdtempSync("/tmp/aisk-");
+  const root = mkdtempSync(path.join(realpathSync("/tmp"), "aisk-"));
   const homeDirectory = path.join(root, "home");
-  const runtimeDirectory = path.join(root, "run");
+  const runtimeDirectory = path.join(homeDirectory, "run");
+  // The Linux client discovers the fixture endpoint through its ordinary runtime directory.
   const environment = { HOME: homeDirectory, XDG_RUNTIME_DIR: runtimeDirectory };
   const removeRoot = (): void => rmSync(root, { recursive: true, force: true });
   try {
@@ -75,11 +74,11 @@ export async function startIsolatedService(readyWithinMs: number): Promise<Isola
 
   const managed = spawnManagedChild({
     command,
-    args: [...args, ISOLATED_SERVICE_MODE],
+    args: [...args, ISOLATED_SERVICE_MODE, homeDirectory],
     cwd: root,
     // The daemon passes its environment to providers. Keep account credentials and tool
     // configuration out while leaving system tools such as Git available.
-    env: { ...environment, PATH: "/usr/bin:/bin", TMPDIR: root },
+    env: { HOME: homeDirectory, PATH: "/usr/bin:/bin", TMPDIR: root },
     releaseAfterTermination: removeRoot,
   });
 

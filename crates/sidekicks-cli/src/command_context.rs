@@ -3,8 +3,12 @@
 
 use std::io::Write;
 
-/// The two streams a run writes to, and whether each shows terminal styles.
+use sidekicks_platforms::DaemonInstance;
+
+/// The daemon instance targeted by a run and the streams it writes to.
 pub(crate) struct CommandContext<Output: Write, ErrorOutput: Write> {
+    /// Which daemon instance the command can reach.
+    pub(crate) instance: DaemonInstance,
     /// Where a command's result goes, written only once the command can no longer fail.
     pub(crate) stdout: Output,
     /// Where every refusal and failure goes.

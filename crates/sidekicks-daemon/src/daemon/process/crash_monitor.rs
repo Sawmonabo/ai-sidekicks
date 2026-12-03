@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crash_handler::CrashHandler;
-use sidekicks_platforms::Spawner;
+use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_std::helper_mode::child::start_helper_mode_child;
 use tokio::process::{Child, Command};
 #[cfg(test)]
@@ -21,7 +21,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::crash::monitor::{
-    CRASH_MONITOR_MODE, CrashMonitorError, attach_crash_handler, connect_crash_monitor, is_crashing,
+    CRASH_MONITOR_MODE, CrashMonitorError, attach_crash_handler, check_monitor_socket_available,
+    connect_crash_monitor, is_crashing, remove_ended_monitor_socket,
 };
 use crate::daemon::panic_hook::send_panics_to_monitor;
 use crate::daemon::process::stop::{CrashMonitorEndFailure, DaemonStopFailure, TaskStopFailure};
@@ -63,6 +64,7 @@ struct MonitorStart {
     spawner: Spawner,
     program: PathBuf,
     socket_path: PathBuf,
+    home_folder: PathBuf,
     #[cfg(test)]
     progress: watch::Sender<MonitorProgress>,
 }
@@ -85,6 +87,8 @@ enum MonitorAttempt {
 // Why an attempt to start and reach a crash monitor failed; the watch tries again after its gap.
 #[derive(Debug, thiserror::Error)]
 enum MonitorAttemptError {
+    #[error("the crash monitor's socket check ended before it finished")]
+    SocketCheckEnded(#[source] JoinError),
     #[error("the crash monitor could not start")]
     Start(#[source] io::Error),
     #[error(transparent)]
@@ -110,14 +114,20 @@ struct RestartGap {
 
 impl CrashMonitor {
     /// Starts the watch, which starts the monitor through `program` on `spawner`, serving
-    /// `socket_path`, and reaches it in the background; returns at once.
-    pub(super) fn start(spawner: &Spawner, program: &Path, socket_path: PathBuf) -> Self {
+    /// `socket_path` with dumps under `home_folder`, and reaches it in the background.
+    pub(super) fn start(
+        spawner: &Spawner,
+        program: &Path,
+        socket_path: PathBuf,
+        home_folder: &Path,
+    ) -> Self {
         #[cfg(test)]
         let (progress_sender, progress) = watch::channel(MonitorProgress::default());
         let start = MonitorStart {
             spawner: spawner.clone(),
             program: program.to_path_buf(),
             socket_path: socket_path.clone(),
+            home_folder: home_folder.to_path_buf(),
             #[cfg(test)]
             progress: progress_sender,
         };
@@ -157,26 +167,10 @@ impl CrashMonitor {
                 None
             }
         };
-        if let Some(mut child) = child {
-            match tokio::time::timeout(CRASH_MONITOR_END_BOUND, child.kill()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => failures.push(CrashMonitorEndFailure::Kill(error).into()),
-                Err(_elapsed) => {
-                    failures
-                        .push(CrashMonitorEndFailure::StillRunning(CRASH_MONITOR_END_BOUND).into());
-                }
-            }
-        }
-        match tokio::fs::remove_file(&self.socket_path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => failures.push(
-                CrashMonitorEndFailure::Socket {
-                    path: self.socket_path,
-                    source,
-                }
-                .into(),
-            ),
+        if let Some(child) = child
+            && let Err(failure) = stop_monitor_child(child, &self.socket_path).await
+        {
+            failures.push(failure.into());
         }
         failures
     }
@@ -189,20 +183,25 @@ impl MonitorStart {
         command
             .arg(CRASH_MONITOR_MODE)
             .arg(&self.socket_path)
+            .env(PathRules::NATIVE.home_environment_name(), &self.home_folder)
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         start_helper_mode_child(&self.spawner, command).await
     }
 
-    // Starts a monitor on the socket, which its server takes over from an ended one, and connects
-    // to it until it answers, its child ends or `end` fires; a failed attempt drops, and so kills,
-    // a child still running. A child alive and still unreached `RESTART_GAP_MIN` after its start is
+    // Starts a monitor on a free socket and connects until it answers, its child ends or `end`
+    // fires. A failed attempt ends the child and clears its socket so the next attempt can bind.
+    // A child still unreached `RESTART_GAP_MIN` after its start is
     // warned of once, the attempt kept open, since the service runs with no crash monitor until
     // it answers. Fails naming the step.
     async fn start_connected(
         &self,
         end: &CancellationToken,
     ) -> Result<MonitorAttempt, MonitorAttemptError> {
+        let socket_path = self.socket_path.clone();
+        tokio::task::spawn_blocking(move || check_monitor_socket_available(&socket_path))
+            .await
+            .map_err(MonitorAttemptError::SocketCheckEnded)??;
         // A spawn the stop cuts short drops, and so kills, the child it may still start.
         let spawned = tokio::select! {
             biased;
@@ -224,8 +223,11 @@ impl MonitorStart {
             tokio::select! {
                 biased;
                 () = end.cancelled() => return Ok(MonitorAttempt::Stopped(Some(child))),
-                exit = child.wait() => break Err(match exit {
-                    Ok(status) => MonitorAttemptError::Ended(status),
+                exit = child.wait() => return Err(match exit {
+                    Ok(status) => {
+                        clear_ended_monitor_socket(&self.socket_path).await;
+                        MonitorAttemptError::Ended(status)
+                    }
                     Err(error) => MonitorAttemptError::Wait(error),
                 }),
                 handler = &mut connecting => break handler,
@@ -239,7 +241,18 @@ impl MonitorStart {
                 }
             }
         };
-        let handler = reached?;
+        let handler = match reached {
+            Ok(handler) => handler,
+            Err(failure) => {
+                if let Err(stop_failure) = stop_monitor_child(child, &self.socket_path).await {
+                    tracing::warn!(
+                        error = &stop_failure as &(dyn Error + 'static),
+                        "the failed crash monitor could not be stopped"
+                    );
+                }
+                return Err(failure);
+            }
+        };
         tracing::info!(
             elapsed_milliseconds =
                 u64::try_from(spawned_at.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -344,6 +357,9 @@ async fn watch_monitor(start: MonitorStart, end: CancellationToken) -> Option<Ch
             exit = monitor.child.wait() => exit,
         };
         drop(monitor);
+        if exit.is_ok() {
+            clear_ended_monitor_socket(&start.socket_path).await;
+        }
         next_attempt_at = gap.next_attempt_at(false);
         let next_attempt_seconds = next_attempt_at
             .saturating_duration_since(Instant::now())
@@ -356,5 +372,31 @@ async fn watch_monitor(start: MonitorStart, end: CancellationToken) -> Option<Ch
                 "the wait for the crash monitor failed"
             ),
         }
+    }
+}
+
+async fn stop_monitor_child(
+    mut child: Child,
+    socket_path: &Path,
+) -> Result<(), CrashMonitorEndFailure> {
+    tokio::time::timeout(CRASH_MONITOR_END_BOUND, child.kill())
+        .await
+        .map_err(|_elapsed| CrashMonitorEndFailure::StillRunning(CRASH_MONITOR_END_BOUND))?
+        .map_err(CrashMonitorEndFailure::Kill)?;
+    remove_ended_monitor_socket(socket_path)
+        .await
+        .map_err(|source| CrashMonitorEndFailure::Socket {
+            path: socket_path.to_path_buf(),
+            source,
+        })
+}
+
+async fn clear_ended_monitor_socket(socket_path: &Path) {
+    if let Err(failure) = remove_ended_monitor_socket(socket_path).await {
+        tracing::warn!(
+            path = %socket_path.display(),
+            error = &failure as &(dyn Error + 'static),
+            "the ended crash monitor's socket could not be removed"
+        );
     }
 }

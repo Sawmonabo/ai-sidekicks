@@ -62,7 +62,7 @@ pub(crate) struct Pricing {
 
 /// The pricing's running tasks, which the work's stop ends and the daemon's stop waits out.
 pub(crate) struct PricingTasks {
-    fetch: JoinHandle<()>,
+    fetch: Option<JoinHandle<()>>,
     repricing: JoinHandle<()>,
     account_notices: JoinHandle<()>,
 }
@@ -124,11 +124,11 @@ pub(crate) async fn build_pricing(start: PricingStart<'_>) -> Result<Pricing, Me
 }
 
 impl Pricing {
-    /// Starts the list's fetch task, which fetches at once, the repricing's task, which runs its
-    /// start pass first, and the follow of the account notices; each ends with `stop`.
-    pub(crate) fn start(self, stop: &CancellationToken) -> PricingTasks {
+    /// Starts repricing and follows account notices until `stop`. When `fetch_price_list` is set,
+    /// also starts the price list fetch right away.
+    pub(crate) fn start(self, stop: &CancellationToken, fetch_price_list: bool) -> PricingTasks {
         PricingTasks {
-            fetch: self.price_list.start(stop.clone()),
+            fetch: fetch_price_list.then(|| self.price_list.start(stop.clone())),
             repricing: self.repricing.start(stop.clone()),
             account_notices: tokio::spawn(follow_account_notices(
                 self.repricing,
@@ -141,12 +141,14 @@ impl Pricing {
 
 impl PricingTasks {
     /// Each task by name, for the stop to wait out once the work's stop ends them.
-    pub(crate) fn named_tasks(self) -> [(&'static str, JoinHandle<()>); 3] {
-        [
-            ("price list fetch", self.fetch),
-            ("held requests' repricing", self.repricing),
-            ("repricing's account notices", self.account_notices),
-        ]
+    pub(crate) fn named_tasks(self) -> impl Iterator<Item = (&'static str, JoinHandle<()>)> {
+        self.fetch
+            .into_iter()
+            .map(|task| ("price list fetch", task))
+            .chain([
+                ("held requests' repricing", self.repricing),
+                ("repricing's account notices", self.account_notices),
+            ])
     }
 }
 

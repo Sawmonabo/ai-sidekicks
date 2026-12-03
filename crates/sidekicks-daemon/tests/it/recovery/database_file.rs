@@ -41,8 +41,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::helpers::{
-    SERVICE_RUN_BOUND, daemon_program, run_service, service_run_folder, short_home, spawner,
-    start_ready_service,
+    SERVICE_RUN_BOUND, ServiceHome, daemon_program, run_service, spawner, start_ready_service,
 };
 
 // A text value `.recover` writes raw, which a text-mode read on Windows would take as the input's
@@ -618,7 +617,7 @@ async fn a_backup_copy_an_earlier_repair_left_is_removed_before_any_work(
 // status file, and leaves the damaged file byte for byte as it was.
 #[tokio::test]
 async fn a_start_on_a_file_its_repair_cannot_heal_fails_naming_the_copy_aside() {
-    let home = short_home();
+    let home = ServiceHome::new();
     let data_folder = data_folder(home.path());
     create_missing_private_folders(&data_folder).expect("the data folder is made");
     let database_path = data_folder.join(DAEMON_DATABASE_FILE_NAME);
@@ -630,13 +629,12 @@ async fn a_start_on_a_file_its_repair_cannot_heal_fails_naming_the_copy_aside() 
         .expect("the damage is recorded");
     let before = fs::read(&database_path).expect("the file reads");
 
-    let ended = run_service(home.path()).await;
+    let ended = run_service(&home).await;
 
     let standard_error = String::from_utf8_lossy(&ended.stderr);
     assert_eq!(ended.status.code(), Some(1), "{standard_error}");
     let status: ServiceStatusFile = serde_json::from_slice(
-        &fs::read(data_folder.join("run").join("service-status.json"))
-            .expect("the status file is written"),
+        &fs::read(home.run_folder().status_path).expect("the status file is written"),
     )
     .expect("the status file reads");
     let ServiceStatusFile::CannotStart(SavedSessionsUnrepaired { aside_folder }) = status else {
@@ -667,7 +665,7 @@ async fn a_start_on_a_file_its_repair_heals_serves_the_fresh_file_beside_the_cop
         "019a2f00-0000-7000-8000-000000000002",
         "019a2f00-0000-7000-8000-000000000003",
     ];
-    let home = short_home();
+    let home = ServiceHome::new();
     let data_folder = data_folder(home.path());
     create_missing_private_folders(&data_folder).expect("the data folder is made");
     let database_path = data_folder.join(DAEMON_DATABASE_FILE_NAME);
@@ -679,7 +677,7 @@ async fn a_start_on_a_file_its_repair_heals_serves_the_fresh_file_beside_the_cop
     record_database_damage(&database_path, "a page failed the integrity check")
         .await
         .expect("the damage is recorded");
-    let run_folder = service_run_folder(home.path());
+    let run_folder = home.run_folder();
     create_missing_private_folders(&run_folder.folder_path).expect("the run folder is made");
     let earlier_status = ServiceStatusFile::CannotStart(DaemonCannotStart::TokenFileMissing {});
     fs::write(
@@ -688,7 +686,7 @@ async fn a_start_on_a_file_its_repair_heals_serves_the_fresh_file_beside_the_cop
     )
     .expect("an earlier start's status is written");
 
-    let (mut service, standard_error) = start_ready_service(home.path()).await;
+    let (mut service, standard_error) = start_ready_service(&home).await;
     let connection = DaemonConnection::connect(DaemonEndpoint::new(run_folder.clone()))
         .await
         .expect("the client connects");

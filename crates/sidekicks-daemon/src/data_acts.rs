@@ -4,6 +4,7 @@
 
 pub(crate) mod erase;
 pub(crate) mod export;
+pub(crate) mod isolation;
 pub(crate) mod mode_outcome;
 pub(crate) mod provider_accounts;
 pub(crate) mod purge;

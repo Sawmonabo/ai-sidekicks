@@ -36,7 +36,7 @@ fn list_crash_reports<Output: Write, ErrorOutput: Write>(
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
     let clock = LocalClock::read()?;
-    let response = run_connected(async |connection, cancel| {
+    let response = run_connected(&context.instance, async |connection, cancel| {
         Ok(connection
             .client()
             .call_until::<DaemonCrashReportList>(&EmptyPayload {}, cancel)

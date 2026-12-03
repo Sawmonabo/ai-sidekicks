@@ -10,9 +10,9 @@ use std::process::{Command, Output};
 use serde::Deserialize;
 use sidekicks_contracts::app_identity::DAEMON_LAUNCHD_LABEL;
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
-use sidekicks_platforms::{has_file_mode, service_registration};
+use sidekicks_platforms::{PathRules, has_file_mode, service_registration};
 
-use crate::helpers::{CLI_PROGRAM, PrivateFolders, built_daemon_program, path_text, text};
+use crate::helpers::{PrivateFolders, built_daemon_program, cli_program, path_text, text};
 
 /// The line `daemon install --while-signed-out` prints before it asks for the password.
 const FILES_LINE: &str = "With this on, sign-ins and secrets are kept in files readable by this \
@@ -28,22 +28,22 @@ const NOT_ACCOUNT_HOME_LINE: &str = "error: HOME is not set to your home folder,
 // install then loads an agent into the account's login session whose service serves another home,
 // and the uninstall reads that agent as not installed and leaves it loaded.
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "only macOS offers the install and uninstall"
-)]
 fn an_install_or_uninstall_under_another_home_is_refused_with_78_and_changes_nothing() {
     let folders = PrivateFolders::new();
 
     for command in ["install", "uninstall"] {
-        let refused = folders.run_sidekicks(&["daemon", command]);
+        let refused = Command::new(cli_program())
+            .args(["daemon", command])
+            .env(PathRules::NATIVE.home_environment_name(), folders.home())
+            .output()
+            .expect("the program runs");
 
         assert_eq!(refused.status.code(), Some(78), "{}", text(&refused.stderr));
         assert_eq!(text(&refused.stdout), "");
         assert_eq!(text(&refused.stderr), NOT_ACCOUNT_HOME_LINE);
     }
     assert!(
-        !agent_list(&folders.path().join("h")).exists(),
+        !agent_list(folders.home()).exists(),
         "the install wrote a registration"
     );
 }
@@ -235,7 +235,7 @@ fn system_service_list() -> PathBuf {
 
 /// Runs the built `sidekicks` with `arguments` under this account's own home and folders.
 fn run_sidekicks_as_this_account(arguments: &[&str]) -> Output {
-    Command::new(CLI_PROGRAM)
+    Command::new(cli_program())
         .args(arguments)
         .output()
         .expect("the program runs")

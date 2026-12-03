@@ -44,6 +44,7 @@ pub(crate) fn restore_data<Output: Write, ErrorOutput: Write>(
     mode_arguments.push(backup.clone().into_os_string());
     let prompt = &mut context.stderr;
     let is_restored = run_offline_command(
+        &context.instance,
         "restore",
         async |cancel: &CancellationToken| {
             if args.confirmation.yes {

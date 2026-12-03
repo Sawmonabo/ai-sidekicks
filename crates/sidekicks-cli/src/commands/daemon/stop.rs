@@ -14,14 +14,14 @@ use anyhow::Context as _;
 use clap::Args;
 use futures::FutureExt as _;
 use sidekicks_client::daemon_connection::handshake_wait::is_not_ready_yet;
-use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint, OpenedConnection};
+use sidekicks_client::daemon_connection::{DaemonConnection, OpenedConnection};
 use sidekicks_client::daemon_ending::{DaemonEnd, DaemonEndingVerb};
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::session::controls::methods::{
     ProviderTerminalSessionList, ProviderTerminalSessionListResponse,
 };
-use sidekicks_platforms::daemon_run_folder;
+use sidekicks_platforms::DaemonInstance;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -31,7 +31,7 @@ use crate::commands::daemon::service_status::{
     StopRecordReader, describe_failed_stop, read_status_file_at,
 };
 use crate::confirmation::{ConfirmationArgs, confirm};
-use crate::connected_command::{cancel_on_ctrl_c, run_listening_for_ctrl_c};
+use crate::connected_command::{cancel_on_ctrl_c, daemon_endpoint, run_listening_for_ctrl_c};
 use crate::exit_codes::ExitCode;
 use crate::local::number::LocalNumberFormat;
 
@@ -99,17 +99,19 @@ pub(crate) fn stop<Output: Write, ErrorOutput: Write>(
     args: &StopArgs,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
+    let instance = &context.instance;
     let prompt = &mut context.stderr;
     let ended = run_listening_for_ctrl_c(async |ctrl_c| {
         let cancel = CancellationToken::new();
         let answer = tokio::select! {
-            asked = ask_to_stop(&args.confirmation, prompt, &cancel) => asked?,
+            asked = ask_to_stop(instance, &args.confirmation, prompt, &cancel) => asked?,
             () = cancel_on_ctrl_c(ctrl_c, &cancel) => return Err(ClientError::Canceled.into()),
         };
         match answer {
             StopAnswer::NotRunning => Ok(Some(DaemonEnd::NotRunning)),
             StopAnswer::Declined => Ok(None),
             StopAnswer::Confirmed => end_running_daemon(
+                instance,
                 DaemonEndingVerb::Stop,
                 "could not stop the background service",
                 ctrl_c,
@@ -121,7 +123,8 @@ pub(crate) fn stop<Output: Write, ErrorOutput: Write>(
     let Some(ended) = ended else {
         return Ok(ExitCode::Success);
     };
-    let run_folder = daemon_run_folder()
+    let run_folder = instance
+        .run_folder()
         .context("could not find where the background service records its status")?;
     match report_stop(ended, &run_folder.status_path, &mut context.stderr)? {
         StopReport::Done(line) => {
@@ -165,12 +168,12 @@ fn report_stop(
 /// `ClientError::Canceled` once `cancel` is canceled, as the connect fails other than as a stopped
 /// or starting service's does, and as [`confirm`] does.
 async fn ask_to_stop(
+    instance: &DaemonInstance,
     args: &ConfirmationArgs,
     prompt: &mut impl Write,
     cancel: &CancellationToken,
 ) -> anyhow::Result<StopAnswer> {
-    let endpoint = DaemonEndpoint::this_machine()
-        .context("could not find where the background service listens")?;
+    let endpoint = daemon_endpoint(instance)?;
     let opened = tokio::select! {
         opened = DaemonConnection::connect_or_repairing(endpoint) => opened,
         () = cancel.cancelled() => return Err(ClientError::Canceled.into()),

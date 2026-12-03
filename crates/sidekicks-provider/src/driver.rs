@@ -47,7 +47,7 @@ use crate::driver::command_sandbox::CommandSandboxNeeds;
 use crate::driver::contract::ProviderDriver;
 use crate::driver::contract::account::HelperModeAccountLegs;
 use crate::driver::contract::error::DriverError;
-use crate::driver::daemon_stop::RecordedServicesStop;
+use crate::driver::daemon_stop::RecordedServices;
 use crate::driver::ports::DriverPorts;
 use crate::output_validation::is_canonical_semver;
 use crate::process_registry::ProviderProcessRegistry;
@@ -108,13 +108,16 @@ pub const PROVIDER_REGISTRATIONS: &[ProviderRegistration] = &[
         build: claude::build,
         helper_mode_account_legs: claude::helper_mode_account_legs,
         // Claude Code runs only as the daemon's child and keeps no lasting service.
-        stop_recorded_services: None,
+        recorded_services: None,
     },
     ProviderRegistration {
         descriptor: &codex::DESCRIPTOR,
         build: codex::build,
         helper_mode_account_legs: codex::helper_mode_account_legs,
-        stop_recorded_services: Some(codex::stop_recorded_services),
+        recorded_services: Some(RecordedServices {
+            has_records: codex::has_recorded_services,
+            stop: codex::stop_recorded_services,
+        }),
     },
 ];
 
@@ -579,10 +582,8 @@ pub struct ProviderRegistration {
     pub build: fn(&DriverServices) -> Arc<dyn ProviderDriver>,
     /// Builds the account legs a helper mode runs, over a bundle with no pool; it does no I/O.
     pub helper_mode_account_legs: fn(&HelperModeServices) -> Arc<dyn HelperModeAccountLegs>,
-    /// Ends, with no daemon running and no database, every lasting service the provider's records
-    /// under the data folder still name, each record removed; `None` for a provider that keeps
-    /// none. Fails with every failure met, every other record still settled.
-    pub stop_recorded_services: Option<RecordedServicesStop>,
+    /// The provider's recorded services, for a mode with no daemon running.
+    pub recorded_services: Option<RecordedServices>,
 }
 
 /// The bundle a helper mode builds, over the handles a driver's `services` hold, for code that

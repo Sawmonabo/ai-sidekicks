@@ -74,6 +74,7 @@ mod tests {
         })
         .expect_err("the address is refused");
         let mut context = CommandContext {
+            instance: sidekicks_platforms::DaemonInstance::Account,
             stdout: Vec::new(),
             stderr: Vec::new(),
             is_stdout_styled: false,

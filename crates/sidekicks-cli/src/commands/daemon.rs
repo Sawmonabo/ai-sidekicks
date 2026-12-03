@@ -66,7 +66,11 @@ pub(crate) fn run_daemon_command<Output: Write, ErrorOutput: Write>(
     command: &DaemonCommand,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
-    let root_registration = service_registration().filter(ServiceRegistration::runs_as_root);
+    let root_registration = if context.instance.isolated_home().is_none() {
+        service_registration().filter(ServiceRegistration::runs_as_root)
+    } else {
+        None
+    };
     match command {
         DaemonCommand::Restart(args) => match root_registration {
             Some(registration) if has_system_service_to_start(registration)? => {
