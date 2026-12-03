@@ -36,7 +36,7 @@ use notify::event::{CreateKind, ModifyKind, RenameMode};
 use notify::{
     Config, ErrorKind, Event, EventHandler, EventKind, EventKindMask, RecommendedWatcher, Watcher,
 };
-use sidekicks_platforms::is_on_network_file_system;
+use sidekicks_platforms::{file_change_clock_now, is_on_network_file_system};
 use sidekicks_std::file::bounded_read::{read_within_ceiling, run_on_own_thread};
 use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::missing_entry::is_missing_entry;
@@ -832,18 +832,20 @@ impl<W> Drop for FileWatch<W> {
 // Now, cut to the whole second, so an entry written in the same second as a rescan's instant on a
 // file system that keeps whole seconds still counts as written at or after it.
 fn whole_seconds_now() -> SystemTime {
-    whole_seconds_of(SystemTime::now())
+    whole_seconds_of(file_change_clock_now())
 }
 
 /// Waits for the wall clock's next whole second, so an entry changed before the wait counts as
 /// changed before a watch started after it.
 #[cfg(test)]
 pub(crate) async fn wait_for_the_next_whole_second() {
-    let into_second = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the test's clock reads after 1970")
-        .subsec_nanos();
-    tokio::time::sleep(Duration::from_nanos(u64::from(1_000_000_000 - into_second))).await;
+    let now = SystemTime::now();
+    let second = whole_seconds_of(now);
+    let elapsed = now.duration_since(second).unwrap_or_default();
+    tokio::time::sleep(Duration::from_secs(1).saturating_sub(elapsed)).await;
+    while whole_seconds_now() <= second {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 // `instant` cut to the whole second; a clock before 1970 reads as 1970, so everything since counts.
