@@ -5,21 +5,28 @@ use std::net::Ipv4Addr;
 
 use tokio::net::TcpSocket;
 
-/// Acquires an exclusive, non-listening bind on a second address in the loopback range. A
-/// wildcard holder overlaps both addresses, but connections closing on 127.0.0.1 do not overlap
-/// this bind. Keep the guard until the main listener has bound and is listening. Fails with
-/// `AddrInUse` for an occupied guard address or if the system does not support that local address.
+/// Acquires a non-listening, exclusive bind on an alternate loopback address. A wildcard holder
+/// overlaps either alternate address, while a listener on only one can coexist with the other.
+/// Keep the guard until the main listener binds. Fails with `AddrInUse` when neither alternate
+/// can be reserved or with the socket's other failure.
 pub(crate) fn exclude_wildcard_holder(port: u16) -> io::Result<TcpSocket> {
     let guard = TcpSocket::new_v4()?;
-    guard
-        .bind((Ipv4Addr::new(127, 0, 0, 2), port).into())
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::AddrNotAvailable {
-                io::Error::new(io::ErrorKind::AddrInUse, error)
-            } else {
-                error
+    if let Err(error) = guard.bind((Ipv4Addr::new(127, 0, 0, 2), port).into()) {
+        match error.kind() {
+            io::ErrorKind::AddrInUse | io::ErrorKind::AddrNotAvailable => {
+                guard
+                    .bind((Ipv4Addr::new(127, 0, 0, 3), port).into())
+                    .map_err(|error| {
+                        if error.kind() == io::ErrorKind::AddrNotAvailable {
+                            io::Error::new(io::ErrorKind::AddrInUse, error)
+                        } else {
+                            error
+                        }
+                    })?;
             }
-        })?;
+            _ => return Err(error),
+        }
+    }
     Ok(guard)
 }
 
@@ -53,7 +60,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ipv4_rebind_refuses_a_dual_stack_wildcard_but_allows_an_ipv6_only_socket() {
+    async fn a_rebind_refuses_wildcard_ownership_and_allows_independent_listeners() {
         let dual_stack = match TcpSocket::new_v6() {
             Ok(socket) => socket,
             Err(error)
@@ -104,8 +111,15 @@ mod tests {
         .expect("both sides observe the close");
         drop((accepted, ipv4_peer));
 
-        let rebound =
-            bind_loopback_listener(port, true).expect("the port reopens across the close");
+        let other_ipv4 = TcpSocket::new_v4().expect("an independent IPv4 socket opens");
+        other_ipv4
+            .bind((Ipv4Addr::new(127, 0, 0, 2), port).into())
+            .expect("an independent loopback address binds");
+        let _other_ipv4 = other_ipv4
+            .listen(1)
+            .expect("the independent address listens");
+        let rebound = bind_loopback_listener(port, true)
+            .expect("the port reopens across the close with independent holders");
         assert_eq!(
             rebound
                 .local_addr()
