@@ -23,7 +23,9 @@ pub struct ProcessStart {
 
 /// Reads the image identity, the verified invocation stem, and the first two arguments from a
 /// pinned process running one of the expected files. It reads no arguments of a different image.
-/// Returns `None` if the image or invocation cannot be verified. Other system errors are returned.
+/// Returns `None` for an exited process or an invocation that does not match. A live matching
+/// image whose arguments are unavailable fails with `PermissionDenied`. Other read errors are
+/// returned.
 pub fn read_verified_helper_arguments(
     process: &PinnedProcess,
     expected_images: &[EntryIdentity],
@@ -33,12 +35,7 @@ pub fn read_verified_helper_arguments(
     };
     let executable = match File::open(&path) {
         Ok(file) => file,
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::NotFound | ErrorKind::PermissionDenied
-            ) =>
-        {
+        Err(error) if error.kind() == ErrorKind::NotFound && process.record()?.is_none() => {
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -48,6 +45,12 @@ pub fn read_verified_helper_arguments(
         return Ok(None);
     }
     let Some(arguments) = read_process_arguments(process)? else {
+        if process.record()?.is_some() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "the live helper's arguments are unavailable",
+            ));
+        }
         return Ok(None);
     };
     if read_program_path(process)?.as_ref() != Some(&path) {

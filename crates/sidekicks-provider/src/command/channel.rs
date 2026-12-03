@@ -589,10 +589,7 @@ impl CommandChannel {
             match self.admit(party).await? {
                 Admission::Admitted(admitted) => Some(admitted),
                 Admission::Refused(key) => {
-                    tracing::debug!(
-                        party,
-                        "a command channel refused a party outside its provider"
-                    );
+                    tracing::debug!(party, "a command channel refused an unverified party");
                     if let Some(key) = key {
                         self.answer_refused_askpass(party, &key, sequence, sealed)
                             .await?;
@@ -653,13 +650,12 @@ impl CommandChannel {
 
     /// Admits `party` by the key its first argument holds when it sits under the provider's
     /// process, noting the nearest admitted wrapper above it and whether any party is, admitted or
-    /// holding a party's key in its own arguments; refused, with the key where it holds one, when
-    /// it does not, holds no key, has ended or no provider's process is bound yet. Fails when the
-    /// system refuses a read.
+    /// holding a party's key in its own arguments. Refuses parties whose identity or ancestry
+    /// is unproven, with a key only for a verified askpass. Fails on other process-read errors.
     async fn admit(&self, party: PartyId) -> io::Result<Admission> {
         let programs = [self.wrapper_program.clone(), self.askpass_program.clone()];
         let first_programs = programs.clone();
-        let Some((pinned, inspected)) = tokio::task::spawn_blocking(move || {
+        let candidate = tokio::task::spawn_blocking(move || {
             let Some(process) = pin_process_for_inspection(party)? else {
                 return Ok(None);
             };
@@ -667,8 +663,8 @@ impl CommandChannel {
                 .map(|inspected| inspected.map(|inspected| (process, inspected)))
         })
         .await
-        .map_err(io::Error::other)??
-        else {
+        .map_err(io::Error::other)?;
+        let Some((pinned, inspected)) = visible_process_read(candidate)? else {
             return Ok(Admission::Refused(None));
         };
         let InspectedParty {
@@ -681,55 +677,67 @@ impl CommandChannel {
         let Some(provider) = lock(&self.provider).clone() else {
             return Ok(Admission::Refused(refusal_key));
         };
-        let mut wrapper = None;
-        let mut parent_party = None;
-        let mut is_nested = false;
-        let mut process = pinned.clone();
+        let ancestry = self
+            .read_party_ancestry(pinned.clone(), provider, programs)
+            .await;
+        let Some(PartyAncestry {
+            wrapper,
+            parent,
+            is_nested,
+        }) = visible_process_read(ancestry)?
+        else {
+            return Ok(Admission::Refused(refusal_key));
+        };
+        Ok(Admission::Admitted(AdmittedParty {
+            public_key,
+            can_wrap_command,
+            can_ask,
+            last_sequence: 0,
+            next_request: 0,
+            is_wrapper: false,
+            is_nested,
+            first_argument,
+            is_asking: false,
+            wrapper,
+            parent,
+            process: pinned,
+        }))
+    }
+
+    async fn read_party_ancestry(
+        &self,
+        mut process: PinnedProcess,
+        provider: PinnedProcess,
+        programs: [PartyProgram; 2],
+    ) -> io::Result<Option<PartyAncestry>> {
+        let mut ancestry = PartyAncestry::default();
         loop {
-            let parent = match self.reader.read_parent_process(process).await? {
-                ParentProcess::Pinned(parent) => parent,
-                ParentProcess::Root | ParentProcess::Ended => {
-                    return Ok(Admission::Refused(refusal_key));
-                }
+            let ParentProcess::Pinned(parent) = self.reader.read_parent_process(process).await?
+            else {
+                return Ok(None);
             };
             if parent.id() == provider.id() {
-                if !is_same_running_process(&parent, &provider)? {
-                    return Ok(Admission::Refused(refusal_key));
-                }
-                return Ok(Admission::Admitted(AdmittedParty {
-                    public_key,
-                    can_wrap_command,
-                    can_ask,
-                    last_sequence: 0,
-                    next_request: 0,
-                    is_wrapper: false,
-                    is_nested,
-                    first_argument,
-                    is_asking: false,
-                    wrapper,
-                    parent: parent_party,
-                    process: pinned,
-                }));
+                return Ok(is_same_running_process(&parent, &provider)?.then_some(ancestry));
             }
             if parent.id() <= 1 {
-                return Ok(Admission::Refused(refusal_key));
+                return Ok(None);
             }
             let admitted_ancestor = lock(&self.parties)
                 .get(&parent.id())
                 .map(|ancestor| (ancestor.process.clone(), ancestor.is_wrapper));
             match admitted_ancestor {
                 Some((ancestor, is_wrapper)) if is_same_running_process(&parent, &ancestor)? => {
-                    is_nested = true;
-                    parent_party.get_or_insert(parent.id());
-                    if wrapper.is_none() && is_wrapper {
-                        wrapper = Some(parent.id());
+                    ancestry.is_nested = true;
+                    ancestry.parent.get_or_insert(parent.id());
+                    if is_wrapper {
+                        ancestry.wrapper.get_or_insert(parent.id());
                     }
                 }
                 // An ancestor whose first record is not taken yet is a party all the same.
                 Some(_) | None => {
                     let inspected_parent = parent.clone();
                     let parent_programs = programs.clone();
-                    is_nested |= tokio::task::spawn_blocking(move || {
+                    ancestry.is_nested |= tokio::task::spawn_blocking(move || {
                         inspect_party(&inspected_parent, &parent_programs)
                     })
                     .await
@@ -739,6 +747,21 @@ impl CommandChannel {
             }
             process = parent;
         }
+    }
+}
+
+#[derive(Default)]
+struct PartyAncestry {
+    wrapper: Option<PartyId>,
+    parent: Option<PartyId>,
+    is_nested: bool,
+}
+
+// A process the system will not let us inspect cannot establish an admission fact.
+fn visible_process_read<T>(read: io::Result<Option<T>>) -> io::Result<Option<T>> {
+    match read {
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(None),
+        result => result,
     }
 }
 
