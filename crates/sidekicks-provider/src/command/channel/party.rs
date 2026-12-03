@@ -19,8 +19,8 @@ use super::{
     COMMAND_CHANNEL_KEY_VARIABLE, COMMAND_CHANNEL_MONITOR_VARIABLE, COMMAND_CHANNEL_VARIABLE,
     ChannelKem, ChannelPrivateKey, ChannelPublicKey, DaemonRequest, Direction,
     PARTY_KEY_ARGUMENT_PREFIX, PARTY_SECRET_VARIABLE, PartyId, PartyRecord, REQUESTS_FOLDER, open,
-    parse_public_key, parse_record_name, party_key_of, public_key_hex, record_context, record_name,
-    seal, write_record,
+    parse_public_key, parse_record_name, party_key_of, public_key_hex, read_record, record_context,
+    record_name, seal, write_record,
 };
 
 /// A channel as a party holds it: what it writes to the daemon and what it reads back, each usable
@@ -46,6 +46,7 @@ pub(crate) struct PartyRecords {
 /// daemon's key, the last sequence number opened, the watch on the `requests` folder and the
 /// arrivals of its last listing not read yet.
 pub(crate) struct PartyRequests {
+    folder: PathBuf,
     party: PartyId,
     private_key: ChannelPrivateKey,
     daemon_key: ChannelPublicKey,
@@ -88,14 +89,19 @@ impl ChannelParty {
         };
         let public_key = parse_public_key(own_key)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party key named"))?;
-        let descriptor = std::env::var_os(PARTY_SECRET_VARIABLE)
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party secret named"))?;
-        let secret = take_inherited_secret(&descriptor)?;
+        let secret = take_inherited_secret(PARTY_SECRET_VARIABLE)?;
         let private_key =
             ChannelPrivateKey::from_bytes(secret.expose_secret()).map_err(io::Error::other)?;
+        if ChannelKem::sk_to_pk(&private_key) != public_key {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "the command party key does not match its advertised key",
+            ));
+        }
         let folder = PathBuf::from(folder);
         let party = std::process::id();
-        let watch = FolderArrivalWait::watch(&folder.join(REQUESTS_FOLDER))?;
+        let requests = folder.join(REQUESTS_FOLDER);
+        let watch = FolderArrivalWait::watch(&requests)?;
         Ok(PartyStart::Joined(Box::new(Self {
             records: PartyRecords {
                 folder,
@@ -105,6 +111,7 @@ impl ChannelParty {
                 last_sequence: 0,
             },
             requests: PartyRequests {
+                folder: requests,
                 party,
                 private_key,
                 daemon_key,
@@ -195,10 +202,8 @@ impl PartyRequests {
         if party != self.party {
             return Ok(None);
         }
-        let sealed = match std::fs::read(path) {
-            Ok(sealed) => sealed,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(sealed) = read_record(&self.folder, path)? else {
+            return Ok(None);
         };
         // A request left behind is removed with the party's others once the daemon forgets it.
         std::fs::remove_file(path).unwrap_or_default();

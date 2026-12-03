@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use rstest::rstest;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
-use sidekicks_platforms::{harness_test_name, name_program, this_process};
+use sidekicks_platforms::{harness_test_name, link_program, this_process};
 
-use super::{COMMAND_ASKPASS_PROGRAM_NAME, run_command_askpass};
+use super::{command_askpass_program_path, run_command_askpass};
 use crate::command::channel::{CommandChannel, DaemonRequest, PartyRecord};
 
 /// The test the started askpass runs as.
@@ -64,18 +64,21 @@ async fn the_askpass_exits_as_the_answer_says(
 ) {
     let folder = tempfile::tempdir().expect("a folder");
     let program = std::env::current_exe().expect("the test program");
+    let links = tempfile::tempdir_in(program.parent().expect("the build output folder"))
+        .expect("a folder for the askpass link");
+    let askpass_program = command_askpass_program_path(links.path());
+    link_program(&program, &askpass_program).expect("the askpass links to the fixture");
     let channel = CommandChannel::open(
         folder.path().join("channel"),
         Arc::new(ProcessTableReader::for_this_program().expect("a reader")) as _,
         &program,
-        &program,
+        &askpass_program,
     )
     .expect("the channel opens");
     // The askpass runs under this test's process, the provider's place here.
     channel.bind(this_process());
     let mut watch = channel.watch().await.expect("the channel is watched");
-    let mut command = Command::new(program);
-    name_program(&mut command, COMMAND_ASKPASS_PROGRAM_NAME.as_ref()).expect("the name is set");
+    let mut command = Command::new(askpass_program);
     command
         .arg(PROMPT)
         .args([

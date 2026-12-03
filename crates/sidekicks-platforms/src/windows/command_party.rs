@@ -165,7 +165,10 @@ fn start_protected_party(
     let process = {
         let pipe = private_pipe(secret)?;
         let mut variables: Vec<_> = std::env::vars_os().collect();
-        variables.retain(|(name, _)| !name.eq_ignore_ascii_case(OsStr::new(PARTY_EXIT_VARIABLE)));
+        variables.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case(OsStr::new(PARTY_EXIT_VARIABLE))
+                && !name.eq_ignore_ascii_case(OsStr::new(secret_variable))
+        });
         variables.push((
             secret_variable.into(),
             pipe.as_raw_handle().addr().to_string().into(),
@@ -275,21 +278,14 @@ impl CommandPartyExitReporter {
 /// Claims the private exit writer when this wrapper has one, clearing its inheritance before
 /// any other program can start. Fails when the advertised pipe cannot be claimed.
 pub(crate) fn take_command_party_exit_reporter() -> io::Result<Option<CommandPartyExitReporter>> {
-    let Some(descriptor) = std::env::var_os(PARTY_EXIT_VARIABLE) else {
-        return Ok(None);
-    };
-    // SAFETY: Windows process environment reads and writes are thread-safe. This only removes
-    // this wrapper's private selector so its commands never receive it.
-    unsafe { std::env::remove_var(PARTY_EXIT_VARIABLE) };
-    inherited_pipe(&descriptor)
-        .map(CommandPartyExitReporter)
-        .map(Some)
+    take_inherited_pipe(PARTY_EXIT_VARIABLE).map(|pipe| pipe.map(CommandPartyExitReporter))
 }
 
-/// Reads a key already buffered in the inherited anonymous pipe and closes it. Rejects standard
-/// handles, missing or non-inherited handles, and messages outside the bounded handoff.
-pub fn take_inherited_secret(descriptor: &OsStr) -> io::Result<SecretBox<[u8]>> {
-    let mut reader = inherited_pipe(descriptor)?;
+/// Removes the variable naming an inherited anonymous pipe, reads its buffered key and closes it.
+/// Rejects missing, standard or non-inherited handles, and messages outside the bounded handoff.
+pub fn take_inherited_secret(variable: &str) -> io::Result<SecretBox<[u8]>> {
+    let mut reader = take_inherited_pipe(variable)?
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party secret named"))?;
     let mut available = 0;
     // SAFETY: no data buffer is requested. The call writes the live size variable.
     if unsafe {
@@ -318,7 +314,13 @@ pub fn take_inherited_secret(descriptor: &OsStr) -> io::Result<SecretBox<[u8]>> 
     Ok(secret)
 }
 
-fn inherited_pipe(descriptor: &OsStr) -> io::Result<File> {
+fn take_inherited_pipe(variable: &str) -> io::Result<Option<File>> {
+    let Some(descriptor) = std::env::var_os(variable) else {
+        return Ok(None);
+    };
+    // SAFETY: Windows process environment reads and writes are thread-safe. The private selector
+    // is removed before this process starts any other program.
+    unsafe { std::env::remove_var(variable) };
     let raw: RawHandle = descriptor
         .to_str()
         .and_then(|text| text.parse::<usize>().ok())
@@ -348,7 +350,7 @@ fn inherited_pipe(descriptor: &OsStr) -> io::Result<File> {
     if unsafe { SetHandleInformation(raw, HANDLE_FLAG_INHERIT, 0) } == FALSE {
         return Err(io::Error::last_os_error());
     }
-    Ok(file)
+    Ok(Some(file))
 }
 
 fn private_pipe(secret: SecretBox<[u8]>) -> io::Result<OwnedHandle> {
@@ -444,9 +446,15 @@ mod tests {
     use std::time::Duration;
 
     use rstest::rstest;
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::Security::{
+        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, ImpersonateLoggedOnUser, RevertToSelf,
+        TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
     use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
     use windows_sys::Win32::System::Threading::{
-        PROCESS_CREATE_PROCESS, PROCESS_DUP_HANDLE, PROCESS_VM_READ, PROCESS_VM_WRITE,
+        OpenProcessToken, PROCESS_CREATE_PROCESS, PROCESS_DUP_HANDLE, PROCESS_VM_READ,
+        PROCESS_VM_WRITE,
     };
 
     use super::*;
@@ -455,17 +463,57 @@ mod tests {
     use crate::windows::process_start::read_process_arguments;
 
     const PIPE_VARIABLE: &str = "SIDEKICKS_TEST_COMMAND_PARTY_PIPE";
+    const EXIT_PIPE_VARIABLE: &str = "SIDEKICKS_TEST_COMMAND_PARTY_EXIT_PIPE";
     const REPORT_EARLY_VARIABLE: &str = "SIDEKICKS_TEST_COMMAND_PARTY_REPORT_EARLY";
     const PROBE: &[u8] = b"arbitrary local pipe fixture";
     const EXIT_CODE: u32 = 0x1_0023;
     const EARLY_EXIT_CODE: u32 = 0x1_0024;
+
+    // The hosted runner may have SeDebugPrivilege. Strip privileges from a copy of the test
+    // account's own token so the probe exercises the access list.
+    fn unprivileged_test_token() -> io::Result<OwnedHandle> {
+        let mut source = ptr::null_mut();
+        // SAFETY: the current process and token output location are valid.
+        if unsafe {
+            OpenProcessToken(
+                current_process().as_raw_handle(),
+                TOKEN_DUPLICATE | TOKEN_QUERY,
+                &raw mut source,
+            )
+        } == FALSE
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the system returned a new token handle owned by this test.
+        let source = unsafe { OwnedHandle::from_raw_handle(source) };
+        let mut restricted = ptr::null_mut();
+        // SAFETY: the token and output location are live. Empty lists have null pointers.
+        if unsafe {
+            CreateRestrictedToken(
+                source.as_raw_handle(),
+                DISABLE_MAX_PRIVILEGE,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                &raw mut restricted,
+            )
+        } == FALSE
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the system returned a new token handle owned by this test.
+        Ok(unsafe { OwnedHandle::from_raw_handle(restricted) })
+    }
 
     #[test]
     #[ignore = "run only as the child of the inherited pipe test"]
     fn protected_party_process() {
         if let Some(descriptor) = std::env::var_os(PIPE_VARIABLE) {
             assert_eq!(
-                take_inherited_secret(&descriptor)
+                take_inherited_secret(PIPE_VARIABLE)
                     .expect("the pipe was inherited")
                     .expose_secret(),
                 PROBE
@@ -474,13 +522,22 @@ mod tests {
                 std::env::vars_os().all(|(_, value)| value.as_encoded_bytes() != PROBE),
                 "the fixture bytes are not an environment variable"
             );
-            assert!(
-                take_inherited_secret(&descriptor).is_err(),
+            assert!(std::env::var_os(PIPE_VARIABLE).is_none());
+            let mut flags = 0;
+            let previous = descriptor.to_str().unwrap().parse::<usize>().unwrap();
+            // SAFETY: the remembered number is queried as a handle, never as a pointer.
+            assert_eq!(
+                unsafe {
+                    GetHandleInformation(ptr::with_exposed_provenance_mut(previous), &raw mut flags)
+                },
+                FALSE,
                 "the key handle is closed"
             );
-            let reporter = take_command_party_exit_reporter()
-                .expect("the exit pipe is claimed")
-                .expect("the exit pipe was inherited");
+            let reporter = take_command_party_exit_reporter().expect("the exit pipe is claimed");
+            assert_eq!(
+                reporter.is_some(),
+                std::env::var_os(EXIT_PIPE_VARIABLE).is_some()
+            );
             assert!(std::env::var_os(PARTY_EXIT_VARIABLE).is_none());
             #[expect(
                 clippy::print_stdout,
@@ -497,6 +554,7 @@ mod tests {
                     .read_line(&mut String::new())
                     .expect("the parent requests an exit report");
                 reporter
+                    .expect("the exit pipe was inherited")
                     .report(ExitStatus::from_raw(EARLY_EXIT_CODE))
                     .expect("the leader's status is sent");
             } else {
@@ -517,15 +575,17 @@ mod tests {
             PIPE_VARIABLE,
             SecretBox::new(PROBE.into()),
             monitor.as_deref(),
-            true,
+            std::env::var_os(EXIT_PIPE_VARIABLE).is_some(),
         );
         panic!("the bootstrap failed to restart: {error}");
     }
 
     #[rstest]
-    #[case::child_exit_when_no_report(false, EXIT_CODE)]
-    #[case::leader_exit_while_party_remains(true, EARLY_EXIT_CODE)]
+    #[case::without_exit_pipe(false, false, EXIT_CODE)]
+    #[case::child_exit_when_no_report(true, false, EXIT_CODE)]
+    #[case::leader_exit_while_party_remains(true, true, EARLY_EXIT_CODE)]
     fn passes_a_private_pipe_to_the_child_and_preserves_exit(
+        #[case] use_exit_pipe: bool,
         #[case] report_early: bool,
         #[case] expected_exit: u32,
     ) {
@@ -538,10 +598,14 @@ mod tests {
                 "--nocapture",
             ])
             .env_remove(PIPE_VARIABLE)
+            .env_remove(EXIT_PIPE_VARIABLE)
             .env_remove(REPORT_EARLY_VARIABLE)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        if use_exit_pipe {
+            command.env(EXIT_PIPE_VARIABLE, "1");
+        }
         if report_early {
             command.env(REPORT_EARLY_VARIABLE, "1");
         }
@@ -562,17 +626,41 @@ mod tests {
                 .expect("the monitor may inspect the child")
                 .expect("the child is live");
             let arguments = read_process_arguments(&pinned).expect("read the child arguments");
-            let denied = [
-                PROCESS_CREATE_PROCESS,
-                PROCESS_DUP_HANDLE,
-                PROCESS_VM_READ,
-                PROCESS_VM_WRITE,
-                WRITE_DAC,
-            ]
-            .map(|access| {
-                open_process(child, access)
-                    .is_err_and(|error| error.kind() == ErrorKind::PermissionDenied)
+            let token = unprivileged_test_token().expect("copy the test token without privileges");
+            // SAFETY: the live token was derived from this test's own process. Revert on this
+            // thread after the access checks.
+            assert_ne!(
+                unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) },
+                FALSE,
+                "use the unprivileged test token: {}",
+                io::Error::last_os_error()
+            );
+            let denied = [bootstrap.id(), child].map(|id| {
+                [
+                    PROCESS_CREATE_PROCESS,
+                    PROCESS_DUP_HANDLE,
+                    PROCESS_VM_READ,
+                    PROCESS_VM_WRITE,
+                    WRITE_DAC,
+                ]
+                .map(|access| {
+                    open_process(id, access)
+                        .map(drop)
+                        .map_err(|error| error.raw_os_error())
+                })
             });
+            let can_query = pin_process_for_inspection(child);
+            // SAFETY: only this test thread is impersonating the test token.
+            assert_ne!(
+                unsafe { RevertToSelf() },
+                FALSE,
+                "restore the test thread's token"
+            );
+            assert!(
+                can_query
+                    .expect("the monitor's inspection works without privileges")
+                    .is_some()
+            );
             (pinned, arguments, denied)
         });
         if report_early {
@@ -606,7 +694,10 @@ mod tests {
                 .iter()
                 .all(|argument| !argument.contains("arbitrary local pipe fixture"))
         );
-        assert_eq!(denied, [true; 5]);
+        assert_eq!(
+            denied,
+            [[Err(Some(ERROR_ACCESS_DENIED.cast_signed())); 5]; 2]
+        );
         assert_eq!(status.code().map(i32::cast_unsigned), Some(expected_exit));
     }
 }

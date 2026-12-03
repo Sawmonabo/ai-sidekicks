@@ -4,18 +4,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hpke::Kem as _;
+use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 use sidekicks_platforms::pin_running_process;
 
 use super::stop::COMMAND_STOP_WAIT;
 use super::test_support::{
-    KeyPair, end_party, names_in, new_party_keys, open_channel, open_channel_bound_to,
-    party_command, ready_parties, sealed, sent_requests,
+    KeyPair, end_party, named_party_command, names_in, new_party_keys, open_channel,
+    open_channel_bound_to, party_command, ready_parties, sealed, sent_requests,
 };
 use super::{
-    AdmittedParty, ChannelKem, CommandChannel, DaemonRequest, Direction, PartyId, PartyRecord,
-    REQUESTS_FOLDER, command_channel_root, program_identity, record_context, record_name,
+    AdmittedParty, ChannelKem, CommandChannel, DaemonRequest, Direction, PartyId, PartyProgram,
+    PartyRecord, REQUESTS_FOLDER, command_channel_root, record_context, record_name,
     remove_channel_folders, seal, write_record,
 };
+use crate::command::askpass::command_askpass_program_path;
+use crate::command::wrapper::command_wrapper_program_path;
 
 fn exited() -> PartyRecord {
     PartyRecord::Exited {
@@ -29,6 +32,55 @@ fn starting() -> PartyRecord {
         command: "npm test".to_owned(),
         stdout_path: None,
         process: None,
+    }
+}
+
+#[tokio::test]
+async fn hard_linked_helpers_can_only_speak_for_their_own_mode() {
+    let program = std::env::current_exe().expect("the fixture's program");
+    let folder = tempfile::tempdir_in(program.parent().expect("the build output folder"))
+        .expect("a folder on the same filesystem as the program");
+    let wrapper = command_wrapper_program_path(folder.path());
+    let askpass = command_askpass_program_path(folder.path());
+    std::fs::hard_link(&program, &wrapper).expect("the wrapper links to the fixture");
+    std::fs::hard_link(&program, &askpass).expect("the askpass links to the same fixture");
+    let channel = CommandChannel::open(
+        folder.path().join("channel"),
+        Arc::new(ProcessTableReader::for_this_program().expect("a reader")),
+        &wrapper,
+        &askpass,
+    )
+    .expect("the channel opens");
+    channel.bind(sidekicks_platforms::this_process());
+
+    let asking = PartyRecord::Asking {};
+    for (program, correct, wrong) in [
+        (&askpass, asking.clone(), starting()),
+        (&wrapper, starting(), asking),
+    ] {
+        let keys = new_party_keys();
+        let mut child = named_party_command(program, &keys, None)
+            .spawn()
+            .expect("the linked helper starts");
+        let mut lines = BufReader::new(child.stdout.take().expect("its output")).lines();
+        let party = ready_parties(&mut lines, 1)[0];
+        let wrong_result = channel
+            .open_record(party, 1, &sealed(&channel, &keys, party, 1, &wrong))
+            .await;
+        let admitted_before_correct_record = channel.party_process(party).is_some();
+        let correct_result = channel
+            .open_record(party, 1, &sealed(&channel, &keys, party, 1, &correct))
+            .await;
+        end_party(child);
+
+        assert!(wrong_result.expect("the wrong role is checked").is_none());
+        assert!(!admitted_before_correct_record);
+        assert_eq!(
+            correct_result
+                .expect("the correct role is checked")
+                .map(|record| record.record),
+            Some(correct)
+        );
     }
 }
 
@@ -125,8 +177,8 @@ async fn only_an_owned_helper_under_the_bound_provider_is_admitted() {
     let foreign_image = foreign_folder.path().join("foreign");
     std::fs::write(&foreign_image, b"another file").expect("the foreign identity exists");
     let mut channel = open_channel(foreign_folder.path(), std::process::id());
-    channel.wrapper_program = program_identity(&foreign_image).expect("its identity is readable");
-    channel.askpass_program = channel.wrapper_program;
+    channel.wrapper_program = PartyProgram::open(&foreign_image).expect("its identity is readable");
+    channel.askpass_program = channel.wrapper_program.clone();
     let asking = sealed(&channel, &keys, party_id, 1, &PartyRecord::Asking {});
     assert!(
         channel
@@ -144,7 +196,7 @@ async fn only_an_owned_helper_under_the_bound_provider_is_admitted() {
 // Fails when a party started under another party speaks for a command: its exit would settle a
 // row, and its start not be told apart as nested, also where its record comes before its outer's.
 // Mutations: drop the nested party's filter in `AdmittedParty::open_record`; drop the
-// `holds_party_key` read from `admit`'s walk.
+// `inspect_party` read from `admit`'s walk.
 #[tokio::test]
 async fn a_party_under_an_admitted_party_speaks_only_its_prompt() {
     let folder = tempfile::tempdir().expect("a folder");

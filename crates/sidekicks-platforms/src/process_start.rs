@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io::{self, ErrorKind};
+use std::path::PathBuf;
 
 #[cfg(unix)]
 use crate::posix::process::inspection::read_process_arguments;
@@ -19,13 +20,14 @@ pub struct ProcessStart {
     pub environment: Vec<String>,
 }
 
-/// Reads the first two arguments after the program name from a pinned process running one of the
-/// expected files. It reads no arguments of a different image. Returns `None` if the image,
-/// process, or arguments cannot be verified. Other system errors are returned.
+/// Reads the system's image path, its identity, and the first three arguments (including its
+/// invocation name) from a pinned process running one of the expected files. It reads no
+/// arguments of a different image. Returns `None` if the image or arguments cannot be verified.
+/// Other system errors are returned.
 pub fn read_verified_helper_arguments(
     process: &PinnedProcess,
     expected_images: &[EntryIdentity],
-) -> io::Result<Option<(EntryIdentity, [Option<String>; 2])>> {
+) -> io::Result<Option<(PathBuf, EntryIdentity, [Option<String>; 3])>> {
     let Some(path) = read_program_path(process)? else {
         return Ok(None);
     };
@@ -51,6 +53,10 @@ pub fn read_verified_helper_arguments(
     if read_program_path(process)?.as_ref() != Some(&path) {
         return Ok(None);
     }
-    let mut arguments = arguments.into_iter().skip(1);
-    Ok(Some((identity, [arguments.next(), arguments.next()])))
+    let mut arguments = arguments.into_iter();
+    Ok(Some((
+        path,
+        identity,
+        std::array::from_fn(|_| arguments.next()),
+    )))
 }
