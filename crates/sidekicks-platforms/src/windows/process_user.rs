@@ -170,8 +170,8 @@ impl UserOnlyDescriptor {
         Self::from_sddl(&format!("D:P(A;OICI;FA;;;{user_sid})"))
     }
 
-    // The descriptor the SDDL text `sddl` writes.
-    fn from_sddl(sddl: &str) -> io::Result<Self> {
+    /// The descriptor the SDDL text `sddl` writes. Fails if the system refuses the text.
+    pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
         let mut sddl = wide_text(OsStr::new(sddl))?;
         sddl.push(0);
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();

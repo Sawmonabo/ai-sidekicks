@@ -354,11 +354,12 @@ pub use posix::clone_refusal::read_clone_refusal;
 pub use posix::command_wrapper::{
     COMMAND_TERMINAL_END_OF_INPUT, CommandPseudoterminal, EXECUTOR_STOPS_RELAYED_COMMAND_TREE,
     RUNS_COMMAND_CONSOLE, RawStandardInput, TerminalOutputWatch,
-    WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, blocking_terminal_master, end_as_child_ended,
-    end_by_stop_signal, exec_command, exec_with_secret, name_program, pass_on_stop_signals,
-    read_standard_input_window_size, run_command_console_helper, run_foreground_job,
-    run_observed_command_console, signal_command_group, start_in_own_group, stop_signal_number,
-    take_inherited_secret, wraps_relayed_command,
+    WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, blocking_terminal_master, command_party_monitor,
+    end_as_child_ended, end_by_stop_signal, exec_command, name_program, pass_on_stop_signals,
+    protect_command_party, read_standard_input_window_size, restart_with_secret,
+    run_command_console_helper, run_foreground_job, run_observed_command_console,
+    signal_command_group, start_in_own_group, stop_signal_number, take_inherited_secret,
+    wraps_relayed_command,
 };
 /// Whether an agent's shell commands run under the command wrapper and its askpass here, so a
 /// driver sets the wrapper's prefix and askpass variables only where they run.
@@ -602,6 +603,10 @@ pub use windows::clone_refusal::{CloneVolumeReadFailure, read_clone_refusal};
 #[cfg(target_os = "windows")]
 pub use windows::command_argument_limit::read_command_argument_limit;
 #[cfg(target_os = "windows")]
+pub use windows::command_party::{
+    command_party_monitor, protect_command_party, restart_with_secret, take_inherited_secret,
+};
+#[cfg(target_os = "windows")]
 pub use windows::command_wait::{
     COMMAND_TERMINAL_END_OF_INPUT, CommandPseudoterminal, EXECUTOR_STOPS_RELAYED_COMMAND_TREE,
     RUNS_COMMAND_CONSOLE, WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, run_command_console_helper,
@@ -610,9 +615,9 @@ pub use windows::command_wait::{
 #[cfg(target_os = "windows")]
 pub use windows::command_wrapper::{
     RawStandardInput, TerminalOutputWatch, blocking_terminal_master, end_as_child_ended,
-    end_by_stop_signal, exec_command, exec_with_secret, name_program, pass_on_stop_signals,
+    end_by_stop_signal, exec_command, name_program, pass_on_stop_signals,
     read_standard_input_window_size, run_foreground_job, signal_command_group, start_in_own_group,
-    stop_signal_number, take_inherited_secret, wait_for_exit,
+    stop_signal_number, wait_for_exit,
 };
 #[cfg(target_os = "windows")]
 pub use windows::ctrl_c::{CtrlCListener, ctrl_c, end_as_ctrl_c, wait_through_ctrl_c};

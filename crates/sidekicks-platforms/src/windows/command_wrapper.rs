@@ -18,20 +18,6 @@ pub fn exec_command(_command: &mut Command) -> io::Error {
     unwrapped()
 }
 
-/// Replaces no process. Always answers `Unsupported`.
-pub fn exec_with_secret(
-    _command: &mut Command,
-    _secret_variable: &str,
-    _secret: &[u8],
-) -> io::Error {
-    unwrapped()
-}
-
-/// Takes no inherited secret. Always fails with `Unsupported`.
-pub fn take_inherited_secret(_descriptor: &OsStr) -> io::Result<Vec<u8>> {
-    Err(unwrapped())
-}
-
 /// Names no program. Always fails with `Unsupported`.
 pub fn name_program(_command: &mut Command, _name: &OsStr) -> io::Result<()> {
     Err(unwrapped())

@@ -109,12 +109,15 @@ fn write_stand_in(folder: &Path, is_output_dropped: bool) -> std::path::PathBuf 
 /// A channel this test answers as the daemon, for wrappers it starts, bound to this test's process,
 /// the provider's place here.
 fn open_channel(folder: &Path) -> CommandChannel {
+    let program = std::env::current_exe().expect("the test program");
     let channel = CommandChannel::open(
         folder.join("channel"),
         Arc::new(ProcessTableReader::for_this_program().expect("a reader")) as _,
+        &program,
+        &program,
     )
     .expect("the channel opens");
-    channel.bind(std::process::id());
+    channel.bind(sidekicks_platforms::this_process());
     channel
 }
 
