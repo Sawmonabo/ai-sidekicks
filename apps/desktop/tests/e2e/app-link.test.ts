@@ -4,9 +4,10 @@
 import type { ElectronApplication, Page } from "playwright";
 import { describe, expect, it } from "vitest";
 
-import { composeAppLink } from "@ai-sidekicks/contracts/app-link";
+import { composeAppLink } from "@ai-sidekicks/contracts/app-link/uri";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
+import { FIRST_RUN_SCENARIO } from "#fixtures/scenarios/first-run.js";
 import type { NavigationRequest, PreloadApi } from "#shared/preload-api.js";
 import { type AppUnderTest, withLaunchedApp } from "../helpers/electron/harness.js";
 import { fixtureBundleExists } from "../helpers/fixture/bundle.js";
@@ -77,12 +78,15 @@ async function expectHeard(
 
 describe.skipIf(!bundleIsBuilt)("end-to-end — a sidekicks:// link", () => {
   it("delivers the launch link and the link received after the document subscribes", async () => {
-    await withLaunchedApp({ appLink: composeAppLink(FIRST_SESSION) }, async (appUnderTest) => {
-      await subscribeConsoleDocument(appUnderTest.consolePage);
-      await expectHeard(appUnderTest, [FIRST_SESSION]);
+    await withLaunchedApp(
+      { scenarioId: FIRST_RUN_SCENARIO.id, appLink: composeAppLink(FIRST_SESSION) },
+      async (appUnderTest) => {
+        await subscribeConsoleDocument(appUnderTest.consolePage);
+        await expectHeard(appUnderTest, [FIRST_SESSION]);
 
-      await handOverLink(appUnderTest.application, composeAppLink(SECOND_SESSION));
-      await expectHeard(appUnderTest, [FIRST_SESSION, SECOND_SESSION]);
-    });
+        await handOverLink(appUnderTest.application, composeAppLink(SECOND_SESSION));
+        await expectHeard(appUnderTest, [FIRST_SESSION, SECOND_SESSION]);
+      },
+    );
   });
 });

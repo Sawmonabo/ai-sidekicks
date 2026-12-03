@@ -6,7 +6,7 @@
 
 import { vi } from "vitest";
 
-import type { TranscriptRowContent } from "@ai-sidekicks/contracts/transcript/content";
+import type { TranscriptRowContent } from "@ai-sidekicks/contracts/transcript/row";
 import type { TranscriptReadRequest } from "@ai-sidekicks/contracts/transcript/operations";
 
 import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";

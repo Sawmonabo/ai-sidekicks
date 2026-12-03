@@ -214,7 +214,7 @@ function mountEmulator(pool: TerminalRendererPool): {
 
 async function writeText(adapter: XtermTerminalAdapter, text: string): Promise<void> {
   await new Promise<void>((resolve) => {
-    adapter.write(text, resolve);
+    adapter.write(new TextEncoder().encode(text), resolve);
   });
 }
 
