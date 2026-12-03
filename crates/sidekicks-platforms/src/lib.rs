@@ -535,6 +535,7 @@ pub use sign_in_move::{CopyLeftCause, KeychainItemRefusal, KeychainSignIn, SignI
 pub use sign_in_move::{SignInMove, sign_in_move};
 pub use socket::connection::found_no_listener;
 pub use socket::path::{SocketPathEntry, SocketPathRefused};
+pub use socket::{LocalSocketListener, LocalSocketListenerExt, LocalSocketStream};
 pub use spawner::Spawner;
 #[cfg(any(test, feature = "test-support"))]
 pub use stand_in_keychain::{StandInKeychain, run_keychain_tool_stand_in};

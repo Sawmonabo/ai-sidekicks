@@ -14,13 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use interprocess::local_socket::tokio::Listener;
-use interprocess::local_socket::traits::tokio::Listener as _;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    UnixDomainStream, bind_socket_listener, connect_unix_domain_socket,
-    create_missing_private_folders, found_no_listener,
+    LocalSocketListener, LocalSocketListenerExt as _, LocalSocketStream, bind_socket_listener,
+    connect_socket, create_missing_private_folders, found_no_listener,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -236,7 +234,7 @@ impl ClaudeSessionInboxes {
         &self,
         session_id: SessionId,
         session_inbox: &str,
-        connection: UnixDomainStream,
+        connection: LocalSocketStream,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let forwarding = Arc::clone(
             self.forwarding
@@ -265,9 +263,7 @@ impl ClaudeSessionInboxes {
         };
         let connected: Result<_, Box<dyn Error + Send + Sync>> =
             match live.messaging_socket.as_deref() {
-                Some(process_socket) => connect_unix_domain_socket(process_socket)
-                    .await
-                    .map_err(Box::from),
+                Some(process_socket) => connect_socket(process_socket).await.map_err(Box::from),
                 None => Err(Box::from(ClaudeInboxRefusal::NoProcessSocket)),
             };
         let process = match connected {
@@ -343,7 +339,7 @@ impl ClaudeSessionInboxes {
 
 // Reads the sender's first line within its bound; `None` where none came whole in time.
 async fn read_first_line(
-    from_sender: &mut BufReader<ReadHalf<UnixDomainStream>>,
+    from_sender: &mut BufReader<ReadHalf<LocalSocketStream>>,
 ) -> io::Result<Option<Vec<u8>>> {
     let mut first_line = Vec::new();
     let Ok(read) = tokio::time::timeout(
@@ -401,7 +397,7 @@ async fn remove_left_sockets(folder: &Path) -> io::Result<()> {
 // Whether a connect to `socket` is refused; a connection made is closed at once, and any other
 // failure is logged and reads as not refused, so the socket is kept.
 async fn is_refused(socket: &Path) -> bool {
-    match connect_unix_domain_socket(socket).await {
+    match connect_socket(socket).await {
         Ok(connection) => {
             drop(connection);
             false
@@ -416,13 +412,13 @@ async fn is_refused(socket: &Path) -> bool {
 
 // Binds an inbox at `path`, making its folder private where it is missing; a socket file no
 // listener serves, which a stopped daemon left, is replaced.
-async fn bind_inbox(path: &Path) -> io::Result<Listener> {
+async fn bind_inbox(path: &Path) -> io::Result<LocalSocketListener> {
     if let Some(folder) = path.parent() {
         create_missing_private_folders(folder)?;
     }
     match bind_socket_listener(path) {
         Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-            match connect_unix_domain_socket(path).await {
+            match connect_socket(path).await {
                 Err(connect_error) if found_no_listener(&connect_error) => {
                     tokio::fs::remove_file(path).await?;
                     bind_socket_listener(path)
@@ -440,7 +436,7 @@ async fn serve_session_inbox(
     inboxes: Weak<ClaudeSessionInboxes>,
     session_id: SessionId,
     session_inbox: String,
-    listener: Listener,
+    listener: LocalSocketListener,
 ) {
     let session_inbox: Arc<str> = session_inbox.into();
     let mut connections = JoinSet::new();
@@ -487,7 +483,7 @@ async fn serve_daemon_inbox(
     forwarding: Arc<ClaudeInboxForwarding>,
     readings: Arc<PortRegistration<Arc<dyn SessionMessageReadingPublisher>>>,
     peer_replies: Arc<ClaudePeerReplies>,
-    listener: Listener,
+    listener: LocalSocketListener,
 ) {
     let mut connections = JoinSet::new();
     loop {
@@ -531,7 +527,7 @@ async fn pass_answers(
     forwarding: &ClaudeInboxForwarding,
     readings: &PortRegistration<Arc<dyn SessionMessageReadingPublisher>>,
     peer_replies: &ClaudePeerReplies,
-    connection: UnixDomainStream,
+    connection: LocalSocketStream,
 ) -> io::Result<()> {
     let mut lines = BufReader::new(connection);
     let mut line = Vec::new();
@@ -569,7 +565,7 @@ async fn pass_answers(
 
 // Writes one answer to the sender listening at `sender_socket`.
 async fn write_answer(sender_socket: &Path, answer: &[u8]) -> io::Result<()> {
-    let mut sender = connect_unix_domain_socket(sender_socket).await?;
+    let mut sender = connect_socket(sender_socket).await?;
     sender.write_all(answer).await?;
     sender.shutdown().await
 }

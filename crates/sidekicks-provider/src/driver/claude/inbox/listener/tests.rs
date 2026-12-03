@@ -9,15 +9,13 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use interprocess::local_socket::tokio::Listener;
-use interprocess::local_socket::traits::tokio::Listener as _;
 use serde_json::{Value, json};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    CAN_BIND_A_SOCKET_LISTENER, UnixDomainStream, bind_socket_listener, connect_unix_domain_socket,
-    short_socket_folder,
+    CAN_BIND_A_SOCKET_LISTENER, LocalSocketListener, LocalSocketListenerExt as _,
+    LocalSocketStream, bind_socket_listener, connect_socket, short_socket_folder,
 };
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -90,7 +88,7 @@ impl SessionWaker for ProcessWaker {
 }
 
 // The next complete line any connection to `listener` writes, as JSON.
-async fn next_frame(listener: &Listener) -> Value {
+async fn next_frame(listener: &LocalSocketListener) -> Value {
     let connection = tokio::time::timeout(PATIENCE, listener.accept())
         .await
         .expect("a connection comes in time")
@@ -105,8 +103,8 @@ async fn next_frame(listener: &Listener) -> Value {
 
 // Writes each of `frames` as one line, in order, on a new connection to `socket`, held open until
 // dropped.
-async fn send_frames(socket: &Path, frames: &[Value]) -> UnixDomainStream {
-    let mut connection = connect_unix_domain_socket(socket)
+async fn send_frames(socket: &Path, frames: &[Value]) -> LocalSocketStream {
+    let mut connection = connect_socket(socket)
         .await
         .expect("the socket takes a connection");
     let mut lines = String::new();
