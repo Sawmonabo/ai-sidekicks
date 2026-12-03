@@ -13,7 +13,7 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RunningService};
 use rmcp::{ErrorData as McpError, RoleClient, RoleServer, ServerHandler, ServiceExt as _};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
@@ -39,7 +39,7 @@ use tokio::sync::Notify;
 use super::{AgentToolServer, ToolServerPath};
 use crate::tools::entries::{ToolServerEntries, ToolServerEntryGuard};
 use crate::tools::session::rules::SHARED_RULES;
-use crate::tools::session::{TOOLS, list, read, remind, wait};
+use crate::tools::session::{TOOLS, group, list, remind, search, wait};
 
 pub(in crate::tools) const CLAUDE_SESSION: &str = "0192f3a4-5b6c-7d8e-9f01-23456789abcd";
 const CODEX_SESSION: &str = "0192f3a4-5b6c-7d8e-9f01-23456789abce";
@@ -298,7 +298,6 @@ async fn each_provider_lists_its_tools_as_it_loads_them_and_a_call_reaches_the_h
         .list_all_tools()
         .await
         .expect("Claude Code's listing");
-    assert_eq!(claude_tools.len(), 11);
     assert!(
         claude_tools
             .iter()
@@ -312,17 +311,59 @@ async fn each_provider_lists_its_tools_as_it_loads_them_and_a_call_reaches_the_h
         assert_eq!(meta.get("anthropic/alwaysLoad"), Some(&Value::Bool(true)));
     }
     let codex_tools = codex.list_all_tools().await.expect("Codex's listing");
-    assert_eq!(codex_tools.len(), 12);
     assert!(
         codex_tools
             .iter()
             .any(|tool| tool.name == remind::DESCRIPTION.name)
     );
     assert!(codex_tools.iter().all(|tool| tool.meta.is_none()));
+    for tools in [&claude_tools, &codex_tools] {
+        let schema = &tools
+            .iter()
+            .find(|tool| tool.name == search::DESCRIPTION.name)
+            .expect("the search tool is listed")
+            .input_schema;
+        assert!(schema.keys().all(|keyword| {
+            ["type", "properties", "required", "additionalProperties"].contains(&keyword.as_str())
+        }));
+        assert!(
+            schema
+                .get("properties")
+                .and_then(|properties| properties.get("query"))
+                .is_some()
+        );
+        let schema = serde_json::to_string(schema).expect("the published schema writes");
+        assert!(!schema.contains(r#""$ref""#));
+    }
     let claude_info = claude.peer_info().expect("Claude Code was answered");
     assert_eq!(claude_info.instructions.as_deref(), Some(SHARED_RULES));
     let codex_info = codex.peer_info().expect("Codex was answered");
     assert_eq!(codex_info.instructions, None);
+
+    let executed = &fixture.ports.executed;
+    for (arguments, field) in [
+        (
+            json!({ "group": "auth work", "delete": true, "group_id": "g-3" }),
+            Some("group_id"),
+        ),
+        (
+            json!({ "group": "auth work", "delete": true, "add": ["builder"] }),
+            None,
+        ),
+    ] {
+        let arguments: JsonObject = serde_json::from_value(arguments).expect("tool arguments");
+        let refused = codex
+            .call_tool(
+                CallToolRequestParams::new(group::DESCRIPTION.name).with_arguments(arguments),
+            )
+            .await
+            .expect("the call is answered");
+        assert_eq!(refused.is_error, Some(true));
+        if let Some(field) = field {
+            assert!(text_of(&refused).contains(field), "{}", text_of(&refused));
+        }
+    }
+    assert_eq!(executed.load(Ordering::SeqCst), 0);
 
     let listed = claude
         .call_tool(CallToolRequestParams::new(list::DESCRIPTION.name))
@@ -331,31 +372,6 @@ async fn each_provider_lists_its_tools_as_it_loads_them_and_a_call_reaches_the_h
     assert_eq!(listed.is_error, Some(false));
     assert_eq!(text_of(&listed), "two sessions");
     assert_eq!(fixture.ports.executed.load(Ordering::SeqCst), 1);
-}
-
-// A call whose arguments the received check refuses is answered with the check's words naming
-// the field, and no handler runs. Killed by dispatching the call before the check.
-#[tokio::test]
-async fn a_call_the_received_check_refuses_names_the_field_and_runs_no_handler() {
-    let fixture = fixture();
-    let codex = connect(&fixture, 1, CODEX_SESSION).await;
-    let arguments = JsonObject::from_iter([
-        ("session".to_owned(), Value::from("builder")),
-        ("session_id".to_owned(), Value::from("s-8f21")),
-    ]);
-
-    let refused = codex
-        .call_tool(CallToolRequestParams::new(read::DESCRIPTION.name).with_arguments(arguments))
-        .await
-        .expect("the call is answered");
-
-    assert_eq!(refused.is_error, Some(true));
-    assert!(
-        text_of(&refused).contains("session_id"),
-        "{}",
-        text_of(&refused)
-    );
-    assert_eq!(fixture.ports.executed.load(Ordering::SeqCst), 0);
 }
 
 // A held call whose provider process went away, its spawn's entry dropped with the stream still

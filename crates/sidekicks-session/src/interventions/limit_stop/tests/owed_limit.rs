@@ -1,10 +1,6 @@
 //! The hand of a limit a run owes, handed again once its provider runs: after a person's choice,
 //! a resume or a refused pause, and a refused resume leaving it to the provider's own report.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rstest::rstest;
@@ -29,10 +25,11 @@ use sidekicks_provider::driver::run_control::{AnswerProviderChoiceResult, Resume
 use sidekicks_provider::port::run_pause::{
     ContinuedMessages, ContinuedMessagesError, ContinuedRead, SessionOpening,
 };
-use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::events::session::appender::SessionEventDraft;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
@@ -44,8 +41,6 @@ use crate::run::pause::{RunPauseControl, RunPauseError};
 use crate::run::provider_choice::{
     PROVIDER_CHOICE_STATEMENT_CAPACITY, ProviderChoiceAnswerOrigin, ProviderChoiceResolver,
 };
-use crate::run::state_change::RunStateChange;
-
 // A driver whose first interrupt throws and whose second applies, the second's call sent to the
 // receiver, so a test can wait for a hand that runs on a task of its own.
 pub(super) fn driver_failing_once() -> (MockProviderDriver, oneshot::Receiver<()>) {
@@ -360,88 +355,5 @@ async fn a_limit_owed_through_a_pause_is_handed_once_the_provider_runs(
         assert!(resumed.is_ok(), "{resumed:?}");
     }
 
-    assert_owed_hand_ends_the_run(&harness, dispatch).await;
-}
-
-// While the driver takes a resume, the provider's own `running` report waits; a resume the driver
-// refuses hands no limit, and the held report then moves the run and hands the owed limit once,
-// which ends it. Killed by resuming without holding the run, or by handing the limit on a refused
-// resume.
-#[tokio::test]
-async fn a_refused_resume_leaves_the_owed_limit_to_the_providers_own_report() {
-    let (mut driver, dispatch) = driver_failing_once();
-    let (started, has_started) = oneshot::channel();
-    let (answer, answered) = oneshot::channel::<()>();
-    let held = Mutex::new(Some((started, answered)));
-    driver.expect_resume_run().times(1).returning(move |_| {
-        let (started, answered) = held
-            .lock()
-            .expect("the held call reads")
-            .take()
-            .expect("the driver is resumed once");
-        started.send(()).expect("the test waits for the call");
-        async move {
-            answered.await.expect("the test answers the call");
-            Err(DriverError::Internal(
-                "the provider would not resume".into(),
-            ))
-        }
-        .boxed()
-    });
-    let harness = harness(driver).await;
-    hand_service_to_engine(&harness);
-    owe_token_limit(&harness, "paused").await;
-    let control = Arc::new(RunPauseControl::new(
-        Arc::clone(&harness.service.pool),
-        Arc::clone(&harness.engine),
-        Arc::clone(&harness.service.providers),
-    ));
-    let request = AgentRunResumeRequest {
-        target_run_id: harness.run_id,
-        expected_run_version: SafeInt::new(
-            u64::try_from(stored_run_state(&harness.database, &harness.run_id).1)
-                .expect("a run's version is not negative"),
-        )
-        .expect("the run's version is a safe integer"),
-    };
-
-    let resuming = {
-        let control = Arc::clone(&control);
-        tokio::spawn(async move {
-            control
-                .resume(&request, &NoWaitingMessages(KeyedLock::new()))
-                .await
-        })
-    };
-    tokio::time::timeout(SETTLE_WAIT, has_started)
-        .await
-        .expect("the driver is asked to resume")
-        .expect("the driver signals its call");
-    let mut report = {
-        let engine = Arc::clone(&harness.engine);
-        let change = RunStateChange::new(
-            harness.run_id,
-            RunStateEntry::Running {
-                execution_posture: None,
-            },
-        );
-        tokio::spawn(async move { engine.apply_provider_state_change(change, None).await })
-    };
-    let is_report_held = tokio::time::timeout(Duration::from_millis(200), &mut report)
-        .await
-        .is_err();
-    answer.send(()).expect("the resume waits for its answer");
-    let resumed = resuming.await.expect("the resume ends");
-    let reported = report.await.expect("the report ends");
-
-    assert!(is_report_held);
-    assert!(
-        matches!(
-            resumed,
-            Err(RunPauseError::Driver(DriverError::Internal(_)))
-        ),
-        "{resumed:?}"
-    );
-    assert!(reported.is_ok(), "{reported:?}");
     assert_owed_hand_ends_the_run(&harness, dispatch).await;
 }

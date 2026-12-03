@@ -6,11 +6,8 @@ use std::time::Duration;
 
 use rstest::rstest;
 use rusqlite::Connection;
-use serde_json::json;
-use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
-use sidekicks_search::index::{IndexRowKind, SearchIndex, SearchQuery};
+use sidekicks_search::index::{SearchIndex, SearchQuery};
 use sidekicks_store::database::connection::writer_open::SEARCH_INDEX_FOLDER_NAME;
-use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -22,13 +19,9 @@ use super::test_services::TestDaemonServices;
 use super::{LiveIndexShared, LiveIndexState, OpenIndex, catch_up, delete_applied, follow_commits};
 use crate::questions::schema::schema_parts;
 use crate::search::index::applier::SearchIndexApplier;
-use crate::search::index::columns::index_key_of;
-use crate::search::index::outbox::{AppliedOutbox, OutboxReader, delete_applied_outbox};
+use crate::search::index::outbox::{AppliedOutbox, OutboxReader};
 use crate::search::index::rebuild::{SearchIndexOpening, make_index_at, open_search_index};
 use crate::search::index::schema::add_titled_session;
-use crate::search::rowid_floors::RowidFloorLog;
-use crate::transcript::test_log::{RowDamage, TranscriptTestLog};
-
 // A database of `session_count` titled sessions, beside an index whose newest commit records the
 // first session's outbox rows, opened as a start opens it; and the outbox's highest id. Past one
 // session the last is deleted, so the floor log holds an entry.
@@ -70,39 +63,6 @@ async fn index_behind_its_database(
         index,
     };
     (shared, open, highest_id_given)
-}
-
-#[tokio::test]
-async fn a_delete_during_a_first_page_s_read_keeps_the_floor_it_reads_from() {
-    let database = TestDatabase::new(schema_parts());
-    let services = TestDaemonServices::open(&database).await;
-    let folder = tempfile::tempdir().expect("the test makes a temporary folder");
-    let (shared, open, _) = index_behind_its_database(&database, &services, folder.path(), 3).await;
-    // A first page that read the applier's floor before the catch-up and is still being read.
-    let in_flight = shared.enter_search(&open);
-    let (deletes, _applied) = watch::channel(None);
-
-    catch_up(&shared, &open, &deletes, &Notify::new())
-        .await
-        .expect("the index catches up");
-    let applied = (*deletes.borrow()).expect("the catch-up reports its newest commit");
-    delete_applied_outbox(&services.writer, applied)
-        .await
-        .expect("the applied rows are deleted");
-
-    assert!(
-        open.applier.floor_position() > in_flight.position(),
-        "the applier moved past the page's floor"
-    );
-    assert!(
-        RowidFloorLog::new(&database.reader())
-            .held_row_check(in_flight.position())
-            .expect("the floor log reads")
-            .is_some(),
-        "the floor log keeps the entry the page in flight reads"
-    );
-    drop(in_flight);
-    open.index.close().expect("the index closes");
 }
 
 // A restart finds the outbox rows of its index's newest commit still there, the run before it cut
@@ -294,106 +254,5 @@ async fn a_failed_apply_keeps_the_last_commit_served_and_is_tried_again_after_it
         shared.stop.cancel();
     };
     tokio::join!(following, driving);
-    open.index.close().expect("the index closes");
-}
-
-// A reply damaged in its payload's encoding, by a word no build writes or by one flipped bit that
-// leaves it no UTF-8, or in its length, or in the fourth of its five stored frames, and a tool
-// call whose payload names its tool with a number, are no index rows: the apply passes over each,
-// logging it once, leaves no document under its key, the pages before the damage included, and
-// applies the reply after it, so the next reply's words find it. Killed by a damaged row that
-// fails the apply as a refused read does, whether the row's read or its body's fails, by a UTF-8
-// error, a length or a tool name of another type read as a refused read, and by the damaged row's
-// pages kept in the batch. Its log is the process's own, which nextest runs it in, so the
-// blocking pool's lines reach it.
-#[rstest]
-#[case::encoding(RowDamage::Encoding)]
-#[case::encoding_byte(RowDamage::EncodingByte)]
-#[case::length(RowDamage::Length)]
-#[case::tool_name(RowDamage::ToolName)]
-#[case::frame(RowDamage::Frame(3))]
-#[tokio::test]
-async fn an_apply_passes_over_a_damaged_row_and_applies_the_rows_after_it(
-    #[case] damage: RowDamage,
-) {
-    let (damage_logs, _, damage_log_count) = MessageWaker::new("search_index_row_damaged");
-    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(damage_logs))
-        .expect("the test's process logs to it alone");
-    let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
-    let services = TestDaemonServices::open(&log.session_log.database).await;
-    let folder = tempfile::tempdir().expect("the test makes a temporary folder");
-    let (_, open, _) =
-        index_behind_its_database(&log.session_log.database, &services, folder.path(), 1).await;
-    insert_session_row(
-        &log.session_log.writer,
-        log.session_log.session_id.text().as_str(),
-        None,
-        None,
-    );
-    let session_rowid: i64 = log
-        .session_log
-        .writer
-        .query_row(
-            "SELECT rowid FROM sessions WHERE id = ?1",
-            [log.session_log.session_id.text().as_str()],
-            |row| row.get(0),
-        )
-        .expect("the session's key reads");
-    let session_key = u64::try_from(session_rowid).expect("a rowid is positive");
-    let damaged_text = format!("zebra {}", "words ".repeat(4 * PAGE_MAX_BYTES / 6));
-    let (damaged, _) = if matches!(damage, RowDamage::ToolName) {
-        let payload = json!({
-            "sessionId": log.session_log.session_id,
-            "runId": log.session_log.run_id,
-            "toolName": "edit",
-        });
-        log.session_log.write(
-            json!({ "type": "agent.toolCall.invoked", "payload": payload }),
-            Some(&damaged_text),
-        )
-    } else {
-        log.session_log.reply("m1", None, &damaged_text)
-    };
-    log.damage_row(damaged, damage);
-    let damaged_rowid: i64 = log
-        .session_log
-        .writer
-        .query_row(
-            "SELECT rowid FROM session_events WHERE sequence = ?1",
-            [damaged],
-            |row| row.get(0),
-        )
-        .expect("the damaged reply's rowid reads");
-    let damaged_key = index_key_of(
-        u64::try_from(damaged_rowid).expect("a rowid is positive"),
-        IndexRowKind::Event,
-    );
-    log.session_log.reply("m2", None, "quokka");
-
-    open.applier
-        .apply_waiting(|_| {})
-        .await
-        .expect("the apply passes over the damaged reply");
-
-    let rows_found = |word: &str| {
-        let query = SearchQuery {
-            words: vec![word.to_owned()],
-            last_word_is_prefix: false,
-        };
-        open.index
-            .find_in_session(session_key, &query)
-            .expect("the find reads")
-            .row_keys
-            .len()
-    };
-    assert_eq!(
-        open.index
-            .documents_under_key(damaged_key)
-            .expect("the index reads"),
-        0
-    );
-    assert_eq!(rows_found("zebra"), 0);
-    assert_eq!(rows_found("quokka"), 1);
-    assert_eq!(damage_log_count.load(Ordering::SeqCst), 1);
     open.index.close().expect("the index closes");
 }

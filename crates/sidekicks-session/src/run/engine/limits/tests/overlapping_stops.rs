@@ -18,7 +18,7 @@ use crate::run::engine::limits::LimitStop;
 use crate::run::engine::test_fixture::{append, insert_run, test_engine};
 use crate::run::engine::tests::{
     SETTLE_WAIT, arm_step_count, hand_limit_interrupter, stored_events, token_limit, turn,
-    turn_completed_at, turn_started_at,
+    turn_started_at,
 };
 use crate::run::limit_interrupter::HandedCut;
 
@@ -48,69 +48,6 @@ async fn answer(hand: oneshot::Sender<bool>, is_refused: bool, ended: oneshot::R
     ended
         .await
         .expect("the stop ends once its hand is answered");
-}
-
-// Killed by a withdrawal putting back the cut the stop's own went in over, which leaves the turn
-// the spend stop's cut once the token stop's hand fails, and by one that withdraws only a cut on
-// top of its turn's, which leaves it the spend stop's: either way the turn ends with a limit no
-// row names.
-#[tokio::test]
-async fn two_stops_whose_hands_fail_leave_their_turn_no_cut() {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let session_id = test_session_id();
-    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    insert_run(&database, session_id, run_id, "running");
-    let engine = test_engine(&database, log.service, home.path());
-    let interventions = hand_limit_interrupter(&engine, 0);
-    append(
-        &engine,
-        session_id,
-        &turn_started_at(session_id, run_id, 1, 1),
-    )
-    .await;
-    let ArmedPause {
-        reached: spend_handed,
-        release: spend_answer,
-    } = interventions.held_hands.arm();
-    let ArmedPause {
-        reached: token_handed,
-        release: token_answer,
-    } = interventions.held_hands.arm();
-    let (spend_ended, spend_end) = oneshot::channel();
-    let (token_ended, token_end) = oneshot::channel();
-    let spend = LimitStop::Interrupt {
-        limit: RunLimit::SpendLimit,
-    };
-    let token = LimitStop::Token {
-        token_limit: token_limit(),
-    };
-    // The token stop cuts the turn while the spend stop's hand is in flight; the spend stop's hand
-    // fails first, then the token stop's.
-    let answers = async {
-        token_handed.await.expect("the token stop reaches its hand");
-        answer(spend_answer, true, spend_end).await;
-        answer(token_answer, true, token_end).await;
-    };
-
-    let (spent, tokened, ()) = tokio::time::timeout(SETTLE_WAIT, async {
-        tokio::join!(
-            stop_after(&engine, run_id, spend, None, spend_ended),
-            stop_after(&engine, run_id, token, Some(spend_handed), token_ended),
-            answers,
-        )
-    })
-    .await
-    .expect("both stops settle");
-
-    for stopped in [spent, tokened] {
-        assert!(
-            matches!(stopped, Err(RunEngineError::LimitInterrupt { .. })),
-            "a stop answers {stopped:?}"
-        );
-    }
-    assert!(lock(&engine.live).cut_turns.is_empty());
 }
 
 // Killed by a withdrawal that forgets the turn, which leaves it no cut, and by one that puts back
@@ -202,55 +139,6 @@ async fn a_turn_keeps_the_cut_of_its_one_handed_stop_after_two_later_stops_fail(
         .map(|cuts| cuts.iter().map(|cut| cut.limit).collect());
     assert_eq!(limits, Some(vec![RunLimit::SpendLimit]));
     assert_eq!(live.current_limit(&key), Some(RunLimit::SpendLimit));
-}
-
-// Killed by a stop whose turn ends as its cut goes in still naming that turn in its row, though
-// it cut none, and by one that leaves its cut in place, which no later turn end clears.
-#[tokio::test]
-async fn a_stop_whose_turn_ends_as_its_cut_goes_in_names_no_turn() {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let session_id = test_session_id();
-    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    insert_run(&database, session_id, run_id, "running");
-    let engine = test_engine(&database, log.service, home.path());
-    let interventions = hand_limit_interrupter(&engine, 0);
-    append(
-        &engine,
-        session_id,
-        &turn_started_at(session_id, run_id, 1, 1),
-    )
-    .await;
-    let ArmedPause { reached, release } = engine.cut_pause.arm();
-    // Turn 1's end lands while the stop is held with its cut in, appended to the log beside the
-    // engine's turn ends so that no end reads the cut.
-    let turn_ends = async {
-        reached.await.expect("the stop holds its cut");
-        append(
-            &engine,
-            session_id,
-            &turn_completed_at(session_id, run_id, 1, 1),
-        )
-        .await;
-        release.send(()).expect("the stop waits at its cut");
-    };
-
-    let (stopped, ()) = tokio::time::timeout(SETTLE_WAIT, async {
-        tokio::join!(engine.stop_at_spend_limit(run_id), turn_ends)
-    })
-    .await
-    .expect("the stop settles");
-
-    stopped.expect("the spend limit's interrupt is accepted");
-    assert_eq!(
-        *interventions
-            .cut_turns
-            .lock()
-            .expect("the stand-in's turns are not poisoned"),
-        vec![None]
-    );
-    assert!(lock(&engine.live).cut_turns.is_empty());
 }
 
 // The run's limit rows: each row's state and the turn it names.

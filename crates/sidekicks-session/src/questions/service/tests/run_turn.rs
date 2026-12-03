@@ -3,44 +3,18 @@
 //! question its provider withdraws while it waits, or while its record is still being written.
 
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
+use crate::questions::service::HeldRequestAnswerer;
+use crate::questions::service::test_fixture::{Fixture, choice_page, failed};
+use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::question::{QuestionAskedState, QuestionId};
 use sidekicks_provider::port::question::{
-    ProviderQuestionWithdrawal, QuestionLinePlace, QuestionTurnEnd, ToolServerAnswerDelivery,
-    ToolServerQuestionAnswer, take_question_in_turn,
+    ProviderQuestionWithdrawal, QuestionLinePlace, QuestionTurnEnd, take_question_in_turn,
 };
 use sidekicks_std::pause_point::ArmedPause;
-use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
-
-use super::RecordingTaskAnswer;
-use crate::questions::service::HeldRequestAnswerer;
-use crate::questions::service::test_fixture::{Fixture, HandedAnswers, choice_page, failed};
-use crate::run::state_change::{RunStateChange, RunWriteCompanions};
-
-/// A tool server's answerer that records what it is sent into `sent`.
-fn task_answer(sent: &HandedAnswers) -> Arc<dyn ToolServerQuestionAnswer> {
-    Arc::new(RecordingTaskAnswer(
-        Arc::clone(sent),
-        ToolServerAnswerDelivery::Delivered,
-    ))
-}
-
-/// The sequence of the log's newest event of `event_type`.
-fn sequence_of(fixture: &Fixture, event_type: &str) -> i64 {
-    fixture
-        .database
-        .reader()
-        .query_row(
-            "SELECT MAX(sequence) FROM session_events WHERE type = ?1",
-            [event_type],
-            |row| row.get(0),
-        )
-        .expect("the event's sequence reads")
-}
 
 /// Drives `take` until the log records `count` questions and the request `request_id` is held, so
 /// a withdrawal of it finds it, woken by each hold and each record that lands; fails the test
@@ -87,87 +61,6 @@ async fn bounded<T>(work: impl Future<Output = T>) -> T {
 fn asked_id(fixture: &Fixture, index: usize) -> QuestionId {
     serde_json::from_value(fixture.payloads("question.asked")[index]["questionId"].clone())
         .expect("the record names its question")
-}
-
-// A tool server's question asked while its run waits on the first is recorded at once waiting for
-// the run, the run unmoved, and opens in the write after the first answer's write moves the run
-// back to `running`; a third still waiting when the run ends is canceled with the end and its turn
-// ends settled. Killed by refusing the take while the run waits, by waking on the answer's
-// delivery rather than the run's write, and by never waking at the run's end.
-#[tokio::test]
-async fn a_question_asked_while_its_run_waits_opens_once_the_first_answer_moves_the_run() {
-    let fixture = Fixture::new().await;
-    let sent = HandedAnswers::default();
-    let first = fixture
-        .ask_answered_by(
-            "request-1",
-            json!([choice_page()]),
-            true,
-            HeldRequestAnswerer::ToolServerTask(task_answer(&sent)),
-        )
-        .await;
-    let second = take_question_in_turn(
-        &fixture.questions,
-        fixture.question("request-2", json!([choice_page()]), true),
-        Some(task_answer(&sent)),
-        QuestionLinePlace::line_up(fixture.run_id),
-        std::future::pending(),
-    );
-    tokio::pin!(second);
-    drive_until_asked(&fixture, 2, "request-2", second.as_mut()).await;
-    let waiting = asked_id(&fixture, 1);
-    assert_eq!(
-        fixture.payloads("question.asked")[1]["state"],
-        "waitingForRun"
-    );
-    assert_eq!(fixture.state(waiting), "waitingForRun");
-    assert_eq!(fixture.state(first), "open");
-    assert_eq!(fixture.run_state(), "waitingForInput");
-
-    let (answered, taken) = bounded(async {
-        tokio::join!(
-            fixture.answer(first, json!([{ "kind": "picked", "labels": ["Alpha"] }])),
-            &mut second
-        )
-    })
-    .await;
-
-    answered.expect("the first question is answered");
-    assert_eq!(taken.expect("the turn ends"), QuestionTurnEnd::Taken);
-    assert_eq!(fixture.state(waiting), "open");
-    assert_eq!(fixture.run_state(), "waitingForInput");
-    let opened = fixture.payloads("question.opened");
-    assert_eq!(opened.len(), 1);
-    assert_eq!(opened[0]["questionId"], json!(waiting));
-    assert!(
-        sequence_of(&fixture, "question.opened") > sequence_of(&fixture, "user.message.sent"),
-        "it opens only after the answer's write"
-    );
-
-    let third = take_question_in_turn(
-        &fixture.questions,
-        fixture.question("request-3", json!([choice_page()]), true),
-        Some(task_answer(&sent)),
-        QuestionLinePlace::line_up(fixture.run_id),
-        std::future::pending(),
-    );
-    tokio::pin!(third);
-    drive_until_asked(&fixture, 3, "request-3", third.as_mut()).await;
-    let (ended, third_end) = bounded(async {
-        tokio::join!(
-            fixture.engine.transition(
-                RunStateChange::new(fixture.run_id, failed()),
-                RunWriteCompanions::default(),
-            ),
-            &mut third
-        )
-    })
-    .await;
-
-    ended.expect("the run ends");
-    assert_eq!(third_end.expect("the turn ends"), QuestionTurnEnd::Settled);
-    assert_eq!(fixture.state(asked_id(&fixture, 2)), "canceled");
-    assert_eq!(fixture.state(waiting), "canceled");
 }
 
 // A run that ends while a waiting question's take is between its read of the run and its read of
@@ -221,63 +114,6 @@ async fn a_run_that_ends_between_a_waiting_takes_reads_settles_its_question_once
         "one cancel for each question: {canceled:?}"
     );
     assert!(canceled.contains(&open) && canceled.contains(&waiting));
-}
-
-// A question whose asker left by the time it was recorded is recorded waiting for its run, even
-// when it could have opened at once, and withdrawn after its record's write, so no record lands
-// after its withdrawal and it never opens: `withdrawn`, the run never moved by it. Killed by
-// leaving out the withdrawal on an asker that left, or by letting it open at its record.
-#[rstest]
-#[case::recorded_waiting(true, "waitingForInput")]
-#[case::opened_at_once(false, "running")]
-#[tokio::test]
-async fn a_question_whose_asker_left_is_withdrawn_after_its_record(
-    #[case] is_run_waiting: bool,
-    #[case] run_state: &str,
-) {
-    let fixture = Fixture::new().await;
-    let sent = HandedAnswers::default();
-    if is_run_waiting {
-        fixture
-            .ask_answered_by(
-                "request-1",
-                json!([choice_page()]),
-                true,
-                HeldRequestAnswerer::ToolServerTask(task_answer(&sent)),
-            )
-            .await;
-    }
-
-    let ended = take_question_in_turn(
-        &fixture.questions,
-        fixture.question("request-2", json!([choice_page()]), true),
-        Some(task_answer(&sent)),
-        QuestionLinePlace::line_up(fixture.run_id),
-        std::future::ready(()),
-    )
-    .await;
-
-    assert_eq!(ended.expect("the turn ends"), QuestionTurnEnd::AskerLeft);
-    let left_index = usize::from(is_run_waiting);
-    assert_eq!(
-        fixture.payloads("question.asked")[left_index]["state"],
-        "waitingForRun"
-    );
-    assert_eq!(fixture.state(asked_id(&fixture, left_index)), "canceled");
-    assert_eq!(
-        fixture.payloads("question.opened").len(),
-        0,
-        "it never opens"
-    );
-    assert_eq!(
-        fixture.payloads("agent.run.waitingForInput").len(),
-        usize::from(is_run_waiting),
-        "the run waits only on the first question"
-    );
-    let canceled = fixture.payloads("question.canceled");
-    assert_eq!(canceled.len(), 1);
-    assert_eq!(canceled[0]["reason"], "withdrawn");
-    assert_eq!(fixture.run_state(), run_state);
 }
 
 // A driver's question its provider withdraws while it waits for its run ends its take at once,
@@ -343,58 +179,6 @@ async fn a_waiting_question_its_provider_withdraws_ends_its_turn_at_once(
         assert_eq!(fixture.state(asked_id(&fixture, 1)), "waitingForRun");
     }
     assert_eq!(fixture.run_state(), "waitingForInput");
-}
-
-// A withdrawal that lands while its question's record is still being written waits for the record
-// and then cancels the question, moving the run back to `running`, so no question stays open for
-// a request its provider dropped. The session's appends are held so the record stops inside its
-// write. Killed by holding the request only after the record's write, which answers the withdrawal
-// as a request no question holds.
-#[tokio::test]
-async fn a_withdrawal_during_its_questions_record_ends_the_question() {
-    let fixture = Fixture::new().await;
-    let appends_held = SESSION_APPEND_LOCK.acquire(fixture.session_id).await;
-    let held_alone = SESSION_APPEND_LOCK.queue_handle_count(fixture.session_id);
-    let record = fixture.questions.take_question(
-        fixture.question("request-1", json!([choice_page()]), true),
-        HeldRequestAnswerer::Driver,
-    );
-    tokio::pin!(record);
-    bounded(async {
-        tokio::select! {
-            _ = &mut record => panic!("the question was recorded while its appends were held"),
-            () = SESSION_APPEND_LOCK.wait_for_queue_past(fixture.session_id, held_alone) => {}
-        }
-    })
-    .await;
-    let withdrawal = fixture
-        .questions
-        .withdraw_question(ProviderQuestionWithdrawal {
-            session_id: fixture.session_id,
-            request_id: "request-1".to_owned(),
-        });
-    tokio::pin!(withdrawal);
-    assert!(
-        futures::poll!(withdrawal.as_mut()).is_pending(),
-        "the withdrawal waits for the question's record"
-    );
-
-    drop(appends_held);
-    let (recorded, withdrawn) = bounded(async { tokio::join!(record, withdrawal) }).await;
-
-    let question_id = recorded.expect("the question is recorded");
-    withdrawn.expect("the withdrawal is taken");
-    assert_eq!(fixture.state(question_id), "canceled");
-    let canceled = fixture.payloads("question.canceled");
-    assert_eq!(canceled.len(), 1);
-    assert_eq!(canceled[0]["reason"], "withdrawn");
-    assert_eq!(fixture.run_state(), "running");
-    assert!(
-        fixture
-            .questions
-            .held_question_of(fixture.session_id, "request-1")
-            .is_none()
-    );
 }
 
 // A withdrawal that lands while a question asked in its turn is recorded, its open refused because

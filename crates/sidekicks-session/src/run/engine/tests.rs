@@ -69,11 +69,6 @@ pub(super) struct TestLimitInterrupter {
 }
 
 impl TestLimitInterrupter {
-    /// Has every later refusal leave its row pending.
-    pub(super) fn refuse_with_row_pending(&self) {
-        self.is_refused_row_pending.store(true, Ordering::SeqCst);
-    }
-
     /// Records each later row in `database`, whose interventions table the test made.
     pub(super) fn record_rows_in(&self, database: &TestDatabase) {
         assert!(
@@ -341,11 +336,6 @@ pub(crate) fn hold_cut(
         turn_number,
         stop_id: cut.stop_id,
     }
-}
-
-/// Whether a limit row's mark keeps `cut` past its stop.
-pub(crate) fn is_cut_named_by_row(engine: &RunEngine, cut: HandedCut) -> bool {
-    lock(&engine.live).rowed_cuts.contains(&cut.stop_id)
 }
 
 /// A turn start of `run_id`, read-only at the root, whose driver starts the turn as `start_driver`

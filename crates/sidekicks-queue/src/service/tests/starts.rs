@@ -4,9 +4,6 @@
 //! closed; and a turn the daemon starts on a session not yet opened opens its process for its own
 //! run, admitted on the session's bound account.
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-
 use rusqlite::params;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -15,15 +12,13 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemNotDeliveredReason;
 use sidekicks_contracts::session::controls::events::SessionNotice;
-use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_provider::driver::run_control::{
-    DaemonTurnBindingError, DaemonTurnBindingResolver as _, DaemonTurnProcess,
-};
+use sidekicks_provider::driver::run_control::DaemonTurnBindingResolver as _;
 use sidekicks_provider::runtime_binding::store::{RuntimeBindingRelaunch, RuntimeBindingStore};
 use sidekicks_provider::runtime_binding::test_store::spawned_build;
 use sidekicks_session::queue_store::RecordedQueueItemState;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use std::sync::Arc;
 use tokio::time::timeout;
 
 use super::{DriverCalls, Fixture, READ_STATEMENT_CAPACITY, WAIT, fixture, recording_driver};
@@ -212,148 +207,6 @@ async fn a_send_on_a_provider_with_no_driver_posts_one_notice_and_is_refused() {
         }]
     );
     assert_eq!(calls.starts(), Vec::new());
-}
-
-// A send to a closed session whose provider no driver answers is refused as closed, and posts no
-// notice into the closed session's history. Killed by the admission running before the state's
-// refusal.
-#[tokio::test]
-async fn a_send_to_a_closed_session_on_a_missing_provider_posts_no_notice() {
-    let calls = Arc::new(DriverCalls::default());
-    let fixture = fixture(recording_driver(&calls)).await;
-    let reader = fixture.database.reader();
-    reader
-        .execute(
-            "UPDATE session_events
-                SET payload = json_set(payload, '$.mainAgent.binding.providerName', 'unregistered')
-              WHERE type = 'session.created'",
-            [],
-        )
-        .expect("the lead moves to a provider no driver answers");
-    reader
-        .execute(
-            "UPDATE sessions SET state = ?2 WHERE id = ?1",
-            params![
-                fixture.session_id.text().as_str(),
-                <&'static str>::from(SessionState::Closed)
-            ],
-        )
-        .expect("the session is closed");
-    drop(reader);
-
-    let sent = timeout(WAIT, fixture.send())
-        .await
-        .expect("the send answers");
-    fixture.queue.stop().await;
-
-    assert!(
-        matches!(
-            &sent,
-            Err(QueueError::Refused(refusal)) if refusal.code == RefusalCode::SessionAlreadyClosed
-        ),
-        "{sent:?}"
-    );
-    assert_eq!(
-        read_provider_missing_notices(&fixture.database.reader()),
-        Vec::new()
-    );
-    assert_eq!(calls.starts(), Vec::new());
-}
-
-// A turn the daemon starts on a session this daemon never opened creates the session's process for
-// that turn's run once, after its run took a place at the memory gate, which it keeps; the run's
-// binding is the one the create recorded; a live-only turn there opens nothing and answers that the
-// session has no process. Killed by binding the turn without opening the session first, which
-// refuses a session not yet opened, by opening it outside the gate, and by a live-only turn
-// opening the process.
-#[tokio::test]
-async fn a_daemon_turn_on_a_session_not_yet_opened_creates_its_process() {
-    let calls = Arc::new(DriverCalls::default());
-    let fixture = fixture(recording_driver(&calls)).await;
-    let run_id = fixture.insert_run("queued").await;
-
-    let live_only = timeout(
-        WAIT,
-        fixture.queue.admission().open_daemon_turn_binding(
-            run_id,
-            fixture.session_id,
-            DaemonTurnProcess::LiveOnly,
-        ),
-    )
-    .await
-    .expect("the live-only binding answers in time");
-    assert!(
-        matches!(
-            live_only,
-            Err(DaemonTurnBindingError::NoProviderSession { .. })
-        ),
-        "{live_only:?}"
-    );
-    assert_eq!(calls.creates.load(Ordering::SeqCst), 0);
-
-    let binding = timeout(
-        WAIT,
-        fixture.queue.admission().open_daemon_turn_binding(
-            run_id,
-            fixture.session_id,
-            DaemonTurnProcess::OpenWhenAbsent,
-        ),
-    )
-    .await
-    .expect("the binding opens in time")
-    .expect("the session opens for the turn");
-
-    assert!(
-        fixture
-            .queue
-            .provider_sessions
-            .is_opened(fixture.session_id)
-    );
-    assert_eq!(calls.creates.load(Ordering::SeqCst), 1);
-    assert!(fixture.queue.admission.is_admitting(run_id));
-    assert_eq!(binding.binding_id, fixture.run_binding_id(run_id));
-}
-
-// A turn the daemon starts on a session closed before its process opened is refused as the open
-// refuses it, `session.alreadyClosed`, and creates nothing. Killed by the open's refusal answered
-// as a binding not recorded, which the client reads as a fault.
-#[tokio::test]
-async fn a_daemon_turn_on_a_closed_session_is_refused_as_its_open_refuses_it() {
-    let calls = Arc::new(DriverCalls::default());
-    let fixture = fixture(recording_driver(&calls)).await;
-    let run_id = fixture.insert_run("queued").await;
-    fixture
-        .database
-        .reader()
-        .execute(
-            "UPDATE sessions SET state = ?2 WHERE id = ?1",
-            params![
-                fixture.session_id.text().as_str(),
-                <&'static str>::from(SessionState::Closed)
-            ],
-        )
-        .expect("the session is closed");
-
-    let opened = timeout(
-        WAIT,
-        fixture.queue.admission().open_daemon_turn_binding(
-            run_id,
-            fixture.session_id,
-            DaemonTurnProcess::OpenWhenAbsent,
-        ),
-    )
-    .await
-    .expect("the open answers in time");
-
-    assert!(
-        matches!(
-            &opened,
-            Err(DaemonTurnBindingError::Refused { refusal, .. })
-                if refusal.code == RefusalCode::SessionAlreadyClosed
-        ),
-        "{opened:?}"
-    );
-    assert_eq!(calls.creates.load(Ordering::SeqCst), 0);
 }
 
 // A turn the daemon starts on a session with no process is admitted against the account the

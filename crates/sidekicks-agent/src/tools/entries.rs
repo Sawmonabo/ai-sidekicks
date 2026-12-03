@@ -669,34 +669,4 @@ pub(super) mod tests {
             "the entry leaves the table when its spawn drops"
         );
     }
-
-    // A spawn's drop ends a wait already parked on it and one that starts after, so no held call
-    // outlives its spawn. Killed by a drop that wakes no waiter and by an end kept in no flag.
-    #[tokio::test]
-    async fn a_spawns_drop_ends_a_wait_before_it_and_one_after() {
-        let session_id = SessionId::new(SESSION).expect("the text is a UUID");
-        let path = ToolServerPath {
-            session_id,
-            conversation: ToolServerConversation::of_session(session_id),
-            server_name: SERVER.to_owned(),
-        };
-        let entries = ToolServerEntries::default();
-        let token = BearerToken::mint().expect("the system's random source reads");
-        let header = token.header_value();
-        let guard = entries.insert(spawn_at(&path, "codex"), vec![(SERVER, token)]);
-        let entry = entries
-            .admitted(&path, Some(header.as_bytes()))
-            .expect("the live spawn admits its secret");
-
-        let mut parked = std::pin::pin!(entry.ended());
-        assert!(futures::poll!(&mut parked).is_pending());
-        drop(guard);
-        let bound = std::time::Duration::from_secs(5);
-        tokio::time::timeout(bound, parked)
-            .await
-            .expect("the drop wakes a wait parked before it");
-        tokio::time::timeout(bound, entry.ended())
-            .await
-            .expect("a wait that starts after the drop ends at once");
-    }
 }

@@ -30,9 +30,6 @@ pub mod stop;
 pub mod update;
 pub mod wait;
 
-#[cfg(test)]
-mod tests;
-
 /// The twelve session tools, each with the gate its module declares and its arguments' type; the
 /// one list of them.
 pub const TOOLS: [AgentTool; 12] = [

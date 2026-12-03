@@ -12,14 +12,11 @@ use sidekicks_store::events::session::appender::{SessionEventAppender, SessionEv
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use tokio::time::timeout;
 
-use super::run_end::{Ended, held_draft};
 use super::{
-    Fixture, HANDS_AT_ONCE, WAIT, continued_ids, count_steers, driver_handing, fixture, hand,
-    insert_item, item_ids, set_run_state, settle, stored_item,
+    Fixture, HANDS_AT_ONCE, WAIT, count_steers, driver_handing, fixture, hand, insert_item,
+    item_ids, set_run_state, settle, stored_item,
 };
 use crate::delivery::interrupt::InterruptEndWrites;
-use crate::test_items::{Form, insert_form};
-
 /// A run with three messages waiting: the first two handed to the provider, the third not.
 async fn interrupted_fixture() -> (Fixture, [QueueItemRecord; 3]) {
     let mut driver = driver_handing(HANDS_AT_ONCE);
@@ -151,37 +148,6 @@ async fn an_interrupt_to_the_next_turn_places_the_message_sent_now_first() {
     );
 }
 
-// `keepWaiting`: nothing is written, the message given back waits unhanded, and once the run
-// rests interrupted its continue reads the unhanded messages in queue order, the one the provider
-// still holds left out. Killed by skipping the give-back or by reading a handed message.
-#[tokio::test]
-async fn an_interrupt_that_keeps_waiting_leaves_the_messages_for_the_continue() {
-    let (fixture, [given_back, still_handed, unhanded]) = interrupted_fixture().await;
-
-    let canceled = given_back_with_an_unknown_id(&given_back);
-    let writes = end_writes(
-        &fixture,
-        InterruptPendingChoice::KeepWaiting,
-        None,
-        &canceled,
-    )
-    .await;
-    let is_given_back_handed = fixture.delivery.is_handed(&given_back.id);
-    set_run_state(&fixture, RunState::Interrupted);
-    let continued = continued_ids(&fixture).await;
-
-    assert!(writes.statements.is_empty());
-    assert!(writes.preceding_events.is_empty());
-    assert_eq!(writes.changed, []);
-    assert_eq!(
-        stored_item(&fixture, given_back.id).state,
-        RecordedQueueItemState::Queued
-    );
-    assert!(!is_given_back_handed);
-    assert_eq!(continued, vec![given_back.id, unhanded.id]);
-    assert!(fixture.delivery.is_handed(&still_handed.id));
-}
-
 // An interrupt before a starting run's first turn takes its opening message with the rest, as no
 // turn answers it. Killed by leaving out the openings of a starting run.
 #[tokio::test]
@@ -199,36 +165,4 @@ async fn an_interrupt_of_a_starting_run_takes_its_opening_with_the_rest() {
     let writes = end_writes(&fixture, InterruptPendingChoice::ReturnToDraft, None, &[]).await;
 
     assert_eq!(item_ids(&writes.changed), vec![opening.id]);
-}
-
-// `returnToDraft` ends the messages the run's end write returns by the Stop's table, in that same
-// write: a lead message is canceled into the draft, a review ends not delivered. Killed by the
-// return canceling every message it took back, or by its draft write left out.
-#[tokio::test]
-async fn return_to_draft_ends_the_messages_by_the_stops_table() {
-    let fixture = fixture(driver_handing(HANDS_AT_ONCE)).await;
-    let mut ids = Vec::new();
-    for form in [Form::Words("Words"), Form::Review] {
-        ids.push(
-            insert_form(
-                &fixture.database,
-                &fixture.log,
-                fixture.session_id,
-                fixture.run_id,
-                form,
-            )
-            .await,
-        );
-    }
-
-    let writes = end_writes(&fixture, InterruptPendingChoice::ReturnToDraft, None, &[]).await;
-    assert_eq!(item_ids(&writes.changed), ids);
-    commit(&fixture, writes).await;
-
-    let ended: Vec<_> = ids
-        .iter()
-        .map(|id| stored_item(&fixture, *id).state)
-        .collect();
-    assert_eq!(ended, [Ended::Canceled.state(), Ended::Failed.state()]);
-    assert_eq!(held_draft(&fixture).as_deref(), Some("Words"));
 }

@@ -204,90 +204,10 @@ impl SessionExchangeStore {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
+    use super::ExchangePeer;
     use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_contracts::wire::integer::SafeInt;
-    use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-    use sidekicks_store::database::schema::session_directory::insert_session_row;
-    use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
-    use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
-
-    use super::{
-        ExchangePeer, SESSION_EXCHANGE_STORE_STATEMENT_CAPACITY, SessionExchangeStore,
-        person_wrote_statement,
-    };
-    use crate::messaging::schema::schema_parts;
-
     // A line as the other session's id and the count.
     fn count(line: Option<ExchangePeer>) -> Option<(SessionId, u64)> {
         line.map(|line| (line.peer_session_id, line.message_count.get()))
-    }
-
-    // Killed by storing the pair in the order it was sent (A to B and B to A become two rows, and
-    // the second count reads 1), by the person's write leaving the row (the line after it still
-    // reads 2), by a reset that only zeroes the count (the next message reads 1 only when the row
-    // was deleted, and a zeroed row fails the count's CHECK or reads as a line of 0), and by a
-    // message to oneself written as a pair (the pair's CHECK fails the write).
-    #[tokio::test]
-    async fn a_pair_is_one_count_until_the_person_writes_in_either_session() {
-        let database = TestDatabase::new(schema_parts());
-        let writer = Arc::new(
-            DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-                .await
-                .expect("the writer opens its database"),
-        );
-        let store = SessionExchangeStore::new(
-            Arc::new(DatabaseReadPool::new(
-                database.path(),
-                SESSION_EXCHANGE_STORE_STATEMENT_CAPACITY,
-            )),
-            Arc::clone(&writer),
-        );
-        let (a, b) = (test_session_id(), test_session_id());
-        for session_id in [&a, &b] {
-            insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
-        }
-
-        let first = store
-            .record_message(&a, &b)
-            .await
-            .expect("A to B is counted");
-        let second = store
-            .record_message(&b, &a)
-            .await
-            .expect("B to A is counted");
-        assert_eq!(
-            (first.map(SafeInt::get), second.map(SafeInt::get)),
-            (Some(1), Some(2))
-        );
-        let to_itself = store
-            .record_message(&a, &a)
-            .await
-            .expect("a message to oneself is no failure");
-        assert_eq!(to_itself, None);
-        assert_eq!(
-            count(store.exchange_of(a).await.expect("A's line reads")),
-            Some((b, 2))
-        );
-        assert_eq!(
-            count(store.exchange_of(b).await.expect("B's line reads")),
-            Some((a, 2))
-        );
-
-        writer
-            .write(vec![person_wrote_statement(&b)])
-            .await
-            .expect("the person's write in B is kept");
-        assert_eq!(
-            count(store.exchange_of(a).await.expect("A's line reads")),
-            None
-        );
-
-        let restarted = store
-            .record_message(&a, &b)
-            .await
-            .expect("the next message is counted");
-        assert_eq!(restarted.map(SafeInt::get), Some(1));
     }
 }

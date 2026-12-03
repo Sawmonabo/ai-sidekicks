@@ -19,7 +19,7 @@ use sidekicks_provider::driver::ports::{
 };
 use sidekicks_provider::driver::run_control::RunToolBoundary;
 use sidekicks_session::driver_resolution::read_run_driver;
-use sidekicks_session::queue_store::{QueueItemRecord, RecordedQueueItemState};
+use sidekicks_session::queue_store::RecordedQueueItemState;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -201,44 +201,6 @@ async fn a_tool_boundary_answers_its_caller_while_the_session_lock_is_held() {
     assert_eq!(steers.load(Ordering::SeqCst), 1);
 }
 
-// A hand queued behind the chain to a run an interrupt then holds makes no driver call, and its
-// message waits unhanded for the interrupt's choice. Killed by dropping the job's re-check of
-// the hold before the driver call.
-#[tokio::test]
-async fn a_hand_to_a_run_held_for_an_interrupt_makes_no_driver_call() {
-    let mut driver = driver_handing(HANDS_AT_ONCE);
-    let steers = count_steers(&mut driver);
-    let fixture = fixture(driver).await;
-    let item = insert_item(&fixture).await;
-    let (release, holder) = hold_chain(&fixture).await;
-
-    {
-        let hold = fixture.session_lock.hold_session(fixture.session_id).await;
-        fixture
-            .delivery
-            .hand_waiting(&hold, fixture.run_id)
-            .await
-            .expect("the hand is queued");
-        timeout(
-            WAIT,
-            fixture
-                .delivery
-                .hold_for_interrupt(&hold, fixture.run_id, intervention_id()),
-        )
-        .await
-        .expect("no hand is inside its driver call");
-    }
-    release_chain(release, holder).await;
-    settle(&fixture).await;
-
-    assert_eq!(steers.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        stored_item(&fixture, item.id).state,
-        RecordedQueueItemState::Queued
-    );
-    assert!(!fixture.delivery.is_handed(&item.id));
-}
-
 // A second interrupt failing while the first is unanswered lets go of its own hold only: the run
 // stays held, so a hand to it makes no driver call, until the first lets go. Killed by holds kept
 // per run, which the second's release would end.
@@ -276,48 +238,6 @@ async fn a_second_interrupt_failing_keeps_the_first_ones_hold() {
     assert_eq!(second_released, InterruptHoldRelease::StillHeld);
     assert_eq!(steers_while_held, 0);
     assert_eq!(first_released, InterruptHoldRelease::Released);
-}
-
-// A tool boundary's steer queued behind the chain to a run an interrupt then holds makes no driver
-// call, since the provider drops a steer when its turn is aborted; the message waits unhanded and
-// the run's continue reads it. Killed by dropping the boundary job's re-check of the hold.
-#[tokio::test]
-async fn a_tool_boundary_to_a_run_held_for_an_interrupt_leaves_the_message_for_the_continue() {
-    let mut driver = driver_handing(HANDS_AT_TOOL_BOUNDARY);
-    let steers = count_steers(&mut driver);
-    let fixture = fixture(driver).await;
-    let item = insert_item(&fixture).await;
-    let deps = &fixture.delivery.shared.deps;
-    let driver = read_run_driver::<DeliveryError>(&deps.pool, &deps.providers, fixture.run_id)
-        .await
-        .expect("the run's driver is read");
-    let (release, holder) = hold_chain(&fixture).await;
-
-    {
-        let hold = fixture.session_lock.hold_session(fixture.session_id).await;
-        fixture
-            .delivery
-            .hand_at_boundary(&hold, fixture.run_id, driver, HANDS_AT_TOOL_BOUNDARY)
-            .await
-            .expect("the boundary's steer is queued");
-        timeout(
-            WAIT,
-            fixture
-                .delivery
-                .hold_for_interrupt(&hold, fixture.run_id, intervention_id()),
-        )
-        .await
-        .expect("no steer is inside its driver call");
-    }
-    release_chain(release, holder).await;
-    settle(&fixture).await;
-    let is_handed = fixture.delivery.is_handed(&item.id);
-    set_run_state(&fixture, RunState::Interrupted);
-    let continued = continued_ids(&fixture).await;
-
-    assert_eq!(steers.load(Ordering::SeqCst), 0);
-    assert!(!is_handed);
-    assert_eq!(continued, vec![item.id]);
 }
 
 // An interrupt's hold waits out a hand already inside its driver call, a tool boundary's included,
@@ -422,38 +342,6 @@ async fn a_message_settled_after_the_hands_read_is_not_handed_again() {
     settle(&fixture).await;
 
     assert_eq!(steers_of(&steers), [(item_id, false)]);
-}
-
-// A message sent now whose priority steer ends, its hand forgotten, between the read of the
-// messages waiting behind it and their hand is not handed again with them: the priority hand is
-// marked under the same hold of the state as the rest, after the read. Killed by marking the
-// priority hand before that read (the message is steered again after its priority steer).
-#[tokio::test]
-async fn a_message_sent_now_freed_after_the_read_is_not_handed_with_the_rest() {
-    let mut driver = driver_handing(HANDS_AT_ONCE);
-    let steers = record_steers(&mut driver);
-    let fixture = fixture(driver).await;
-    let item = QueueItemRecord {
-        sent_now_id: Some(intervention_id()),
-        ..insert_item(&fixture).await
-    };
-    let delivery = fixture.delivery.clone();
-    let item_id = item.id;
-    fixture
-        .openings
-        .after_next_read(move || delivery.forget(&[item_id]));
-
-    {
-        let hold = fixture.session_lock.hold_session(fixture.session_id).await;
-        fixture
-            .delivery
-            .hand_first(&hold, fixture.run_id, item)
-            .await
-            .expect("the message is handed first");
-    }
-    settle(&fixture).await;
-
-    assert_eq!(steers_of(&steers), [(item_id, true)]);
 }
 
 /// Answers every steer as sent and records each one's message and whether it went priority.

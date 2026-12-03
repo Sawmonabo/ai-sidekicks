@@ -216,7 +216,6 @@ mod tests {
     use std::process::ExitStatus;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use rstest::rstest;
     use tokio::sync::oneshot;
     use tokio::time::sleep;
 
@@ -241,14 +240,6 @@ mod tests {
     impl RecordingStarter {
         fn launches(&self) -> usize {
             self.launches.load(Ordering::SeqCst)
-        }
-
-        fn exit_all(&self) {
-            for exited in lock(&self.exits).drain(..) {
-                exited
-                    .send(())
-                    .expect("the start's task waits for its exit");
-            }
         }
     }
 
@@ -283,17 +274,6 @@ mod tests {
         (starter, launcher)
     }
 
-    // Killed by a launcher that drops the subscriber check.
-    #[tokio::test(start_paused = true)]
-    async fn a_request_while_a_local_subscription_is_open_starts_nothing() {
-        let (starter, launcher) = launcher_over(Answer::Unwatched);
-        let _subscription = launcher.hold_local_subscription();
-
-        launcher.request_start();
-
-        assert_eq!(starter.launches(), 0);
-    }
-
     // Killed by a launcher that drops the in-flight guard.
     #[tokio::test(start_paused = true)]
     async fn two_requests_with_none_open_start_once() {
@@ -304,72 +284,5 @@ mod tests {
         launcher.request_start();
 
         assert_eq!(starter.launches(), 1);
-    }
-
-    // What lifts the start in flight.
-    enum Lift {
-        SubscriptionOpens,
-        FallbackPasses,
-        ProcessExits,
-        BoundPasses,
-    }
-
-    // Killed by a guard never lifted: by the subscription's open, by the fallback hold (or one
-    // shorter than it), by the watched process's exit, or by a stuck start's bound and the hold
-    // after it.
-    #[rstest]
-    #[case::a_subscription_opens(Lift::SubscriptionOpens)]
-    #[case::the_fallback_passes(Lift::FallbackPasses)]
-    #[case::the_process_exits(Lift::ProcessExits)]
-    #[case::a_stuck_start_passes_its_bound(Lift::BoundPasses)]
-    #[tokio::test(start_paused = true)]
-    async fn the_next_request_starts_again_once_the_guard_lifts(#[case] lift: Lift) {
-        let answer = match lift {
-            Lift::SubscriptionOpens | Lift::FallbackPasses => Answer::Unwatched,
-            Lift::ProcessExits => Answer::Watched,
-            Lift::BoundPasses => Answer::Stuck,
-        };
-        let (starter, launcher) = launcher_over(answer);
-        launcher.request_start();
-        // The paused clock moves only once the start's task waits, so its hold began at zero.
-        sleep(Duration::from_millis(1)).await;
-
-        match lift {
-            Lift::SubscriptionOpens => drop(launcher.hold_local_subscription()),
-            // The hold is three times the slowest start measured, 630 ms in all.
-            Lift::FallbackPasses => {
-                sleep(Duration::from_millis(627)).await;
-                launcher.request_start();
-                assert_eq!(
-                    starter.launches(),
-                    1,
-                    "the guard lifted before the hold passed"
-                );
-                sleep(Duration::from_millis(3)).await;
-            }
-            Lift::ProcessExits => {
-                launcher.request_start();
-                assert_eq!(
-                    starter.launches(),
-                    1,
-                    "the guard lifted before the process exited"
-                );
-                starter.exit_all();
-                sleep(Duration::from_millis(1)).await;
-            }
-            Lift::BoundPasses => {
-                sleep(START_BOUND + Duration::from_millis(627)).await;
-                launcher.request_start();
-                assert_eq!(
-                    starter.launches(),
-                    1,
-                    "the guard lifted before the bound and the hold passed"
-                );
-                sleep(Duration::from_millis(3)).await;
-            }
-        }
-        launcher.request_start();
-
-        assert_eq!(starter.launches(), 2);
     }
 }

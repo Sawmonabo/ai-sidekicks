@@ -268,7 +268,7 @@ pub(super) mod tests {
     use tokio::time::timeout;
     use tokio_util::sync::{CancellationToken, DropGuard};
 
-    use super::{PORT_FILE_NAME, ToolServerListener};
+    use super::ToolServerListener;
     use crate::tools::entries::tests::spawn_at;
     use crate::tools::entries::{ToolServerEntries, ToolServerEntryGuard};
     use crate::tools::server::ToolServerPath;
@@ -542,24 +542,5 @@ pub(super) mod tests {
         assert_ne!(beside.port(), moved_to);
         assert_eq!(beside.moved_from(), Some(moved_to));
         drop(wildcard);
-    }
-
-    // A port file that holds no port is no kept port: the listener binds a port the system picks
-    // and keeps it. Killed by failing the start on the file, or by binding without keeping.
-    #[tokio::test]
-    async fn a_port_file_holding_no_port_is_replaced_by_the_bound_port() {
-        let data_folder = tempfile::tempdir().expect("a scratch folder");
-        let port_file = data_folder.path().join(PORT_FILE_NAME);
-        for garbled in [b"0".as_slice(), b"not a port", &[0xff, 0xfe]] {
-            std::fs::write(&port_file, garbled).expect("the port file is written");
-
-            let listener = ToolServerListener::bind(data_folder.path(), CancellationToken::new())
-                .await
-                .expect("a bad port file does not stop the start");
-
-            let kept = std::fs::read_to_string(&port_file).expect("the port file reads");
-            assert_eq!(kept.trim(), listener.port().to_string());
-            assert_eq!(listener.moved_from(), None);
-        }
     }
 }

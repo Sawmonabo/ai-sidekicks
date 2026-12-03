@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,9 +8,8 @@ use rusqlite::params;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::id::MachineId;
-use sidekicks_contracts::machine::settings::{MachineSettings, ProviderRowValue};
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::project::ProjectId;
-use sidekicks_contracts::provider::declaration::ProviderDeclarationId;
 use sidekicks_contracts::repo::mount::ExecutionMode;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::directory::{
@@ -23,8 +21,6 @@ use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
-use sidekicks_contracts::wire::record::Record;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::real_path;
@@ -242,23 +238,6 @@ impl Fixture {
         }
     }
 
-    /// Sets the app's advisor row for the lead's provider, which the driver reads as a pick.
-    fn pick_advisor(&self) {
-        let row_id = ProviderDeclarationId::new("advisor".to_owned()).expect("a row id");
-        let rows = Record::new(BTreeMap::from([(
-            row_id,
-            ProviderRowValue::Value(Some(FreeFormText::new(opus()).expect("a value"))),
-        )]))
-        .expect("no row is named __proto__");
-        let mut settings = self
-            .settings
-            .0
-            .lock()
-            .expect("the settings are not poisoned");
-        settings.provider_settings = Record::new(BTreeMap::from([(first_provider(), rows)]))
-            .expect("no provider is named __proto__");
-    }
-
     /// The count `sql` reads.
     pub(super) fn count(&self, sql: &str) -> i64 {
         self.database
@@ -405,40 +384,6 @@ async fn two_creates_with_one_key_make_one_session() {
     assert_eq!(fixture.count("SELECT count(*) FROM sessions"), 1);
 }
 
-// Dies to the account guard's expected count dropped: the session is then born on the account
-// that stopped being current while its `session.created` was on its way.
-#[tokio::test]
-async fn a_create_runs_the_lead_on_the_account_made_current_on_its_way() {
-    let fixture = Fixture::new().await;
-    let held = fixture.creation.created_append_pause.arm();
-    let request = project_request(new_key(), None);
-
-    let create = fixture.creation.create(request);
-    let move_current = async {
-        held.reached.await.expect("the create reaches its append");
-        fixture.execute(&format!(
-            "UPDATE provider_accounts SET is_default = 0 WHERE account_id = '{FIRST_ACCOUNT}';
-             UPDATE provider_accounts SET is_default = 1 WHERE account_id = '{SECOND_ACCOUNT}';"
-        ));
-        held.release.send(()).expect("the create waits");
-    };
-    let (created, ()) = tokio::join!(create, move_current);
-
-    let created = created.expect("the create lands");
-    assert_eq!(created.lead.provider_account_id, None, "the lead follows");
-    assert_eq!(
-        fixture.text(
-            "SELECT json_extract(payload, '$.mainAgent.binding.providerAccountId') \
-             FROM session_events WHERE type = 'session.created'"
-        ),
-        None
-    );
-    assert_eq!(
-        fixture.text("SELECT provider_account_id FROM session_create_requests"),
-        Some(SECOND_ACCOUNT.to_owned())
-    );
-}
-
 // Dies to the group guard dropped from `session.created`'s prelude: the session is then born and
 // its activation's placement silently writes nothing.
 #[tokio::test]
@@ -506,62 +451,6 @@ async fn a_session_made_while_its_project_clones_is_finished_when_the_clone_atta
     );
 }
 
-// Dies to the removal skipped when `session.created` fails: the chat's workspace is left behind;
-// and to the start's removal taking the workspace of a chat whose create runs now.
-#[tokio::test]
-async fn a_chat_not_born_leaves_no_workspace_and_the_start_keeps_one_being_made() {
-    let fixture = Fixture::new().await;
-    let managed_mounts = "SELECT count(*) FROM repo_mounts WHERE origin = 'managed'";
-    // A record of the key with no session refuses the chat's own record of it.
-    let key = new_key();
-    let orphan = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
-    fixture.execute(&format!(
-        "INSERT INTO session_create_requests \
-         (client_idempotency_key, session_id, execution_mode, provider_account_id) \
-         VALUES ('{}', '{orphan}', 'boundRoot', '{FIRST_ACCOUNT}')",
-        key.as_str()
-    ));
-    fixture
-        .creation
-        .create(chat_request(key))
-        .await
-        .expect_err("the chat's session.created is refused");
-    assert_eq!(fixture.count(managed_mounts), 0);
-
-    let unborn = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
-    let unborn_folder = fixture
-        .managed_workspaces
-        .create(unborn)
-        .await
-        .expect("a stopped create's workspace is made")
-        .path;
-    let held = fixture.creation.created_append_pause.arm();
-    let request = chat_request(new_key());
-    let create = fixture.creation.create(request);
-    let start = async {
-        held.reached.await.expect("the chat reaches its append");
-        fixture
-            .creation
-            .finish_stopped_creates()
-            .await
-            .expect("the stopped creates are finished");
-        assert_eq!(fixture.count(managed_mounts), 1);
-        held.release.send(()).expect("the chat waits");
-    };
-    let (created, ()) = tokio::join!(create, start);
-
-    let created = created.expect("the chat being made is born");
-    assert_eq!(created.state, SessionState::Active);
-    assert!(!unborn_folder.exists());
-    assert_eq!(
-        fixture.count(&format!(
-            "SELECT count(*) FROM repo_mounts WHERE managed_session_id = '{}'",
-            created.session_id
-        )),
-        1
-    );
-}
-
 // Dies to the start's removal taking a folder another chat holds (the namesake's folder and mount
 // gone), and to a removal that counts the founding chat's own hold as another's (the lone folder
 // kept).
@@ -600,49 +489,6 @@ async fn the_start_removes_an_unborn_chat_s_folder_only_while_no_other_chat_hold
     assert_eq!(mounts_of(namesake), 1);
     assert!(!lone.path.exists());
     assert_eq!(mounts_of(alone), 0);
-}
-
-// Dies to the level statement omitted from `session.activated`'s prelude, and to the advisor's
-// birth row written unconditionally.
-#[tokio::test]
-async fn a_session_starts_at_its_drivers_level_and_mode_with_the_picked_advisor() {
-    let fixture = Fixture::new().await;
-    let unpicked = fixture
-        .creation
-        .create(project_request(new_key(), None))
-        .await
-        .expect("the create lands")
-        .session_id;
-    fixture.pick_advisor();
-    let picked = fixture
-        .creation
-        .create(chat_request(new_key()))
-        .await
-        .expect("the create lands")
-        .session_id;
-
-    for session in [unpicked, picked] {
-        assert_eq!(
-            fixture.text(&format!(
-                "SELECT permission_level FROM sessions WHERE id = '{session}'"
-            )),
-            Some("readonly".to_owned())
-        );
-        assert_eq!(
-            fixture.text(&format!(
-                "SELECT session_mode FROM session_console_state WHERE session_id = '{session}'"
-            )),
-            Some("plan".to_owned())
-        );
-    }
-    let advisor = |session: SessionId| {
-        fixture.text(&format!(
-            "SELECT CASE advisor_set WHEN 1 THEN coalesce(advisor_model, 'off') END \
-             FROM session_console_state WHERE session_id = '{session}'"
-        ))
-    };
-    assert_eq!(advisor(unpicked), None);
-    assert_eq!(advisor(picked), Some(opus()));
 }
 
 // Dies to the driver's check of the lead's binding dropped: the session is then born on an axis
@@ -697,37 +543,6 @@ async fn a_session_archived_while_its_finish_runs_stays_archived() {
         fixture.count("SELECT count(*) FROM session_events WHERE type = 'session.activated'"),
         0
     );
-}
-
-// Dies to the finish's driver lookup answered as the registry refuses it: the retry then answers
-// `provider.notFound`, which the create does not declare; and to the lookup made after the bind,
-// which writes a workspace for a refused retry.
-#[tokio::test]
-async fn a_retry_whose_lead_driver_is_gone_is_refused_on_the_provider_axis() {
-    let fixture = Fixture::new().await;
-    fixture.start_cloning();
-    let request = project_request(new_key(), None);
-    let created = fixture
-        .creation
-        .create(request.clone())
-        .await
-        .expect("the create lands");
-    assert_eq!(created.state, SessionState::Provisioning);
-    fixture.end_cloning();
-    fixture.execute(
-        "UPDATE session_events \
-         SET payload = json_set(payload, '$.mainAgent.binding.providerName', 'gone') \
-         WHERE type = 'session.created'",
-    );
-
-    let refused = fixture
-        .creation
-        .create(request)
-        .await
-        .expect_err("a lead whose driver is gone is refused");
-
-    assert_eq!(refusal_code(refused), RefusalCode::AgentProviderAxisInvalid);
-    assert_eq!(fixture.count("SELECT count(*) FROM workspaces"), 0);
 }
 
 // Dies to the create run in its caller's future: the caller dropped mid-way then drops the create

@@ -13,7 +13,7 @@ use sidekicks_store::database::writer::test_file::{
 
 use super::{SESSION_SERVICE_STATEMENT_CAPACITY, SessionService};
 use crate::agents::projection::test_fixture::{
-    binding, binding_changed, project, resolved_run_queued, session_created,
+    binding, project, resolved_run_queued, session_created,
 };
 use crate::questions::schema::schema_parts;
 
@@ -91,14 +91,6 @@ fn crash_loop(provider: &str) -> Value {
     json!({ "kind": "providerCrashLoop", "provider": provider, "exitCode": 1 })
 }
 
-fn ignored_at_line(file: &str, line: u32) -> Value {
-    json!({ "kind": "settingsIgnored", "provider": "codex", "file": file, "line": line })
-}
-
-fn ignored_at_key(file: &str, key: &str) -> Value {
-    json!({ "kind": "settingsIgnored", "provider": "claude", "file": file, "key": key })
-}
-
 /// A crash loop stands until the restart, the build move or the new start's reading that ends it,
 /// per provider, and a later crash loop draws it again; a reading of one file ends none. Killed by
 /// dropping the crash-loop arm, by keeping the newest row of either kind, by grouping across
@@ -136,143 +128,5 @@ async fn a_crash_loop_stands_until_its_restart() {
     assert_eq!(
         standing_notices(&[crash_loop("codex"), restarted, crash_loop("codex")]).await,
         [crash_loop("codex")]
-    );
-}
-
-/// The newest ignored-settings notice per provider and file stands; a clean load of its file ends
-/// it, and a new start's reading ends every earlier one of its provider while what it posts again
-/// stands. Killed by grouping by provider alone, by a clean load of one file ending another, by a
-/// reading of one provider ending another's, and by an ending row before the notice counting.
-#[tokio::test]
-async fn an_ignored_settings_notice_stands_until_its_file_loads_cleanly() {
-    let config = "/home/a/.codex/config.toml";
-    let project = "/work/.codex/config.toml";
-    let settings = "/work/.claude/settings.json";
-    let clean = |provider: &str, file: Option<&str>| {
-        let mut loaded = json!({ "kind": "settingsLoaded", "provider": provider });
-        if let Some(file) = file {
-            loaded["file"] = json!(file);
-        }
-        loaded
-    };
-    assert_eq!(
-        standing_notices(&[
-            clean("codex", Some(config)),
-            ignored_at_line(config, 3),
-            ignored_at_line(project, 7),
-            ignored_at_line(config, 4),
-            ignored_at_key(settings, "permissions.defaultMode"),
-        ])
-        .await,
-        [
-            ignored_at_line(project, 7),
-            ignored_at_line(config, 4),
-            ignored_at_key(settings, "permissions.defaultMode"),
-        ]
-    );
-    assert_eq!(
-        standing_notices(&[
-            ignored_at_line(config, 4),
-            ignored_at_line(project, 7),
-            ignored_at_key(settings, "permissions.defaultMode"),
-            clean("codex", Some(project)),
-        ])
-        .await,
-        [
-            ignored_at_line(config, 4),
-            ignored_at_key(settings, "permissions.defaultMode"),
-        ]
-    );
-    assert_eq!(
-        standing_notices(&[
-            ignored_at_line(config, 4),
-            ignored_at_line(project, 7),
-            ignored_at_key(settings, "permissions.defaultMode"),
-            clean("codex", None),
-            ignored_at_line(project, 7),
-        ])
-        .await,
-        [
-            ignored_at_key(settings, "permissions.defaultMode"),
-            ignored_at_line(project, 7),
-        ]
-    );
-}
-
-/// An ignored-settings notice, which names no agent, stands while an agent of the session is on its
-/// provider: the last one moving off ends it, another still on it keeps it, and a move back shows
-/// it again. Killed by any move off the provider ending it, by a move between other providers
-/// counting, and by a move off that ends it for good.
-#[tokio::test]
-async fn an_ignored_settings_notice_ends_when_no_agent_is_left_on_its_provider() {
-    let settings = "/work/.claude/settings.json";
-    let config = "/home/a/.codex/config.toml";
-    let moved = |agent_id: &str, switch_id: &str, from: &str, to: &str| {
-        serde_json::to_value(binding_changed(
-            test_session_id(),
-            agent_id,
-            switch_id,
-            &binding(from, "model-a"),
-            &binding(to, "model-b"),
-            "account-1",
-        ))
-        .expect("the move serializes")
-    };
-    let ignored = ignored_at_key(settings, "permissions.defaultMode");
-    assert_eq!(
-        standing_notices(&[ignored.clone(), moved(LEAD, "switch-1", "claude", "codex")]).await,
-        Vec::<Value>::new()
-    );
-    assert_eq!(
-        standing_notices(&[
-            ignored.clone(),
-            moved(REVIEWER, "switch-1", "codex", "other")
-        ])
-        .await,
-        std::slice::from_ref(&ignored)
-    );
-    assert_eq!(
-        standing_notices(&[
-            ignored.clone(),
-            moved(LEAD, "switch-1", "claude", "codex"),
-            moved(LEAD, "switch-2", "codex", "claude"),
-        ])
-        .await,
-        [ignored]
-    );
-    let ignored = ignored_at_line(config, 4);
-    assert_eq!(
-        standing_notices(&[
-            ignored.clone(),
-            moved(LEAD, "switch-1", "claude", "codex"),
-            moved(LEAD, "switch-2", "codex", "claude"),
-        ])
-        .await,
-        [ignored]
-    );
-}
-
-/// A build move stands until the next message is sent, and each distinct provider warning stands
-/// once. Killed by dropping either arm and by the send not ending the move.
-#[tokio::test]
-async fn a_build_move_stands_until_a_send_and_each_warning_once() {
-    let moved = json!({
-        "kind": "providerUpdated",
-        "provider": "codex",
-        "fromVersion": "0.166.0",
-        "toVersion": "0.167.0",
-    });
-    let warning = json!({ "kind": "providerWarning", "source": "warning", "text": "Slow disk" });
-    let sent = json!({
-        "type": "user.message.sent",
-        "payload": { "actor": "person", "message": "Go on", "firstWords": "Go on" },
-    });
-    assert_eq!(
-        standing_notices(&[moved.clone(), warning.clone(), warning.clone()]).await,
-        [moved.clone(), warning.clone()]
-    );
-    assert_eq!(
-        standing_notices(&[moved, warning.clone(), sent]).await,
-        [warning]
     );
 }

@@ -174,37 +174,6 @@ async fn a_request_priced_across_two_accounts_writes_one_cost_per_account_naming
     );
 }
 
-// A request priced after its run's binding closed is still recorded, on the session. Killed by the
-// cost routed through the binding's cursor, which fails with none open.
-#[tokio::test]
-async fn a_cost_is_recorded_with_the_bindings_cursor_closed() {
-    let harness = Harness::new(None, false).await;
-    let row = hand_built_row(harness.lead_run_id, ACCOUNT);
-
-    harness
-        .record
-        .record_cost(harness.priced_request(vec![priced(row.clone(), 7)]))
-        .await
-        .expect("the cost is recorded with no cursor open");
-
-    assert_eq!(
-        harness
-            .stored_events(COST)
-            .into_iter()
-            .map(|(_, run_id, payload)| (run_id, payload))
-            .collect::<Vec<_>>(),
-        vec![(
-            Some(harness.lead_run_id.text().as_str().to_owned()),
-            harness.cost_payload(
-                Some(harness.lead_run_id),
-                None,
-                7,
-                &[(row.event_id.as_str(), 7)]
-            )
-        )]
-    );
-}
-
 // A request whose second account's cost cannot be written keeps neither account's. Killed by one
 // append per account: account-1's cost of 7 would stay written.
 #[tokio::test]

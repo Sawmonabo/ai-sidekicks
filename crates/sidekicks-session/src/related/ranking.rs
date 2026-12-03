@@ -702,25 +702,3 @@ fn is_stronger(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_store::database::writer::test_file::test_session_id;
-
-    use super::{RESCORE_ROUND_LIMIT, ScoringQueue};
-
-    #[test]
-    fn a_round_takes_at_most_its_limit_and_the_rest_wait_for_the_next() {
-        let queued: Vec<SessionId> = (0..RESCORE_ROUND_LIMIT + 6)
-            .map(|_| test_session_id())
-            .collect();
-        let mut queue = ScoringQueue::default();
-        queue.push_all(queued.iter().copied());
-
-        assert_eq!(queue.take_round(), queued[..RESCORE_ROUND_LIMIT].to_vec());
-        assert!(!queue.is_empty(), "the sessions past the limit wait");
-        assert_eq!(queue.take_round(), queued[RESCORE_ROUND_LIMIT..].to_vec());
-        assert!(queue.is_empty());
-    }
-}

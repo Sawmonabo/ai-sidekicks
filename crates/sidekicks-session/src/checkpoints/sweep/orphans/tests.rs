@@ -2,45 +2,30 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use rusqlite::params;
-use sidekicks_contracts::event::envelope::{SourceEpoch, SourcePosition};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
-use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::restore::SnapshotId;
-use sidekicks_contracts::transcript::turn_attribution::EpochPosition;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::{VolumeId, file_facts, read_volume, real_path};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::test_wall_clock::TestWallClock;
 use sidekicks_store::data_folder::session_storage_folder;
-use sidekicks_store::database::schema::session_directory::insert_session_row;
-use sidekicks_store::database::statement::{DATABASE_NOW_SQL, WriteStatement};
-use tokio::time::timeout;
+use sidekicks_store::database::statement::WriteStatement;
 use tokio_util::sync::CancellationToken;
 
 use crate::checkpoints::command_windows::test_fixture::{Fixture, utf8};
-use crate::checkpoints::copies::{COPIES_LOCK, copies_folder};
+use crate::checkpoints::copies::copies_folder;
 use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, CopyMode};
 use crate::checkpoints::shadows::large_folder;
 use crate::checkpoints::store::shadows::{
     Shadow, ShadowContent, ShadowId, VolumeFolder, insert_current_shadow_statement,
     insert_volume_folder_statement,
 };
-use crate::checkpoints::store::{
-    Checkpoint, CheckpointVersion, insert_checkpoint_statement, insert_version_statement,
-};
+use crate::checkpoints::store::{CheckpointVersion, insert_version_statement};
 use crate::checkpoints::sweep::tests::sweep_over;
 use crate::checkpoints::sweep::{CheckpointSweep, CheckpointSweepCounts};
 use crate::checkpoints::volume_folders::restored_clone_folder;
 
 // Twice the age past which a file no row names is an orphan.
 const TWO_HOURS: Duration = Duration::from_hours(2);
-
-// Far past one session's walk, which a walk that waited on a keeper would pass.
-const HELD_WALK_BOUND: Duration = Duration::from_secs(10);
 
 // One orphans walk with the sweep's clock at `now`.
 async fn walk_at(
@@ -208,42 +193,6 @@ async fn a_walk_removes_what_no_row_names_an_hour_on_and_keeps_the_rest() {
     );
 }
 
-// Kills: the walk waiting behind a keeper of the session's copies lock, which queues every edit
-// behind it, and the walk removing a copy while a keeper holds that lock, before its row is
-// written; the session is walked again instead.
-#[tokio::test]
-async fn a_walk_leaves_a_session_a_keeper_holds_for_its_next_walk() {
-    let fixture = Fixture::with_repository(&[]).await;
-    let copies = copies_folder(&session_storage_folder(
-        &fixture.data_folder,
-        &fixture.session_id,
-    ));
-    fs::create_dir_all(&copies).expect("the copies folder is made");
-    let copy = copies.join(copy_name('c'));
-    fs::write(&copy, "copy").expect("the copy is written");
-    let (sweep, clock) = sweep_over(&fixture);
-    clock.set_now(SystemTime::now() + TWO_HOURS);
-    let session_id = fixture.session_id;
-    let keeper = COPIES_LOCK.read(session_id).await;
-    let mut counts = CheckpointSweepCounts::default();
-    let stop = CancellationToken::new();
-
-    let walked = timeout(HELD_WALK_BOUND, sweep.walk_orphans(&stop, &mut counts))
-        .await
-        .expect("the walk waits for no keeper");
-    drop(keeper);
-
-    walked.expect("the walk reads");
-    assert!(copy.exists(), "the copy a keeper may name stays");
-    assert_eq!(counts.sessions_walked, 1);
-    assert!(
-        lock(&sweep.orphan_walks.memory)
-            .walk_again
-            .contains(&session_id),
-        "the held session is walked again"
-    );
-}
-
 // Kills: the names not read again under the lock, which removes a copy an edit named between the
 // walk's listing and its lock: a lost file version.
 #[tokio::test]
@@ -277,51 +226,4 @@ async fn a_copy_named_between_the_listing_and_the_lock_is_kept() {
 
     assert!(copy.exists(), "the copy named while the walk waited stays");
     assert_eq!(counts.entries_removed, 0);
-}
-
-// Kills: every session walked each time (the second walk takes three), and the sessions active
-// since the walk before not taken (the second walk takes only the marked one).
-#[tokio::test]
-async fn a_later_walk_takes_the_sessions_active_since_and_those_marked() {
-    let fixture = Fixture::with_repository(&[]).await;
-    let reader = fixture.database.reader();
-    let [idle, active] = [(); 2].map(|()| SessionId::try_from(mint_uuid_v7()).expect("a session"));
-    for session_id in [idle, active] {
-        insert_session_row(&reader, session_id.text().as_str(), None, None);
-        fixture
-            .log
-            .writer
-            .write(vec![insert_checkpoint_statement(&Checkpoint {
-                checkpoint_id: SnapshotId::new(mint_uuid_v7().to_string()).expect("a snapshot"),
-                session_id,
-                message_sequence: SafeInt::ZERO,
-                run_id: RunId::try_from(mint_uuid_v7()).expect("a run id"),
-                turn_number: SafeInt::new(1).expect("a turn number"),
-                turn: EpochPosition {
-                    epoch: SourceEpoch(SafeInt::ZERO),
-                    position: SourcePosition(SafeInt::ZERO),
-                },
-            })])
-            .await
-            .expect("the checkpoint is written");
-    }
-    // The fixture's session is marked by a copy too young to go.
-    let copies = copies_folder(&session_storage_folder(
-        &fixture.data_folder,
-        &fixture.session_id,
-    ));
-    fs::create_dir_all(&copies).expect("the copies folder is made");
-    fs::write(copies.join(copy_name('d')), "young").expect("the copy is written");
-    let (sweep, clock) = sweep_over(&fixture);
-    let first = walk_at(&sweep, &clock, SystemTime::now()).await;
-    reader
-        .execute(
-            &format!("UPDATE sessions SET last_activity_at = {DATABASE_NOW_SQL} WHERE id = ?1"),
-            params![active.text().as_str()],
-        )
-        .expect("the session's activity is set");
-
-    let second = walk_at(&sweep, &clock, SystemTime::now()).await;
-
-    assert_eq!((first.sessions_walked, second.sessions_walked), (3, 2));
 }

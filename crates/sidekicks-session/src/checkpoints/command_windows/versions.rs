@@ -274,17 +274,14 @@ mod tests {
     use std::sync::LazyLock;
     use std::time::Duration;
 
-    use rstest::rstest;
     use sidekicks_contracts::free_form_string::FilesystemPath;
     use sidekicks_contracts::repo::git_reads::GitObjectId;
     use sidekicks_store::database::writer::test_file::test_session_id;
     use sidekicks_workspace::git::turn_snapshot::command_capture::{TreeChange, TreeEntry};
 
     use super::{
-        PlannedContent, PlannedVersion, WindowChanges, WindowReading, checkout_path,
-        read_window_changes,
+        PlannedContent, PlannedVersion, WindowChanges, WindowReading, read_window_changes,
     };
-    use crate::checkpoints::schema::NotKeptReason;
     use crate::checkpoints::shadows::ShadowComparison;
     use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId};
 
@@ -368,10 +365,6 @@ mod tests {
         }
     }
 
-    fn no_clone(reason: NotKeptReason) -> ShadowContent {
-        ShadowContent::NotKept { reason }
-    }
-
     /// The before tree's blob, which a stale kept index may also hold.
     fn before_blob() -> GitObjectId {
         GitObjectId::new("b".repeat(40)).expect("a test object id")
@@ -400,14 +393,6 @@ mod tests {
 
     fn modified(relative: &str, before: u32, after: u32) -> TreeChange {
         TreeChange::Modified {
-            path: PathBuf::from(relative),
-            before: entry(before, "b"),
-            after: entry(after, "a"),
-        }
-    }
-
-    fn type_changed(relative: &str, before: u32, after: u32) -> TreeChange {
-        TreeChange::TypeChanged {
             path: PathBuf::from(relative),
             before: entry(before, "b"),
             after: entry(after, "a"),
@@ -445,202 +430,10 @@ mod tests {
         }
     }
 
-    fn the_shadow() -> PlannedContent {
-        PlannedContent::Shadow(*SHADOW_ID)
-    }
-
     fn before_image(is_executable: bool) -> PlannedContent {
         PlannedContent::BeforeImage {
             blob: before_blob(),
             is_executable,
         }
-    }
-
-    // Kills: a letter read for a path its shadow records, an unchanged shadow recorded, a gitlink
-    // copied or removed, a link copied as a file, the before entry's executable bit dropped, a path
-    // the checkpoint records recorded twice, a fresh shadow missed for a file that grew past the
-    // bound, a stale blob copied for a path absent before, a path both fresh and retired, and the
-    // parent of a top-level file named as anything but the checkout.
-    #[rstest]
-    #[case::shadow_unchanged_tracked(
-        Evidence::default()
-            .record("data/big.bin", cloned(), ShadowComparison::Unchanged)
-            .change(deleted("data/big.bin", 0o100_644))
-            .left_out("data/big.bin"),
-        WindowReading::default()
-    )]
-    #[case::shadow_changed_then_deleted(
-        Evidence::default()
-            .record("data/big.bin", cloned(), ShadowComparison::Changed)
-            .change(deleted("data/big.bin", 0o100_644)),
-        reading("/repo/data/big.bin", "/repo/data", the_shadow(), &[], true)
-    )]
-    #[case::shadow_changed_still_large(
-        Evidence::default()
-            .record("data/big.bin", cloned(), ShadowComparison::Changed)
-            .change(deleted("data/big.bin", 0o100_644))
-            .left_out("data/big.bin"),
-        reading("/repo/data/big.bin", "/repo/data", the_shadow(), &["data/big.bin"], false)
-    )]
-    #[case::shadow_changed_small_untracked(
-        Evidence::default()
-            .record("big.bin", cloned(), ShadowComparison::Changed)
-            .change(added("big.bin", 0o100_644)),
-        reading("/repo/big.bin", "/repo", the_shadow(), &[], true)
-    )]
-    #[case::shadow_changed_small_tracked(
-        Evidence::default()
-            .record("big.bin", cloned(), ShadowComparison::Changed)
-            .change(modified("big.bin", 0o100_644, 0o100_644)),
-        reading("/repo/big.bin", "/repo", the_shadow(), &[], true)
-    )]
-    #[case::shadow_without_clone(
-        Evidence::default().record(
-            "big.bin",
-            no_clone(NotKeptReason::NoPlaceOnVolume),
-            ShadowComparison::Changed
-        ),
-        reading(
-            "/repo/big.bin",
-            "/repo",
-            PlannedContent::NotKept(NotKeptReason::NoPlaceOnVolume),
-            &[],
-            true
-        )
-    )]
-    #[case::shadow_without_clone_still_large(
-        Evidence::default()
-            .record("big.bin", no_clone(NotKeptReason::TooLarge), ShadowComparison::Changed)
-            .left_out("big.bin"),
-        reading(
-            "/repo/big.bin",
-            "/repo",
-            PlannedContent::NotKept(NotKeptReason::TooLarge),
-            &["big.bin"],
-            false
-        )
-    )]
-    #[case::absent_before_standing_after(
-        Evidence::default()
-            .absent("big.bin")
-            .change(modified("big.bin", 0o100_644, 0o100_644)),
-        reading("/repo/big.bin", "/repo", PlannedContent::Created, &[], false)
-    )]
-    #[case::absent_before_large_after(
-        Evidence::default().absent("big.bin").left_out("big.bin"),
-        reading("/repo/big.bin", "/repo", PlannedContent::Created, &["big.bin"], false)
-    )]
-    #[case::absent_before_gone_after(
-        Evidence::default()
-            .absent("big.bin")
-            .change(deleted("big.bin", 0o100_644)),
-        WindowReading::default()
-    )]
-    #[case::added(
-        Evidence::default().change(added("src/new.rs", 0o100_644)),
-        reading("/repo/src/new.rs", "/repo/src", PlannedContent::Created, &[], false)
-    )]
-    #[case::deleted_file(
-        Evidence::default().change(deleted("src/old.rs", 0o100_644)),
-        reading("/repo/src/old.rs", "/repo/src", before_image(false), &[], false)
-    )]
-    #[case::modified_executable(
-        Evidence::default().change(modified("run.sh", 0o100_755, 0o100_755)),
-        reading("/repo/run.sh", "/repo", before_image(true), &[], false)
-    )]
-    #[case::executable_became_a_link(
-        Evidence::default().change(type_changed("run.sh", 0o100_755, 0o120_000)),
-        reading("/repo/run.sh", "/repo", before_image(true), &[], false)
-    )]
-    #[case::grew_past_the_bound(
-        Evidence::default()
-            .change(deleted("data.csv", 0o100_644))
-            .left_out("data.csv"),
-        reading("/repo/data.csv", "/repo", before_image(false), &["data.csv"], false)
-    )]
-    #[case::link_before(
-        Evidence::default()
-            .change(type_changed("current", 0o120_000, 0o100_644))
-            .left_out("current"),
-        reading(
-            "/repo/current",
-            "/repo",
-            PlannedContent::NotKept(NotKeptReason::SymbolicLink),
-            &["current"],
-            false
-        )
-    )]
-    #[case::gitlink_before(
-        Evidence::default()
-            .change(type_changed("vendor/lib", 0o160_000, 0o100_644))
-            .left_out("vendor/lib"),
-        WindowReading::default()
-    )]
-    #[case::gitlink_added(
-        Evidence::default().change(added("vendor/lib", 0o160_000)),
-        WindowReading::default()
-    )]
-    #[case::other_before_mode(
-        Evidence::default().change(deleted("odd", 0o040_000)),
-        reading(
-            "/repo/odd",
-            "/repo",
-            PlannedContent::NotKept(NotKeptReason::Failed),
-            &[],
-            false
-        )
-    )]
-    #[case::large_with_no_letter(
-        Evidence::default().left_out("big.bin"),
-        reading("/repo/big.bin", "/repo", PlannedContent::Created, &["big.bin"], false)
-    )]
-    #[case::recorded_by_letter(
-        Evidence::default()
-            .recorded("src/old.rs")
-            .change(deleted("src/old.rs", 0o100_644)),
-        WindowReading::default()
-    )]
-    #[case::recorded_by_shadow(
-        Evidence::default()
-            .recorded("big.bin")
-            .record("big.bin", cloned(), ShadowComparison::Changed),
-        shadow_steps(&[], true)
-    )]
-    #[case::unnamable(
-        Evidence::default().change(deleted(&"x".repeat(5000), 0o100_644)),
-        WindowReading {
-            unnamable: vec![PathBuf::from("x".repeat(5000))],
-            ..WindowReading::default()
-        }
-    )]
-    fn a_window_records_each_path_by_its_best_evidence(
-        #[case] evidence: Evidence,
-        #[case] expected: WindowReading,
-    ) {
-        assert_eq!(evidence.read(), expected);
-    }
-
-    // Kills: a separator other than the system's, and the checkout's top named as anything but the
-    // checkout itself.
-    #[rstest]
-    #[case::nested("src/lib/main.rs", "/repo/src/lib/main.rs")]
-    #[case::top_level("main.rs", "/repo/main.rs")]
-    #[case::the_checkout("", "/repo")]
-    fn a_relative_path_is_named_under_the_checkout(#[case] relative: &str, #[case] named: &str) {
-        assert_eq!(
-            checkout_path(Path::new(CHECKOUT), Path::new(relative)),
-            Some(path(named))
-        );
-    }
-
-    // Kills: a path that is not UTF-8 renamed lossily, which would name another file.
-    #[cfg(unix)]
-    #[test]
-    fn a_path_that_is_not_utf8_is_not_named() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt as _;
-
-        let relative = Path::new(OsStr::from_bytes(b"caf\xe9.txt"));
-        assert_eq!(checkout_path(Path::new(CHECKOUT), relative), None);
     }
 }

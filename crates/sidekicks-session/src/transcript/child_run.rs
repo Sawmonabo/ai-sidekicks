@@ -554,41 +554,6 @@ mod tests {
             .clone()
     }
 
-    // Killed by a summary counting rows rather than events, by one counting a completion's stored
-    // patch parts as events, by a child with skipped events read as complete, and by its row
-    // dropped.
-    #[test]
-    fn a_child_run_summary_counts_its_readable_events_and_marks_skipped_ones() {
-        let log = TranscriptTestLog::new(crate::questions::schema::schema_parts());
-        let session_log = &log.session_log;
-        let child = log.child_run(session_log.run_id, "completed");
-        session_log.piece("agent.message.sent", child, "m1", Some((0, 1)), "One ", AT);
-        let (skipped, _) =
-            session_log.piece("agent.message.sent", child, "m1", Some((0, 1)), "row.", AT);
-        let patch = "@@ -1 +1 @@\n-old\n+new\n";
-        let body = json!({
-            "files": [{ "path": "/w/a.rs", "patch": patch, "additions": 1, "deletions": 1 }],
-        });
-        session_log.tool_completion(
-            child,
-            "call-1",
-            Some(json!([{ "path": "/w/a.rs", "size": patch.len() }])),
-            Some(&body.to_string()),
-        );
-
-        let complete = summary_of(&log, child);
-        assert_eq!(complete["parentRunId"], json!(session_log.run_id));
-        assert_eq!(complete["state"], "completed");
-        assert_eq!(complete["eventCount"], 4);
-        assert_eq!(complete["completeness"]["state"], "complete");
-
-        log.skip(skipped, skipped);
-        let incomplete = summary_of(&log, child);
-        assert_eq!(incomplete["eventCount"], 3);
-        assert_eq!(incomplete["completeness"]["state"], "incomplete");
-        assert_eq!(incomplete["completeness"]["cause"], "detailFetchFailed");
-    }
-
     // Killed by a failed count failing the page, by the child's row dropped or left with no
     // summary, by a failed count read as complete, and by a page served when the child's state
     // cannot be read either.

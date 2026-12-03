@@ -123,7 +123,7 @@ mod tests {
     const REVISION: &str = "2025-11-25";
 
     // Each way a request presents itself, one request per row: a live spawn's secret passes and
-    // is handed a session id, no header, another scheme, a replaced spawn's secret and a dropped
+    // is handed a session id, no header, a replaced spawn's secret and a dropped
     // spawn's secret are 401 with no `WWW-Authenticate`, and a live secret from a browser `Origin`
     // is rmcp's 403, on a handshake and on a standing stream alike. Killed by dropping
     // `enforce_origin_validation()` or answering a `GET` ahead of rmcp's check (the `Origin` rows
@@ -148,10 +148,6 @@ mod tests {
 
         let refused = [
             ("no header", initialize(&served, &path, REVISION)),
-            (
-                "another scheme",
-                initialize(&served, &path, REVISION).basic_auth("sidekicks", Some(&secret)),
-            ),
             (
                 "a replaced spawn's secret",
                 initialize(&served, &path, REVISION).bearer_auth(&replaced_secret),

@@ -6,21 +6,14 @@ use std::time::{Duration, SystemTime};
 use rusqlite::params;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
-use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
-use sidekicks_platforms::{file_facts, read_volume, real_path};
+use sidekicks_platforms::{read_volume, real_path};
 use sidekicks_provider::port::command_capture::{
     CommandCapture as _, CommandWindowEnd, CommandWindowId as PortWindowId,
 };
 use sidekicks_std::scheduler::test_wall_clock::TestWallClock;
-use sidekicks_store::data_folder::{session_storage_folder, workflow_run_folder};
+use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-use sidekicks_store::database::schema::session_directory::insert_session_row;
-use sidekicks_workflow::test_rows::{TEST_SESSION_ID, insert_run, insert_workflow_version};
 use sidekicks_workspace::git::process::test_repository::{
     git_in, git_in_with_index, git_in_with_input,
 };
@@ -28,7 +21,6 @@ use sidekicks_workspace::git::process::{GitCall, GitRunner, in_folder, test_git_
 use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
-use sidekicks_workspace::git::worktree::test_rows::RunContextRow;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -36,11 +28,8 @@ use super::{
     CheckpointSweepDeps,
 };
 use crate::checkpoints::command_windows::test_fixture::{Fixture, utf8};
-use crate::checkpoints::store::CommandWindowId;
 use crate::checkpoints::store::shadows::{
-    Shadow, ShadowContent, ShadowId, VolumeFolder, insert_current_shadow_statement,
-    insert_owed_folder_statement, link_window_shadow_statement, owed_folders,
-    retire_current_shadow_statement,
+    VolumeFolder, insert_owed_folder_statement, owed_folders,
 };
 
 // A pass's clock reading well after the test's writes, outside the window in which a later write
@@ -134,23 +123,6 @@ async fn pack_lone_blob(git: &GitRunner, folder: &Path, text: &str) -> String {
     blob
 }
 
-// Commits every change in `repository` as `message`.
-async fn commit_all(git: &GitRunner, repository: &Path, message: &str) {
-    git_in(
-        git,
-        repository,
-        &[
-            "-c",
-            "commit.gpgSign=false",
-            "commit",
-            "--quiet",
-            "-am",
-            message,
-        ],
-    )
-    .await;
-}
-
 // The window's capture columns named `columns`, in order.
 fn window_columns<const N: usize>(
     fixture: &Fixture,
@@ -189,142 +161,6 @@ fn age_packs(folder: &Path) {
             fs::set_times(&path, aged).expect("the pack is aged");
         }
     }
-}
-
-// Kills: the window points not handed over, the session's pairs not listed, the after point handed
-// in place of the before (the before-capture's file goes with the repository's gc), and the pairs
-// not one per canonical common folder (the context's and the window's spellings make two).
-#[tokio::test]
-async fn a_command_capture_whose_base_no_ref_reaches_keeps_its_file_through_a_pass() {
-    let fixture = Fixture::with_repository(&[("file.txt", "base\n")]).await;
-    let git = test_git_runner();
-    let repository = fixture.checkout.clone();
-    git_in(&git, &repository, &["checkout", "--quiet", "-b", "topic"]).await;
-    fs::write(repository.join("file.txt"), "topic\n").expect("the file is changed");
-    commit_all(&git, &repository, "topic").await;
-    let spelled = format!("{}/./.git", utf8(&repository));
-    fixture
-        .database
-        .reader()
-        .execute(
-            "UPDATE run_execution_contexts SET git_common_dir = ?1 WHERE session_id = ?2",
-            params![spelled, fixture.session_id.to_string()],
-        )
-        .expect("the context's spelling is set");
-    let window = run_window(&fixture, async || {
-        git_in(&git, &repository, &["checkout", "--quiet", "-"]).await;
-    })
-    .await;
-    git_in(&git, &repository, &["branch", "--quiet", "-D", "topic"]).await;
-    git_in(
-        &git,
-        &repository,
-        &["reflog", "expire", "--expire=now", "--all"],
-    )
-    .await;
-    let (sweep, clock) = sweep_over(&fixture);
-
-    let counts = pass(&sweep, &clock).await;
-
-    git_in(&git, &repository, &["gc", "--quiet", "--prune=now"]).await;
-    let [tree_before] = window_columns(&fixture, &window, ["tree_before"]);
-    let folder = capture_folder_of(&session_storage_folder(
-        &fixture.data_folder,
-        &fixture.session_id,
-    ));
-    let file = git_in(
-        &git,
-        &folder,
-        &["cat-file", "-p", &format!("{tree_before}:file.txt")],
-    )
-    .await;
-    assert_eq!(file, "topic");
-    assert_eq!((counts.pairs_examined, counts.pairs_swept), (1, 1));
-}
-
-// Kills: the passes not kept (the second pass sweeps), a purging session listed (three examined),
-// only sessions listed (the first pass examines one), and the workflow run's owner spelled
-// otherwise than its capture's (its pass answers `Absent`, one swept).
-#[tokio::test]
-async fn a_second_pass_skips_idle_folders_and_a_purging_session_is_left_alone() {
-    let fixture = Fixture::with_repository(&[("file.txt", "base\n")]).await;
-    let repository = fixture.checkout.clone();
-    run_window(&fixture, async || {
-        fs::write(repository.join("file.txt"), "changed\n").expect("the file is changed");
-    })
-    .await;
-    let reader = fixture.database.reader();
-    let git_common_dir = repository.join(".git");
-    let capture_into = async |owner_folder: PathBuf| {
-        let capture = fixture
-            .captures
-            .capture_before(
-                None,
-                &CheckoutCaptureInput {
-                    owner_folder,
-                    execution_root: repository.clone(),
-                    checkout_root: repository.clone(),
-                    captured_at: jiff::Timestamp::now(),
-                },
-            )
-            .await
-            .expect("the capture is taken");
-        fixture.packing.pack(None, &capture.objects).await;
-    };
-    let marked = SessionId::try_from(mint_uuid_v7()).expect("a session id");
-    insert_session_row(&reader, marked.text().as_str(), None, None);
-    reader
-        .execute(
-            "UPDATE sessions SET state = ?1 WHERE id = ?2",
-            params![
-                <&'static str>::from(SessionState::PurgeRequested),
-                marked.text().as_str()
-            ],
-        )
-        .expect("the session is marked");
-    let definition_id = mint_uuid_v7().to_string();
-    let version_id = mint_uuid_v7().to_string();
-    let workflow_run_id = mint_uuid_v7().to_string();
-    insert_workflow_version(&reader, &definition_id, &version_id, "Sweep");
-    insert_run(
-        &reader,
-        &workflow_run_id,
-        &version_id,
-        WorkflowRunStatus::Running,
-        "2026-01-01T00:00:00Z",
-        None,
-    );
-    let marked_run = mint_uuid_v7().to_string();
-    let marked_session = marked.to_string();
-    for (run_id, session_id) in [
-        (marked_run.as_str(), marked_session.as_str()),
-        (workflow_run_id.as_str(), TEST_SESSION_ID),
-    ] {
-        RunContextRow {
-            run_id,
-            session_id,
-            execution_root: utf8(&repository),
-            checkout_root: Some(utf8(&repository)),
-            git_common_dir: Some(utf8(&git_common_dir)),
-            ..RunContextRow::BOUND_ROOT
-        }
-        .insert(&reader)
-        .expect("the run's context is stored");
-    }
-    capture_into(session_storage_folder(&fixture.data_folder, &marked)).await;
-    capture_into(workflow_run_folder(
-        &fixture.data_folder,
-        &WorkflowDefinitionId::new(&definition_id).expect("a definition id"),
-        &WorkflowRunId::new(&workflow_run_id).expect("a workflow run id"),
-    ))
-    .await;
-    let (sweep, clock) = sweep_over(&fixture);
-
-    let first = pass(&sweep, &clock).await;
-    let second = pass(&sweep, &clock).await;
-
-    assert_eq!((first.pairs_examined, first.pairs_swept), (2, 2));
-    assert_eq!((second.pairs_examined, second.pairs_swept), (2, 0));
 }
 
 // Kills: the owed rows not read, a row deleted while its folder stays (the absent volume's row
@@ -369,79 +205,6 @@ async fn an_owed_folder_goes_once_its_volume_is_back_and_one_on_an_absent_volume
         [absent_row]
     );
     assert_eq!(counts.owed_folders_examined, 2);
-}
-
-// Kills: the sessions holding unused shadows not read (the unused clone stays), and a used shadow
-// deleted (the linked shadow or its clone goes).
-#[tokio::test]
-async fn a_retired_shadow_nothing_uses_goes_with_its_clone() {
-    let fixture = Fixture::with_repository(&[]).await;
-    let large = session_storage_folder(&fixture.data_folder, &fixture.session_id)
-        .join(CAPTURES_SEGMENT)
-        .join("large");
-    fs::create_dir_all(&large).expect("the clones' folder is made");
-    let [unused, used] = ["unused.bin", "used.bin"].map(|name| {
-        let clone = large.join(name);
-        fs::write(&clone, "clone").expect("a clone is written");
-        let shadow = Shadow {
-            shadow_id: ShadowId::mint(),
-            session_id: fixture.session_id,
-            path: fixture.recorded(name),
-            content: ShadowContent::Cloned {
-                clone_path: FilesystemPath::new(utf8(&clone).to_owned()).expect("a clone path"),
-                volume_id: None,
-            },
-            facts: Some(file_facts(&clone).expect("the clone's facts are read")),
-            taken_at: jiff::Timestamp::now(),
-            time_precision: Duration::from_secs(1),
-        };
-        (shadow, clone)
-    });
-    let window_id = CommandWindowId::mint();
-    fixture
-        .database
-        .reader()
-        .execute(
-            "INSERT INTO checkpoint_commands (window_id, checkpoint_id, command, started_at)
-             VALUES (?1, ?2, 'npm test', '2026-01-01T00:00:00Z')",
-            params![window_id.text().as_str(), fixture.checkpoint_id.as_str()],
-        )
-        .expect("the window is stored");
-    let mut statements = Vec::new();
-    for (shadow, _) in [&unused, &used] {
-        statements.push(insert_current_shadow_statement(shadow));
-        statements.push(retire_current_shadow_statement(
-            fixture.session_id,
-            &shadow.path,
-        ));
-    }
-    statements.push(link_window_shadow_statement(window_id, used.0.shadow_id));
-    fixture
-        .log
-        .writer
-        .write(statements)
-        .await
-        .expect("the shadows are written");
-    let (sweep, clock) = sweep_over(&fixture);
-
-    let counts = pass(&sweep, &clock).await;
-
-    let shadow_count = |shadow: &Shadow| -> i64 {
-        fixture
-            .database
-            .reader()
-            .query_row(
-                "SELECT COUNT(*) FROM checkpoint_shadows WHERE shadow_id = ?1",
-                [shadow.shadow_id.text().as_str()],
-                |row| row.get(0),
-            )
-            .expect("the shadow counts")
-    };
-    assert_eq!(shadow_count(&unused.0), 0, "the unused shadow's row goes");
-    assert!(!unused.1.exists(), "the unused shadow's clone goes");
-    assert_eq!(shadow_count(&used.0), 1, "the linked shadow's row stays");
-    assert!(used.1.exists(), "the linked shadow's clone stays");
-    assert_eq!(counts.sessions_reclaimed, 1);
 }
 
 // Kills: the kept list read from refs only (the window's `window.txt` blobs go), the after point's

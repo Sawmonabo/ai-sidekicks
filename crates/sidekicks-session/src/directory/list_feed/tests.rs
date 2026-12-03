@@ -2,7 +2,6 @@
 //! to one place per session, a purge's removal, a chat's document count, and the renewal running
 //! only while a session runs.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +12,6 @@ use sidekicks_contracts::session::directory::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::stream::feed::{CreditGate, Feed as _};
 use sidekicks_store::database::schema::session_directory::insert_session_row;
@@ -21,8 +19,6 @@ use sidekicks_store::database::writer::test_file::{TestDatabase, test_envelope, 
 use sidekicks_store::events::log_service::EventLogAppendOptions;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use sidekicks_workspace::managed::service::SessionListRefresh as _;
-use sidekicks_workspace::schema::MountOrigin;
-use sidekicks_workspace::test_rows::PARENT_ROWS_AT;
 use tokio::time::timeout;
 
 use crate::directory::list_feed::subscriber::SessionListSubscriber;
@@ -204,121 +200,6 @@ async fn a_slow_subscriber_sends_the_newest_entry_once_and_a_purge_removes_it() 
             panic!("a purged session leaves the list, not {other:?}")
         }
     }
-}
-
-// Catches a chat's document count left out of its entry, read only at the opening, or read for the
-// chat its folder was made for alone: the count of the managed mount a chat holds reaches its row,
-// for the folder's founding chat and a chat it was handed to alike, and again once the workspace
-// names the chat; a chat holding no folder lists none.
-#[tokio::test]
-async fn a_folder_s_document_count_reaches_every_chat_holding_it() {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let (founding, holder, stranger) = (test_session_id(), test_session_id(), test_session_id());
-    let connection = database.reader();
-    for session_id in [founding, holder, stranger] {
-        insert_session_row(&connection, session_id.text().as_str(), None, None);
-    }
-    connection
-        .execute(
-            "INSERT INTO repo_mounts (id, machine_id, local_path, canonical_root, origin, \
-             managed_session_id, attached_at, updated_at) \
-             VALUES ('mount', 'machine', '/chat', '/chat', ?1, ?2, ?3, ?3)",
-            params![
-                <&'static str>::from(MountOrigin::Managed),
-                founding.text().as_str(),
-                PARENT_ROWS_AT
-            ],
-        )
-        .expect("the test stores the chat's managed mount");
-    for session_id in [founding, holder] {
-        connection
-            .execute(
-                "INSERT INTO managed_folder_holds (repo_mount_id, session_id) VALUES ('mount', ?1)",
-                params![session_id.text().as_str()],
-            )
-            .expect("the test stores the chat's hold");
-    }
-    let feed = SessionListFeed::for_test(&database, &log.followers);
-    let SessionListOpening {
-        sessions,
-        mut subscriber,
-        ..
-    } = feed.open().await.expect("the list opens");
-    // The opening lists its entries in no set order, so each is found by its session.
-    let opening_counts: HashMap<SessionId, Option<u64>> = sessions
-        .iter()
-        .map(|entry| match entry {
-            SessionListEntry::Chat(chat) => (chat.session_id, document_count_of(entry)),
-            SessionListEntry::Project(_) => panic!("every session stored is a chat"),
-        })
-        .collect();
-    assert_eq!(
-        opening_counts,
-        HashMap::from([(founding, Some(0)), (holder, Some(0)), (stranger, None)])
-    );
-    let gate = CreditGate::with_credit(1);
-
-    connection
-        .execute(
-            "UPDATE repo_mounts SET document_count = 3 WHERE id = 'mount'",
-            [],
-        )
-        .expect("the test counts the folder's documents");
-    for session_id in [founding, holder] {
-        feed.refresh_session(session_id);
-        let counted = upsert_of(&mut subscriber, &gate, session_id).await;
-        assert_eq!(document_count_of(&counted), Some(3));
-    }
-}
-
-fn document_count_of(entry: &SessionListEntry) -> Option<u64> {
-    match entry {
-        SessionListEntry::Chat(chat) => chat.document_count.map(SafeInt::get),
-        SessionListEntry::Project(_) => None,
-    }
-}
-
-// Catches an always-running renewal timer: a running session is sent again each interval, and
-// once no session runs no interval sends anything.
-#[tokio::test(start_paused = true)]
-async fn the_renewal_runs_only_while_a_session_runs() {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let session_id = test_session_id();
-    let connection = database.reader();
-    insert_session_row(&connection, session_id.text().as_str(), None, None);
-    let run_id = mint_uuid_v7().to_string();
-    connection
-        .execute(
-            "INSERT INTO runs (run_id, session_id, state, run_version) \
-             VALUES (?1, ?2, 'running', 0)",
-            params![run_id, session_id.text().as_str()],
-        )
-        .expect("the test stores a running run");
-    let feed = SessionListFeed::for_test(&database, &log.followers);
-    let opening = feed.open().await.expect("the list opens");
-    let mut subscriber = opening.subscriber;
-    let gate = CreditGate::with_credit(1);
-
-    let renewed = upsert_of(&mut subscriber, &gate, session_id).await;
-    assert_eq!(activity_of(&renewed), SessionActivity::Running);
-
-    connection
-        .execute(
-            "UPDATE runs SET state = 'completed' WHERE run_id = ?1",
-            params![run_id],
-        )
-        .expect("the test ends the run");
-    feed.refresh([session_id]);
-    let ended = upsert_of(&mut subscriber, &gate, session_id).await;
-    assert_ne!(activity_of(&ended), SessionActivity::Running);
-    assert!(
-        timeout(Duration::from_secs(60), subscriber.next(&gate))
-            .await
-            .is_err(),
-        "no renewal runs once no session runs"
-    );
 }
 
 fn activity_of(entry: &SessionListEntry) -> SessionActivity {

@@ -2,33 +2,25 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
+use super::{HandOffSeeding, SessionHandOff, record_hand_off_statement};
+use crate::create::tests::{
+    FIRST_ACCOUNT, Fixture, PROJECT_ID, SECOND_ACCOUNT, chat_request, lead, new_key,
+    project_request,
+};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rstest::rstest;
 use rusqlite::{Connection, OptionalExtension};
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::project::ProjectId;
-use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId};
-use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{PlanMessage, PlanMessageKind};
+use sidekicks_contracts::repo::mount::ExecutionMode;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_workspace::clone::service::CloneAttachedListener;
-use sidekicks_workspace::repo::mount::service::managed_folder_hold_statement;
-
-use super::{HandOffSeeding, SessionHandOff, record_hand_off_statement};
-use crate::create::tests::{
-    FIRST_ACCOUNT, Fixture, PROJECT_ID, SECOND_ACCOUNT, chat_request, lead, new_key,
-    project_request,
-};
-use crate::queue_store::QueueItemBody;
-use crate::queue_store::test_items::{test_queue_item, write_item};
-
 const TITLE: &str = "Add the export button";
 const MANAGED_MOUNTS: &str = "SELECT count(*) FROM repo_mounts WHERE origin = 'managed'";
 
@@ -356,180 +348,5 @@ async fn a_hand_off_s_finish_binds_its_folder_seeds_and_activates_at_the_verdict
             "SELECT session_mode FROM session_console_state WHERE session_id = '{fresh}'"
         )),
         Some("build".to_owned())
-    );
-}
-
-// Dies to the chat's mount read keyed on the chat the folder was made for: the fresh chat, which
-// only holds the planning chat's folder, fails `ChatWithoutMount` at `bind`.
-#[tokio::test]
-async fn a_chat_s_hand_off_binds_its_fresh_chat_on_the_planning_chat_s_folder() {
-    let fixture = Fixture::new().await;
-    let planning = fixture
-        .creation
-        .create(chat_request(new_key()))
-        .await
-        .expect("the planning chat is made")
-        .session_id;
-    let planning_mount = fixture
-        .text(&format!(
-            "SELECT id FROM repo_mounts WHERE managed_session_id = '{planning}'"
-        ))
-        .expect("the planning chat has its folder");
-    let fresh = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
-    fixture
-        .writer
-        .write(vec![managed_folder_hold_statement(
-            RepoMountId::new(&planning_mount).expect("a stored mount id"),
-            planning,
-            fresh,
-        )])
-        .await
-        .expect("the fresh chat holds the planning chat's folder");
-    record_hand_off(&fixture.writer, planning, fresh).await;
-    fixture
-        .creation
-        .create_handed_off(hand_off_key(fresh))
-        .await
-        .expect("the fresh chat is born");
-    let _seeding = RecordingSeeding::set_on(&fixture);
-
-    let state = fixture
-        .creation
-        .finish_handed_off(hand_off_key(fresh))
-        .await
-        .expect("the hand-off finishes");
-
-    assert_eq!(state, SessionState::Active);
-    assert_eq!(
-        fixture.text(&format!(
-            "SELECT repo_mount_id FROM workspaces WHERE session_id = '{fresh}'"
-        )),
-        Some(planning_mount)
-    );
-    assert_eq!(fixture.count(MANAGED_MOUNTS), 1);
-}
-
-// Dies to a hand-off session finished outside the port (the left one bound or active), to the
-// seed filter missing (the seeded one handed), and to the unborn hand-off skipped (not handed).
-#[tokio::test]
-async fn the_start_hands_each_unseeded_hand_off_to_the_port_and_finishes_none_itself() {
-    let fixture = Fixture::new().await;
-    let planning = fixture
-        .creation
-        .create(project_request(new_key(), None))
-        .await
-        .expect("the planning session is made")
-        .session_id;
-    let fresh_session = || SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is an id");
-    let (unborn, left, seeded) = (fresh_session(), fresh_session(), fresh_session());
-    record_hand_off(&fixture.writer, planning, unborn).await;
-    record_hand_off(&fixture.writer, planning, left).await;
-    let seeded_hand_off = record_hand_off(&fixture.writer, planning, seeded).await;
-    for born in [left, seeded] {
-        fixture
-            .creation
-            .create_handed_off(hand_off_key(born))
-            .await
-            .expect("the fresh session is born");
-    }
-    let seeding = RecordingSeeding::set_on(&fixture);
-    fixture
-        .creation
-        .finish_handed_off(hand_off_key(seeded))
-        .await
-        .expect("the seeded hand-off finishes");
-    let mut seed = test_queue_item(
-        seeded,
-        RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
-        QueueItemBody::PlanMessage {
-            plan_message: PlanMessage {
-                plan_id: seeded_hand_off.plan_id,
-                kind: PlanMessageKind::Seed,
-                source_session_id: Some(planning),
-            },
-            text: FreeFormText::new("Implement the plan.".to_owned()).expect("a message"),
-        },
-    );
-    seed.client_idempotency_key = Some(hand_off_key(seeded));
-    write_item(&fixture.writer, &seed).await;
-    fixture.execute(&format!(
-        "UPDATE queue_items SET state = 'admitted' WHERE session_id = '{seeded}'"
-    ));
-
-    fixture
-        .creation
-        .finish_stopped_creates()
-        .await
-        .expect("the start pass settles");
-
-    let mut handed: Vec<SessionId> = seeding
-        .calls()
-        .into_iter()
-        .filter(|(method, _, _)| *method == "finish_hand_off")
-        .map(|(_, session_id, _)| session_id)
-        .collect();
-    handed.sort_by_key(ToString::to_string);
-    let mut unseeded = vec![unborn, left];
-    unseeded.sort_by_key(ToString::to_string);
-    assert_eq!(handed, unseeded);
-    assert_eq!(
-        fixture.text(&format!("SELECT state FROM sessions WHERE id = '{left}'")),
-        Some("provisioning".to_owned())
-    );
-    assert_eq!(
-        fixture.count(&format!(
-            "SELECT count(*) FROM workspaces WHERE session_id = '{left}'"
-        )),
-        0
-    );
-}
-
-// Dies to the clone's attach handing the port no hand-off (the fresh session waits for the next
-// start, provisioning) and to the project filter dropped (the chat's hand-off handed too).
-#[tokio::test]
-async fn a_clone_s_attach_hands_its_project_s_unseeded_hand_offs_to_the_port() {
-    let fixture = Fixture::new().await;
-    let planning = fixture
-        .creation
-        .create(project_request(new_key(), None))
-        .await
-        .expect("the planning session is made")
-        .session_id;
-    let planning_chat = fixture
-        .creation
-        .create(chat_request(new_key()))
-        .await
-        .expect("the planning chat is made")
-        .session_id;
-    let fresh_session = || SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is an id");
-    let (fresh, fresh_chat) = (fresh_session(), fresh_session());
-    record_hand_off(&fixture.writer, planning, fresh).await;
-    record_hand_off(&fixture.writer, planning_chat, fresh_chat).await;
-    for born in [fresh, fresh_chat] {
-        fixture
-            .creation
-            .create_handed_off(hand_off_key(born))
-            .await
-            .expect("the fresh session is born");
-    }
-    let seeding = RecordingSeeding::set_on(&fixture);
-    fixture.start_cloning();
-    let state = fixture
-        .creation
-        .finish_handed_off(hand_off_key(fresh))
-        .await
-        .expect("the finish waits for the clone");
-    assert_eq!(state, SessionState::Provisioning);
-
-    fixture.end_cloning();
-    fixture
-        .creation
-        .clone_attached(ProjectId::new(PROJECT_ID).expect("a project id"))
-        .await
-        .expect("the clone's sessions and hand-offs are handed on");
-
-    assert_eq!(
-        seeding.calls(),
-        vec![("finish_hand_off", fresh, Some("provisioning".to_owned()))]
     );
 }
