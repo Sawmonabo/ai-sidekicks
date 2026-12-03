@@ -83,6 +83,7 @@ struct RecordingSteps {
     run_id: RunId,
     lead_states: Mutex<VecDeque<RunState>>,
     pause_wait: Duration,
+    visible_stops: UndoStopSet,
     grown: Option<SessionRestoreStops>,
     recorded: Option<RecordedCut>,
     is_live: Mutex<bool>,
@@ -97,6 +98,7 @@ impl RecordingSteps {
             run_id: new_run_id(),
             lead_states: Mutex::new(lead_states.iter().copied().collect()),
             pause_wait: Duration::ZERO,
+            visible_stops: UndoStopSet::default(),
             grown: None,
             recorded: None,
             is_live: Mutex::new(false),
@@ -197,7 +199,7 @@ impl UndoSteps for RecordingSteps {
         _session_id: SessionId,
         _after_sequence: i64,
     ) -> BoxFuture<'_, Result<UndoStopSet, UndoStopError>> {
-        async { Ok(UndoStopSet::default()) }.boxed()
+        async { Ok(self.visible_stops.clone()) }.boxed()
     }
 
     fn close_unrecorded_fork(
@@ -613,5 +615,39 @@ async fn a_grown_set_of_stops_answers_it_and_moves_nothing() {
     assert_eq!(
         steps.taken(),
         [&WHOLE_UNDO[..10], &[Step::Release, Step::Unstage][..]].concat()
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_consented_command_refuses_the_undo_before_anything_moves() {
+    let command = |id: &str| CommandId::new(id.to_owned()).expect("a command id");
+    let consented = UndoStopSet {
+        commands: vec![command("first"), command("second")],
+        ..UndoStopSet::default()
+    }
+    .named_stops();
+    let mut steps = RecordingSteps::new(&[RunState::Running]);
+    steps.visible_stops.commands = vec![command("first"), command("second")];
+    assert!(!steps.visible_stops.has_grown_past(&consented));
+    steps.visible_stops.commands.truncate(1);
+    assert!(!steps.visible_stops.has_grown_past(&consented));
+    steps.visible_stops.commands.push(command("substitute"));
+    let files = RecordingFiles { steps: &steps };
+    let request = UndoRequest {
+        consented_stops: Some(consented),
+        ..request(&files)
+    };
+
+    let undone = run_undo(&steps, &KeyedLock::new(), request).await;
+
+    assert_eq!(
+        undone.expect("a substituted command asks for new consent"),
+        SessionRestoreOutcome::StopsChanged {
+            stops: steps.visible_stops.named_stops()
+        }
+    );
+    assert_eq!(
+        steps.taken(),
+        [&WHOLE_UNDO[..6], &[Step::Release, Step::Unstage][..]].concat()
     );
 }

@@ -1,5 +1,6 @@
 //! The rebuild's partial-write boundary and the attention delivery records it preserves.
 
+mod approvals;
 mod attention;
 
 use std::borrow::Cow;

@@ -517,19 +517,6 @@ async fn a_report_settles_the_held_answer_first_and_a_failed_settle_is_retried_o
     );
 }
 
-/// Why an answer is refused before its driver.
-#[derive(Clone, Copy, Debug)]
-enum Refusal {
-    /// The run is unknown.
-    UnknownRun,
-    /// The run does not wait on input.
-    NotWaiting,
-    /// The run waits on input, but the provider asked no such choice.
-    NeverAsked,
-    /// The run waits on the choice, but no binding names its provider.
-    Unbound,
-}
-
 /// What the run waits on when the person interrupts it.
 #[derive(Clone, Copy, Debug)]
 enum InterruptedWait {

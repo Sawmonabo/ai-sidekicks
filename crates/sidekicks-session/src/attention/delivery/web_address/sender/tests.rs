@@ -12,7 +12,6 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use rstest::rstest;
 use rusqlite::{Connection, OptionalExtension as _};
 use secrecy::SecretString;
 use serde_json::json;
@@ -33,7 +32,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::{Passes, RETRY_DELAYS, WebAddressSender, WebAddressSenderDependencies};
+use super::{Passes, WebAddressSender, WebAddressSenderDependencies};
 use crate::attention::delivery::web_address::queue::MAX_WAITING_MESSAGES;
 use crate::attention::delivery::web_address::receiver_double::{
     Answer, ReceivedRequests, closed_port, serve_answers,
@@ -396,14 +395,6 @@ fn result_row(
     )
 }
 
-/// How the address answers each try in a case of the attempt table.
-#[derive(Debug)]
-enum Address {
-    Answering(Answer),
-    Closed,
-    InAKeychainThatDoesNotOpen,
-}
-
 // Past 100 waiting, the oldest waiting gives up, counted, and the newest waits; a delivery's delete
 // takes its waiting message with it. Mutations: the bound dropped or the newest given up; the
 // give-up left uncounted; the reference to the delivery dropped.
@@ -578,11 +569,4 @@ async fn removing_the_address_abandons_the_attempt_in_flight() {
         (Some("undelivered".to_owned()), Some(0))
     );
     fixture.stop().await;
-}
-
-/// What the keychain holds beside the saved address.
-#[derive(Clone, Copy, Debug)]
-enum SigningSecret {
-    Missing,
-    Unreadable,
 }

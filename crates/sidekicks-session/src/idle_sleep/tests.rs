@@ -74,7 +74,6 @@ struct Fixture {
     database: TestDatabase,
     idle_sleep: Arc<SessionIdleSleep>,
     _process_waker: Arc<DriverWake>,
-    running_commands: Arc<RunningCommandSets>,
     transition_lock: Arc<KeyedLock<SessionId>>,
 }
 
@@ -104,7 +103,7 @@ async fn fixture(driver: MockProviderDriver) -> Fixture {
         providers: Arc::new(registry_of_first_provider(Arc::clone(&driver))),
         read_damaged_from_sequence,
         transition_lock: Arc::clone(&transition_lock),
-        running_commands: Arc::clone(&running_commands),
+        running_commands,
         scheduler: Arc::new(Scheduler::start(
             Arc::new(WallClockTimer::new().expect("the wall-clock timer is made")),
             None,
@@ -119,7 +118,6 @@ async fn fixture(driver: MockProviderDriver) -> Fixture {
         database,
         idle_sleep,
         _process_waker: process_waker,
-        running_commands,
         transition_lock,
     }
 }
@@ -185,46 +183,6 @@ fn counting_driver(holds: IdleSleepHolds, calls: &Arc<DriverCalls>) -> MockProvi
         async { Ok(SessionSleepState::Awake) }.boxed()
     });
     driver
-}
-
-/// One thing that holds a session awake, or none.
-#[derive(Clone, Copy, Debug)]
-enum Hold {
-    None,
-    Turn,
-    QueuedMessage,
-    RunningCommand,
-    OpenQuestion,
-    SideQuestion,
-    // A pending wake-up and a one-shot job alike: a fire the provider loses at a stop.
-    OneShotFire,
-    VoiceCall,
-}
-
-impl Hold {
-    fn provider_holds(self) -> IdleSleepHolds {
-        match self {
-            Self::OpenQuestion => IdleSleepHolds {
-                open_requests: 1,
-                ..IdleSleepHolds::default()
-            },
-            Self::SideQuestion => IdleSleepHolds {
-                is_side_question_running: true,
-                ..IdleSleepHolds::default()
-            },
-            Self::OneShotFire => IdleSleepHolds {
-                schedules: vec![KeptSchedule::Once {
-                    fires_at: Timestamp::now() + SignedDuration::from_hours(1),
-                }],
-                ..IdleSleepHolds::default()
-            },
-            Self::None
-            | Self::Turn
-            | Self::QueuedMessage
-            | Self::RunningCommand
-            | Self::VoiceCall => IdleSleepHolds::default(),
-        }
-    }
 }
 
 // A message and a voice call's hold that reach a session while its process stops are kept, and

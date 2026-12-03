@@ -1,6 +1,5 @@
-use std::io::Write as _;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use super::bare_opening;
 use super::test_fixture::Fixture;
@@ -14,6 +13,7 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_provider::port::command_capture::{
     CommandCapture as _, CommandWindowEnd, CommandWindowId as PortWindowId, CommandWindowStart,
 };
+use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
 use sidekicks_workspace::git::process::test_git_runner;
 
 /// The size a large file takes in these tests, past the 10 MiB bound.
@@ -24,17 +24,6 @@ fn write_large(path: &Path, byte: u8) {
     std::fs::write(path, vec![byte; LARGE_FILE_BYTES]).expect("the test writes a large file");
 }
 
-// Sets `path`'s modified time two seconds back, so a shadow taken now does not read the file the
-// test just wrote as racy.
-fn backdate(path: &Path) {
-    std::fs::File::options()
-        .write(true)
-        .open(path)
-        .expect("the file opens")
-        .set_modified(SystemTime::now() - Duration::from_secs(2))
-        .expect("the file's modified time is set");
-}
-
 // Killed by copying the stale index blob instead of the shadow, by taking no fresh shadow, and by
 // recording a large file whose shadow is unchanged.
 #[tokio::test]
@@ -42,8 +31,9 @@ async fn a_large_file_a_command_changes_keeps_its_shadow_and_takes_a_fresh_one()
     let fixture = Fixture::with_repository(&[]).await;
     for (name, byte) in [("big.bin", b'a'), ("still.bin", b's')] {
         write_large(&fixture.checkout.join(name), byte);
-        backdate(&fixture.checkout.join(name));
     }
+    // Changing mtime also refreshes ctime. Let both timestamps age past the shadow's precision.
+    tokio::time::sleep(COARSEST_TIME_PRECISION).await;
     let window = fixture.open_window().await;
     let first = fixture.shadows_of("big.bin");
     assert_eq!(first.len(), 1, "the open shadows the large file: {first:?}");

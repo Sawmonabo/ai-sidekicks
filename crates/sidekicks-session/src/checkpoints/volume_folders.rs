@@ -187,8 +187,6 @@ mod tests {
 
     use rstest::rstest;
     use sidekicks_contracts::free_form_string::FilesystemPath;
-    use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_platforms::VolumeId;
 
     use super::{VolumeFolderFiles, VolumeFolderRemoval, remove_folder};
@@ -328,9 +326,5 @@ mod tests {
 
         assert_eq!(removal, expected);
         assert_eq!(files.removals, expected_removals);
-    }
-
-    fn session_id() -> SessionId {
-        SessionId::try_from(mint_uuid_v7()).expect("a session id")
     }
 }
