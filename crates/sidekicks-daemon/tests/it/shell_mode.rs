@@ -6,9 +6,10 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use sidekicks_platforms::{default_shell, run_test_as_own_root};
+use sidekicks_terminal::test_support::{KeepAllOutput, NoListener};
 use sidekicks_terminal::{CommandLine, ShellCommand, SpawnRequest, TerminalEvent, Terminals};
 
-use crate::helpers::{DAEMON_PROGRAM, KeepAllOutput, NoListener, spawner};
+use crate::helpers::{DAEMON_PROGRAM, spawner};
 
 /// The bound on each wait, so a mode that hangs fails the test.
 const WAIT_BOUND: Duration = Duration::from_secs(30);

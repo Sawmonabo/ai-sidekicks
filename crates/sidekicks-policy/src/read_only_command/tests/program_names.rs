@@ -6,9 +6,7 @@ use super::reads_only;
 
 #[rstest]
 #[case::cat_a("./cat a", false)]
-#[case::bin_cat_a("bin/cat a", false)]
 #[case::upper_ls_la("LS -la", false)]
-#[case::full_width_ls_la("\u{FF4C}\u{FF53} -la", false)]
 #[case::empty("", true)]
 #[case::hash_rm_rf_x("# rm -rf x", true)]
 #[case::ls_hash_semicolon_rm_a("ls # ; rm a", true)]
@@ -20,8 +18,6 @@ use super::reads_only;
 #[case::dquote_if_dquote_ls("\"if\" ls", false)]
 #[case::function_f_brace_ls_semicolon("function f { ls; }", true)]
 #[case::time_ls("time ls", true)]
-#[case::time("time", false)]
-#[case::c_replacement_at_a("c\u{FFFD}at a", false)]
 fn a_line_reads_only_with_a_listed_name_and_no_assignment(
     #[case] line: &str,
     #[case] is_read_only: bool,

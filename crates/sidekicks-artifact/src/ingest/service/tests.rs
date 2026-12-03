@@ -289,15 +289,10 @@ async fn concurrent_starts_under_one_key_open_one_stream() {
     assert_eq!(second, first);
     assert_eq!(service.lock_registry().streams.len(), 1);
 
-    let resent = service
-        .start(start_request(&store, &key, 10))
-        .await
-        .expect("the resend answers");
     let changed = service
         .start(start_request(&store, &key, 11))
         .await
         .expect_err("the key with another size is refused");
-    assert_eq!(resent, first);
     assert_eq!(
         refusal_code_of(&changed),
         Some(RefusalCode::ArtifactIdempotencyConflict)

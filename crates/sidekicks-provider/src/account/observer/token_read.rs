@@ -69,7 +69,6 @@ impl ObserverShared {
 mod tests {
     use secrecy::SecretString;
     use sidekicks_contracts::provider::account::record::ProviderAuthMode;
-    use sidekicks_store::credential_store::SecretKeychain as _;
     use sidekicks_store::database::writer::test_file::TestDatabase;
 
     use crate::account::observer::ReadAsker;

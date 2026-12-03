@@ -86,7 +86,6 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use rstest::rstest;
     use sidekicks_platforms::make_folder_link;
     use sidekicks_provider::port::permission_ask::ProviderAskAction;
 
@@ -101,24 +100,8 @@ mod tests {
         }
     }
 
-    // Killed by allowing a note reached by `..`, a link leading out of the folder, a change that
-    // also touches a file that is no note, or by refusing a note reached through a configuration
-    // home's link to the folder.
-    #[rstest]
-    #[case::through_the_homes_link(
-        &["config/agent-memory/notes.md"],
-        Some(ProviderAskAnswer::Allow)
-    )]
-    #[case::in_the_folder(&["memory/notes.md"], Some(ProviderAskAnswer::Allow))]
-    #[case::a_dot_dot_part(&["memory/../memory/notes.md"], None)]
-    #[case::a_link_out_of_the_folder(&["memory/escape/notes.md"], None)]
-    #[case::one_file_is_no_note(&["memory/notes.md", "memory/script.sh"], None)]
-    #[case::a_note_outside(&["outside/notes.md"], None)]
     #[tokio::test]
-    async fn only_a_change_to_agent_notes_is_allowed(
-        #[case] relative_paths: &[&str],
-        #[case] answer: Option<ProviderAskAnswer>,
-    ) {
+    async fn only_a_change_to_agent_notes_is_allowed() {
         let root = tempfile::tempdir().expect("a scratch folder");
         let root = root.path();
         fs::create_dir_all(root.join("memory")).expect("the memory folder");
@@ -128,16 +111,29 @@ mod tests {
             .expect("the home's link is made");
         make_folder_link(&root.join("outside"), &root.join("memory/escape"))
             .expect("the link out is made");
-        let paths: Vec<_> = relative_paths
-            .iter()
-            .map(|relative| root.join(relative))
-            .collect();
-        let paths: Vec<&Path> = paths.iter().map(AsRef::as_ref).collect();
-
-        let answered = answer_provider_ask(&change(&paths), None, &root.join("memory"))
+        let memory = root.join("memory");
+        let linked_note = root.join("config/agent-memory/notes.md");
+        let answer = answer_provider_ask(&change(&[&linked_note]), None, &memory)
             .await
-            .expect("every path resolves");
+            .expect("the linked note resolves");
+        assert_eq!(answer, Some(ProviderAskAnswer::Allow));
 
-        assert_eq!(answered, answer);
+        let outside = root.join("outside/notes.md");
+        let answer = answer_provider_ask(&change(&[&outside]), None, &memory)
+            .await
+            .expect("the outside note resolves");
+        assert_eq!(answer, None);
+
+        for relative_path in [
+            "memory/../memory/notes.md",
+            "memory/escape/notes.md",
+            "memory/script.sh",
+        ] {
+            let other = root.join(relative_path);
+            let answer = answer_provider_ask(&change(&[&linked_note, &other]), None, &memory)
+                .await
+                .expect("the paths resolve");
+            assert_eq!(answer, None, "{relative_path}");
+        }
     }
 }

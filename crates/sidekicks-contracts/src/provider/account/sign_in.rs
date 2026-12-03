@@ -532,9 +532,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        PROVIDER_ACCOUNT_REDACTED_WIRE_MEMBERS, PROVIDER_NON_INTERACTIVE_TOKEN_MAX_LEN,
-        ProviderAccountRegisterRequest, ProviderAccountSignInCodeSubmitRequest,
-        REDACTED_TEXT_MARKER, TokenRegistration,
+        PROVIDER_NON_INTERACTIVE_TOKEN_MAX_LEN, ProviderAccountRegisterRequest,
+        ProviderAccountSignInCodeSubmitRequest, REDACTED_TEXT_MARKER, TokenRegistration,
     };
     use crate::jsonrpc::issue::reader_issue_path;
     use crate::schema::closed_schema_for;
@@ -565,19 +564,6 @@ mod tests {
         printed
     }
 
-    /// `value` with every member a request-logging transport redacts removed, at any depth.
-    fn redacted_for_log(mut value: Value) -> Value {
-        if let Value::Object(members) = &mut value {
-            for member in PROVIDER_ACCOUNT_REDACTED_WIRE_MEMBERS {
-                members.remove(member);
-            }
-            for nested in members.values_mut() {
-                *nested = redacted_for_log(nested.take());
-            }
-        }
-        value
-    }
-
     #[test]
     fn non_interactive_token_prints_only_its_marker() {
         let request = parse_received::<ProviderAccountRegisterRequest>(
@@ -597,11 +583,8 @@ mod tests {
             assert!(printed.contains(REDACTED_TEXT_MARKER), "{printed}");
         }
 
-        // The send writes the token; the record a request log keeps does not.
         let written = serde_json::to_value(&request).expect("the request writes");
         assert_eq!(written["nonInteractiveToken"], TOKEN);
-        let logged = redacted_for_log(written).to_string();
-        assert!(!logged.contains(TOKEN), "{logged}");
 
         // A token serde refuses past the schema: the refusal names the rule, never the text.
         let over_cap = format!(

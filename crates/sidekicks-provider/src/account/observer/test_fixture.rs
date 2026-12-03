@@ -25,6 +25,8 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::credential_store::SecretKeychain;
+use sidekicks_store::credential_store::service::KeychainService;
+use sidekicks_store::credential_store::test_keychain::test_keychain;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
@@ -42,7 +44,6 @@ use crate::account::registry::{
 use crate::account::resolver::credential_home_folders;
 use crate::account::sign_in::{AccountsInFlight, ProviderAccountNotificationPublisher};
 use crate::account::token_custody::ProviderTokenCustody;
-use crate::account::token_custody::tests::ScriptedKeychain;
 use crate::account::wake_helper::{MachineWakeHelper, ScriptedWakeHelper};
 use crate::driver::contract::account::{
     ProviderAccountFigures, ProviderObservation, ProviderObserveLegs, ProviderTokenLimitsLegs,
@@ -442,7 +443,7 @@ pub(super) struct Fixture {
     pub(super) live_turns: Arc<TestLiveTurns>,
     pub(super) clock: Arc<TestClock>,
     pub(super) scheduler: Arc<Scheduler>,
-    pub(super) keychain: Arc<ScriptedKeychain>,
+    pub(super) keychain: Arc<dyn SecretKeychain>,
     pub(super) legs: Arc<ScriptedLegs>,
     pub(super) turns: HashMap<ProviderId, Arc<ScriptedTurns>>,
     pub(super) usage: Arc<RecordedQuotaSets>,
@@ -450,6 +451,7 @@ pub(super) struct Fixture {
     pub(super) notifications: Arc<RecordedNotifications>,
     pub(super) held_requests: Arc<RecordedHeldRequests>,
     pub(super) observer: ProviderAccountObserver,
+    _keychain_folder: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -483,7 +485,7 @@ impl Fixture {
             None,
             watch::channel(0).1,
         ));
-        let keychain = Arc::new(ScriptedKeychain::default());
+        let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
         let legs = Arc::new(legs);
         let turns: HashMap<ProviderId, Arc<ScriptedTurns>> = [claude(), codex()]
             .into_iter()
@@ -518,7 +520,7 @@ impl Fixture {
             token_limits_legs,
             token_custody: Arc::new(ProviderTokenCustody::new(
                 Arc::clone(&registry),
-                Arc::clone(&keychain) as Arc<dyn SecretKeychain>,
+                Arc::clone(&keychain),
                 HashMap::new(),
             )),
             database_reads: reads,
@@ -550,6 +552,7 @@ impl Fixture {
             notifications,
             held_requests,
             observer,
+            _keychain_folder: keychain_folder,
         }
     }
 

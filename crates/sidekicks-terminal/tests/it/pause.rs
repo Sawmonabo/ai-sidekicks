@@ -7,9 +7,8 @@ use bytes::Bytes;
 use sidekicks_terminal::{TerminalEvent, TerminalExit, TerminalOutput};
 use tokio::time::timeout;
 
-use crate::helpers::{
-    KeepAllOutput, OUTPUT_BOUND, no_listener, read_past_line, read_to_exit, request, terminals,
-};
+use crate::helpers::{OUTPUT_BOUND, read_past_line, read_to_exit, request, terminals};
+use crate::test_support::{KeepAllOutput, NoListener};
 
 /// How many numbered lines the program prints, far more than the output's bound and a terminal's
 /// buffers hold together.
@@ -38,7 +37,7 @@ async fn a_paused_shell_leaves_its_output_waiting_and_the_resume_delivers_it_in_
     let terminals = terminals();
     let program = sidekicks_platforms::waiting_printer(LINE_COUNT);
     let mut spawned = terminals
-        .spawn(request(program), no_listener, KeepAllOutput)
+        .spawn(request(program), |_answers| NoListener, KeepAllOutput)
         .await
         .expect("the shell starts");
     let mut text = read_past_line(&mut spawned.output, "ready").await;
@@ -108,7 +107,7 @@ async fn a_key_typed_while_a_paused_program_keeps_printing_is_taken_and_reaches_
     let terminals = terminals();
     let program = sidekicks_platforms::key_stopped_printer();
     let mut spawned = terminals
-        .spawn(request(program), no_listener, KeepAllOutput)
+        .spawn(request(program), |_answers| NoListener, KeepAllOutput)
         .await
         .expect("the shell starts");
     read_past_line(&mut spawned.output, "ready").await;

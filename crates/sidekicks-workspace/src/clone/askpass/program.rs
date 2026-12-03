@@ -88,54 +88,89 @@ fn read_answer(socket_path: &Path, owner: &str, prompt: &str) -> io::Result<Opti
 mod tests {
     use std::path::PathBuf;
     use std::process::ExitCode;
+    use std::time::Duration;
 
     use sidekicks_contracts::repo::clone::AskpassAnswer;
     use tokio::sync::mpsc;
+    use tokio::task::JoinHandle;
+    use tokio::time::timeout;
 
     use super::{ASKPASS_OWNER_VARIABLE, ASKPASS_SOCKET_VARIABLE, ask_broker};
     use crate::clone::askpass::broker::{AskpassBroker, AskpassOwner};
 
-    // The socket and owner the daemon gives git, as the mode reads them.
-    fn socket_and_owner_of(owner: &AskpassOwner) -> (PathBuf, String) {
-        let owner_id = owner.environment_value(ASKPASS_OWNER_VARIABLE);
-        (
-            PathBuf::from(owner.environment_value(ASKPASS_SOCKET_VARIABLE)),
-            owner_id.to_str().expect("an owner id is hex").to_owned(),
-        )
-    }
+    const WAIT: Duration = Duration::from_secs(10);
 
-    // Runs the mode's core off the runtime, since its socket blocks.
-    async fn run_mode(socket_path: PathBuf, owner_id: String) -> (ExitCode, Vec<u8>) {
+    // Read the owner's environment as the mode does and run its blocking socket off the runtime.
+    fn run_mode(owner: &AskpassOwner, prompt: &'static str) -> JoinHandle<(ExitCode, Vec<u8>)> {
+        let socket_path = PathBuf::from(owner.environment_value(ASKPASS_SOCKET_VARIABLE));
+        let owner_id = owner
+            .environment_value(ASKPASS_OWNER_VARIABLE)
+            .to_str()
+            .expect("an owner id is hex")
+            .to_owned();
         tokio::task::spawn_blocking(move || {
             let mut output = Vec::new();
-            let exit = ask_broker(&socket_path, &owner_id, "Password: ", &mut output);
+            let exit = ask_broker(&socket_path, &owner_id, prompt, &mut output);
             (exit, output)
         })
-        .await
-        .expect("the mode runs")
     }
 
     #[tokio::test]
-    async fn exits_1_printing_nothing_when_the_owner_is_released() {
+    async fn askpass_routes_only_to_its_owner_and_prints_nothing_after_release() {
         let scratch = tempfile::tempdir().expect("a scratch folder");
         let broker = AskpassBroker::start(scratch.path(), PathBuf::from("askpass-program"))
             .expect("the broker starts");
-        let (questions, mut asked) = mpsc::unbounded_channel();
+        let (answered, mut heard_by_first) = mpsc::unbounded_channel();
+        let first = broker
+            .register(move |question| {
+                answered
+                    .send((question.prompt, question.is_masked))
+                    .expect("the test waits for the question");
+                async { AskpassAnswer::new("first-answer".to_owned()) }
+            })
+            .expect("the first owner registers");
+        let (questions, mut heard_by_second) = mpsc::unbounded_channel();
         let owner = broker
-            .register(move |_| {
-                questions.send(()).expect("the test waits for the question");
+            .register(move |question| {
+                questions
+                    .send(question.cancel)
+                    .expect("the test waits for the question");
                 std::future::pending::<Option<AskpassAnswer>>()
             })
-            .expect("the owner registers");
-        let (socket_path, owner_id) = socket_and_owner_of(&owner);
+            .expect("the second owner registers");
 
-        let mode = tokio::spawn(run_mode(socket_path, owner_id));
-        asked.recv().await.expect("the question arrives");
+        let prompt = "Password for 'https://example.test': ";
+        let (exit, output) = timeout(WAIT, run_mode(&first, prompt))
+            .await
+            .expect("the first owner's answer arrives")
+            .expect("the mode ends");
+        assert_eq!(exit, ExitCode::SUCCESS);
+        assert_eq!(output, b"first-answer\n");
+        assert_eq!(
+            heard_by_first
+                .try_recv()
+                .expect("the first owner was asked"),
+            (prompt.to_owned(), true)
+        );
+        assert!(heard_by_second.try_recv().is_err());
+
+        let mode = run_mode(&owner, "Password: ");
+        let cancel = timeout(WAIT, heard_by_second.recv())
+            .await
+            .expect("the question arrives")
+            .expect("the second owner hears the question");
         drop(owner);
-        let (exit, output) = mode.await.expect("the mode ends");
+        timeout(WAIT, cancel.cancelled())
+            .await
+            .expect("the release cancels the question");
+        let (exit, output) = timeout(WAIT, mode)
+            .await
+            .expect("the release closes the mode")
+            .expect("the mode ends");
 
         assert_eq!(exit, ExitCode::FAILURE);
         assert_eq!(output, b"");
+        assert!(heard_by_first.try_recv().is_err());
         broker.close().await.expect("the broker closes");
     }
 }

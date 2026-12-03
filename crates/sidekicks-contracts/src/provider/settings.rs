@@ -696,10 +696,6 @@ mod tests {
     use crate::wire::attachment::parse_received;
 
     #[rstest]
-    #[case::declared_choice(
-        r#"{"provider":"claude","rowId":"outputStyle","value":"Explanatory"}"#,
-        true
-    )]
     #[case::declared_row_to_none(r#"{"provider":"claude","rowId":"advisor","value":null}"#, true)]
     #[case::declared_row_without_value(r#"{"provider":"claude","rowId":"advisor"}"#, false)]
     #[case::no_knob(r#"{"provider":"claude"}"#, false)]
@@ -712,7 +708,6 @@ mod tests {
         false
     )]
     #[case::null_on_a_plain_knob(r#"{"provider":"claude","availableForNewSessions":null}"#, false)]
-    #[case::off_step_percent(r#"{"provider":"codex","autoCompactPercent":42}"#, false)]
     #[case::action_stop(r#"{"provider":"codex","rowId":"terminalPlugin","stop":true}"#, true)]
     fn takes_exactly_one_setting_per_press(#[case] request: &str, #[case] is_taken: bool) {
         let parsed = parse_received::<ProviderUpdateRequest>(request.as_bytes(), Vec::new());

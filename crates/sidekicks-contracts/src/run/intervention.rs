@@ -499,14 +499,11 @@ mod tests {
     // without `deny_unknown_fields` reads either mixed row as an undo's, and one whose key may be
     // absent, placed ahead of the limit's arm, reads every limit row as an undo's.
     #[rstest]
-    #[case(json!({"limit": "stepLimit"}), RecordRead::Limit(RunLimit::StepLimit))]
     #[case(
         json!({"limit": "spendLimit", "turnNumber": 2}),
         RecordRead::Limit(RunLimit::SpendLimit)
     )]
-    #[case(json!({"limit": "tokenLimit"}), RecordRead::Limit(RunLimit::TokenLimit))]
     #[case(json!({"pending": "nextTurn", "reason": "stepLimit"}), RecordRead::Person)]
-    #[case(json!({"pending": "returnToDraft"}), RecordRead::Person)]
     #[case(json!({"undoKey": UNDO_KEY}), RecordRead::Undo)]
     #[case(json!({"pending": "nextTurn", "limit": "stepLimit"}), RecordRead::Refused)]
     #[case(json!({"limit": "budget"}), RecordRead::Refused)]

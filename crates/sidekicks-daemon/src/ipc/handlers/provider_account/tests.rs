@@ -10,12 +10,14 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rstest::rstest;
+use secrecy::ExposeSecret as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::negotiation::{
     CONNECTION_INITIALIZE_METHOD, CURRENT_PROTOCOL_VERSION,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::provider::account::methods::{
     PROVIDER_ACCOUNT_METHOD_DESCRIPTORS, ProviderAccountCredentialHomeReset,
@@ -54,17 +56,18 @@ use sidekicks_provider::account::resolver::ProviderAccounts;
 use sidekicks_provider::account::sign_in::{
     AccountsInFlight, ProviderSignInBroker, SignedInAccountWatcher,
 };
-use sidekicks_provider::account::token_custody::ProviderTokenCustody;
+use sidekicks_provider::account::token_custody::{ProviderTokenCustody, read_sealed_token};
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, ScriptedWakeHelper};
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::account::{ProviderSignInLegs, ProviderTokenStatusLegs};
 use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
-use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_std::scheduler::test_wall_clock::TestWallClock;
 use sidekicks_store::credential_store::SecretKeychain;
+use sidekicks_store::credential_store::service::KeychainService;
+use sidekicks_store::credential_store::test_keychain::{CountingKeychain, test_keychain};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
@@ -73,7 +76,7 @@ use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use tempfile::TempDir;
 use tokio::sync::watch;
 
-use self::stand_ins::{AcceptingStatusRead, EndlessSignIn, HeldTokens, NoSessions, UnreadUsage};
+use self::stand_ins::{AcceptingStatusRead, EndlessSignIn, NoSessions, UnreadUsage};
 use super::notifications::ProviderAccountNotifications;
 use super::{ProviderAccountMethodSources, register_provider_account_methods};
 use crate::daemon::schema::schema_parts;
@@ -198,7 +201,8 @@ struct MethodInputs {
     _log: TestLog,
     data_folder: TempDir,
     accounts: Arc<ProviderAccountRegistry>,
-    keychain: Arc<HeldTokens>,
+    _keychain_folder: TempDir,
+    keychain: Arc<CountingKeychain>,
     sign_in: Arc<ProviderSignInBroker>,
     registry: MethodRegistry,
 }
@@ -217,8 +221,9 @@ impl MethodInputs {
             Arc::clone(&log.writer),
             data_folder.path().to_path_buf(),
         ));
-        let held_tokens = Arc::new(HeldTokens::default());
-        let keychain: Arc<dyn SecretKeychain> = Arc::clone(&held_tokens) as _;
+        let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
+        let provider_tokens = Arc::new(CountingKeychain::new(keychain));
+        let keychain: Arc<dyn SecretKeychain> = Arc::clone(&provider_tokens) as _;
         let account_reader: Arc<dyn ProviderAccountReader> = Arc::new(ProviderAccounts::new(
             Arc::clone(&reads),
             Arc::clone(&keychain),
@@ -319,7 +324,8 @@ impl MethodInputs {
             _log: log,
             data_folder,
             accounts,
-            keychain: held_tokens,
+            _keychain_folder: keychain_folder,
+            keychain: provider_tokens,
             sign_in,
             registry: builder.freeze(),
         }
@@ -479,54 +485,9 @@ async fn a_token_registration_after_the_stop_mints_nothing() {
     assert_eq!(left, 0, "nothing is minted into the data folder");
 }
 
-// A re-supplied token the keychain refuses leaves the account as it was, its name included.
-// Killed by a re-supply that writes the new name before the token.
+// A refused resupply must leave both the registry label and the sealed token unchanged.
 #[tokio::test]
-async fn a_refused_token_resupply_leaves_the_name_as_it_was() {
-    let inputs =
-        MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
-    let account_id = inputs
-        .register_token_account()
-        .await
-        .account
-        .account_id()
-        .clone();
-    inputs.keychain.refuse_writes();
-
-    let answer = inputs
-        .registry
-        .dispatch(
-            request(
-                ProviderAccountRegister::DESCRIPTOR.method,
-                Some(&json!({
-                    "provider": first_provider().as_str(),
-                    "accountId": account_id.as_str(),
-                    "displayLabel": "Renamed",
-                    "billingMode": "subscription",
-                    "nonInteractiveToken": "a-fresh-token",
-                })),
-            ),
-            context(1),
-        )
-        .await;
-
-    assert!(answer.is_err(), "the refused token was accepted");
-    let stored = inputs
-        .accounts
-        .read(account_id)
-        .await
-        .expect("the account reads");
-    assert_eq!(
-        stored.display_label.as_ref().map(FreeFormText::as_str),
-        Some("Work")
-    );
-}
-
-// A re-supply to a name another account of the provider holds is refused before its token is
-// sealed, so the account keeps the token it had. Killed by a re-supply that replaces the token
-// before the rename is refused.
-#[tokio::test]
-async fn a_resupply_to_a_taken_name_leaves_the_old_token() {
+async fn a_refused_token_resupply_leaves_the_label_and_token() {
     let inputs =
         MethodInputs::new(Arc::new(ScriptedWakeHelper::new(WakeHelperStatus::Missing))).await;
     inputs.register_token_account().await;
@@ -541,28 +502,52 @@ async fn a_resupply_to_a_taken_name_leaves_the_old_token() {
             }),
         )
         .await;
+    let account_id = other.account.account_id();
 
-    let answer = inputs
-        .registry
-        .dispatch(
-            request(
-                ProviderAccountRegister::DESCRIPTOR.method,
-                Some(&json!({
-                    "provider": first_provider().as_str(),
-                    "accountId": other.account.account_id().as_str(),
-                    "displayLabel": "work",
-                    "billingMode": "subscription",
-                    "nonInteractiveToken": "a-fresh-token",
-                })),
-            ),
-            context(1),
-        )
-        .await;
-
-    assert!(answer.is_err(), "the taken name was accepted");
-    let held: Vec<String> = lock(&inputs.keychain.0).values().cloned().collect();
-    assert!(held.iter().any(|token| token == "the-other-pasted-token"));
-    assert!(!held.iter().any(|token| token == "a-fresh-token"));
+    for (label, keychain_refusal, code) in [
+        (
+            "Renamed",
+            Some(KeychainRefusalCause::Unavailable),
+            RefusalCode::ProviderAccountCredentialSealRefused,
+        ),
+        ("work", None, RefusalCode::ProviderAccountDisplayLabelTaken),
+    ] {
+        inputs.keychain.set_write_refusal(keychain_refusal);
+        let answer = inputs
+            .registry
+            .dispatch(
+                request(
+                    ProviderAccountRegister::DESCRIPTOR.method,
+                    Some(&json!({
+                        "provider": first_provider().as_str(),
+                        "accountId": account_id.as_str(),
+                        "displayLabel": label,
+                        "billingMode": "subscription",
+                        "nonInteractiveToken": "a-fresh-token",
+                    })),
+                ),
+                context(1),
+            )
+            .await;
+        let Err(DispatchError::Refused(refusal)) = answer else {
+            panic!("the resupply to {label} must be refused");
+        };
+        assert_eq!(refusal.code, code);
+        let stored = inputs
+            .accounts
+            .read(account_id.clone())
+            .await
+            .expect("the account reads");
+        assert_eq!(
+            stored.display_label.as_ref().map(FreeFormText::as_str),
+            Some("Home")
+        );
+        let token = read_sealed_token(inputs.keychain.inner(), account_id)
+            .await
+            .expect("the keychain reads")
+            .expect("the account keeps its token");
+        assert_eq!(token.expose_secret(), "the-other-pasted-token");
+    }
 }
 
 // The act a sign-in in flight refuses.

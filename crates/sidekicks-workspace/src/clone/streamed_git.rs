@@ -194,7 +194,7 @@ async fn read_stderr(
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use sidekicks_std::file::atomic_write::write_file_atomically;
     use tokio_util::sync::CancellationToken;
@@ -245,24 +245,25 @@ mod tests {
             OsStr::new("post-checkout"),
         ]);
         let mut stderr = String::new();
-        let started_at = Instant::now();
-
-        let ran = run_streamed_git(
-            &git,
-            None,
-            call,
-            &CancellationToken::new(),
-            &CancellationToken::new(),
-            |text| stderr.push_str(text),
+        let ran = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_streamed_git(
+                &git,
+                None,
+                call,
+                &CancellationToken::new(),
+                &CancellationToken::new(),
+                |text| stderr.push_str(text),
+            ),
         )
         .await;
-        let elapsed = started_at.elapsed();
-        // The waiter sees the stop file and ends, so it outlives nothing.
+        // Release the waiter even when the runner waited for EOF and timed out.
         std::fs::write(&stop_file, "").expect("the stop file is made");
 
-        let exit = ran.expect("the run is followed to its end");
+        let exit = ran
+            .expect("the run ends while the hook still holds its output")
+            .expect("the run is followed to its end");
         assert!(exit.has_succeeded);
         assert_eq!(stderr, "held\n");
-        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     }
 }

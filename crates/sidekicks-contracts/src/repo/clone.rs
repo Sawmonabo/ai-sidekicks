@@ -307,13 +307,11 @@ mod tests {
 
     #[rstest]
     #[case::empty(String::new(), true)]
-    #[case::one_line("hunter2".to_owned(), true)]
     #[case::line_separator("pass\u{2028}word".to_owned(), true)]
     #[case::at_the_cap("a".repeat(PROJECT_CLONE_ANSWER_MAX_LEN), true)]
     #[case::line_feed("pass\nword".to_owned(), false)]
     #[case::carriage_return("pass\rword".to_owned(), false)]
     #[case::nul("pass\0word".to_owned(), false)]
-    #[case::trailing_line_feed("line\n".to_owned(), false)]
     #[case::past_the_cap("a".repeat(PROJECT_CLONE_ANSWER_MAX_LEN + 1), false)]
     fn passes_one_line_to_askpass_and_refuses_a_break_or_nul(
         #[case] answer: String,

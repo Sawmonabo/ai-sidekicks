@@ -547,41 +547,21 @@ mod tests {
     use super::{AccountStore, AccountStoreError, SqlValue, open_account_file};
 
     #[test]
-    fn the_schema_is_built_once_and_its_references_hold() {
+    fn a_step_that_fails_leaves_none_of_its_writes() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("account.sqlite");
         let connection = open_account_file(&path).unwrap();
         AccountStore::execute(
             &connection,
-            "INSERT INTO users (id, display_name, identity_ref) VALUES (?1, ?2, ?3)",
-            &[
-                SqlValue::Text("first".to_owned()),
-                SqlValue::Text("Sam".to_owned()),
-                SqlValue::Text("handle".to_owned()),
-            ],
+            "INSERT INTO users (id, display_name, identity_ref) VALUES ('first', 'Sam', 'handle')",
+            &[],
         )
         .unwrap();
+
         drop(connection);
 
-        // Opening a file that holds the schema keeps its rows.
-        let connection = open_account_file(&path).unwrap();
-        let users: Vec<serde_json::Value> = connection.query("SELECT id FROM users", &[]).unwrap();
-        assert_eq!(users, vec![serde_json::json!({ "id": "first" })]);
-
-        let orphan = AccountStore::execute(
-            &connection,
-            "INSERT INTO machines (machine_id, user_id, public_key, key_algorithm, name, platform, \
-             service_version) VALUES ('m', 'nobody', x'00', 'ed25519', 'Desk', 'darwin', '1.0.0')",
-            &[],
-        );
-        assert!(orphan.is_err(), "a machine of no user is refused");
-    }
-
-    #[test]
-    fn a_step_that_fails_leaves_none_of_its_writes() {
-        let folder = tempfile::tempdir().unwrap();
-        let connection = open_account_file(&folder.path().join("account.sqlite")).unwrap();
-        let failed: Result<(), AccountStoreError> = connection.write_step(|store| {
+        let reopened = open_account_file(&path).unwrap();
+        let failed: Result<(), AccountStoreError> = reopened.write_step(|store| {
             for jti in ["first", "second"] {
                 AccountStore::execute(
                     store,
@@ -589,12 +569,25 @@ mod tests {
                     &[SqlValue::Text(jti.to_owned())],
                 )?;
             }
-            Err(AccountStoreError::Row(serde::de::Error::custom(
-                "the step refuses",
-            )))
+            AccountStore::execute(
+                store,
+                "INSERT INTO machines (machine_id, user_id, public_key, key_algorithm, name, \
+                 platform, service_version) VALUES ('m', 'nobody', x'00', 'ed25519', 'Desk', \
+                 'darwin', '1.0.0')",
+                &[],
+            )
         });
-        assert!(failed.is_err());
-        let rows: Vec<serde_json::Value> = connection
+        let Err(AccountStoreError::File(rusqlite::Error::SqliteFailure(error, _))) = failed else {
+            panic!("expected a SQLite constraint error, got {failed:?}");
+        };
+        assert_eq!(
+            error.extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+        );
+
+        let users: Vec<serde_json::Value> = reopened.query("SELECT id FROM users", &[]).unwrap();
+        assert_eq!(users, vec![serde_json::json!({ "id": "first" })]);
+        let rows: Vec<serde_json::Value> = reopened
             .query("SELECT jti FROM dpop_proof_jtis", &[])
             .unwrap();
         assert!(rows.is_empty(), "neither row was kept: {rows:?}");

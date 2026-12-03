@@ -317,9 +317,8 @@ mod tests {
             .expect("the watch reads");
     }
 
-    // Fails when a drain waits for an append, or does not hand back what was appended.
     #[tokio::test]
-    async fn file_append_watch_drains_without_waiting() {
+    async fn an_append_watch_drains_without_waiting_and_refuses_truncation() {
         let folder = tempfile::tempdir().expect("a scratch folder");
         let path = folder.path().join("output");
         let mut writer = fs::File::create(&path).expect("the file is made");
@@ -343,22 +342,6 @@ mod tests {
                 .expect("the file reads"),
             b"last"
         );
-    }
-
-    // Fails when a file cut shorter than what was read goes on being read from the old offset,
-    // which skips the bytes written at its new start.
-    #[tokio::test]
-    async fn file_append_watch_fails_once_its_file_is_truncated() {
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let path = folder.path().join("output");
-        let mut writer = fs::File::create(&path).expect("the file is made");
-        writer
-            .write_all(b"first ")
-            .expect("the first bytes are written");
-        let mut watch = FileAppendWatch::watch(&path)
-            .await
-            .expect("the file is watched");
-        let first = timeout(SEEN_WITHIN, watch.next_appended()).await;
 
         let (after_truncation, ()) =
             tokio::join!(timeout(SEEN_WITHIN, watch.next_appended()), async {
@@ -368,9 +351,6 @@ mod tests {
                 writer.write_all(b"x").expect("a new first byte is written");
             });
 
-        first
-            .expect("the first bytes in time")
-            .expect("the file reads");
         let failure = after_truncation
             .expect("the truncation is seen in time")
             .expect_err("the watch fails");

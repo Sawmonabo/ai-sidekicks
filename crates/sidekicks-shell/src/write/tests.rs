@@ -11,9 +11,10 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::TransportId;
 use sidekicks_platforms::Spawner;
+use sidekicks_terminal::test_support::KeepAllOutput;
 use sidekicks_terminal::{
-    CommandLine, OutputFilter, ScreenListener, ShellCommand, SpawnRequest, TerminalAnswers,
-    TerminalError, TerminalEvent, TerminalHandle, TerminalOutput, TerminalWriteError, Terminals,
+    CommandLine, ScreenListener, ShellCommand, SpawnRequest, TerminalAnswers, TerminalError,
+    TerminalEvent, TerminalHandle, TerminalOutput, TerminalWriteError, Terminals,
 };
 use tokio::runtime::Handle;
 
@@ -27,17 +28,6 @@ const SECOND_PANE: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0002";
 const PASTE: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0003";
 /// How long the program may take to show each line the test waits for.
 const OUTPUT_BOUND: Duration = Duration::from_secs(30);
-
-/// Keeps every byte of the output.
-struct KeepAllOutput;
-
-impl OutputFilter for KeepAllOutput {
-    fn filter(&mut self, chunk: &[u8], kept: &mut Vec<u8>) {
-        kept.extend_from_slice(chunk);
-    }
-
-    fn finish(&mut self, _kept: &mut Vec<u8>) {}
-}
 
 /// Hands the screen copy's answers to the shell's input, as the shell's own listener does.
 #[derive(Clone)]

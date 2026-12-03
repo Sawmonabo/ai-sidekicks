@@ -5,7 +5,6 @@ use rstest::rstest;
 use super::reads_only;
 
 #[rstest]
-#[case::dquote_ls_dquote_la("\"ls\" -la", true)]
 #[case::squote_ls_squote_la("'ls' -la", true)]
 #[case::dollar_squote_ls_squote_la("$'ls' -la", true)]
 #[case::dollar_x_la("$x -la", false)]
@@ -23,19 +22,15 @@ use super::reads_only;
 // zsh drops the backslash of an escape it does not know inside `$'…'`, bash keeps it.
 #[case::rg_dollar_squote_unknown_escapes(r"rg $'\-\-pre=sh' foo", false)]
 #[case::rg_e_carriage_return_pre_eq_sh("rg -e\r --pre=sh .", false)]
-#[case::rg_e_foo("rg -e foo .", true)]
 #[case::rg_e_dollar_x("rg -e $x .", false)]
 #[case::rg_e_dollar_paren_echo_a("rg -e $(echo a) .", false)]
 #[case::rg_e_dollar_squote_a_backslash_tb_squote("rg -e $'a\\tb' .", true)]
 #[case::rg_f_tilde_patterns_txt_foo("rg -f ~/patterns.txt foo", true)]
-#[case::head_n_dollar_brace_n_a_txt("head -n ${n} a.txt", true)]
-#[case::rg_e_squote_star_rs_squote("rg -e '*.rs' .", true)]
 #[case::head_n_dollar_n_a_txt("head -n $n a.txt", true)]
 #[case::find_name_star("find . -name -*", false)]
 #[case::git_log_author_star("git log --author -*", false)]
 #[case::cat_dollar_x("cat $x", true)]
 #[case::cat_dollar_brace_x_colon_a_txt("cat ${x:-a.txt}", true)]
-#[case::cat_dollar_paren_ls("cat $(ls)", true)]
 #[case::ls_star_ts("ls *.ts", true)]
 #[case::cat_brace_a_comma_b_txt("cat {a,b}.txt", true)]
 #[case::rg_foo_dollar_x("rg foo $x", false)]

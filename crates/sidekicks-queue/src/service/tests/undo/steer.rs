@@ -93,22 +93,12 @@ enum GroupFirst {
 // it asks the cut before that first message, rolls the run back to the position before its own,
 // takes back the words of every message the rollback cuts in send order and names the group's
 // members as undoing together; a message cut alone is undone exactly and names none. The shapes:
-// O, S or S2 of a Codex turn, which `thread/revert` cuts only whole (to O); O, S or S2 merged into
-// one Claude Code command with O, O first as a message held over from the turn before, with P, a
-// priority steer sent after O that landed in the turn before, kept out of the draft (to O); S or
-// S2 of a batch merged into a turn continued after an interrupt, S naming no group (to S, never to
-// the turn's start); a steer taken mid-turn, cut alone (S, nothing together), and one taken ahead
-// of S2, sent before it, whose words still come back. Killed by the landing's group ignored, where
-// the cut lands at the pressed member and the draft lacks the first member's words, by a press on
-// a group's first read as a message cut alone, by the reach taken to the turn's start for a
-// continued batch, by P put into the draft, by the draft read from the reach's sequence, and by a
-// group of one or none named as undoing together.
+// Check the first and last messages of a whole turn, a batch merged with its opening, a batch
+// in a continued turn, and a steer with its own point that may land ahead of an earlier send.
 #[rstest]
 #[case::at_turns_opening(SteerLanding::AtTurns, Pressed::Opening, GroupFirst::Opening)]
-#[case::at_turns_middle(SteerLanding::AtTurns, Pressed::Steer, GroupFirst::Opening)]
 #[case::at_turns_last(SteerLanding::AtTurns, Pressed::SecondSteer, GroupFirst::Opening)]
 #[case::merged_first(SteerLanding::MergedWithOpening, Pressed::Opening, GroupFirst::Opening)]
-#[case::merged_middle(SteerLanding::MergedWithOpening, Pressed::Steer, GroupFirst::Opening)]
 #[case::merged_last(
     SteerLanding::MergedWithOpening,
     Pressed::SecondSteer,

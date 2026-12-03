@@ -22,11 +22,10 @@ async fn repository_with_a_commit(git: &GitRunner) -> (tempfile::TempDir, PathBu
 }
 
 #[rstest]
-#[case::a_newline(br#""a\nb""#.as_slice(), Some(b"a\nb".as_slice()))]
 // Fails when an octal escape is read as a character rather than one byte of a UTF-8 name.
-#[case::the_octal_bytes_of_a_utf8_name(
-    br#""caf\303\251""#.as_slice(),
-    Some("café".as_bytes())
+#[case::utf8_and_a_newline(
+    br#""caf\303\251\nname""#.as_slice(),
+    Some("café\nname".as_bytes())
 )]
 // Fails when an escape git never writes is read as some byte instead of refused.
 #[case::an_unknown_escape(br#""a\qb""#.as_slice(), None)]

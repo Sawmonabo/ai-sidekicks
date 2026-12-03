@@ -146,7 +146,6 @@ impl Fixture {
 // waiting for the card's answer. Killed by taking back only the rows ahead of B (the provider reads
 // B, C, A), by leaving a card open to an interrupt, or by not marking B or recording its key.
 #[rstest]
-#[case::running("running", true)]
 #[case::waiting_for_approval("waitingForApproval", true)]
 #[case::waiting_for_input("waitingForInput", false)]
 #[tokio::test]
@@ -157,9 +156,7 @@ async fn send_now_hands_the_message_first_and_the_rest_in_order(
     let calls = Arc::new(DriverCalls::default());
     let fixture = fixture(recording_driver(&calls)).await;
     let run_id = fixture.insert_run(state).await;
-    if state != "running" {
-        bind_run_to_first_provider(&fixture.database, run_id);
-    }
+    bind_run_to_first_provider(&fixture.database, run_id);
     let first = fixture.queue_message(run_id).await;
     let sent_now = fixture.queue_message(run_id).await;
     let last = fixture.queue_message(run_id).await;

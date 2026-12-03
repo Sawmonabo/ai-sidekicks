@@ -533,25 +533,6 @@ mod tests {
         }
     }
 
-    fn run_queued(log: &SessionTestLog, run_id: RunId, parent_run_id: Option<RunId>) {
-        let mut payload = json!({
-            "sessionId": log.session_id,
-            "runId": run_id,
-            "runVersion": 0,
-            "newState": "queued",
-            "agentId": mint_uuid_v7().to_string(),
-            "admittedProviderAccountId": "account-1",
-        });
-        if let Some(parent_run_id) = parent_run_id {
-            payload["parentRunId"] = json!(parent_run_id);
-            payload["reachedBy"] = json!("providerSubagent");
-        }
-        log.write(
-            json!({ "type": "agent.run.queued", "payload": payload }),
-            None,
-        );
-    }
-
     fn position(sequence: i64) -> u64 {
         u64::try_from(sequence).expect("a sequence is not negative")
     }
@@ -572,7 +553,7 @@ mod tests {
         let log = SessionTestLog::new(schema_parts());
         let lead = log.run_id;
         let helper = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        run_queued(&log, lead, None);
+        log.run_queued(lead, None);
         let (asked, _) = log.write(
             json!({
                 "type": "user.message.sent",
@@ -587,7 +568,7 @@ mod tests {
             None,
         );
         let (planning, _) = log.piece("agent.message.sent", lead, "m1", None, "Planning.", AT);
-        run_queued(&log, helper, Some(lead));
+        log.run_queued(helper, Some(lead));
         let (call, _) = log.write(
             json!({
                 "type": "agent.toolCall.invoked",
@@ -677,7 +658,7 @@ mod tests {
     #[test]
     fn the_transcript_file_folds_a_held_call_as_the_brief_does() {
         let log = SessionTestLog::new(schema_parts());
-        run_queued(&log, log.run_id, None);
+        log.run_queued(log.run_id, None);
         let invoked = log.tool_row("agent.toolCall.invoked", "call-1", &json!({}), Some("{}"));
         log.tool_row(
             "agent.toolCall.backgrounded",

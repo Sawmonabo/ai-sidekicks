@@ -51,15 +51,18 @@ mod tests {
             & 0o777
     }
 
-    // An existing open folder is made private again, fresh nested folders are made private, and a
-    // folder made alone is private and refused where it exists. Killed by the private mode dropped
-    // from any make.
     #[test]
-    fn an_existing_open_folder_and_fresh_ones_all_end_private() {
+    fn private_folder_creation_only_changes_existing_permissions_when_asked() {
         let scratch = tempfile::tempdir().expect("a scratch folder");
         let existing = scratch.path().join("existing");
         fs::create_dir(&existing).expect("the existing folder is made");
         fs::set_permissions(&existing, Permissions::from_mode(0o755)).expect("the mode is set");
+        let child = existing.join("child");
+        create_missing_private_folders(&existing).expect("the existing folder is left");
+        create_missing_private_folders(&child).expect("the child is made");
+        assert_eq!(mode_of(&existing), 0o755);
+        assert_eq!(mode_of(&child), 0o700);
+
         let fresh = scratch.path().join("fresh");
         let nested = fresh.join("nested");
         let alone = scratch.path().join("alone");
@@ -76,22 +79,5 @@ mod tests {
             create_new_private_folder(&alone).map_err(|error| error.kind()),
             Err(io::ErrorKind::AlreadyExists)
         );
-    }
-
-    // A folder the person chose keeps its own mode, and only what is made under it is private.
-    // Killed by the mode set again on an existing folder and by the private mode dropped.
-    #[test]
-    fn an_existing_folder_keeps_its_mode_and_a_missing_child_is_made_private() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let existing = scratch.path().join("existing");
-        fs::create_dir(&existing).expect("the existing folder is made");
-        fs::set_permissions(&existing, Permissions::from_mode(0o755)).expect("the mode is set");
-        let child = existing.join("child");
-
-        create_missing_private_folders(&existing).expect("the existing folder is left");
-        create_missing_private_folders(&child).expect("the child is made");
-
-        assert_eq!(mode_of(&existing), 0o755);
-        assert_eq!(mode_of(&child), 0o700);
     }
 }

@@ -3,12 +3,9 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
-use rstest::rstest;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::{
-    EntryIdentity, FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts, VolumeId, file_facts,
-};
+use sidekicks_platforms::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts, VolumeId, file_facts};
 use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
 
 use super::{ShadowComparison, ShadowPlaces, compare_shadow, compare_shadow_prefix};
@@ -48,52 +45,8 @@ const RACY_COMPARISON: ShadowComparison = if FILE_CHANGE_TIMES_MAY_MISS_WRITES {
     ShadowComparison::Changed
 };
 
-// Kills a fact dropped from the compare, the racy rule removed for either time, a shadow with no
-// facts read as unchanged and a gone file read as unchanged.
-#[rstest]
-#[case::unchanged(Some, |facts, _| Some(facts), ShadowComparison::Unchanged)]
-#[case::size(
-    Some,
-    |facts: FileFacts, _| Some(FileFacts { size: facts.size + 1, ..facts }),
-    ShadowComparison::Changed
-)]
-#[case::modified(
-    Some,
-    |facts: FileFacts, _| Some(FileFacts { modified: facts.modified + 1, ..facts }),
-    ShadowComparison::Changed
-)]
-#[case::changed(
-    Some,
-    |facts: FileFacts, _| Some(FileFacts { changed: facts.changed + 1, ..facts }),
-    ShadowComparison::Changed
-)]
-#[case::identity(
-    Some,
-    |facts, other| Some(FileFacts { identity: other, ..facts }),
-    ShadowComparison::Changed
-)]
-#[case::link_count(
-    Some,
-    |facts: FileFacts, _| Some(FileFacts { link_count: facts.link_count + 1, ..facts }),
-    ShadowComparison::Changed
-)]
-#[case::no_facts_kept(|_| None, |facts, _| Some(facts), ShadowComparison::Changed)]
-#[case::gone(Some, |_, _| None, ShadowComparison::Changed)]
-#[case::racy_by_modified(
-    |facts| Some(FileFacts { modified: RACY, ..facts }),
-    |facts, _| Some(FileFacts { modified: RACY, ..facts }),
-    RACY_COMPARISON
-)]
-#[case::racy_by_changed(
-    |facts| Some(FileFacts { changed: RACY, ..facts }),
-    |facts, _| Some(FileFacts { changed: RACY, ..facts }),
-    RACY_COMPARISON
-)]
-fn a_shadow_is_unchanged_only_when_every_fact_holds_and_none_is_racy(
-    #[case] then: fn(FileFacts) -> Option<FileFacts>,
-    #[case] now: fn(FileFacts, EntryIdentity) -> Option<FileFacts>,
-    #[case] expected: ShadowComparison,
-) {
+#[test]
+fn a_shadow_is_unchanged_only_when_every_fact_holds_and_none_is_racy() {
     let scratch = tempfile::tempdir().expect("a scratch folder");
     let (first, second) = (scratch.path().join("first"), scratch.path().join("second"));
     fs::write(&first, b"first").expect("the first file is written");
@@ -102,19 +55,89 @@ fn a_shadow_is_unchanged_only_when_every_fact_holds_and_none_is_racy(
     let other = file_facts(&second)
         .expect("the second file's facts read")
         .identity;
-    let shadow = Shadow {
+    let mut shadow = Shadow {
         shadow_id: ShadowId::mint(),
         session_id: session_id(),
         path: recorded(&first),
         content: ShadowContent::NotKept {
             reason: NotKeptReason::TooLarge,
         },
-        facts: then(facts),
+        facts: Some(facts),
         taken_at: jiff::Timestamp::from_nanosecond(TAKEN_AT_NANOSECONDS).expect("an instant"),
         time_precision: Duration::from_secs(1),
     };
 
-    assert_eq!(compare_shadow(&shadow, now(facts, other)), expected);
+    assert_eq!(
+        compare_shadow(&shadow, Some(facts)),
+        ShadowComparison::Unchanged
+    );
+    for (changed_fact, now) in [
+        (
+            "size",
+            FileFacts {
+                size: facts.size + 1,
+                ..facts
+            },
+        ),
+        (
+            "modified",
+            FileFacts {
+                modified: facts.modified + 1,
+                ..facts
+            },
+        ),
+        (
+            "changed",
+            FileFacts {
+                changed: facts.changed + 1,
+                ..facts
+            },
+        ),
+        (
+            "identity",
+            FileFacts {
+                identity: other,
+                ..facts
+            },
+        ),
+        (
+            "link count",
+            FileFacts {
+                link_count: facts.link_count + 1,
+                ..facts
+            },
+        ),
+    ] {
+        assert_eq!(
+            compare_shadow(&shadow, Some(now)),
+            ShadowComparison::Changed,
+            "{changed_fact}"
+        );
+    }
+    assert_eq!(compare_shadow(&shadow, None), ShadowComparison::Changed);
+    shadow.facts = None;
+    assert_eq!(
+        compare_shadow(&shadow, Some(facts)),
+        ShadowComparison::Changed
+    );
+
+    for racy in [
+        FileFacts {
+            modified: RACY,
+            ..facts
+        },
+        FileFacts {
+            changed: RACY,
+            ..facts
+        },
+    ] {
+        shadow.facts = Some(racy);
+        assert_eq!(
+            compare_shadow(&shadow, Some(racy)),
+            RACY_COMPARISON,
+            "{racy:?}"
+        );
+    }
 }
 
 #[test]
@@ -139,7 +162,7 @@ fn a_coarse_timestamp_collision_requires_byte_evidence_before_saving_a_version()
     assert_eq!(before, after, "the modeled inode times collided");
     let taken_at = jiff::Timestamp::from_nanosecond(after.changed + 500_000_000)
         .expect("an instant near the file's write");
-    let mut shadow = Shadow {
+    let shadow = Shadow {
         shadow_id: ShadowId::mint(),
         session_id: session_id(),
         path: recorded(&path),
@@ -167,13 +190,6 @@ fn a_coarse_timestamp_collision_requires_byte_evidence_before_saving_a_version()
         compare_shadow_prefix(&shadow, scratch.path(), &mut empty_budget)
             .expect("no bytes are read"),
         ShadowComparison::Unverified,
-    );
-
-    let stable = settled(after);
-    shadow.facts = Some(stable);
-    assert_eq!(
-        compare_shadow(&shadow, Some(stable)),
-        ShadowComparison::Unchanged
     );
 }
 

@@ -358,51 +358,59 @@ mod tests {
     // as ended, the commands of an ended turn ended again; a refused interrupt and a service that
     // never answers fail. The route keeps the daemon's interrupt mark only where Codex stopped a
     // running turn, so any other end reads as the helper's own. Kills: the status not read (the
-    // interrupted case), a conversation Codex does not hold read as a failure (both `thread not
-    // found` cases), a session not live read as a failure (the not-live case), no deadline (the
+    // interrupted case), a conversation Codex does not hold read as a failure (the missing
+    // thread case), a session not live read as a failure (the not-live case), no deadline (the
     // silent case outlives the test's bound), the commands not ended after an interrupt or on an
     // ended turn (the commands list never comes in the running, completed and turn-ended-first
     // cases), the mark never set (the running case), the mark kept on any other answer or a failure
     // (every other case), and anything sent to the lead's conversation (something more is sent).
     #[rstest]
-    #[case::running(
+    #[case::stop_running(
         ServiceAnswer::Newest("inProgress"),
-        StopAnswer::Outcome(HelperStopOutcome::Interrupted)
+        StopAnswer::Outcome(HelperStopOutcome::Interrupted),
+        HelperStop::Stop
+    )]
+    #[case::interrupt_running(
+        ServiceAnswer::Newest("inProgress"),
+        StopAnswer::Outcome(HelperStopOutcome::Interrupted),
+        HelperStop::Interrupt
     )]
     #[case::interrupted(
         ServiceAnswer::Newest("interrupted"),
-        StopAnswer::Outcome(HelperStopOutcome::AlreadyInterrupted)
+        StopAnswer::Outcome(HelperStopOutcome::AlreadyInterrupted),
+        HelperStop::Stop
     )]
     #[case::completed(
         ServiceAnswer::Newest("completed"),
-        StopAnswer::Outcome(HelperStopOutcome::AlreadyEnded)
-    )]
-    #[case::no_turn_yet(
-        ServiceAnswer::ListRefused("thread helper-thread is not materialized yet"),
-        StopAnswer::Outcome(HelperStopOutcome::AlreadyEnded)
+        StopAnswer::Outcome(HelperStopOutcome::AlreadyEnded),
+        HelperStop::Stop
     )]
     #[case::thread_not_found(
         ServiceAnswer::ListRefused("thread not found: helper-thread"),
-        StopAnswer::Outcome(HelperStopOutcome::AlreadyEnded)
+        StopAnswer::Outcome(HelperStopOutcome::AlreadyEnded),
+        HelperStop::Stop
     )]
     #[case::turn_ended_first(
-    ServiceAnswer::InterruptRefused(-32600, "no active turn to interrupt"),
-    StopAnswer::Outcome(HelperStopOutcome::AlreadyEnded)
-)]
+        ServiceAnswer::InterruptRefused(-32600, "no active turn to interrupt"),
+        StopAnswer::Outcome(HelperStopOutcome::AlreadyEnded),
+        HelperStop::Stop
+    )]
     #[case::interrupt_failed(
-    ServiceAnswer::InterruptRefused(-32603, "internal error"),
-    StopAnswer::Refused
-)]
-    #[case::silent(ServiceAnswer::Silent, StopAnswer::PastDeadline)]
+        ServiceAnswer::InterruptRefused(-32603, "internal error"),
+        StopAnswer::Refused,
+        HelperStop::Stop
+    )]
+    #[case::silent(ServiceAnswer::Silent, StopAnswer::PastDeadline, HelperStop::Stop)]
     #[case::not_live(
         ServiceAnswer::NotLive,
-        StopAnswer::Outcome(HelperStopOutcome::AlreadyEnded)
+        StopAnswer::Outcome(HelperStopOutcome::AlreadyEnded),
+        HelperStop::Stop
     )]
     #[tokio::test(start_paused = true)]
     async fn a_helpers_stop_answers_from_its_newest_turn(
         #[case] service: ServiceAnswer,
         #[case] expected: StopAnswer,
-        #[values(HelperStop::Interrupt, HelperStop::Stop)] helper_stop_kind: HelperStop,
+        #[case] helper_stop_kind: HelperStop,
     ) {
         let mut session = TestCodexSession::start().await;
         let helper_run = new_run_id();

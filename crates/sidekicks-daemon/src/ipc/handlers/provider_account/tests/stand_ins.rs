@@ -1,17 +1,12 @@
-//! The stand-ins the method inputs are built from: an in-memory keychain, a status read that
-//! accepts every token, a usage record no test reads, no live session and a sign-in that never
-//! ends.
+//! The stand-ins the method inputs are built from: a status read that accepts every token, a
+//! usage record no test reads, no live session and a sign-in that never ends.
 
-use std::collections::BTreeMap;
 use std::error::Error;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::FutureExt as _;
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
-use secrecy::{ExposeSecret as _, SecretString};
-use sidekicks_contracts::keychain::KeychainRefusalCause;
+use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderSignInArm, ProviderSignInCancelStatus,
@@ -35,57 +30,8 @@ use sidekicks_provider::port::usage_sink::{
     MeteredUsage, PricedRequest, ProviderQuotaWindow, RecordedUsage, UsageSink,
 };
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
-use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
 
 use crate::orchestration::account_switch::SessionLevelMoves;
-
-// An in-memory keychain service that keeps every value written, until it is told to refuse
-// writes.
-#[derive(Default)]
-pub(super) struct HeldTokens(pub(super) Mutex<BTreeMap<String, String>>, AtomicBool);
-
-impl HeldTokens {
-    pub(super) fn refuse_writes(&self) {
-        self.1.store(true, Ordering::SeqCst);
-    }
-}
-
-impl SecretKeychain for HeldTokens {
-    fn write<'call>(
-        &'call self,
-        account: &'call str,
-        value: &'call SecretString,
-    ) -> BoxFuture<'call, Result<(), KeychainRefusal>> {
-        if self.1.load(Ordering::SeqCst) {
-            let refusal = KeychainRefusal::of_test_keychain(KeychainRefusalCause::Unavailable);
-            return async { Err(refusal) }.boxed();
-        }
-        lock(&self.0).insert(account.to_owned(), value.expose_secret().to_owned());
-        async { Ok(()) }.boxed()
-    }
-
-    fn read<'call>(
-        &'call self,
-        account: &'call str,
-    ) -> BoxFuture<'call, Result<Option<SecretString>, KeychainRefusal>> {
-        let held = lock(&self.0).get(account).cloned().map(SecretString::from);
-        async move { Ok(held) }.boxed()
-    }
-
-    fn remove<'call>(
-        &'call self,
-        account: &'call str,
-    ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
-        let removed = lock(&self.0).remove(account).is_some();
-        async move { Ok(removed) }.boxed()
-    }
-
-    fn accounts(&self) -> BoxFuture<'_, Result<Vec<String>, KeychainRefusal>> {
-        let accounts = lock(&self.0).keys().cloned().collect();
-        async move { Ok(accounts) }.boxed()
-    }
-}
 
 // A provider's status read that accepts every pasted token as an OAuth token.
 pub(super) struct AcceptingStatusRead;

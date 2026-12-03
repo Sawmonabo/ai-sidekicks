@@ -363,9 +363,10 @@ mod tests {
 
     #[rstest]
     #[case::last_segment(r"C:\Users\me\report.pdf", "report.pdf")]
-    #[case::posix_path("../../etc/passwd", "passwd")]
-    #[case::blank_last_segment("a/b/ ", "b")]
-    #[case::nul_and_bidi_override("evil\u{0}\u{202e}fdp.exe", "evilfdp.exe")]
+    #[case::relative_path_with_controls_and_blank_tail(
+        "../../evil\u{0}\u{202e}fdp.exe/ ",
+        "evilfdp.exe"
+    )]
     #[case::nothing_left("\u{200b}\u{0}", "attachment")]
     fn a_file_name_keeps_its_last_visible_segment(#[case] given: &str, #[case] expected: &str) {
         assert_eq!(normalize_file_name(given).as_str(), expected);

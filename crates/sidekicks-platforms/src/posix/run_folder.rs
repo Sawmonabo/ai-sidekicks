@@ -135,7 +135,6 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
 
-    use rstest::rstest;
     use serde::Deserialize;
 
     use super::{check_private_run_folder, create_private_run_folder, resolve_daemon_run_folder};
@@ -229,39 +228,19 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::open_to_the_group(0o750)]
-    #[case::open_to_others(0o701)]
-    fn refuses_a_folder_open_to_other_accounts(#[case] mode: u32) {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let folder = scratch.path().join("run");
-        fs::create_dir(&folder).expect("the folder is made");
-        fs::set_permissions(&folder, Permissions::from_mode(mode)).expect("the mode is set");
-
-        let refusal = check_private_run_folder(&folder).expect_err("an open folder is refused");
-
-        assert!(
-            matches!(
-                refusal,
-                RunFolderRefused::OpenToOthers { mode: refused, .. } if refused == mode
-            ),
-            "{refusal:?}"
-        );
-    }
-
     #[test]
-    fn admits_a_private_folder_and_refuses_a_link_to_it_and_a_file() {
+    fn a_run_folder_must_be_private_and_must_not_be_a_link_or_file() {
         let scratch = tempfile::tempdir().expect("a scratch folder");
         let folder = scratch.path().join("run");
-        fs::create_dir(&folder).expect("the folder is made");
-        fs::set_permissions(&folder, Permissions::from_mode(0o700)).expect("the mode is set");
+        create_private_run_folder(&folder).expect("a private run folder is made");
+        check_private_run_folder(&folder).expect("a private folder is admitted");
+
         let link = scratch.path().join("link");
         symlink(&folder, &link).expect("the link is made");
         let file = scratch.path().join("file");
         fs::write(&file, b"").expect("the file is made");
         fs::set_permissions(&file, Permissions::from_mode(0o600)).expect("the mode is set");
 
-        check_private_run_folder(&folder).expect("a private folder is admitted");
         let link_refusal = check_private_run_folder(&link).expect_err("a link is refused");
         let file_refusal = check_private_run_folder(&file).expect_err("a file is refused");
 
@@ -273,21 +252,22 @@ mod tests {
             matches!(file_refusal, RunFolderRefused::NotOwnFolder { .. }),
             "{file_refusal:?}"
         );
-    }
 
-    // Fails when the mode is set before the link is refused, so the link's target turns private.
-    #[test]
-    fn a_link_is_refused_and_its_target_keeps_its_mode() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let target = scratch.path().join("target");
-        fs::create_dir(&target).expect("the target is made");
-        fs::set_permissions(&target, Permissions::from_mode(0o755)).expect("the mode is set");
-        let link = scratch.path().join("link");
-        symlink(&target, &link).expect("the link is made");
+        for mode in [0o750, 0o701] {
+            fs::set_permissions(&folder, Permissions::from_mode(mode)).expect("the mode is set");
+            let refusal = check_private_run_folder(&folder).expect_err("an open folder is refused");
+            assert!(
+                matches!(
+                    refusal,
+                    RunFolderRefused::OpenToOthers { mode: refused, .. } if refused == mode
+                ),
+                "{refusal:?}"
+            );
+        }
 
         let refusal = create_private_run_folder(&link).expect_err("the link is refused");
 
         assert_eq!(refusal.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(mode_of(&target), 0o755);
+        assert_eq!(mode_of(&folder), 0o701);
     }
 }

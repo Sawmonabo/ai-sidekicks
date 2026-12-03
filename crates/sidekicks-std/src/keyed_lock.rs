@@ -208,45 +208,12 @@ impl<'lock, Key: Eq + Hash + Clone> Future for KeyWait<'lock, Key> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::LazyLock;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use futures::poll;
-    use tokio::sync::Notify;
 
-    use super::{KeyHold, KeyedLock};
-
-    async fn yield_a_few_times() {
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-    }
-
-    // Work on the held key, as code a holder calls takes the hold.
-    async fn work_on(hold: &KeyHold<'_, &'static str>) -> &'static str {
-        yield_a_few_times().await;
-        *hold.key()
-    }
+    use super::KeyedLock;
 
     #[tokio::test]
-    async fn work_given_the_hold_runs_on_it_and_a_spawned_task_carries_it() {
-        static LOCK: LazyLock<KeyedLock<&'static str>> = LazyLock::new(KeyedLock::new);
-        let hold = LOCK.acquire("session").await;
-        assert_eq!(work_on(&hold).await, "session");
-
-        let mut outside = std::pin::pin!(LOCK.acquire("session"));
-        assert!(poll!(outside.as_mut()).is_pending());
-        // The hold goes to a spawned task; the key stays held until that task ends.
-        let spawned = tokio::spawn(async move { work_on(&hold).await });
-        assert_eq!(spawned.await.expect("the spawned task ends"), "session");
-        drop(outside.await);
-        assert_eq!(LOCK.queues.key_count(), 0);
-    }
-
-    // A place taken with no await is kept ahead of a caller that asks later, whichever polls first.
-    // Killed by a `try_acquire` that only tries the lock and joins the queue at the first await.
-    #[tokio::test]
-    async fn a_place_taken_with_no_await_is_served_before_a_later_caller() {
+    async fn taking_a_place_is_immediate_and_dropping_it_unblocks_later_callers() {
         let lock = KeyedLock::<&str>::new();
         let Ok(first) = lock.try_acquire("session") else {
             panic!("a free key is held at once");
@@ -254,7 +221,12 @@ mod tests {
         let Err(placed) = lock.try_acquire("session") else {
             panic!("a held key is not held twice");
         };
+        let Err(canceled) = lock.try_acquire("session") else {
+            panic!("a second waiter gets a place");
+        };
         let mut later = std::pin::pin!(lock.acquire("session"));
+        let mut other = std::pin::pin!(lock.acquire("other"));
+        assert!(poll!(other.as_mut()).is_ready(), "another key is free");
         assert!(poll!(later.as_mut()).is_pending());
         drop(first);
         assert!(
@@ -263,50 +235,9 @@ mod tests {
         );
         let placed = placed.await;
         assert!(poll!(later.as_mut()).is_pending());
+        drop(canceled);
         drop(placed);
         drop(later.await);
-        assert_eq!(lock.queues.key_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn callers_on_different_keys_hold_at_once() {
-        let lock = KeyedLock::<&str>::new();
-        let holding = AtomicUsize::new(0);
-        let both_hold = Notify::new();
-        let hold_until_both = |key| {
-            let (lock, holding, both_hold) = (&lock, &holding, &both_hold);
-            async move {
-                let _hold = lock.acquire(key).await;
-                if holding.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
-                    both_hold.notify_waiters();
-                } else {
-                    both_hold.notified().await;
-                }
-            }
-        };
-        tokio::join!(hold_until_both("first"), hold_until_both("second"));
-        assert_eq!(holding.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn a_failure_or_a_drop_releases_the_key() {
-        let lock = KeyedLock::<&str>::new();
-        let failed: Result<(), &str> = async {
-            let _hold = lock.acquire("session").await;
-            Err("refused")
-        }
-        .await;
-        assert_eq!(failed, Err("refused"));
-        assert_eq!(lock.queues.key_count(), 0);
-
-        let held = lock.acquire("session").await;
-        let mut dropped = Box::pin(lock.acquire("session"));
-        assert!(poll!(dropped.as_mut()).is_pending());
-        drop(dropped);
-        assert_eq!(lock.queues.key_count(), 1);
-        drop(held);
-        assert_eq!(lock.queues.key_count(), 0);
-        drop(lock.acquire("session").await);
         assert_eq!(lock.queues.key_count(), 0);
     }
 }

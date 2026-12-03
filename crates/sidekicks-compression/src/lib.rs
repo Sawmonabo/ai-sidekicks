@@ -92,24 +92,14 @@ fn wire_length(length: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard, PoisonError};
-
-    /// Held by each test, since the tests run on parallel threads and share the module's buffers.
-    static BUFFERS: Mutex<()> = Mutex::new(());
-
-    /// Takes the buffers, even from a test that failed holding them, so each test reports its own
-    /// failure.
-    fn hold_buffers() -> MutexGuard<'static, ()> {
-        BUFFERS.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 
     fn plain_buffer() -> &'static mut [u8] {
-        // SAFETY: the caller holds `BUFFERS`, so no other test touches the buffer.
+        // SAFETY: only the test below touches the buffers, using one reference at a time.
         unsafe { core::slice::from_raw_parts_mut(plain_ptr(), PLAIN_CAPACITY) }
     }
 
     fn packed_buffer() -> &'static mut [u8] {
-        // SAFETY: the caller holds `BUFFERS`, so no other test touches the buffer.
+        // SAFETY: only the test below touches the buffers, using one reference at a time.
         unsafe { core::slice::from_raw_parts_mut(packed_ptr(), PACKED_CAPACITY) }
     }
 
@@ -128,8 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_a_full_chunk_of_multibyte_text_and_an_empty_chunk() {
-        let _buffers = hold_buffers();
+    fn the_chunk_codec_preserves_text_and_refuses_invalid_lengths_or_blocks() {
         let chunk = full_chunk_of_multibyte_text();
         assert_eq!(chunk.len(), PLAIN_CAPACITY);
 
@@ -153,11 +142,7 @@ mod tests {
             std::str::from_utf8(plain_buffer()).unwrap(),
             std::str::from_utf8(&chunk).unwrap()
         );
-    }
 
-    #[test]
-    fn fails_on_a_length_past_its_buffer_or_bytes_that_are_no_chunk() {
-        let _buffers = hold_buffers();
         assert_eq!(compress(wire_length(PLAIN_CAPACITY) + 1), u32::MAX);
         assert_eq!(decompress(wire_length(PACKED_CAPACITY) + 1), u32::MAX);
 

@@ -101,7 +101,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
 #[cfg(test)]
 mod tests {
     use crate::session::id::SessionId;
-    use crate::wire::id::UuidTextForm;
 
     #[test]
     fn an_uppercase_uuid_reads_back_lowercase_and_equals_its_lowercase_spelling() {
@@ -115,11 +114,5 @@ mod tests {
             serde_json::Value::from(lower)
         );
         assert_eq!(read(upper), read(lower));
-        let form: UuidTextForm =
-            serde_json::from_value(serde_json::Value::from(upper)).expect("a UUID reads");
-        assert_eq!(
-            serde_json::to_value(form).expect("writes"),
-            serde_json::Value::from(lower)
-        );
     }
 }

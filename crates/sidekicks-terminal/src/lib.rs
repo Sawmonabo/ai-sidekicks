@@ -13,6 +13,8 @@ mod pty;
 mod read_loop;
 mod screen;
 mod scrollback;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 use std::collections::HashMap;
 use std::error::Error;

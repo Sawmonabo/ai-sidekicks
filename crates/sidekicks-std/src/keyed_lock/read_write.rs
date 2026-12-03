@@ -97,8 +97,6 @@ mod tests {
 
     use super::KeyedReadWriteLock;
 
-    // Kills: a writer let in beside a reader, a reader let in beside a writer, a reader that asked
-    // after a waiting writer let in ahead of it, and a key's lock kept once no one holds it.
     #[tokio::test]
     async fn readers_share_a_key_a_writer_holds_it_alone_and_a_waiting_writer_comes_first() {
         let lock = KeyedReadWriteLock::<&str>::new();
@@ -121,23 +119,14 @@ mod tests {
             poll!(later_reader.as_mut()).is_pending(),
             "a writer holds alone"
         );
+        let held_count = lock.handle_count(&"session");
+        let mut canceled = Box::pin(lock.read("session"));
+        assert!(poll!(canceled.as_mut()).is_pending());
+        assert!(lock.handle_count(&"session") > held_count);
+        drop(canceled);
+        assert_eq!(lock.handle_count(&"session"), held_count);
         drop(written);
         drop(later_reader.await);
-        assert_eq!(lock.locks.key_count(), 0);
-    }
-
-    // Kills: a dropped wait that keeps the key's lock in the map.
-    #[tokio::test]
-    async fn a_wait_given_up_releases_its_place() {
-        let lock = KeyedReadWriteLock::<&str>::new();
-        let held = lock.write("session").await;
-        let held_count = lock.handle_count(&"session");
-        let mut dropped = Box::pin(lock.read("session"));
-        assert!(poll!(dropped.as_mut()).is_pending());
-        assert!(lock.handle_count(&"session") > held_count);
-        drop(dropped);
-        assert_eq!(lock.handle_count(&"session"), held_count);
-        drop(held);
         assert_eq!(lock.locks.key_count(), 0);
     }
 }

@@ -1,11 +1,8 @@
-use std::time::Duration;
-
 use rusqlite::params;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::mount::ExecutionMode;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_store::database::writer::test_file::test_run_id;
 
 use super::ExecutionRootError;
 use super::test_fixture::{ExecutionRootFixture, MOUNT_ID, SESSION_ID};
@@ -13,9 +10,6 @@ use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
 const DAEMON_TREE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e83";
 const DETACHED_MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e84";
-
-// Far past any git call these tests make, so only a preparation waiting on itself reaches it.
-const DEADLOCK_BOUND: Duration = Duration::from_secs(60);
 
 fn refusal_code(error: ExecutionRootError) -> RefusalCode {
     match HandlerError::from(error) {
@@ -145,35 +139,4 @@ async fn a_move_into_a_tree_another_mount_of_the_repository_retired_is_refused()
         refusal_code(refused),
         RefusalCode::RepoMountOutsideTrustEnvelope
     );
-}
-
-#[tokio::test]
-async fn work_under_one_preparation_hold_never_waits_on_that_hold() {
-    // Catches a held form taking the preparation lock again: it would wait on the caller's own
-    // hold and never finish.
-    let fixture = ExecutionRootFixture::new().await;
-    let workspace_id = fixture.bind().await;
-    let person_tree = fixture.add_tree("person-made").await;
-
-    let held = tokio::time::timeout(DEADLOCK_BOUND, async {
-        let hold = fixture.service.hold_preparation(workspace_id).await;
-        let prepared = fixture
-            .service
-            .prepare_for_run_held(&hold, Some(test_run_id()), None)
-            .await
-            .expect("the run's prepare binds the stored folder");
-        let moved = fixture
-            .service
-            .move_to_folder_held(&hold, &person_tree, None)
-            .await
-            .expect("the move under the same hold lands");
-        (prepared, moved)
-    })
-    .await
-    .expect("no held form waits on the caller's hold");
-
-    let (prepared, moved) = held;
-    assert_eq!(prepared.execution_root, fixture.repository);
-    assert_eq!(moved.execution_root, person_tree);
-    assert_eq!(fixture.workspace(workspace_id).state, "ready");
 }

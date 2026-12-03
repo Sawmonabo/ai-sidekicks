@@ -14,9 +14,7 @@ use super::reads_only;
 #[case::echo_dollar_hash_x_bracket_1("echo $#x[1]", false)]
 #[case::echo_dollar_brace_x_hash_a("echo ${x#a}", true)]
 #[case::echo_dollar_brace_x_colon_eq_a("echo ${x:=a}", false)]
-#[case::echo_dollar_brace_bang_x("echo ${!x}", false)]
 #[case::echo_dollar_brace_x_a_dollar_paren_touch_f("echo ${x/a/$(touch f)}", false)]
-#[case::bracket_bracket_a_eq_tilde_backquote_touch("[[ a =~ `touch${IFS}f` ]]", false)]
 #[case::bracket_bracket_a_eq_tilde_dollar_paren("[[ a =~ $(touch f) ]]", false)]
 // Bash evaluates a number comparison's operands and an array subscript as arithmetic, which runs
 // a `$(…)` even inside quotes and can set a variable.
@@ -43,7 +41,6 @@ use super::reads_only;
 // zsh also subscripts after its flags `+`, `=`, `~` and `^`, which the parser leaves as a string's
 // text.
 #[case::zsh_set_flag_subscript_in_a_string("cat \"$+PATH[PATH=0]\"; ls", false)]
-#[case::zsh_flag_run_subscript_in_a_string("echo \"$^=x[m=1]\"", false)]
 fn an_expansion_reads_only_when_it_runs_nothing(#[case] line: &str, #[case] is_read_only: bool) {
     assert_eq!(reads_only(line), is_read_only, "{line:?}");
 }

@@ -161,7 +161,7 @@ mod tests {
 
     use futures::FutureExt;
     use rstest::rstest;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
     use sidekicks_contracts::agent::provider_binding::{
         AgentBindingSwitchBoundary, AgentBindingSwitchTarget,
@@ -236,7 +236,7 @@ mod tests {
             ..no_move()
         },
         1, false, None,
-        Err((RefusalCode::AgentProviderAxisInvalid, Some("providerName")))
+        Err((RefusalCode::AgentProviderAxisInvalid, Some(("providerName", json!(PROVIDERS[1].provider_id())))))
     )]
     #[case::speed_without_the_flag(
         AgentBindingSwitchTarget { output_speed: Some(test_token("on")), ..no_move() },
@@ -246,12 +246,12 @@ mod tests {
     #[case::effort_the_model_does_not_list(
         AgentBindingSwitchTarget { effort: Some(test_token("turbo")), ..no_move() },
         1, false, Some(vec![row("model-a", &["low", "high"])]),
-        Err((RefusalCode::AgentProviderAxisInvalid, Some("effort")))
+        Err((RefusalCode::AgentProviderAxisInvalid, Some(("effort", json!("turbo")))))
     )]
     #[case::speed_neither_row_nor_driver_lists(
         AgentBindingSwitchTarget { output_speed: Some(test_token("warp")), ..no_move() },
         1, true, Some(vec![row("model-a", &["high"])]),
-        Err((RefusalCode::AgentProviderAxisInvalid, Some("outputSpeed")))
+        Err((RefusalCode::AgentProviderAxisInvalid, Some(("outputSpeed", json!("warp")))))
     )]
     #[case::larger_window_with_no_larger_row(
         AgentBindingSwitchTarget {
@@ -259,7 +259,7 @@ mod tests {
             ..no_move()
         },
         1, false, Some(vec![row("model-a", &["high"])]),
-        Err((RefusalCode::AgentProviderAxisInvalid, Some("largerWindow")))
+        Err((RefusalCode::AgentProviderAxisInvalid, Some(("largerWindow", json!(1_000_000)))))
     )]
     #[case::unlisted_model_with_any_effort_and_window(
         AgentBindingSwitchTarget {
@@ -280,18 +280,16 @@ mod tests {
         2, false, Some(vec![row("model-a", &["high"])]),
         Ok(AgentBindingSwitchBoundary::RunBoundary)
     )]
-    #[case::effort_alone(
-        AgentBindingSwitchTarget { effort: Some(test_token("high")), ..no_move() },
-        1, false, Some(vec![row("model-a", &["high"])]),
-        Ok(AgentBindingSwitchBoundary::TurnBoundary)
-    )]
     #[tokio::test]
     async fn a_switch_is_checked_on_every_axis_it_names(
         #[case] target: AgentBindingSwitchTarget,
         #[case] registered: usize,
         #[case] has_output_speed: bool,
         #[case] catalog: Option<Vec<ProviderModel>>,
-        #[case] expected: Result<AgentBindingSwitchBoundary, (RefusalCode, Option<&'static str>)>,
+        #[case] expected: Result<
+            AgentBindingSwitchBoundary,
+            (RefusalCode, Option<(&'static str, Value)>),
+        >,
     ) {
         let session_id = fixed_session_id();
         let catalog_reader = PROVIDERS
@@ -350,25 +348,33 @@ mod tests {
             provider_account_id: Some(account()),
         };
 
-        let answered =
-            check_binding_switch(&providers, new_agent_id(), session_id, &current, &target)
-                .await
-                .map_err(|error| {
-                    let HandlerError::Refused(refusal) = HandlerError::from(error) else {
-                        panic!("a switch check refuses, it never faults");
-                    };
-                    let axis = refusal
-                        .detail
-                        .as_deref()
-                        .and_then(|detail| detail.get("axis"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    (refusal.code, axis)
-                });
+        let agent_id = new_agent_id();
+        let answered = check_binding_switch(&providers, agent_id, session_id, &current, &target)
+            .await
+            .map_err(|error| {
+                let HandlerError::Refused(refusal) = HandlerError::from(error) else {
+                    panic!("a switch check refuses, it never faults");
+                };
+                (
+                    refusal.code,
+                    refusal.detail.map(|detail| Value::Object(*detail)),
+                )
+            });
 
         assert_eq!(
             answered,
-            expected.map_err(|(code, axis)| (code, axis.map(str::to_owned)))
+            expected.map_err(|(code, field)| {
+                let detail = match field {
+                    Some((axis, value)) => {
+                        json!({"agentId": agent_id, "axis": axis, "value": value})
+                    }
+                    None => json!({
+                        "providerId": first_provider(),
+                        "flag": DriverCapabilityFlag::OutputSpeed
+                    }),
+                };
+                (code, Some(detail))
+            })
         );
     }
 

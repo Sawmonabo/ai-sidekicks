@@ -1,7 +1,6 @@
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
-use rstest::rstest;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 
 use super::{CodexCompletedResponse, read_codex_completed_responses};
@@ -188,59 +187,53 @@ fn a_mixed_export_yields_its_one_completed_response_and_logs_it_without_identity
     );
 }
 
-// Killed by taking a string count through a whole `parse::<u64>`, which reads `+12`, by casting a
-// negative integer, by a refusal that logs its value and by keeping the record with its bad count
-// dropped.
-#[rstest]
-#[case::input_absent_beside_output("input_token_count", None, None)]
-#[case::a_negative_output(
-    "output_token_count",
-    Some(Value::StringValue("-5".to_owned())),
-    Some("-5")
-)]
-#[case::a_signed_input(
-    "input_token_count",
-    Some(Value::StringValue("+12".to_owned())),
-    Some("+12")
-)]
-#[case::a_fractional_total(
-    "tool_token_count",
-    Some(Value::StringValue("1.5".to_owned())),
-    Some("1.5")
-)]
-#[case::a_negative_integer_cached("cached_token_count", Some(Value::IntValue(-1)), Some("-1"))]
-#[case::a_word_for_reasoning(
-    "reasoning_token_count",
-    Some(Value::StringValue("abc".to_owned())),
-    Some("abc")
-)]
-#[case::model_absent("model", None, None)]
-#[case::conversation_absent("conversation.id", None, None)]
-fn a_malformed_record_is_refused_whole_its_field_named_and_its_value_never(
-    #[case] field: &str,
-    #[case] replacement: Option<Value>,
-    #[case] bad_value: Option<&str>,
-) {
-    let mut attributes: Vec<KeyValue> = completed_response_attributes(THREAD, &COUNTS)
-        .into_iter()
-        .filter(|attribute| attribute.key != field)
-        .collect();
-    if let Some(value) = replacement {
-        attributes.push(attribute(field, value));
-    }
-    let resource = one_resource(vec![vec![codex_record(attributes)]]);
+// Every malformed record is discarded, with the faulted field and no raw attribute value
+// carried into diagnostics.
+#[test]
+fn malformed_telemetry_records_are_refused_whole_without_logging_values() {
+    let cases = [
+        ("input_token_count", None, None),
+        ("model", None, None),
+        ("conversation.id", None, None),
+        (
+            "input_token_count",
+            Some(Value::StringValue("+12509".to_owned())),
+            Some("+12509"),
+        ),
+        (
+            "cached_token_count",
+            Some(Value::IntValue(-11359)),
+            Some("-11359"),
+        ),
+        (
+            "reasoning_token_count",
+            Some(Value::StringValue("private-text".to_owned())),
+            Some("private-text"),
+        ),
+    ];
+    let records = cases.iter().map(|(field, replacement, _)| {
+        let mut attributes = completed_response_attributes(THREAD, &COUNTS);
+        attributes.retain(|attribute| attribute.key != *field);
+        if let Some(value) = replacement {
+            attributes.push(attribute(field, value.clone()));
+        }
+        codex_record(attributes)
+    });
+    let resource = one_resource(vec![records.collect()]);
     let recorded = RecordedEvents::default();
     let mut responses = Vec::new();
     recorded.record_during(|| responses = read_codex_completed_responses(&resource, None));
 
     assert!(responses.is_empty(), "{responses:?}");
-    assert_eq!(recorded.counters(), [REFUSED_COUNTER]);
+    assert_eq!(recorded.counters(), vec![REFUSED_COUNTER; cases.len()]);
     assert_eq!(
         recorded.field_on(REFUSED_COUNTER, "details"),
-        [format!("{{\"field\":\"{field}\"}}")]
+        cases
+            .each_ref()
+            .map(|(field, _, _)| format!("{{\"field\":\"{field}\"}}"))
     );
-    if let Some(bad_value) = bad_value {
-        let texts = recorded.texts();
+    let texts = recorded.texts();
+    for bad_value in cases.into_iter().filter_map(|(_, _, value)| value) {
         assert!(
             texts.iter().all(|text| !text.contains(bad_value)),
             "{texts:?}"

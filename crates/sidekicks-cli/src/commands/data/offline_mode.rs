@@ -120,52 +120,47 @@ mod tests {
 
     use super::run_offline_mode;
 
-    // Runs a stand-in for the daemon's program that prints `standard_output` and exits with
-    // `exit_code`, and answers how `run_offline_mode` failed.
-    async fn run_stand_in(standard_output: String, exit_code: u8) -> anyhow::Error {
+    // The installer can trust a reported refusal to have put its changes back. If the process
+    // exits without a reply, the installer must restore the prior state itself.
+    #[tokio::test]
+    async fn only_a_reported_offline_refusal_is_the_services_answer() {
+        let refusal = serde_json::to_string(&DaemonModeOutcome::<()>::failed(
+            "the keychain is locked".to_owned(),
+        ))
+        .expect("the refusal is written as JSON");
         let folder = tempfile::tempdir().expect("a scratch folder is made");
         let program = write_stand_in_program(
             folder.path(),
             "daemon",
             &StandInProgram {
-                answers_by_argument: Vec::new(),
+                answers_by_argument: vec![(
+                    "refused".to_owned(),
+                    StandInAnswer {
+                        standard_output: refusal,
+                        exit_code: 1,
+                        ..StandInAnswer::default()
+                    },
+                )],
                 otherwise: StandInAnswer {
-                    standard_output,
-                    exit_code,
-                    argument_record: None,
+                    exit_code: 3,
                     ..StandInAnswer::default()
                 },
                 first_call_wait: None,
             },
         )
         .expect("the stand-in is written");
-        run_offline_mode(&program, Vec::new())
-            .await
-            .expect_err("the stand-in's run fails")
-    }
 
-    // The mode's own refusal is the service's answer, which the install reads as a move the mode
-    // put back itself. Killed by reading the printed refusal as anything but `Remote`.
-    #[tokio::test]
-    async fn a_mode_that_answers_its_refusal_fails_as_the_services_answer() {
-        let refusal = serde_json::to_string(&DaemonModeOutcome::<()>::failed(
-            "the keychain is locked".to_owned(),
-        ))
-        .expect("the refusal is written as JSON");
-        let failure = run_stand_in(refusal, 1).await;
+        let failure = run_offline_mode(&program, vec!["refused".into()])
+            .await
+            .expect_err("the mode refused");
         assert!(
             matches!(failure.downcast_ref::<ClientError>(), Some(ClientError::Remote(remote))
                 if remote.message == "the keychain is locked"),
             "{failure:?}"
         );
-    }
-
-    // A program that ended with no answer did not put anything back, so its failure must not read
-    // as the mode's own refusal. Killed by mapping the unread answer to `Remote`, and by a failure
-    // that drops how the program ended.
-    #[tokio::test]
-    async fn a_mode_that_ends_with_no_answer_fails_naming_its_ending() {
-        let failure = run_stand_in(String::new(), 3).await;
+        let failure = run_offline_mode(&program, Vec::new())
+            .await
+            .expect_err("the mode exited without an answer");
         assert!(
             !failure
                 .chain()

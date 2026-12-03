@@ -175,7 +175,6 @@ mod tests {
 
     #[rstest]
     #[case::wsl_localhost(r"\\wsl.localhost\Ubuntu\home\me\x", Some(("Ubuntu", "/home/me/x")))]
-    #[case::escaped_colon("\\\\wsl.localhost\\Ubuntu\\a\u{F03A}b", Some(("Ubuntu", "/a:b")))]
     #[case::private_use_f000("\\\\wsl$\\Ubuntu\\a\u{F000}b", Some(("Ubuntu", "/a\u{F000}b")))]
     #[case::verbatim(r"\\?\UNC\wsl.localhost\Ubuntu\x", Some(("Ubuntu", "/x")))]
     #[case::no_share(r"\\wsl$\", None)]

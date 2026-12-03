@@ -201,7 +201,6 @@ impl WorkflowResultsPoster {
 mod tests {
     use std::sync::Arc;
 
-    use rstest::rstest;
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use sidekicks_contracts::session::id::SessionId;
@@ -216,7 +215,7 @@ mod tests {
     };
     use sidekicks_store::events::session::followers::SessionEventFollowers;
 
-    use super::WorkflowResultsPoster;
+    use super::{WorkflowResultsPostError, WorkflowResultsPoster};
     use crate::test_rows::{insert_run, insert_workflow_version};
 
     const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e50";
@@ -280,40 +279,51 @@ mod tests {
             .expect("the log reads")
     }
 
-    /// A finished run, a failed one that ended among them, posts one results event into the
-    /// asking session's log, naming that session, the run and the summary line handed; the run's
-    /// own session's log gets none. Mutations: draft the event for the run's own session; name the
-    /// run's session in the payload; refuse every failed run; drop the summary.
-    #[rstest]
-    #[case::succeeded_with_a_summary(WorkflowRunStatus::Succeeded, Some("Shipped three fixes."))]
-    #[case::canceled(WorkflowRunStatus::Canceled, None)]
-    #[case::crashed(WorkflowRunStatus::Crashed, None)]
-    #[case::failed_and_ended(WorkflowRunStatus::Failed, None)]
     #[tokio::test]
-    async fn a_finished_run_posts_once_into_the_asking_sessions_log(
-        #[case] status: WorkflowRunStatus,
-        #[case] summary: Option<&str>,
-    ) {
+    async fn a_failed_run_posts_into_the_asking_sessions_log_only_after_it_ends() {
         let database = TestDatabase::new(crate::schema::schema_parts());
         let (poster, rows) = open_poster(&database).await;
-        insert_run(&rows, RUN_ID, VERSION_ID, status, STARTED, Some(ENDED));
+        insert_run(
+            &rows,
+            RUN_ID,
+            VERSION_ID,
+            WorkflowRunStatus::Failed,
+            STARTED,
+            None,
+        );
 
+        let refused = poster.post(run_id(), asking_session_id(), None).await;
+        assert!(matches!(
+            refused,
+            Err(WorkflowResultsPostError::Unfinished { workflow_run_id }) if workflow_run_id == run_id()
+        ));
+        assert!(posted_events(&rows).is_empty());
+
+        rows.execute(
+            "UPDATE workflow_runs SET finished_at = ?1 WHERE id = ?2",
+            [ENDED, RUN_ID],
+        )
+        .expect("the run ends");
+        let summary = "One step failed.";
         poster
             .post(
                 run_id(),
                 asking_session_id(),
-                summary.map(|line| NonEmptyText::new(line.to_owned()).expect("the test's summary")),
+                Some(NonEmptyText::new(summary.to_owned()).expect("the test's summary")),
             )
             .await
             .expect("a finished run's results post");
 
-        let mut payload = json!({ "sessionId": ASKING_SESSION_ID, "workflowRunId": RUN_ID });
-        if let Some(summary) = summary {
-            payload["summary"] = json!(summary);
-        }
         assert_eq!(
             posted_events(&rows),
-            vec![(ASKING_SESSION_ID.to_owned(), payload)]
+            vec![(
+                ASKING_SESSION_ID.to_owned(),
+                json!({
+                    "sessionId": ASKING_SESSION_ID,
+                    "workflowRunId": RUN_ID,
+                    "summary": summary,
+                }),
+            )]
         );
     }
 }

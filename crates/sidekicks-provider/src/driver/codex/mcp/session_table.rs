@@ -218,7 +218,6 @@ fn is_kept_by_codex(name: &str) -> bool {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use rstest::rstest;
     use serde_json::{Map, Value, json};
     use sidekicks_contracts::mcp::server::McpServerBindingRef;
 
@@ -363,97 +362,50 @@ mod tests {
         })
     }
 
-    // Each row of the table the call sends, against the call's own read. Killed by dropping a
-    // loaded server the session leaves out (it stays on in the person's config), by sending a
-    // loaded server as a `url` on the daemon's route, by leaving out the entry of a switched-on
-    // server the read does not load, by a copy fork whose table is empty or reaches a server, by
-    // comparing a `local` binding's root with the worktree in place of its repository, by
-    // switching a `local` or `project` binding on outside its root, by a daemon entry that
-    // leaves out the spawn's `Authorization` header, which the route then refuses, or Codex's
-    // `approve`, 300 s or the up-front loading, and by an empty deferred entry while the daemon
-    // lists no deferred group, and by a hooks entry Codex could start without, show the model or
-    // time out before a held hook.
-    #[rstest]
-    #[case::left_out_and_switched_off(
-        vec![switched(user("github"), false)],
-        &["github", "notes"],
-        false,
-        json!({
-            "github": { "enabled": false },
-            "notes": { "enabled": false },
-            "sidekicks": daemon_entry(),
-            "sidekicks_hooks": hooks_entry(),
-        })
-    )]
-    #[case::loaded_and_switched_on(
-        vec![switched(user("github"), true)],
-        &["github"],
-        false,
-        json!({
-            "github": { "enabled": true },
-            "sidekicks": daemon_entry(),
-            "sidekicks_hooks": hooks_entry(),
-        })
-    )]
-    #[case::switched_on_and_unloaded(
-        vec![switched(user("docs"), true)],
-        &["github"],
-        false,
-        json!({
-            "github": { "enabled": false },
-            "docs": { "command": "docs-server", "args": ["--stdio"], "enabled": true },
-            "sidekicks": daemon_entry(),
-            "sidekicks_hooks": hooks_entry(),
-        })
-    )]
-    #[case::copy_fork(
-        vec![switched(user("github"), true), switched(user("docs"), true)],
-        &["github", "notes"],
-        true,
-        json!({ "github": { "enabled": false }, "notes": { "enabled": false } })
-    )]
-    #[case::emulated_local_from_a_linked_worktree(
-        vec![switched(local("notes", REPOSITORY), true)],
-        &["notes"],
-        false,
-        json!({
-            "notes": { "enabled": true },
-            "sidekicks": daemon_entry(),
-            "sidekicks_hooks": hooks_entry(),
-        })
-    )]
-    #[case::emulated_local_elsewhere(
-        vec![switched(local("notes", "/work/other"), true)],
-        &["notes"],
-        false,
-        json!({
-            "notes": { "enabled": false },
-            "sidekicks": daemon_entry(),
-            "sidekicks_hooks": hooks_entry(),
-        })
-    )]
-    #[case::project_elsewhere(
-        vec![
-            switched(project("notes", "/work/other"), true),
-            switched(project("docs", "/work/other"), true),
-        ],
-        &["notes"],
-        false,
-        json!({
-            "notes": { "enabled": false },
-            "sidekicks": daemon_entry(),
-            "sidekicks_hooks": hooks_entry(),
-        })
-    )]
-    fn the_table_switches_each_server_against_the_calls_own_read(
-        #[case] tool_servers: Vec<SessionToolServer>,
-        #[case] loaded_names: &[&str],
-        #[case] is_copy_fork: bool,
-        #[case] table: Value,
-    ) {
+    #[test]
+    fn a_linked_worktree_switches_only_servers_enabled_for_its_repository() {
+        let tool_servers = [
+            switched(user("github"), true),
+            switched(user("disabled"), false),
+            switched(user("docs"), true),
+            switched(local("local", REPOSITORY), true),
+            switched(local("foreign-local", "/work/other"), true),
+            switched(project("foreign-project", "/work/other"), true),
+            switched(project("foreign-unloaded", "/work/other"), true),
+        ];
+        let loaded = loaded(&[
+            "github",
+            "disabled",
+            "omitted",
+            "local",
+            "foreign-local",
+            "foreign-project",
+        ]);
+
         assert_eq!(
-            compose(&tool_servers, &loaded(loaded_names), is_copy_fork),
-            table
+            compose(&tool_servers, &loaded, false),
+            json!({
+                "github": { "enabled": true },
+                "disabled": { "enabled": false },
+                "omitted": { "enabled": false },
+                "docs": { "command": "docs-server", "args": ["--stdio"], "enabled": true },
+                "local": { "enabled": true },
+                "foreign-local": { "enabled": false },
+                "foreign-project": { "enabled": false },
+                "sidekicks": daemon_entry(),
+                "sidekicks_hooks": hooks_entry(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_copy_fork_disables_loaded_servers_without_sending_others() {
+        let tool_servers = [switched(user("github"), true), switched(user("docs"), true)];
+        let loaded = loaded(&["github", "notes"]);
+
+        assert_eq!(
+            compose(&tool_servers, &loaded, true),
+            json!({ "github": { "enabled": false }, "notes": { "enabled": false } })
         );
     }
 

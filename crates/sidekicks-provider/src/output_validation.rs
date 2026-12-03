@@ -114,16 +114,13 @@ fn is_free_form_text<const MAX: usize>(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-
     use super::is_canonical_semver;
 
-    #[rstest]
-    #[case::prerelease("1.2.3-beta.1", true)]
-    #[case::largest_safe_major("9007199254740991.0.0", true)]
-    #[case::build_metadata("1.2.3+b", false)]
-    #[case::major_past_safe_integer("9007199254740992.0.0", false)]
-    fn a_version_is_kept_only_in_its_canonical_form(#[case] token: &str, #[case] is_kept: bool) {
-        assert_eq!(is_canonical_semver(token), is_kept, "{token}");
+    #[test]
+    fn a_version_is_kept_only_in_its_canonical_form() {
+        assert!(is_canonical_semver("1.2.3-beta.1"));
+        assert!(is_canonical_semver("9007199254740991.0.0"));
+        assert!(!is_canonical_semver("1.2.3+b"));
+        assert!(!is_canonical_semver("9007199254740992.0.0"));
     }
 }

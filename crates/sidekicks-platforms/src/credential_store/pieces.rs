@@ -195,11 +195,8 @@ mod tests {
             .map(|value| value.expose_secret().to_owned())
     }
 
-    /// A value past one entry round-trips equal over three entries; the item's listing names its
-    /// account alone while the erase's listing names the pieces too. Mutations: write the value as
-    /// one entry; list the pieces as accounts.
     #[test]
-    fn a_value_past_one_entry_round_trips_as_pieces_listed_only_for_the_erase() {
+    fn a_split_credential_round_trips_and_removal_erases_every_piece() {
         let store = capped(CredentialStore::in_memory());
         let value = value_of(6 * 1024, "0123456789abcdef");
         store
@@ -224,6 +221,10 @@ mod tests {
             })
             .count();
         assert_eq!(pieces, 2);
+
+        assert!(store.remove(SERVICE, ACCOUNT).expect("the item is removed"));
+        assert_eq!(held_accounts(&store), Vec::<String>::new());
+        assert_eq!(read_text(&store), None);
     }
 
     /// A rewrite refused at its head leaves the old value readable, and a later shorter rewrite
@@ -297,18 +298,5 @@ mod tests {
         for text in written {
             assert!(!text.contains("0123456789abcdef"), "{text}");
         }
-    }
-
-    /// Removing an item removes its head and every piece. Mutation: remove the head alone.
-    #[test]
-    fn a_removed_item_leaves_no_head_and_no_piece() {
-        let store = capped(CredentialStore::in_memory());
-        store
-            .write(SERVICE, ACCOUNT, &value_of(6 * 1024, "0123456789abcdef"))
-            .expect("the item is written");
-
-        assert!(store.remove(SERVICE, ACCOUNT).expect("the item is removed"));
-        assert_eq!(held_accounts(&store), Vec::<String>::new());
-        assert_eq!(read_text(&store), None);
     }
 }

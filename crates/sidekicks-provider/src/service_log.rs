@@ -211,8 +211,6 @@ mod tests {
     use std::fmt::Write as _;
     use std::io::Write as _;
 
-    use rstest::rstest;
-
     use super::{
         PREVIOUS_LOG_TAIL_BYTES, cap_provider_service_log, is_provider_service_log_file_name,
         open_provider_service_log, previous_log_file,
@@ -278,16 +276,17 @@ mod tests {
         );
     }
 
-    // Fails when the expiry's match takes another file in `logs/`, or misses a tail.
-    #[rstest]
-    #[case::a_log("first-service-0123456789abcdef.log", true)]
-    #[case::its_tail("second-provider-service-0123456789abcdef.previous.log", true)]
-    #[case::a_tail_being_written("first-service-0123456789abcdef.previous.log.tmp", true)]
-    #[case::the_daemon_log("service-2026-10-12T21-05-48-642.log", false)]
-    fn provider_service_log_file_names_are_the_logs_and_their_tails(
-        #[case] file_name: &str,
-        #[case] is_service_log: bool,
-    ) {
-        assert_eq!(is_provider_service_log_file_name(file_name), is_service_log);
+    #[test]
+    fn provider_log_expiry_stays_within_the_providers_files() {
+        for file in [
+            "first-service-0123456789abcdef.log",
+            "second-provider-service-0123456789abcdef.previous.log",
+            "first-service-0123456789abcdef.previous.log.tmp",
+        ] {
+            assert!(is_provider_service_log_file_name(file), "{file}");
+        }
+        assert!(!is_provider_service_log_file_name(
+            "service-2026-10-12T21-05-48-642.log"
+        ));
     }
 }

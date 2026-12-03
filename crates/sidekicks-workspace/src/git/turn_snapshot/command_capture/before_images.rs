@@ -237,11 +237,9 @@ fn read_bytes(id: &GitObjectId, answer: &ObjectAnswer, bound: u64) -> Option<u64
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use rstest::rstest;
     use sidekicks_contracts::repo::git_reads::GitObjectId;
     use sidekicks_std::keyed_lock::KeyedLock;
 
@@ -270,27 +268,18 @@ mod tests {
         read
     }
 
-    // A 40-digit id with a two-digit size answers in the size plus 50 bytes, so each of these
-    // sizes costs itself plus 50. Fails when a group passes the bound, a blob is dropped or
-    // repeated at a group's edge, or a missing or over-bound blob counts toward its group.
-    #[rstest]
-    #[case::every_blob_in_one_group(&[Some(10), Some(20), Some(30)], 300, &[(0, 3)])]
-    #[case::a_group_closes_at_the_bound(&[Some(10), Some(20), Some(30)], 130, &[(0, 2), (2, 3)])]
-    #[case::a_blob_alone_fills_a_group(&[Some(10), Some(10), Some(10)], 60, &[(0, 1), (1, 2), (2, 3)])]
-    #[case::an_over_bound_blob_between_two(&[Some(10), Some(99), Some(20)], 130, &[(0, 3)])]
-    #[case::missing_blobs(&[Some(10), None, Some(20), None, Some(30)], 130, &[(0, 4), (4, 5)])]
-    fn blobs_are_planned_in_groups_within_the_bound(
-        #[case] sizes: &[Option<u64>],
-        #[case] bound: u64,
-        #[case] expected: &[(usize, usize)],
-    ) {
-        let answers: Vec<(GitObjectId, ObjectAnswer)> = sizes
-            .iter()
+    // Each two-digit size costs itself plus 50 bytes. The first batch exactly fills the bound
+    // even with missing and oversized entries, whose contents are never requested.
+    #[test]
+    fn batches_account_for_framing_at_the_bound_and_skip_unreadable_blobs() {
+        let sizes = [Some(10), None, Some(99), Some(20), None, Some(30), Some(50)];
+        let answers: Vec<_> = sizes
+            .into_iter()
             .map(|size| {
                 let answer = match size {
                     Some(size) => ObjectAnswer::Found {
                         object_type: "blob".to_owned(),
-                        size: *size,
+                        size,
                     },
                     None => ObjectAnswer::Missing,
                 };
@@ -298,8 +287,7 @@ mod tests {
             })
             .collect();
 
-        let expected: Vec<Range<usize>> = expected.iter().map(|&(start, end)| start..end).collect();
-        assert_eq!(plan_batches(&answers, bound), expected);
+        assert_eq!(plan_batches(&answers, 130), [0..5, 5..6, 6..7]);
     }
 
     // Fails when one missing object fails the whole read, or when a tree's bytes are read as a

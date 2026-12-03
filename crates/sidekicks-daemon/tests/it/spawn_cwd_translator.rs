@@ -10,11 +10,12 @@ use sidekicks_platforms::{
     SHELL_FOLDER_PROBES, ShellFolderProbe, default_shell, real_path, run_test_as_own_root,
 };
 use sidekicks_shell::spawn_cwd_translator::{SpawnCwdStrategy, translate_spawn_cwd};
+use sidekicks_terminal::test_support::{KeepAllOutput, NoListener};
 use sidekicks_terminal::{
     CommandLine, ShellCommand, SpawnRequest, TerminalEvent, TerminalOutput, Terminals,
 };
 
-use crate::helpers::{DAEMON_PROGRAM, KeepAllOutput, NoListener, spawner};
+use crate::helpers::{DAEMON_PROGRAM, spawner};
 
 /// The bound on each wait for the shell's prompt, so a shell that never shows it fails the test.
 const PROMPT_BOUND: Duration = Duration::from_secs(30);

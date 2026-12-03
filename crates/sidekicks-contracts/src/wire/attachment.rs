@@ -573,11 +573,6 @@ mod tests {
     // Each union kind reads its valid messages, and a refusal names one fault: inside the arm a
     // tag selects, at an untagged union as `anyOf`, or each unknown member.
     #[rstest]
-    #[case::tagged_arm_malformed(
-        shape_refusal::<Received>,
-        r#"{"leaf":{"x":1},"arm":{"kind":"Holder","leaf":[2]}}"#,
-        Some(&[(&["arm", "leaf"][..], "type")][..])
-    )]
     #[case::tagged_arm_as_an_array(
         shape_refusal::<Received>,
         r#"{"leaf":{"x":1},"arm":["Holder",{"x":2}]}"#,

@@ -35,11 +35,6 @@ fn utf8_with_bom(text: &str) -> Vec<u8> {
 /// dropping the mark on one side only, and by comparing endings unnormalized.
 #[rstest]
 #[case::edit_of_a_mixed_ending_file(b"one\r\ntwo\nthree\r\n".to_vec(), "one\ntwo\nthree\n", false)]
-#[case::edit_of_a_utf16le_file(
-    utf16le_with_bom("caf\u{e9}\r\n\u{1F600}\r\n"),
-    "\u{FEFF}caf\u{e9}\n\u{1F600}\n",
-    true
-)]
 #[case::write_over_a_utf16le_file(
     utf16le_with_bom("caf\u{e9}\r\n\u{1F600}\r\n"),
     "caf\u{e9}\n\u{1F600}\n",

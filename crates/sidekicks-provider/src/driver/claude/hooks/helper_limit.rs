@@ -394,7 +394,6 @@ fn request_ids(admitted: Vec<ClaudeAdmittedStart>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
 
-    use rstest::rstest;
     use serde_json::json;
     use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_std::mutex_lock::lock;
@@ -452,15 +451,9 @@ mod tests {
             .collect()
     }
 
-    // A helper a `SendMessage` call wakes runs on past the call's result, whether its foreground
-    // start comes before or after the call, so its slot stays taken. Killed by the call's result
-    // read as the woken helper's end (`r1` admitted while the helper runs).
-    #[rstest]
-    #[case::call_first(true)]
+    // The send's result arrives while its helper still occupies the only helper slot.
     #[tokio::test(start_paused = true)]
-    async fn a_helper_a_message_woke_keeps_its_slot_past_the_messages_result(
-        #[case] is_call_first: bool,
-    ) {
+    async fn a_helper_a_message_woke_keeps_its_slot_past_the_messages_result() {
         let session = ScriptedSession::created_with(|session_id| CreateSessionParams {
             subagent_policy: Some(SubagentPolicy::Enabled {
                 helpers_at_once: Some(SafeInt::new(1).expect("1 is a safe integer")),
@@ -488,13 +481,8 @@ mod tests {
             "tool_use_id": "send-1",
             "is_backgrounded": false,
         });
-        if is_call_first {
-            session.frame(&call);
-            session.frame(&start);
-        } else {
-            session.frame(&start);
-            session.frame(&call);
-        }
+        session.frame(&call);
+        session.frame(&start);
         session.request(
             "r1",
             &json!({

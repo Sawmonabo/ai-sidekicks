@@ -31,6 +31,7 @@ use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, open_database,
 };
+use sidekicks_terminal::test_support::{KeepAllOutput, NoListener};
 use sidekicks_terminal::{
     CommandLine, DrainResult, ShellCommand, SpawnRequest, TerminalError, TerminalEvent, Terminals,
 };
@@ -40,8 +41,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::helpers::{
-    DAEMON_PROGRAM, KeepAllOutput, NoListener, SERVICE_RUN_BOUND, service_run_folder, short_home,
-    spawner, start_ready_service,
+    DAEMON_PROGRAM, SERVICE_RUN_BOUND, service_run_folder, short_home, spawner, start_ready_service,
 };
 
 /// The bound on each wait for a shell to start or to write, so a shell that hangs fails the test.
@@ -261,30 +261,6 @@ fn stop_ignoring_shell(folder: &Path) -> SpawnRequest {
     }
 }
 
-// A shell that ignores its graceful stop is killed by the stop's ask plus the terminals' own drain
-// bound and a second's margin, and the service still ends cleanly. Killed by the stop handing the
-// terminals' drain all of its remaining time: the shell then lives until about 4 s after the ask.
-#[tokio::test]
-async fn a_shell_that_ignores_its_stop_is_killed_at_the_terminal_drain_bound() {
-    let running = start_service_with_shell().await;
-
-    let asked = Instant::now();
-    running
-        .connection
-        .client()
-        .call::<DaemonStop>(&EmptyPayload {})
-        .await
-        .expect("the stop is accepted");
-
-    let deadline =
-        asked + Duration::from_millis(DAEMON_STOP_TERMINAL_DRAIN_MS) + Duration::from_secs(1);
-    assert!(
-        has_ended_by(&running.shell, deadline).await,
-        "the shell outlived the terminals' drain bound"
-    );
-    running.wait_for_clean_exit().await;
-}
-
 // The flag the drain sets is read by every later spawn, so a spawn asked for while the drain runs
 // is refused, and the drain then counts the shell it found as forced. Killed by the drain no
 // longer setting its flag; removing one of the spawn's two reads of it alone leaves the other
@@ -362,11 +338,10 @@ fn a_spawn_once_the_drain_began_is_refused() {
     );
 }
 
-// A client that closes its connection with no stop, as the app's quit does, leaves its shell
-// running; the shell ends only at the service's stop, asked on a fresh connection. Guards against
-// a drain begun when the last client leaves: no client's leaving reaches the terminals' drain.
+// Closing the client leaves its shell running. A stop from a new connection still kills the
+// shell at the terminal drain bound, even when it ignores the graceful stop.
 #[tokio::test]
-async fn a_client_that_leaves_drains_nothing() {
+async fn a_shell_survives_disconnect_and_is_killed_at_the_daemons_drain_bound() {
     let ServiceWithShell {
         _home: home,
         service,
@@ -386,14 +361,17 @@ async fn a_client_that_leaves_drains_nothing() {
     let connection = DaemonConnection::connect(DaemonEndpoint::new(run_folder.clone()))
         .await
         .expect("a fresh client connects");
+    let asked = Instant::now();
     connection
         .client()
         .call::<DaemonStop>(&EmptyPayload {})
         .await
         .expect("the stop is accepted");
+    let deadline =
+        asked + Duration::from_millis(DAEMON_STOP_TERMINAL_DRAIN_MS) + Duration::from_secs(1);
     assert!(
-        has_ended_by(&shell, Instant::now() + SERVICE_RUN_BOUND).await,
-        "the shell outlived the service's stop"
+        has_ended_by(&shell, deadline).await,
+        "the shell outlived the terminals' drain bound"
     );
     ServiceWithShell {
         _home: home,

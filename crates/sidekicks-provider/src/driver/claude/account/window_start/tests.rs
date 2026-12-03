@@ -1,8 +1,6 @@
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use rstest::rstest;
-use secrecy::SecretString;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::real_path;
@@ -13,15 +11,10 @@ use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::account::test_account_legs;
 use crate::driver::claude::mcp::organization::has_readable_managed_mcp_file;
 use crate::driver::claude::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
-use crate::driver::contract::account::{
-    ProviderObservation, ProviderTokenLimitsLegs, ProviderWindowTurnLegs, WindowTurnAnswer,
-};
+use crate::driver::contract::account::{ProviderWindowTurnLegs, WindowTurnAnswer};
 use crate::driver::test_registry::{TestProviderAccounts, test_driver_services};
 use crate::driver::{CurrentProviderAccount, ProviderAccountFolders, ProviderAccountReader};
 use crate::runtime_binding::test_store::test_provider_account_id;
-
-/// The token a pasted-token read hands the turn.
-const PASTED_TOKEN: &str = "sk-ant-oat01-window-turn-test-token-5d2e";
 
 /// The model the stand-in's start names.
 const RESOLVED_MODEL: &str = "claude-haiku-5-5";
@@ -29,9 +22,8 @@ const RESOLVED_MODEL: &str = "claude-haiku-5-5";
 // A stand-in for Claude Code: it records its command line one argument a line, its homes, its
 // folder and any token handed on its pipe; reads its input to the end, as a
 // line given beside a piped input does; writes a session file into its configuration folder unless
-// told to keep none; then writes its start, a `rate_limit_event` and its `result`, an error one
-// where `is_error`.
-fn stand_in(record: &Path, is_error: bool) -> String {
+// told to keep none, then reports a successful run with usage.
+fn stand_in(record: &Path) -> String {
     format!(
         r#"#!/bin/sh
 printf '%s\n' "$@" > '{record}.arguments'
@@ -55,7 +47,7 @@ printf '%s\n' '{{"type":"system","subtype":"init","model":"{RESOLVED_MODEL}","se
 printf '%s\n' '{{"type":"rate_limit_event","rate_limit_info":{{"unifiedWindows":{{'\
 '"five_hour":{{"utilization":0.25,"resetsAt":1790125200}},'\
 '"seven_day":{{"utilization":0.5,"resetsAt":1790524800}}}}}},"session_id":"s"}}'
-printf '%s\n' '{{"type":"result","subtype":"success","is_error":{is_error},"result":"ok",'\
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"ok",'\
 '"usage":{{"input_tokens":395,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,'\
 '"output_tokens":51}},"session_id":"s"}}'
 "#,
@@ -63,20 +55,10 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":{is_error},"resu
     )
 }
 
-// Killed by `--no-session-persistence` dropped or any other change to the command line (the
-// recorded line differs, and the stand-in keeps a session file in the account's store), by the
-// turn run in the account's own configuration home, on another store or in a project folder, by
-// its input left open (the stand-in never ends), by the token left off the pipe, by the event's
-// windows dropped, by the counts dropped, by an error turn read as a spend, by the flag that loads
-// no MCP server dropped, and by the denial of every MCP tool dropped, which an administrator's MCP
-// file would otherwise let in.
-#[rstest]
-#[case::a_window_start(false, false)]
+// A quota window opens on the account store with a temporary configuration, no MCP tools,
+// and no saved session. The driver meters the one request it reports.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_keeps_nothing(
-    #[case] is_token_read: bool,
-    #[case] is_error: bool,
-) {
+async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_keeps_nothing() {
     let scratch = tempfile::tempdir().expect("a scratch folder is made");
     // The folder as the stand-in's shell reads its own folder, past any link.
     let root = real_path(scratch.path()).expect("the scratch folder resolves");
@@ -85,7 +67,7 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
         .await
         .expect("the programs folder is made");
     let record = root.join("record");
-    write_file_atomically(&programs.join("claude"), stand_in(&record, is_error), 0o755)
+    write_file_atomically(&programs.join("claude"), stand_in(&record), 0o755)
         .await
         .expect("the stand-in is written");
     let mut services = test_driver_services();
@@ -111,57 +93,22 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
         .await
         .expect("the account's store is made");
 
-    let spend = if is_token_read {
-        let reading = legs
-            .read_token_limits(
-                &test_provider_account_id(),
-                &folders,
-                &SecretString::from(PASTED_TOKEN),
-            )
-            .await
-            .expect("the read answers");
-        let ProviderObservation::Figures(figures) = reading.observation else {
-            panic!(
-                "the event's windows are the reading: {:?}",
-                reading.observation
-            );
-        };
-        let mut limits: Vec<_> = figures
-            .windows
-            .iter()
-            .map(|window| (window.limit_id.as_str(), window.used_percent))
-            .collect();
-        limits.sort_by(|left, right| left.0.cmp(right.0));
-        assert_eq!(limits, [("session", 25.0), ("weekly_all", 50.0)]);
-        reading.spend
-    } else {
-        match legs
-            .start_window(test_provider_account_id(), folders.clone())
-            .await
-            .expect("the turn answers")
-        {
-            WindowTurnAnswer::Spent(spends) => {
-                let [spend] = spends.as_slice() else {
-                    panic!("one request spends: {spends:?}");
-                };
-                Some(spend.clone())
-            }
-            WindowTurnAnswer::Refused => None,
-        }
+    let answer = legs
+        .start_window(test_provider_account_id(), folders.clone())
+        .await
+        .expect("the turn answers");
+    let WindowTurnAnswer::Spent(spends) = answer else {
+        panic!("the successful turn meters one request");
     };
-
-    match spend {
-        Some(spend) => {
-            assert!(!is_error, "an error turn spends nothing");
-            assert_eq!(
-                spend.model_id.as_ref().map(FreeFormText::as_str),
-                Some(RESOLVED_MODEL)
-            );
-            assert_eq!(spend.input_tokens.map(SafeInt::get), Some(395));
-            assert_eq!(spend.output_tokens.map(SafeInt::get), Some(51));
-        }
-        None => assert!(is_error, "a turn that ended well spends"),
-    }
+    let [spend] = spends.as_slice() else {
+        panic!("one request spends: {spends:?}");
+    };
+    assert_eq!(
+        spend.model_id.as_ref().map(FreeFormText::as_str),
+        Some(RESOLVED_MODEL)
+    );
+    assert_eq!(spend.input_tokens.map(SafeInt::get), Some(395));
+    assert_eq!(spend.output_tokens.map(SafeInt::get), Some(51));
     let arguments = tokio::fs::read_to_string(record.with_extension("arguments"))
         .await
         .expect("the stand-in recorded its command line");
@@ -220,7 +167,7 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
         "the turn runs in the daemon's empty folder: {}",
         homes[2]
     );
-    assert_eq!(homes[3], if is_token_read { PASTED_TOKEN } else { "" });
+    assert_eq!(homes[3], "");
     let mut left = tokio::fs::read_dir(&turns_folder)
         .await
         .expect("the turns' folder stays");

@@ -251,6 +251,7 @@ mod tests {
     use std::sync::Mutex;
 
     use futures::future::BoxFuture;
+    use rstest::rstest;
 
     use super::*;
     use crate::stream::feed::{CreditGate, DistanceRead};
@@ -475,18 +476,21 @@ mod tests {
         assert_eq!(frames.concat(), (1..=120).collect::<Vec<u64>>());
     }
 
-    // Killed by moving a stream at the limit, by a distance read that never measures, and by a
-    // move that leaves the cursor short of the head.
+    #[rstest]
+    #[case::events(STREAM_BEHIND_MAX_EVENTS, 8)]
+    #[case::bytes(STREAM_FRAME_MAX_CHANGES, STREAM_BEHIND_MAX_BYTES / STREAM_FRAME_MAX_CHANGES)]
     #[tokio::test(start_paused = true)]
-    async fn a_stream_far_behind_is_sent_the_head_and_carries_on_from_it() {
-        let record = NumberedRecord::new();
+    async fn a_stream_past_either_limit_moves_to_the_head_and_reads_on(
+        #[case] at_limit: usize,
+        #[case] change_bytes: usize,
+    ) {
+        let record = NumberedRecord::with_change_bytes(change_bytes);
         let gate = CreditGate::with_credit(1);
-        let limit = STREAM_BEHIND_MAX_EVENTS as u64;
-        record.append(limit);
-        let mut at_limit = FrameBatcher::open(Arc::clone(&record), 0)
+        record.append(at_limit as u64);
+        let mut batcher = FrameBatcher::open(Arc::clone(&record), 0)
             .await
             .expect("the record never fails");
-        let frame = at_limit.next_frame(&gate).await;
+        let frame = batcher.next_frame(&gate).await;
         let first: Vec<u64> = (1..=STREAM_FRAME_MAX_CHANGES as u64).collect();
         assert_eq!(
             changes_of(frame.expect("the record never fails")),
@@ -495,14 +499,14 @@ mod tests {
         );
 
         record.append(1);
-        let behind = limit + 1;
+        let head = at_limit as u64 + 1;
         let mut batcher = FrameBatcher::open(Arc::clone(&record), 0)
             .await
             .expect("the record never fails");
         let frame = batcher.next_frame(&gate).await;
         assert_eq!(
             frame.expect("the record never fails"),
-            Some(FrameRead::Behind(behind)),
+            Some(FrameRead::Behind(head)),
             "one frame with no change carries the head"
         );
 
@@ -510,40 +514,8 @@ mod tests {
         let frame = batcher.next_frame(&gate).await;
         assert_eq!(
             changes_of(frame.expect("the record never fails")),
-            Some(vec![behind + 1]),
+            Some(vec![head + 1]),
             "the next frame reads on from the head"
-        );
-    }
-
-    // Killed by moving a stream at the byte limit, and by a far-behind check that reads the events
-    // alone or needs both limits passed.
-    #[tokio::test(start_paused = true)]
-    async fn a_stream_behind_by_more_bytes_than_the_limit_is_moved_over_few_events() {
-        let gate = CreditGate::with_credit(1);
-        let full_frame = STREAM_FRAME_MAX_CHANGES as u64;
-        let change_bytes = STREAM_BEHIND_MAX_BYTES / STREAM_FRAME_MAX_CHANGES;
-        let record = NumberedRecord::with_change_bytes(change_bytes);
-        // One full frame is cut short, so it is measured, and stands exactly at the byte limit.
-        record.append(full_frame);
-        let mut at_limit = FrameBatcher::open(Arc::clone(&record), 0)
-            .await
-            .expect("the record never fails");
-        let frame = at_limit.next_frame(&gate).await;
-        assert_eq!(
-            changes_of(frame.expect("the record never fails")),
-            Some((1..=full_frame).collect::<Vec<u64>>()),
-            "a stream at the byte limit is sent its changes"
-        );
-
-        record.append(1);
-        let behind = full_frame + 1;
-        let mut batcher = FrameBatcher::open(Arc::clone(&record), 0)
-            .await
-            .expect("the record never fails");
-        let frame = batcher.next_frame(&gate).await;
-        assert_eq!(
-            frame.expect("the record never fails"),
-            Some(FrameRead::Behind(behind))
         );
     }
 }

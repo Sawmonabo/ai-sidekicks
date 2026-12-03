@@ -49,27 +49,17 @@ fn reporting_job(
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_idle_scheduler_arms_nothing_and_turns_no_more() {
+async fn the_scheduler_waits_while_idle_and_runs_once_after_a_wall_clock_jump() {
     let wall_clock = Arc::new(TestWallClock::default());
     let scheduler = Scheduler::start(wall_clock.clone(), None, watch::channel(0).1);
-    // A receiver waits for wakes, which must not turn the task.
     let _wakes = scheduler.on_wake();
-
-    // tokio's paused clock jumps to every timer the task arms, so a periodic look would turn
-    // the task again.
     tokio::time::sleep(IDLE_SPAN).await;
+    assert_eq!(
+        wall_clock.wait_count(),
+        1,
+        "an idle scheduler does not poll"
+    );
 
-    assert_eq!(wall_clock.wait_count(), 1);
-    scheduler
-        .stop(Instant::now() + STOP_BOUND)
-        .await
-        .expect("the task ends");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_wall_clock_job_runs_once_when_the_clock_jumps_past_its_instant() {
-    let wall_clock = Arc::new(TestWallClock::default());
-    let scheduler = Scheduler::start(wall_clock.clone(), None, watch::channel(0).1);
     let run_count = Arc::new(AtomicUsize::new(0));
     let (ran, wall_clock_job_ran) = oneshot::channel();
     scheduler
@@ -392,28 +382,24 @@ async fn a_running_job_holds_no_timer() {
         .expect("the task ends");
 }
 
-// Jobs run one at a time, each under the busy count as it stands when it is taken: a job waiting
-// for idle that falls due while another job is held does not start, and once the count rises and
-// the held job ends it still waits, starting only once the count falls to zero. Killed by a task
-// spawned per job with no queue, which runs the two at once, and by a queued job's condition read
-// when it fell due, which starts it while the count is up.
-#[tokio::test(start_paused = true)]
-async fn jobs_run_one_at_a_time_each_under_the_count_when_taken() {
-    let (busy, busy_count) = watch::channel(0);
-    let scheduler = Scheduler::start(Arc::new(TestWallClock::default()), None, busy_count);
+async fn hold_job(scheduler: &Scheduler) -> (oneshot::Sender<()>, oneshot::Receiver<()>) {
     let (started, held_started) = oneshot::channel();
-    let (release, released) = oneshot::channel::<()>();
-    let mut held = Some((started, released));
+    let (release, released) = oneshot::channel();
+    let (finished, job_finished) = oneshot::channel();
+    let mut held = Some((started, released, finished));
     let _held = scheduler
         .schedule_job(
             "held test job",
             JobCondition::Always,
             JobCadence::Delay(Duration::ZERO),
             move |_token| {
-                let (started, released) = held.take().expect("the job runs once");
+                let (started, released, finished) = held.take().expect("the job runs once");
                 Box::pin(async move {
                     started.send(()).expect("the test waits for the start");
                     released.await.expect("the test releases the job");
+                    finished
+                        .send(())
+                        .expect("the test waits for the job to finish");
                     Ok(())
                 })
             },
@@ -423,6 +409,14 @@ async fn jobs_run_one_at_a_time_each_under_the_count_when_taken() {
         .await
         .expect("the held job starts")
         .expect("the held job reports its start");
+    (release, job_finished)
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_and_released_jobs_wait_and_use_the_busy_count_when_taken() {
+    let (busy, busy_count) = watch::channel(0);
+    let scheduler = Scheduler::start(Arc::new(TestWallClock::default()), None, busy_count);
+    let (release, finished) = hold_job(&scheduler).await;
     let quiet_count = Arc::new(AtomicUsize::new(0));
     let (quiet_ran, quiet_job_ran) = oneshot::channel();
     let _quiet = scheduler
@@ -444,6 +438,10 @@ async fn jobs_run_one_at_a_time_each_under_the_count_when_taken() {
     release
         .send(())
         .expect("the held job waits for its release");
+    tokio::time::timeout(RUN_BOUND, finished)
+        .await
+        .expect("the released job ends in time")
+        .expect("the released job reports its end");
     tokio::time::sleep(IDLE_SPAN).await;
     assert_eq!(
         quiet_count.load(Ordering::Relaxed),
@@ -451,78 +449,22 @@ async fn jobs_run_one_at_a_time_each_under_the_count_when_taken() {
         "the queued job reads the count as it stands when taken"
     );
 
-    busy.send_replace(0);
-    tokio::time::timeout(RUN_BOUND, quiet_job_ran)
-        .await
-        .expect("the queued job runs once the count is zero")
-        .expect("the job reports its run");
-    scheduler
-        .stop(Instant::now() + STOP_BOUND)
-        .await
-        .expect("the task ends");
-}
-
-// A job the count releases from parking while another job runs waits behind it: it does not
-// start, and the running job is not cut short, until that job ends. Killed by the released job
-// taken in place of the running one, which aborts it mid-run and runs the two jobs at once.
-#[tokio::test(start_paused = true)]
-async fn a_job_released_from_parking_waits_for_the_running_job() {
-    let (busy, busy_count) = watch::channel(1);
-    let scheduler = Scheduler::start(Arc::new(TestWallClock::default()), None, busy_count);
-    let quiet_count = Arc::new(AtomicUsize::new(0));
-    let (quiet_ran, quiet_job_ran) = oneshot::channel();
-    let _quiet = scheduler
-        .schedule_job(
-            "quiet test job",
-            JobCondition::WhileIdle,
-            JobCadence::Delay(Duration::ZERO),
-            reporting_job(quiet_ran, &quiet_count),
-        )
-        .expect("the job is scheduled");
-    let (started, held_started) = oneshot::channel();
-    let (release, released) = oneshot::channel::<()>();
-    let has_ended = Arc::new(AtomicBool::new(false));
-    let ending = Arc::clone(&has_ended);
-    let mut held = Some((started, released));
-    let _held = scheduler
-        .schedule_job(
-            "held test job",
-            JobCondition::Always,
-            JobCadence::Delay(Duration::ZERO),
-            move |_token| {
-                let (started, released) = held.take().expect("the job runs once");
-                let ending = Arc::clone(&ending);
-                Box::pin(async move {
-                    started.send(()).expect("the test waits for the start");
-                    released.await.expect("the test releases the job");
-                    ending.store(true, Ordering::Relaxed);
-                    Ok(())
-                })
-            },
-        )
-        .expect("the job is scheduled");
-    tokio::time::timeout(RUN_BOUND, held_started)
-        .await
-        .expect("the held job starts")
-        .expect("the held job reports its start");
-    assert_eq!(scheduler.waiting_job_names(), ["quiet test job"]);
-
+    let (release, mut finished) = hold_job(&scheduler).await;
     busy.send_replace(0);
     tokio::time::sleep(IDLE_SPAN).await;
     assert_eq!(
         quiet_count.load(Ordering::Relaxed),
         0,
-        "the released job waits for the running one"
+        "the job released from parking waits for the running job"
     );
-
     release
         .send(())
-        .expect("the held job waits for its release");
+        .expect("releasing the parked job did not abort the running job");
     tokio::time::timeout(RUN_BOUND, quiet_job_ran)
         .await
-        .expect("the released job runs once the held one ends")
+        .expect("the parked job runs once the count is zero and the running job ends")
         .expect("the job reports its run");
-    assert!(has_ended.load(Ordering::Relaxed), "the held job's end ran");
+    assert_eq!(finished.try_recv(), Ok(()), "the held job finished");
     scheduler
         .stop(Instant::now() + STOP_BOUND)
         .await
@@ -539,28 +481,7 @@ async fn a_queued_job_past_its_bound_runs_before_the_jobs_queued_after_it() {
     let (_busy, busy_count) = watch::channel(1);
     let scheduler = Scheduler::start(wall_clock.clone(), None, busy_count);
     let started_at = wall_clock.now();
-    let (started, held_started) = oneshot::channel();
-    let (release, released) = oneshot::channel::<()>();
-    let mut held = Some((started, released));
-    let _held = scheduler
-        .schedule_job(
-            "held test job",
-            JobCondition::Always,
-            JobCadence::Delay(Duration::ZERO),
-            move |_token| {
-                let (started, released) = held.take().expect("the job runs once");
-                Box::pin(async move {
-                    started.send(()).expect("the test waits for the start");
-                    released.await.expect("the test releases the job");
-                    Ok(())
-                })
-            },
-        )
-        .expect("the job is scheduled");
-    tokio::time::timeout(RUN_BOUND, held_started)
-        .await
-        .expect("the held job starts")
-        .expect("the held job reports its start");
+    let (release, mut finished) = hold_job(&scheduler).await;
     let (run_order, mut runs) = tokio::sync::mpsc::unbounded_channel();
     let naming_job = |name: &'static str| {
         let run_order = run_order.clone();
@@ -606,6 +527,7 @@ async fn a_queued_job_past_its_bound_runs_before_the_jobs_queued_after_it() {
         );
     }
     assert_eq!(order, ["bounded", "always"]);
+    assert_eq!(finished.try_recv(), Ok(()), "the held job finished first");
     scheduler
         .stop(Instant::now() + STOP_BOUND)
         .await

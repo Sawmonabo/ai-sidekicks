@@ -281,37 +281,3 @@ fn panic_failure(payload: &(dyn Any + Send)) -> anyhow::Error {
         .unwrap_or("no message");
     anyhow::anyhow!("the command failed unexpectedly: {message}")
 }
-
-#[cfg(test)]
-mod tests {
-    use std::ffi::OsString;
-
-    use super::run_program;
-    use crate::command_context::CommandContext;
-    use crate::exit_codes::{ExitCode, ProcessEnding};
-
-    fn context() -> CommandContext<Vec<u8>, Vec<u8>> {
-        CommandContext {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            is_stdout_styled: false,
-            is_stderr_styled: false,
-        }
-    }
-
-    fn run(args: &[&str]) -> (ProcessEnding, String, String) {
-        let mut context = context();
-        let ending = run_program(args.iter().map(OsString::from), &mut context);
-        let stdout = String::from_utf8(context.stdout).expect("UTF-8");
-        let stderr = String::from_utf8(context.stderr).expect("UTF-8");
-        (ending, stdout, stderr)
-    }
-
-    #[test]
-    fn a_bare_invocation_uses_stderr_and_exits_64() {
-        let (ending, stdout, stderr) = run(&["sidekicks"]);
-        assert_eq!(ending, ProcessEnding::Exit(ExitCode::Usage));
-        assert!(stdout.is_empty(), "{stdout}");
-        assert!(stderr.contains("Usage: sidekicks"), "{stderr}");
-    }
-}

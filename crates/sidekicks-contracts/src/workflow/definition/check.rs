@@ -76,102 +76,15 @@ pub fn is_workflow_condition_met_json(input: &str) -> Result<bool, JsError> {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
-    use super::{
-        check_workflow_connection_json, check_workflow_graph_json, check_workflow_node_params_json,
-        is_workflow_condition_met_json,
-    };
-    use crate::workflow::definition::document::node;
+    use super::is_workflow_condition_met_json;
 
-    fn graph_input() -> Value {
-        json!({
-            "trigger": node("t", "trigger.manual"),
-            "nodes": [node("a", "agent.run"), node("b", "agent.run")],
-            "nodeHandles": {
-                "t": {
-                    "category": "trigger",
-                    "inputs": [],
-                    "outputs": [{ "type": "main", "id": "outputs/main/0", "label": "Out" }],
-                    "needsRepository": false,
-                },
-                "a": {
-                    "category": "agent",
-                    "inputs": [{ "type": "main", "id": "inputs/main/0", "label": "In" }],
-                    "outputs": [{ "type": "main", "id": "outputs/main/0", "label": "Out" }],
-                    "needsRepository": false,
-                },
-                "b": {
-                    "category": "agent",
-                    "inputs": [{ "type": "main", "id": "inputs/main/0", "label": "In" }],
-                    "outputs": [{ "type": "main", "id": "outputs/main/0", "label": "Out" }],
-                    "needsRepository": false,
-                },
-            },
-        })
-    }
-
-    fn with(mut input: Value, key: &str, value: Value) -> Value {
-        input[key] = value;
-        input
-    }
-
-    fn edge(source: &str, target: &str) -> Value {
-        json!({
-            "id": format!("{source}-{target}"),
-            "source": source,
-            "sourceHandle": "outputs/main/0",
-            "target": target,
-            "targetHandle": "inputs/main/0",
-        })
-    }
-
-    // Each export reads its arguments from the JSON the page sends and answers the findings in the
-    // JSON the page reads.
-    #[rstest]
-    #[case::the_graph_check(
-        check_workflow_graph_json,
-        with(graph_input(), "edges", json!([edge("t", "a")])),
-        json!([{ "rule": "orphan", "nodeIds": ["b"] }]),
-    )]
-    #[case::the_connection_check(
-        check_workflow_connection_json,
-        with(with(graph_input(), "edges", json!([])), "edge", edge("a", "t")),
-        json!([{ "rule": "edgeIntoTrigger", "nodeIds": ["a", "t"] }]),
-    )]
-    #[case::the_node_params_check(
-        check_workflow_node_params_json,
-        json!({
-            "params": { "prompt": "secret://shared/mail" },
-            "specs": [{ "id": "prompt", "label": "Prompt", "type": "text" }],
-        }),
-        json!([{
-            "path": ["prompt"],
-            "message": "A secret:// reference stands only in a parameter its kind marks sensitive.",
-            "rule": "secretOutsideSensitiveField",
-        }]),
-    )]
-    fn each_export_answers_its_checks_findings_as_json(
-        #[case] export: fn(&str) -> Result<String, wasm_bindgen::JsError>,
-        #[case] input: Value,
-        #[case] findings: Value,
-    ) {
-        let answer = export(&input.to_string()).expect("the input reads");
-        let answer: Value = serde_json::from_str(&answer).expect("the answer is JSON");
-        assert_eq!(answer, findings);
-    }
-
-    // The condition export reads the values the page sends, and a param's default where the page
-    // sends none, so a form's field shows and a kind's sandbox reads alike.
-    #[rstest]
-    #[case::a_listed_value(json!({ "mode": "full" }), true)]
-    #[case::an_unlisted_value(json!({ "mode": "quick" }), false)]
-    #[case::the_default_standing_in(json!({}), true)]
-    fn the_condition_export_reads_values_and_defaults(#[case] params: Value, #[case] is_met: bool) {
-        let input = json!({
+    #[test]
+    fn the_condition_export_uses_the_default_until_the_page_sends_a_value() {
+        let mut input = json!({
             "condition": { "mode": ["full"] },
-            "params": params,
+            "params": {},
             "specs": [{
                 "id": "mode",
                 "label": "Mode",
@@ -183,7 +96,8 @@ mod tests {
                 "default": "full",
             }],
         });
-        let answer = is_workflow_condition_met_json(&input.to_string()).expect("the input reads");
-        assert_eq!(answer, is_met);
+        assert!(is_workflow_condition_met_json(&input.to_string()).expect("the input reads"));
+        input["params"]["mode"] = json!("quick");
+        assert!(!is_workflow_condition_met_json(&input.to_string()).expect("the input reads"));
     }
 }

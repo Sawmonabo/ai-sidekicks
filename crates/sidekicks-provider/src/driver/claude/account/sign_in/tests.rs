@@ -3,7 +3,6 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use rstest::rstest;
 use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderSignInArm,
 };
@@ -53,9 +52,8 @@ fn login_stand_in(folder: &Path, address: &str, refuses_first: bool) -> String {
 }
 
 // The legs over a `claude` stand-in running `script`, in an environment holding the person's
-// own browser, a display, every variable that signs in ahead of a home, a refused custom host,
-// and `extra`.
-async fn legs_running(root: &Path, script: String, extra: &[(&str, &str)]) -> ClaudeAccountLegs {
+// own browser, a display, every variable that signs in ahead of a home and a refused custom host.
+async fn legs_running(root: &Path, script: String) -> ClaudeAccountLegs {
     let programs = root.join("programs");
     tokio::fs::create_dir_all(&programs)
         .await
@@ -66,7 +64,7 @@ async fn legs_running(root: &Path, script: String, extra: &[(&str, &str)]) -> Cl
     let mut services = test_driver_services();
     services.data_folder = root.join("data");
     services.home_folder = root.join("own-home");
-    let mut base_environment = vec![
+    let base_environment = [
         (
             "PATH".to_owned(),
             format!("{}:/usr/bin:/bin", programs.display()),
@@ -90,11 +88,6 @@ async fn legs_running(root: &Path, script: String, extra: &[(&str, &str)]) -> Cl
             "https://sign-in.example.test".to_owned(),
         ),
     ];
-    base_environment.extend(
-        extra
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
-    );
     services.base_environment = Arc::from(base_environment);
     test_account_legs(&services, Weak::new())
 }
@@ -107,53 +100,40 @@ fn code() -> FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN> {
     FreeFormText::new(PASTED_CODE.to_owned()).expect("a code is free-form text")
 }
 
-// Killed by reading the output as lines (the prompt ends none, so no prompt arrives before the
-// code), by a dropped removal list, by the no-op browser opener tied to the arm alone, by the
-// browser check read from the process's own environment (the test process sets no SSH variable),
-// by a provider-opened browser claimed where the no-op opener is set, and by a logged code. The
-// browser case reads the fixture's display on Linux and, on macOS, the test's own security
-// session, which has graphics in a desktop login, so that case fails in a run over SSH.
-#[rstest]
-#[case::device_code(ProviderSignInArm::DeviceCode, &[], NO_BROWSER_OPENER, false)]
+// The flow reads a prompt with no line ending, prompts again on refusal, and leaves the
+// person's credentials and browser opener out of the device-code process.
 #[tokio::test]
-async fn a_sign_in_shows_its_address_waits_for_a_code_and_finishes_on_it(
-    #[case] arm: ProviderSignInArm,
-    #[case] extra: &[(&str, &str)],
-    #[case] browser: &str,
-    #[case] is_browser_opened_by_provider: bool,
-) {
+async fn device_sign_in_prompts_again_without_exposing_credentials() {
     let root = tempfile::tempdir().expect("a scratch folder is made");
     let record = root.path().join("record");
     tokio::fs::create_dir_all(&record)
         .await
         .expect("the record folder is made");
-    let legs = legs_running(
-        root.path(),
-        login_stand_in(&record, SIGN_IN_ADDRESS, false),
-        extra,
-    )
-    .await;
+    let legs = legs_running(root.path(), login_stand_in(&record, SIGN_IN_ADDRESS, true)).await;
     let recorded = RecordedEvents::default();
     let _recording = recorded.record_until_dropped();
 
     let mut handle = legs
-        .start_sign_in(test_provider_account_id(), home(root.path()), arm)
+        .start_sign_in(
+            test_provider_account_id(),
+            home(root.path()),
+            ProviderSignInArm::DeviceCode,
+        )
         .await
         .expect("the sign-in starts");
     assert_eq!(handle.verification_uri.as_str(), SIGN_IN_ADDRESS);
-    assert_eq!(
-        handle.is_browser_opened_by_provider,
-        is_browser_opened_by_provider
-    );
-    tokio::time::timeout(WAIT, handle.code_prompts.next())
-        .await
-        .expect("the prompt arrives before any code")
-        .expect("the flow waits for a code");
-    handle
-        .input
-        .write_code(code())
-        .await
-        .expect("the code is written");
+    assert!(!handle.is_browser_opened_by_provider);
+    for wait in ["first", "second"] {
+        tokio::time::timeout(WAIT, handle.code_prompts.next())
+            .await
+            .unwrap_or_else(|_elapsed| panic!("the {wait} prompt arrives"))
+            .expect("the flow waits for a code");
+        handle
+            .input
+            .write_code(code())
+            .await
+            .expect("the code is written");
+    }
     let end = tokio::time::timeout(WAIT, handle.completion)
         .await
         .expect("the flow ends");
@@ -169,8 +149,8 @@ async fn a_sign_in_shows_its_address_waits_for_a_code_and_finishes_on_it(
     assert!(
         environment
             .lines()
-            .any(|line| line == format!("BROWSER={browser}")),
-        "the opener is {browser}: {environment}"
+            .any(|line| line == format!("BROWSER={NO_BROWSER_OPENER}")),
+        "the opener is the no-op browser: {environment}"
     );
     for removed in [
         "CLAUDE_CODE_OAUTH_TOKEN=",
@@ -192,45 +172,8 @@ async fn a_sign_in_shows_its_address_waits_for_a_code_and_finishes_on_it(
     );
 }
 
-// Killed by reading prompts from the output alone (no second wait after a refused code), and
-// by an address on any host taken (the start answers, and its child stays waiting).
 #[tokio::test]
-async fn a_refused_code_is_a_second_wait_and_an_address_on_another_host_is_refused() {
-    let root = tempfile::tempdir().expect("a scratch folder is made");
-    let record = root.path().join("record");
-    tokio::fs::create_dir_all(&record)
-        .await
-        .expect("the record folder is made");
-    let legs = legs_running(
-        root.path(),
-        login_stand_in(&record, SIGN_IN_ADDRESS, true),
-        &[],
-    )
-    .await;
-    let mut handle = legs
-        .start_sign_in(
-            test_provider_account_id(),
-            home(root.path()),
-            ProviderSignInArm::DeviceCode,
-        )
-        .await
-        .expect("the sign-in starts");
-    for wait in ["the first", "the second"] {
-        tokio::time::timeout(WAIT, handle.code_prompts.next())
-            .await
-            .unwrap_or_else(|_elapsed| panic!("{wait} wait arrives"))
-            .expect("the flow waits for a code");
-        handle
-            .input
-            .write_code(code())
-            .await
-            .expect("the code is written");
-    }
-    let end = tokio::time::timeout(WAIT, handle.completion)
-        .await
-        .expect("the flow ends");
-    assert_eq!(end, ProviderSignInEnd::Finished);
-
+async fn a_sign_in_address_on_another_host_refuses_and_stops_the_child() {
     let elsewhere = tempfile::tempdir().expect("a scratch folder is made");
     let record = elsewhere.path().join("record");
     tokio::fs::create_dir_all(&record)
@@ -239,7 +182,6 @@ async fn a_refused_code_is_a_second_wait_and_an_address_on_another_host_is_refus
     let legs = legs_running(
         elsewhere.path(),
         login_stand_in(&record, "https://claude.com.example.test/oauth", false),
-        &[],
     )
     .await;
     legs.start_sign_in(

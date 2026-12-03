@@ -288,30 +288,48 @@ pub(crate) fn read_login_start(
 mod tests {
     use std::io;
 
+    use rstest::rstest;
+    use sidekicks_contracts::daemon::secrets_place::PlaceRecordReadError;
+
     use super::read_home_refusal;
-    use crate::exit_codes::CommandFailure;
+    use crate::command_context::CommandContext;
+    use crate::exit_codes::{ExitCode, ProcessEnding};
+    use crate::program::report_failure;
 
-    // Fails when a refused permission anywhere in the chain is not read as the unreadable home
-    // (the first case keeps the file's error), and when every failure is (the second case's own
-    // error is lost).
-    #[test]
-    fn only_a_refused_permission_reads_as_an_unreadable_home() {
-        let refused = anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied))
-            .context("could not read where the secrets are kept");
-        let missing = anyhow::Error::new(io::Error::from(io::ErrorKind::NotFound))
-            .context("could not read where the secrets are kept");
+    #[rstest]
+    #[case::permission(
+        io::ErrorKind::PermissionDenied,
+        ExitCode::Configuration,
+        "error: sudo cannot read your home folder, as on a network home. Run the command again \
+         without sudo while logged in at this Mac."
+    )]
+    #[case::unrelated_io(
+        io::ErrorKind::NotADirectory,
+        ExitCode::Software,
+        "error: could not read where the secrets are kept: the record of where the secrets are \
+         could not be read: a parent is not a directory"
+    )]
+    fn only_a_nested_permission_refusal_reports_an_unreadable_home(
+        #[case] kind: io::ErrorKind,
+        #[case] exit: ExitCode,
+        #[case] stderr: &str,
+    ) {
+        let failure = anyhow::Error::new(PlaceRecordReadError::Read(io::Error::new(
+            kind,
+            "a parent is not a directory",
+        )))
+        .context("could not read where the secrets are kept");
+        let mut context = CommandContext {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            is_stdout_styled: false,
+            is_stderr_styled: false,
+        };
 
-        let refused = read_home_refusal(refused);
-        let missing = read_home_refusal(missing);
+        let ending = report_failure(&read_home_refusal(failure), &mut context);
 
-        assert!(matches!(
-            refused.downcast_ref::<CommandFailure>(),
-            Some(CommandFailure::HomeUnreadable)
-        ));
-        assert!(missing.downcast_ref::<CommandFailure>().is_none());
-        assert_eq!(
-            missing.to_string(),
-            "could not read where the secrets are kept"
-        );
+        assert_eq!(ending, ProcessEnding::Exit(exit));
+        assert!(context.stdout.is_empty());
+        assert_eq!(context.stderr, format!("{stderr}\n").as_bytes());
     }
 }

@@ -3,11 +3,9 @@
 
 use std::time::Duration;
 
-use alacritty_terminal::event::EventListener;
 use sidekicks_platforms::{Spawner, TestProgram};
 use sidekicks_terminal::{
-    CommandLine, OutputFilter, ScreenListener, ShellCommand, SpawnRequest, TerminalAnswers,
-    TerminalEvent, TerminalExit, TerminalOutput, Terminals,
+    CommandLine, ShellCommand, SpawnRequest, TerminalEvent, TerminalExit, TerminalOutput, Terminals,
 };
 
 /// The `shell` mode's stand-in's test, which every test shell starts through.
@@ -15,34 +13,6 @@ const SHELL_MODE_STAND_IN: &str = "helpers::the_shell_mode_stand_in_starts_the_l
 
 /// The bound on every wait for a test shell's output or exit, so a stalled loop fails the test.
 pub(crate) const OUTPUT_BOUND: Duration = Duration::from_secs(30);
-
-/// Keeps every byte of the output.
-pub(crate) struct KeepAllOutput;
-
-impl OutputFilter for KeepAllOutput {
-    fn filter(&mut self, chunk: &[u8], kept: &mut Vec<u8>) {
-        kept.extend_from_slice(chunk);
-    }
-
-    fn finish(&mut self, _kept: &mut Vec<u8>) {}
-}
-
-/// A screen-copy listener that hears nothing and answers nothing.
-#[derive(Clone)]
-pub(crate) struct NoListener;
-
-impl EventListener for NoListener {}
-
-impl ScreenListener for NoListener {
-    fn find_questions(&mut self, _output: &[u8], _ends: &mut Vec<usize>) {}
-
-    fn answer_question(&mut self) {}
-}
-
-/// Makes the listener that hears nothing, leaving the shell's answers unused.
-pub(crate) fn no_listener(_answers: TerminalAnswers) -> NoListener {
-    NoListener
-}
 
 /// Terminals on a spawner thread of their own, their console helper a program that does not
 /// exist: no test here stops a shell through the console, and on Windows a console reading the

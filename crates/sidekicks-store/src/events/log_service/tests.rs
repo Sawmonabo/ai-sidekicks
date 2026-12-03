@@ -24,6 +24,7 @@ use super::{
 };
 use crate::database::statement::{StatementBindings, WriteStatement};
 use crate::database::writer::test_file::{TestDatabase, test_envelope, test_session_id};
+use crate::events::content::append::PatchFilesRefusedError;
 use crate::events::session::append_lock::SESSION_APPEND_LOCK;
 use crate::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventLinkage,
@@ -50,6 +51,7 @@ fn tool_invoked(session_id: &SessionId, run_id: &str) -> UnsequencedEventEnvelop
 fn patch_bearing_completion(
     session_id: &SessionId,
     run_id: &str,
+    second_file: serde_json::Value,
 ) -> (UnsequencedEventEnvelope, EventLogAppendOptions) {
     let event = serde_json::from_value(json!({
         "type": "agent.toolCall.completed",
@@ -67,13 +69,42 @@ fn patch_bearing_completion(
     .expect("the test writes a tool completion");
     let body = json!({ "files": [
         { "path": "/repo/a.rs", "patch": "@@", "additions": 0, "deletions": 0 },
-        { "path": "/repo/b.rs", "unavailable": "absent" },
+        second_file,
     ] });
     let options = EventLogAppendOptions {
         content_body: Some(body.to_string()),
         ..EventLogAppendOptions::default()
     };
     (test_envelope(*session_id, &event), options)
+}
+
+#[tokio::test]
+async fn a_malformed_second_file_leaves_no_completion_or_patch_in_the_log() {
+    let database = TestDatabase::new(crate::database::schema::schema_parts());
+    let TestLog {
+        writer, service, ..
+    } = open_log(&database, None).await;
+    let session_id = test_session_id();
+    let (envelope, options) = patch_bearing_completion(
+        &session_id,
+        &mint_uuid_v7().to_string(),
+        json!({ "path": "/repo/b.rs", "patch": 5, "additions": 0, "deletions": 0 }),
+    );
+
+    let refused = service.append(envelope, options).await;
+    assert!(matches!(
+        refused,
+        Err(EventAppendError::PatchFiles(PatchFilesRefusedError::File {
+            file_index: 1,
+            ..
+        }))
+    ));
+    assert_eq!(writer.close(None).await.expect("the writer closes"), 0);
+    let stored: i64 = database
+        .reader()
+        .query_row("SELECT count(*) FROM session_events", [], |row| row.get(0))
+        .expect("the test counts the stored rows");
+    assert_eq!(stored, 0);
 }
 
 // Killed by an event published out of commit order or dropped with its caller, and by a
@@ -103,7 +134,11 @@ async fn every_committed_event_is_published_in_commit_order_though_its_caller_le
     // The last is a completion stored with its parts, which follow it at the next sequences.
     let mut appends = [false, false, true].map(|is_completion| {
         let (envelope, options) = if is_completion {
-            patch_bearing_completion(&session_id, &run_id)
+            patch_bearing_completion(
+                &session_id,
+                &run_id,
+                json!({ "path": "/repo/b.rs", "unavailable": "absent" }),
+            )
         } else {
             (
                 tool_invoked(&session_id, &run_id),

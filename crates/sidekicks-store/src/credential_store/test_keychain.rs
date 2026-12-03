@@ -36,15 +36,17 @@ pub fn test_keychain(
     (data_folder, credentials, keychain)
 }
 
-/// A keychain counting the reads and writes that reach the one under it, whose reads a test can
-/// refuse, once or until told otherwise, and hold at a pause point.
+/// A keychain counting reads and writes, which a test can refuse. Reads can also be refused once
+/// or held at a pause point.
 pub struct CountingKeychain {
     /// The keychain every call goes on to.
     inner: Arc<dyn SecretKeychain>,
     /// The reads made, refused ones included.
     reads: AtomicUsize,
-    /// The writes made.
+    /// The writes made, refused ones included.
     writes: AtomicUsize,
+    /// The cause every write refuses with while set.
+    write_refusal: Mutex<Option<KeychainRefusalCause>>,
     /// The cause every read refuses with while set.
     read_refusal: Mutex<Option<KeychainRefusalCause>>,
     /// The cause the next read alone refuses with.
@@ -60,6 +62,7 @@ impl CountingKeychain {
             inner,
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
+            write_refusal: Mutex::new(None),
             read_refusal: Mutex::new(None),
             next_read_refusal: Mutex::new(None),
             read_pause: PausePoint::default(),
@@ -79,6 +82,11 @@ impl CountingKeychain {
     /// The writes made so far.
     pub fn writes(&self) -> usize {
         self.writes.load(Ordering::SeqCst)
+    }
+
+    /// Makes every later write refuse with `cause`, or answer again on `None`.
+    pub fn set_write_refusal(&self, cause: Option<KeychainRefusalCause>) {
+        *lock(&self.write_refusal) = cause;
     }
 
     /// Makes every later read refuse with `cause`, or answer again on `None`.
@@ -104,7 +112,11 @@ impl SecretKeychain for CountingKeychain {
         value: &'call SecretString,
     ) -> BoxFuture<'call, Result<(), KeychainRefusal>> {
         self.writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.write(account, value)
+        let refusal = *lock(&self.write_refusal);
+        match refusal {
+            Some(cause) => Box::pin(async move { Err(KeychainRefusal::of_test_keychain(cause)) }),
+            None => self.inner.write(account, value),
+        }
     }
 
     fn read<'call>(

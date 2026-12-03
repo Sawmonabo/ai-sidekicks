@@ -124,7 +124,6 @@ web-push-native.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
-alacritty_terminal.workspace = true
 # The server bun's install tests serve its archive from.
 axum = { workspace = true, features = ["http1", "tokio"] }
 rstest.workspace = true
@@ -155,6 +154,8 @@ sidekicks-shell = { workspace = true, features = ["test-support"] }
 sidekicks-std = { workspace = true, features = ["test-support"] }
 # The test database and the session rows the tests build on.
 sidekicks-store = { workspace = true, features = ["test-support"] }
+# The terminal output filter and empty screen listener the integration tests use.
+sidekicks-terminal = { workspace = true, features = ["test-support"] }
 # The workflow rows the tests build on.
 sidekicks-workflow = { workspace = true, features = ["test-support"] }
 # The git runner the tests script, and the chat folder rows they admit.

@@ -107,10 +107,8 @@ async fn begin_pending(fixture: &Fixture, key: &ClientUuid, request: &Value) {
         .expect("the intent begins");
 }
 
-/// A command acts once per key, and a retry with the same request answers what its receipt saved:
-/// the acknowledgment without the address, or the same refusal. Killed by the served answer
-/// committed, so the address is kept, by the command run again, and by a refusal answered but not
-/// committed.
+/// A repeated request replays its saved result without the authorization address. A different
+/// request under the same key conflicts, even after the first request was refused.
 #[rstest]
 #[case::served(Acted::Served, Ok(json!({ "authorizationUrl": AUTHORIZATION_URL })), Ok(json!({})))]
 #[case::refused(
@@ -131,9 +129,14 @@ async fn a_command_runs_once_per_key_and_replays_what_it_saved(
 
     let first = sign_in(&fixture, &key, &request, &acts, acted).await;
     let retry = sign_in(&fixture, &key, &request, &acts, acted).await;
+    let different = sign_in(&fixture, &key, &sign_in_request(&key, "mail"), &acts, acted).await;
 
     assert_eq!(answered(first), first_answer);
     assert_eq!(answered(retry), retry_answer);
+    assert_eq!(
+        code(&different),
+        Some(RefusalCode::McpServerIdempotencyConflict)
+    );
     assert_eq!(acts.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.receipt_status(&key).as_deref(), Some("committed"));
     let kept_addresses = fixture.count(
@@ -142,27 +145,13 @@ async fn a_command_runs_once_per_key_and_replays_what_it_saved(
     assert_eq!(kept_addresses, 0);
 }
 
-/// The same key with another request is refused as the key's conflict without the command
-/// acting, whether the key's receipt was committed or a stop left it `pending`, which stays so.
-/// Killed by the digest skipped, and by a pending receipt expired before the digest is compared.
-#[rstest]
-#[case::committed(false, "committed")]
-#[case::pending(true, "pending")]
+/// A stopped command's key still detects a conflict before the pending receipt can be expired.
 #[tokio::test]
-async fn a_reused_command_key_with_another_request_is_refused(
-    #[case] is_left_pending: bool,
-    #[case] status: &str,
-) {
+async fn a_pending_command_key_conflicts_without_expiring_its_receipt() {
     let fixture = Fixture::new(vec![Arc::new(MockProviderDriver::new())], None).await;
     let (key, acts) = (idempotency_key(), Arc::new(AtomicUsize::new(0)));
     let first_request = sign_in_request(&key, "docs");
-    if is_left_pending {
-        begin_pending(&fixture, &key, &first_request).await;
-    } else {
-        let first = sign_in(&fixture, &key, &first_request, &acts, Acted::Served).await;
-        assert_eq!(code(&first), None);
-        acts.store(0, Ordering::SeqCst);
-    }
+    begin_pending(&fixture, &key, &first_request).await;
 
     let other_request = sign_in_request(&key, "mail");
     let reused = sign_in(&fixture, &key, &other_request, &acts, Acted::Served).await;
@@ -172,5 +161,5 @@ async fn a_reused_command_key_with_another_request_is_refused(
         Some(RefusalCode::McpServerIdempotencyConflict)
     );
     assert_eq!(acts.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.receipt_status(&key).as_deref(), Some(status));
+    assert_eq!(fixture.receipt_status(&key).as_deref(), Some("pending"));
 }

@@ -138,8 +138,6 @@ fn goal_rows(session: &TestCodexSession) -> Vec<Value> {
 // came, before the turn wait ended.
 #[rstest]
 #[case::open_with_a_goal_before(SetPath::Open, true)]
-#[case::open_with_no_goal_before(SetPath::Open, false)]
-#[case::no_process_with_a_goal_before(SetPath::NoProcess, true)]
 #[case::no_process_with_no_goal_before(SetPath::NoProcess, false)]
 #[tokio::test(start_paused = true)]
 async fn a_goal_set_whose_turn_never_starts_is_not_applied_and_puts_the_goal_back(

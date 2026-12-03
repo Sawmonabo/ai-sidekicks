@@ -16,6 +16,8 @@ use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::credential_store::SecretKeychain;
+use sidekicks_store::credential_store::service::KeychainService;
+use sidekicks_store::credential_store::test_keychain::test_keychain;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::database::writer::test_file::TestDatabase;
@@ -29,7 +31,7 @@ use crate::account::observer::AccountLiveTurns;
 use crate::account::registry::tests::{create_workflow_steps_table, register};
 use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount, open_test_registry};
 use crate::account::token_custody::ProviderTokenCustody;
-use crate::account::token_custody::tests::{ScriptedKeychain, snapshot};
+use crate::account::token_custody::tests::snapshot;
 use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::MockProviderDriver;
 use crate::driver::registry::ProviderRegistry;
@@ -50,10 +52,11 @@ struct Fixture {
     data_folder: tempfile::TempDir,
     registry: Arc<ProviderAccountRegistry>,
     writer: Arc<DatabaseWriter>,
-    keychain: Arc<ScriptedKeychain>,
+    keychain: Arc<dyn SecretKeychain>,
     custody: ProviderTokenCustody,
     home_lock: AccountHomeLock,
     account: RegisteredAccount,
+    _keychain_folder: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -64,12 +67,9 @@ impl Fixture {
         let data_folder = tempfile::tempdir().expect("a data folder");
         let (registry, writer) = open_test_registry(&database, data_folder.path()).await;
         let registry = Arc::new(registry);
-        let keychain = Arc::new(ScriptedKeychain::default());
-        let custody = ProviderTokenCustody::new(
-            Arc::clone(&registry),
-            Arc::clone(&keychain) as _,
-            HashMap::new(),
-        );
+        let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
+        let custody =
+            ProviderTokenCustody::new(Arc::clone(&registry), Arc::clone(&keychain), HashMap::new());
         let account = register(&registry, "claude").await;
         let fixture = Self {
             database,
@@ -80,6 +80,7 @@ impl Fixture {
             custody,
             home_lock: AccountHomeLock::default(),
             account,
+            _keychain_folder: keychain_folder,
         };
         create_workflow_steps_table(&fixture.database);
         fixture

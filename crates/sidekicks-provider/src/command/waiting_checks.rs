@@ -325,7 +325,6 @@ mod tests {
 
     use futures::FutureExt as _;
     use futures::future::BoxFuture;
-    use rstest::rstest;
     use sidekicks_platforms::{
         CAN_START_AN_INNER_TERMINAL, InputTerminal, InputWaitReading, POSIX_SHELL,
         SELECT_READER_SCRIPT, Spawner, TerminalDevice, TerminalMasterReading, TestProgram,
@@ -349,21 +348,19 @@ mod tests {
         panic!("the stand-in did not start the command: {error:?}");
     }
 
-    // Fails when the trailing line ends are kept (the `\n` row), when a carriage return is deleted
-    // rather than the text before it dropped (the `50%` row), or when one family is dropped.
-    #[rstest]
-    #[case::password("Password: ", true)]
-    #[case::pager_end("(END)", true)]
-    #[case::ended_by_a_line_break("Continue? (y/n)\n", true)]
-    #[case::redrawn_over_progress("50%\r? Pick a color \u{203a} ", true)]
-    #[case::colored_picker("\u{1b}[32m?\u{1b}[0m Pick one \u{276f} ", true)]
-    #[case::question_then_arrow("What happened? \u{203a}", false)]
-    #[case::prompt_scrolled_away("Password: \nok", false)]
-    fn a_last_line_reads_as_a_prompt_only_where_a_peer_reads_one(
-        #[case] output: &str,
-        #[case] is_prompt: bool,
-    ) {
-        assert_eq!(reads_as_prompt(&last_line(output)), is_prompt, "{output:?}");
+    #[test]
+    fn only_the_visible_last_line_can_read_as_a_prompt() {
+        for output in [
+            "Password: ",
+            "(END)",
+            "Continue? (y/n)\n",
+            "50%\r\u{1b}[32m?\u{1b}[0m Pick a color \u{203a} ",
+        ] {
+            assert!(reads_as_prompt(&last_line(output)), "{output:?}");
+        }
+        for output in ["What happened? \u{203a}", "Password: \nok"] {
+            assert!(!reads_as_prompt(&last_line(output)), "{output:?}");
+        }
     }
 
     /// A reader that may always wait and never waits, noting each read and when it came.
