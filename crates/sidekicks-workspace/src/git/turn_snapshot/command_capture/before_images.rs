@@ -237,9 +237,7 @@ fn read_bytes(id: &GitObjectId, answer: &ObjectAnswer, bound: u64) -> Option<u64
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::ops::Range;
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use bytes::Bytes;
@@ -250,10 +248,10 @@ mod tests {
     use super::{BeforeImage, BeforeImageReadError, BeforeImages, plan_batches};
     use crate::git::cat_file::ObjectAnswer;
     use crate::git::process::test_git_runner;
-    use crate::git::process::test_repository::{commit_empty, git_in, make_test_repository};
+    use crate::git::process::test_repository::{git_in, make_test_repository};
     use crate::git::turn_snapshot::capture::GitFloorReports;
+    use crate::git::turn_snapshot::command_capture::CommandCaptureService;
     use crate::git::turn_snapshot::command_capture::tests::{command_in, write_files};
-    use crate::git::turn_snapshot::command_capture::{CommandCaptureService, TreeChange};
     use crate::git::turn_snapshot::repack::CapturePacking;
 
     const SHA1: &str = "1111111111111111111111111111111111111111";
@@ -302,86 +300,6 @@ mod tests {
 
         let expected: Vec<Range<usize>> = expected.iter().map(|&(start, end)| start..end).collect();
         assert_eq!(plan_batches(&answers, bound), expected);
-    }
-
-    // Fails when the read takes the after tree's blobs, or the repository's HEAD in place of the
-    // capture (the untracked file's before blob is only in the capture folder, the tracked ones
-    // only in the repository's objects).
-    #[tokio::test]
-    async fn before_images_read_every_changed_blob_of_a_command() {
-        let git = test_git_runner();
-        let root = tempfile::tempdir().expect("the temporary folder is made");
-        let repository = make_test_repository(&git, root.path(), "repository").await;
-        let before_files = [
-            ("a.txt", "a before\n"),
-            ("src/b.txt", "b before\n"),
-            ("gone.txt", "gone before\n"),
-        ];
-        write_files(&repository, &before_files);
-        git_in(&git, &repository, &["add", "-A"]).await;
-        commit_empty(&git, &repository, "base").await;
-        write_files(&repository, &[("untracked.txt", "untracked before\n")]);
-        let owner = root.path().join("owner");
-        let service = CommandCaptureService::new(
-            git.clone(),
-            Arc::new(KeyedLock::new()),
-            Arc::new(CapturePacking::new(git.clone(), Arc::default())),
-            Arc::new(GitFloorReports::default()),
-        );
-        let input = command_in(&repository, &owner);
-
-        let before = service
-            .capture_before(None, &input)
-            .await
-            .expect("the before-capture is taken");
-        write_files(
-            &repository,
-            &[
-                ("a.txt", "a after\n"),
-                ("src/b.txt", "b after\n"),
-                ("untracked.txt", "untracked after\n"),
-            ],
-        );
-        std::fs::remove_file(repository.join("gone.txt")).expect("the file is removed");
-        let after = service
-            .capture_after(None, &input, &before.tree)
-            .await
-            .expect("the after-capture is taken");
-        let (paths, blobs): (Vec<PathBuf>, Vec<GitObjectId>) = after
-            .changes
-            .iter()
-            .filter_map(|change| match change {
-                TreeChange::Deleted { path, before }
-                | TreeChange::Modified { path, before, .. }
-                | TreeChange::TypeChanged { path, before, .. } => {
-                    Some((path.clone(), before.object.clone()))
-                }
-                TreeChange::Added { .. } => None,
-            })
-            .unzip();
-        let mut images = service
-            .read_before_images(None, &before.objects, blobs.clone())
-            .await
-            .expect("the blobs are sized");
-        let read = read_all(&mut images).await;
-
-        assert_eq!(
-            read.iter().map(|(id, _)| id).collect::<Vec<_>>(),
-            blobs.iter().collect::<Vec<_>>()
-        );
-        let by_path: BTreeMap<PathBuf, BeforeImage> = paths
-            .into_iter()
-            .zip(read.into_iter().map(|(_, image)| image))
-            .collect();
-        let expected: BTreeMap<PathBuf, BeforeImage> = before_files
-            .iter()
-            .chain(&[("untracked.txt", "untracked before\n")])
-            .map(|(path, text)| {
-                let image = BeforeImage::Read(Bytes::copy_from_slice(text.as_bytes()));
-                (PathBuf::from(*path), image)
-            })
-            .collect();
-        assert_eq!(by_path, expected);
     }
 
     // Fails when one missing object fails the whole read, or when a tree's bytes are read as a

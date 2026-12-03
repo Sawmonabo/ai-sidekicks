@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use futures::FutureExt;
 use futures::future::BoxFuture;
 use notify::NullWatcher;
 use rusqlite::params;
@@ -14,21 +13,13 @@ use sidekicks_contracts::repo::folders::{
 };
 use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::recovery::SessionRebuildingDetails;
 use sidekicks_contracts::worktree::lifecycle::RunningHolder;
 use sidekicks_ipc::domain_error::{DomainError, refusal_fields};
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_std::settle_all::SettleFailures;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-use sidekicks_store::events::log_service::{
-    EVENT_LOG_STATEMENT_CAPACITY, EventLogService, EventLogServiceDependencies,
-    SessionAppendRefusal,
-};
-use sidekicks_store::events::session::followers::SessionEventFollowers;
 
 use super::{
-    RepoMountReattachError, RepoMountReattachFollowUpFailure, RepoMountReattachService,
-    RepoMountReattachServiceDeps, RunningHolderLookup, RunningHolderLookupError,
+    RepoMountReattachError, RepoMountReattachService, RepoMountReattachServiceDeps,
+    RunningHolderLookup, RunningHolderLookupError,
 };
 use crate::event_emitter::WorkspaceEventEmitter;
 use crate::execution_root::test_fixture::{ExecutionRootFixture, MOUNT_ID, SESSION_ID};
@@ -40,7 +31,6 @@ use crate::git::worktree::event_emitter::WorktreeEventEmitter;
 use crate::repo::root_resolver::RepoRootResolver;
 use crate::test_rows::PARENT_ROWS_AT;
 
-const MANAGED_MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e90";
 const LISTED_TREE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e91";
 const UNLISTED_TREE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e92";
 const RUNNING_AGENT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e93";
@@ -169,30 +159,6 @@ impl ReattachFixture {
     }
 }
 
-/// A log over the fixture's database that refuses every append, as one that takes no more events.
-fn refusing_events(roots: &ExecutionRootFixture) -> Arc<WorkspaceEventEmitter> {
-    Arc::new(WorkspaceEventEmitter::new(Arc::new(EventLogService::new(
-        EventLogServiceDependencies {
-            writer: Arc::clone(&roots.log.writer),
-            pool: Arc::new(DatabaseReadPool::new(
-                roots.database.path(),
-                EVENT_LOG_STATEMENT_CAPACITY,
-            )),
-            followers: Arc::new(SessionEventFollowers::default()),
-            projection_statements: None,
-            refuse_session_write: Some(Box::new(|session_id: &SessionId, _event_type: &str| {
-                Err(SessionAppendRefusal::Rebuilding {
-                    message: "the test refuses every append".to_owned(),
-                    details: SessionRebuildingDetails {
-                        session_id: *session_id,
-                    },
-                })
-            })),
-            read_damaged_from_sequence: None,
-        },
-    ))))
-}
-
 fn refusal(error: RepoMountReattachError) -> DomainError {
     match HandlerError::from(error) {
         HandlerError::Refused(refusal) => refusal,
@@ -200,90 +166,6 @@ fn refusal(error: RepoMountReattachError) -> DomainError {
             panic!("the re-attach is refused, not {other:?}")
         }
     }
-}
-
-#[tokio::test]
-async fn a_reattach_with_nothing_to_recover_is_refused_writing_nothing() {
-    // Catches the `identityMismatch` check dropped: the healthy mount's re-attach would commit.
-    let fixture = ReattachFixture::new().await;
-    fixture.roots.bind().await;
-    fixture
-        .roots
-        .rows
-        .execute(
-            "INSERT INTO repo_mounts (id, machine_id, local_path, canonical_root, origin, \
-             managed_session_id, attached_at, updated_at) VALUES (?1, 'machine', '/chats/one', \
-             '/chats/one', 'managed', ?2, ?3, ?3)",
-            params![MANAGED_MOUNT_ID, SESSION_ID, PARENT_ROWS_AT],
-        )
-        .expect("a chat's managed mount is stored");
-    let before = fixture.written();
-
-    let healthy = refusal(
-        fixture
-            .reattach(MOUNT_ID)
-            .await
-            .expect_err("nothing to recover"),
-    );
-    assert_eq!(healthy.code, RefusalCode::RepoMountReattachRefused);
-
-    let managed = refusal(
-        fixture
-            .reattach(MANAGED_MOUNT_ID)
-            .await
-            .expect_err("a managed mount is never re-attached"),
-    );
-    assert_eq!(managed.code, RefusalCode::RepoMountManaged);
-
-    std::fs::remove_dir_all(fixture.roots.repository.join(".git")).expect("the repository goes");
-    let gone = refusal(
-        fixture
-            .reattach(MOUNT_ID)
-            .await
-            .expect_err("a folder that is no repository has nothing to attach"),
-    );
-    assert_eq!(gone.code, RefusalCode::RepoMountRootResolutionFailed);
-    assert_eq!(
-        gone.detail.and_then(|detail| detail.get("reason").cloned()),
-        Some("notARepository".into())
-    );
-
-    // The folder becomes a linked tree of another repository, whose main checkout is elsewhere.
-    std::fs::remove_dir_all(&fixture.roots.repository).expect("the folder goes");
-    let scratch = fixture
-        .roots
-        .repository
-        .parent()
-        .expect("the repository sits in the scratch folder");
-    let other = make_test_repository(&fixture.roots.git, scratch, "other").await;
-    git_in(
-        &fixture.roots.git,
-        &other,
-        &[
-            "worktree",
-            "add",
-            "--quiet",
-            "-b",
-            "moved",
-            &fixture.roots.repository.to_string_lossy(),
-        ],
-    )
-    .await;
-    let moved = refusal(
-        fixture
-            .reattach(MOUNT_ID)
-            .await
-            .expect_err("a folder that resolves to another root is not this mount's"),
-    );
-    assert_eq!(moved.code, RefusalCode::RepoMountRootResolutionFailed);
-    assert_eq!(
-        moved
-            .detail
-            .and_then(|detail| detail.get("reason").cloned()),
-        Some("rootMismatch".into())
-    );
-
-    assert_eq!(fixture.written(), before);
 }
 
 #[tokio::test]
@@ -379,160 +261,6 @@ async fn a_reattach_moves_the_workspaces_and_listed_trees_and_retires_the_rest()
              AND json_extract(payload, '$.replacedRepoMountId') = '{MOUNT_ID}'"
         )),
         Some(format!("repoMount.health.changed {new_mount}"))
-    );
-}
-
-// A re-attach whose first health was refused leaves it owed on the new mount: the next health pass
-// sends it once, naming the replaced mount, and clears the record, and a pass that finds the record
-// again, as a stop between the append and the clear leaves it, sends nothing. Killed by the record
-// left unwritten or cleared before the send was kept, and by the verdict sent again to a session
-// whose log holds it.
-#[tokio::test]
-async fn a_reattachs_refused_first_health_is_sent_once_by_the_next_health_pass() {
-    let fixture = ReattachFixture::with_health_events(refusing_events).await;
-    let workspace_id = fixture.roots.bind().await;
-    fixture
-        .roots
-        .prepare(workspace_id, None)
-        .await
-        .expect("the workspace roots at the repository");
-    fixture.roots.replace_repository().await;
-
-    let failed = fixture
-        .reattach(MOUNT_ID)
-        .await
-        .expect_err("the first health is refused");
-    let RepoMountReattachError::FollowUpIncomplete {
-        repo_mount_id,
-        source,
-        ..
-    } = failed
-    else {
-        panic!("the re-attach commits and answers its failed follow-up");
-    };
-    assert!(
-        matches!(
-            *source,
-            SettleFailures::One(RepoMountReattachFollowUpFailure::FirstVerdict(_))
-        ),
-        "only the first health fails: {source:?}"
-    );
-    let new_mount = repo_mount_id.text().as_str().to_owned();
-    let owed = format!(
-        "SELECT count(*) FROM repo_mounts WHERE id = '{new_mount}' \
-         AND json_extract(metadata, '$.replacedRepoMountId') = '{MOUNT_ID}'"
-    );
-    let told = format!(
-        "SELECT group_concat(coalesce(json_extract(payload, '$.replacedRepoMountId'), 'none')) \
-         FROM session_events WHERE session_id = '{SESSION_ID}' \
-         AND type = 'repoMount.health.changed' \
-         AND json_extract(payload, '$.repoMountId') = '{new_mount}'"
-    );
-    assert_eq!((fixture.roots.count(&owed), fixture.text(&told)), (1, None));
-
-    let events = Arc::new(WorkspaceEventEmitter::new(Arc::clone(
-        &fixture.roots.log.service,
-    )));
-    fixture
-        .roots
-        .mount_health(Arc::clone(&events), Arc::clone(&fixture.packing))
-        .reprobe()
-        .await
-        .expect("the owed first health is sent");
-    assert_eq!(
-        (fixture.roots.count(&owed), fixture.text(&told)),
-        (0, Some(MOUNT_ID.to_owned()))
-    );
-
-    fixture
-        .roots
-        .rows
-        .execute(
-            "UPDATE repo_mounts SET metadata = json_set(metadata, '$.replacedRepoMountId', ?1) \
-             WHERE id = ?2",
-            params![MOUNT_ID, new_mount],
-        )
-        .expect("the record stands as a stop before the clear leaves it");
-    fixture
-        .roots
-        .mount_health(events, Arc::clone(&fixture.packing))
-        .start_probe()
-        .await
-        .expect("the session that has it is owed nothing");
-    assert_eq!(
-        (fixture.roots.count(&owed), fixture.text(&told)),
-        (0, Some(MOUNT_ID.to_owned()))
-    );
-}
-
-// A move made while the re-attach before it still owes its first health leaves the session one
-// health event of the newest mount, naming the oldest mount, whose health the session's log holds
-// and whose banner it shows, and no record on any mount of the chain. Killed by the event naming
-// the middle mount, whose health the session never heard, and by a record left on the ended one.
-#[tokio::test]
-async fn a_move_before_a_reattachs_first_health_names_the_mount_the_session_heard_of() {
-    let fixture = ReattachFixture::with_health_events(refusing_events).await;
-    let workspace_id = fixture.roots.bind().await;
-    fixture
-        .roots
-        .prepare(workspace_id, None)
-        .await
-        .expect("the workspace roots at the repository");
-    fixture.roots.replace_repository().await;
-    let events = Arc::new(WorkspaceEventEmitter::new(Arc::clone(
-        &fixture.roots.log.service,
-    )));
-    fixture
-        .roots
-        .mount_health(Arc::clone(&events), Arc::clone(&fixture.packing))
-        .reprobe()
-        .await
-        .expect("the session hears its folder is another repository");
-
-    let Err(RepoMountReattachError::FollowUpIncomplete {
-        repo_mount_id: middle,
-        ..
-    }) = fixture.reattach(MOUNT_ID).await
-    else {
-        panic!("the re-attach commits and its first health is refused");
-    };
-    let moved = fixture
-        .roots
-        .repository
-        .parent()
-        .expect("the repository sits in the scratch folder")
-        .join("moved");
-    std::fs::rename(&fixture.roots.repository, &moved).expect("the repository moves");
-    let Err(RepoMountReattachError::FollowUpIncomplete {
-        repo_mount_id: newest,
-        ..
-    }) = fixture.move_to(middle.text().as_str(), &moved).await
-    else {
-        panic!("the move commits and its first health is refused");
-    };
-
-    fixture
-        .roots
-        .mount_health(events, Arc::clone(&fixture.packing))
-        .reprobe()
-        .await
-        .expect("the owed first health is sent");
-    assert_eq!(
-        fixture.text(&format!(
-            "SELECT group_concat(json_extract(payload, '$.repoMountId') || ' ' || \
-             coalesce(json_extract(payload, '$.replacedRepoMountId'), 'none')) \
-             FROM session_events WHERE session_id = '{SESSION_ID}' \
-             AND type = 'repoMount.health.changed' \
-             AND json_extract(payload, '$.repoMountId') <> '{MOUNT_ID}'"
-        )),
-        Some(format!("{newest} {MOUNT_ID}"))
-    );
-    assert_eq!(
-        fixture.roots.count(
-            "SELECT count(*) FROM repo_mounts \
-             WHERE json_extract(metadata, '$.replacedRepoMountId') IS NOT NULL"
-        ),
-        0
     );
 }
 

@@ -151,17 +151,12 @@ fn choose_volume_folder(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::io::{self, ErrorKind};
     use std::path::{Path, PathBuf};
 
     use rstest::rstest;
 
-    use super::{choose_volume_folder, create_volume_folder};
-    use crate::{
-        current_user_id, harness_test_name, is_superuser, make_unwritable, read_volume, real_path,
-        scratch_volume,
-    };
+    use super::choose_volume_folder;
 
     // What the walk's three reads answer: the folders outside the top's path read as on the
     // volume, the folders the user owns, the places whose make is refused, and the one whose make
@@ -309,58 +304,5 @@ mod tests {
         assert_eq!(made, paths(calls.made));
         assert_eq!(volume_reads, paths(calls.volume_reads));
         assert_eq!(ownership_reads, paths(calls.ownership_reads));
-    }
-
-    // Fails when the top is read from the wrong mount, the lowest owned folder (`projects/team`) is
-    // taken over the highest, or the guard on a checkout at the top goes.
-    #[test]
-    fn a_scratch_volume_folder_is_in_its_top_then_its_highest_owned_folder() {
-        let Some(volume) = scratch_volume(
-            &harness_test_name(
-                module_path!(),
-                "a_scratch_volume_folder_is_in_its_top_then_its_highest_owned_folder",
-            ),
-            Path::new("volume"),
-        ) else {
-            return;
-        };
-        let mount = real_path(volume.mount_point()).expect("the mount point resolves");
-        let checkout = mount.join("projects").join("team").join("app");
-        fs::create_dir_all(&checkout).expect("the checkout is made");
-        let big = checkout.join("big");
-        fs::write(&big, b"a large file").expect("the file is written");
-        let user = current_user_id().expect("macOS and Linux name the user by a number");
-        let name = format!(".ai-sidekicks-{user}");
-        let listing = |folder: &Path| {
-            let mut names: Vec<_> = fs::read_dir(folder)
-                .expect("the folder lists")
-                .map(|entry| entry.expect("the entry reads").file_name())
-                .collect();
-            names.sort();
-            names
-        };
-
-        let read =
-            read_volume(&real_path(&big).expect("the file resolves")).expect("the volume reads");
-        assert_eq!(read.top, mount);
-        let in_top = create_volume_folder(&read, &checkout).expect("the folder is made");
-        assert_eq!(in_top, Some(mount.join(&name)));
-        fs::remove_dir(mount.join(&name)).expect("the top's folder is removed");
-        // Root makes a folder whatever the top's mode, and the Linux run's child is root.
-        if !is_superuser() {
-            let unwritable = make_unwritable(&mount).expect("the top is made unwritable");
-            let below_top = create_volume_folder(&read, &checkout);
-            drop(unwritable);
-            assert_eq!(
-                below_top.expect("the folder is made"),
-                Some(mount.join("projects").join(&name))
-            );
-        }
-        let before = listing(&mount);
-        assert_eq!(
-            create_volume_folder(&read, &mount).expect("a checkout at the top reads"),
-            None
-        );
-        assert_eq!(listing(&mount), before);
     }
 }

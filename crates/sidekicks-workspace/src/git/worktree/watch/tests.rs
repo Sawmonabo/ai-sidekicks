@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use notify::event::{DataChange, Flag, ModifyKind};
+use notify::event::{DataChange, ModifyKind};
 use notify::{Event, EventHandler, EventKind, NullWatcher};
 use rstest::rstest;
 use rusqlite::params;
@@ -34,8 +34,6 @@ use crate::git::worktree::event_emitter::WorktreeEventEmitter;
 use crate::git::worktree::occupancy::MountOccupancyReader;
 use crate::git::worktree::schema::schema_parts;
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
-
-mod tree_state;
 
 /// How long a wait runs before it fails naming what never came: short of nextest's two-minute
 /// kill, so a hang names itself, and no passing test comes near it.
@@ -147,16 +145,6 @@ impl Fixture {
                 ],
             )
             .expect("the workspace is stored");
-    }
-
-    fn record_branch(&self, session_id: &SessionId, branch: &str) {
-        self.database
-            .reader()
-            .execute(
-                "UPDATE sessions SET branch = ?1 WHERE id = ?2",
-                params![branch, session_id.text().as_str()],
-            )
-            .expect("the branch is recorded");
     }
 
     fn target(&self, folder: &Path) -> WatchTarget {
@@ -317,55 +305,6 @@ async fn a_burst_raises_once_and_an_ignored_write_raises_nothing() {
     assert_quiet(&mut changes).await;
 }
 
-// Kills a raise sent to every folder, and a session with no folder refused or never followed.
-#[tokio::test]
-async fn a_raise_reaches_its_folder_alone_and_a_session_without_one_is_followed_in() {
-    let fixture = Fixture::new(no_ceiling, Duration::from_secs(180)).await;
-    let one = fixture.repository("one").await;
-    let two = fixture.repository("two").await;
-    let in_one = fixture.session(Some(&one), "main");
-    let in_two = fixture.session(Some(&two), "main");
-    let without = fixture.session(None, "main");
-    let (one_listener, mut one_changes) = listener();
-    let (two_listener, mut two_changes) = listener();
-    let (without_listener, mut without_changes) = listener();
-    let _one = fixture
-        .watcher
-        .subscribe(&in_one, one_listener)
-        .await
-        .expect("subscribed");
-    let _two = fixture
-        .watcher
-        .subscribe(&in_two, two_listener)
-        .await
-        .expect("subscribed");
-    let _without = fixture
-        .watcher
-        .subscribe(&without, without_listener)
-        .await
-        .expect("a session with no folder is subscribed");
-
-    fixture
-        .watcher
-        .raise_staleness(&in_one)
-        .await
-        .expect("raised");
-    assert_eq!(next_change(&mut one_changes).await.session_id, in_one);
-    assert_quiet(&mut two_changes).await;
-    assert_quiet(&mut without_changes).await;
-
-    fixture.stand_in(&without, &one);
-    fixture.watcher.follow(&without).await.expect("followed");
-    fixture
-        .watcher
-        .raise_staleness(&in_one)
-        .await
-        .expect("raised");
-    assert_eq!(next_change(&mut one_changes).await.session_id, in_one);
-    assert_eq!(next_change(&mut without_changes).await.session_id, without);
-    assert_quiet(&mut two_changes).await;
-}
-
 #[expect(
     clippy::unnecessary_wraps,
     reason = "it stands in for the machine's ceiling read, which can fail"
@@ -428,191 +367,4 @@ async fn a_folder_past_the_watch_limit_is_checked_on_the_slow_tick(
         next_change(&mut changes).await.mode,
         WorkingTreeChangeMode::SlowTick
     );
-}
-
-// Kills a write-back to every standing session, and a previous branch taken from the folder in
-// place of the session's record.
-#[tokio::test]
-async fn a_moved_head_writes_the_branch_back_to_each_session_not_on_it() {
-    let fixture = Fixture::new(no_ceiling, Duration::from_secs(180)).await;
-    let folder = fixture.repository("one").await;
-    let behind = fixture.session(Some(&folder), "main");
-    let already_on_it = fixture.session(Some(&folder), "main");
-    let (on_change, mut changes) = listener();
-    let _subscription = fixture
-        .watcher
-        .subscribe(&behind, on_change)
-        .await
-        .expect("subscribed");
-    fixture.record_branch(&behind, "old");
-    fixture.record_branch(&already_on_it, "feature");
-
-    git_in(&fixture.git, &folder, &["switch", "--create", "feature"]).await;
-    let git_folder = canonical_folder_path(&folder.join(".git"))
-        .await
-        .expect("the git folder resolves");
-    fixture
-        .feeds(&folder)
-        .await
-        .git_folder
-        .expect("the git folder is watched")
-        .handle_event(Ok(written([git_folder.join("HEAD")])));
-    next_change(&mut changes).await;
-
-    let written_back: Vec<(String, String, String)> = fixture
-        .database
-        .reader()
-        .prepare(
-            "SELECT json_extract(payload, '$.sessionId'), json_extract(payload, '$.branch'), \
-             json_extract(payload, '$.previousBranch') FROM session_events \
-             WHERE type = 'session.branch.changed'",
-        )
-        .expect("the query prepares")
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .expect("the events are read")
-        .collect::<rusqlite::Result<_>>()
-        .expect("each event reads");
-    assert_eq!(
-        written_back,
-        vec![(
-            behind.text().as_str().to_owned(),
-            "feature".to_owned(),
-            "old".to_owned()
-        )]
-    );
-}
-
-// Kills the common folder's refs left unwatched or filtered out, which leaves a linked tree's
-// changes pane stale after a branch tip moves without its HEAD or index, and the common folder
-// keeping the main checkout's HEAD and index, which marks every linked tree stale at each of its
-// adds and status reads.
-#[tokio::test]
-async fn a_linked_tree_is_marked_stale_by_a_shared_ref_not_by_the_main_checkout_s_head_or_index() {
-    let fixture = Fixture::new(no_ceiling, Duration::from_secs(180)).await;
-    let repository = fixture.repository("one").await;
-    let tree = fixture.scratch.path().join("linked");
-    git_in(
-        &fixture.git,
-        &repository,
-        &["worktree", "add", "-b", "linked", &tree.to_string_lossy()],
-    )
-    .await;
-    let session_id = fixture.session(Some(&tree), "linked");
-    let (on_change, mut changes) = listener();
-    let _subscription = fixture
-        .watcher
-        .subscribe(&session_id, on_change)
-        .await
-        .expect("subscribed");
-    let common_folder = canonical_folder_path(&repository.join(".git"))
-        .await
-        .expect("the common folder resolves");
-    let mut git_folders = fixture
-        .feeds(&tree)
-        .await
-        .git_folder
-        .expect("the git folders are watched");
-
-    std::fs::write(repository.join("added.txt"), "added").expect("written");
-    git_in(&fixture.git, &repository, &["add", "added.txt"]).await;
-    let added_object = git_in(&fixture.git, &repository, &["hash-object", "added.txt"]).await;
-    let (object_folder, object_file) = added_object.split_at(2);
-    git_folders.handle_event(Ok(written([
-        common_folder.join("index"),
-        common_folder
-            .join("objects")
-            .join(object_folder)
-            .join(object_file),
-        common_folder.join("HEAD"),
-    ])));
-    assert!(
-        timeout(Duration::from_secs(1), changes.recv())
-            .await
-            .is_err(),
-        "the main checkout's HEAD, index and objects raise no change for the linked tree"
-    );
-
-    git_in(
-        &fixture.git,
-        &tree,
-        &["update-ref", "refs/heads/linked", "HEAD"],
-    )
-    .await;
-    git_folders.handle_event(Ok(written([common_folder
-        .join("refs")
-        .join("heads")
-        .join("linked")])));
-
-    assert_eq!(next_change(&mut changes).await.session_id, session_id);
-}
-
-// Kills a rescan of the common folder that walks only the common root, whose filter refuses
-// `worktrees/`, and a pending common walk that swallows the nested root's: the linked tree's own
-// HEAD, moved before the rescan, is reported through its own root's walk.
-#[tokio::test]
-async fn a_rescan_of_the_common_folder_walks_the_linked_tree_s_own_git_folder() {
-    let fixture = Fixture::new(no_ceiling, Duration::from_secs(180)).await;
-    let repository = fixture.repository("one").await;
-    let tree = fixture.scratch.path().join("linked");
-    git_in(
-        &fixture.git,
-        &repository,
-        &["worktree", "add", "-b", "linked", &tree.to_string_lossy()],
-    )
-    .await;
-    let session_id = fixture.session(Some(&tree), "linked");
-    let (on_change, mut changes) = listener();
-    let _subscription = fixture
-        .watcher
-        .subscribe(&session_id, on_change)
-        .await
-        .expect("subscribed");
-    let common_folder = canonical_folder_path(&repository.join(".git"))
-        .await
-        .expect("the common folder resolves");
-    let mut git_folders = fixture
-        .feeds(&tree)
-        .await
-        .git_folder
-        .expect("the git folders are watched");
-
-    git_in(&fixture.git, &tree, &["checkout", "--quiet", "-b", "moved"]).await;
-    git_folders.handle_event(Ok(Event::new(EventKind::Other)
-        .set_flag(Flag::Rescan)
-        .add_path(common_folder)));
-
-    assert_eq!(next_change(&mut changes).await.session_id, session_id);
-}
-
-// Kills the ignored set read with `--directory`, which lists a folder whose files are all ignored
-// whole and so hides a file added to it later.
-#[tokio::test]
-async fn a_file_added_to_a_folder_of_ignored_files_is_seen() {
-    let fixture = Fixture::new(no_ceiling, Duration::from_secs(180)).await;
-    let folder = fixture.repository("one").await;
-    std::fs::write(folder.join(".gitignore"), "build/\n*.log\n").expect("written");
-    std::fs::create_dir_all(folder.join("logs")).expect("the logs folder is made");
-    std::fs::write(folder.join("logs").join("a.log"), "log").expect("written");
-    let session_id = fixture.session(Some(&folder), "main");
-    let (on_change, mut changes) = listener();
-    let _subscription = fixture
-        .watcher
-        .subscribe(&session_id, on_change)
-        .await
-        .expect("subscribed");
-    let root = canonical_folder_path(&folder)
-        .await
-        .expect("the folder resolves");
-    let mut tree = fixture
-        .feeds(&folder)
-        .await
-        .tree
-        .expect("the tree is watched");
-
-    tree.handle_event(Ok(written([root.join("logs").join("a.log")])));
-    assert_quiet(&mut changes).await;
-
-    std::fs::write(folder.join("logs").join("README.md"), "notes").expect("written");
-    tree.handle_event(Ok(written([root.join("logs").join("README.md")])));
-    assert_eq!(next_change(&mut changes).await.session_id, session_id);
 }

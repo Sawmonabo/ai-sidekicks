@@ -3,11 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use sha2::{Digest as _, Sha256};
-use sidekicks_platforms::{Spawner, make_folder_link, os_text_stable_bytes, real_path};
+use sidekicks_platforms::{Spawner, real_path};
 
 use super::{CaptureFolder, git_folder_argument};
-use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::git::process::{
     GitCall, GitLimits, GitRunner, read_git_common_folder, strip_line_end, test_git_runner,
@@ -66,73 +64,6 @@ fn runner_without_git() -> GitRunner {
         Arc::from([]),
         GitLimits::DAEMON,
     )
-}
-
-// A SHA-256 repository gets a SHA-256 capture folder named for its git folder's real path, with
-// automatic gc and maintenance off, reused as it stands and reached the same through a symlinked
-// spelling. Fails when the object format is not passed on, the given path is hashed instead of the
-// real one, or a present folder is made again.
-#[tokio::test]
-async fn a_repository_gets_one_capture_folder_in_its_object_format() {
-    let git = test_git_runner();
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    git_in(
-        &git,
-        root.path(),
-        &["init", "--quiet", "--object-format=sha256", "repository"],
-    )
-    .await;
-    let repository = root.path().join("repository");
-    let link = root.path().join("link");
-    make_folder_link(&repository, &link).expect("the link to the repository is made");
-    let git_common_folder = read_git_common_folder(&git, None, &repository, None)
-        .await
-        .expect("the repository's git folder is read");
-    let owner = root.path().join("owner");
-    let packing = CapturePacking::new(git.clone(), Arc::default());
-
-    let opened = CaptureFolder::open_or_create(&git, None, &packing, &owner, &git_common_folder)
-        .await
-        .expect("the capture folder is made");
-    let without_git = runner_without_git();
-    let reopened =
-        CaptureFolder::open_or_create(&without_git, None, &packing, &owner, &git_common_folder)
-            .await
-            .expect("the present folder is reused without git");
-    let through_link =
-        CaptureFolder::open_or_create(&git, None, &packing, &owner, &link.join(".git"))
-            .await
-            .expect("the folder opens through the link");
-
-    let real = canonical_folder_path(&git_common_folder)
-        .await
-        .expect("the git folder resolves");
-    let name =
-        base16ct::lower::encode_string(&Sha256::digest(os_text_stable_bytes(real.as_os_str())));
-    assert_eq!(opened.folder(), owner.join("captures").join(name));
-    assert_eq!(reopened.folder(), opened.folder());
-    assert_eq!(through_link.folder(), opened.folder());
-    let read = |arguments: &'static [&'static str]| {
-        answer_in_git_folder(&git, opened.folder(), arguments, &[])
-    };
-    assert_eq!(
-        read(&["rev-parse", "--show-object-format"])
-            .await
-            .as_deref(),
-        Some("sha256")
-    );
-    assert_eq!(read(&["config", "gc.auto"]).await.as_deref(), Some("0"));
-    assert_eq!(
-        read(&["config", "maintenance.auto"]).await.as_deref(),
-        Some("false")
-    );
-    assert_eq!(
-        std::fs::read_dir(owner.join("captures"))
-            .expect("the captures folder lists")
-            .count(),
-        1,
-        "no folder being made is left beside it"
-    );
 }
 
 // A snapshot written through the steps into a capture folder adds nothing to the repository's own

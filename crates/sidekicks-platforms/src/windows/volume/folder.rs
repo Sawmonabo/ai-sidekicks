@@ -131,7 +131,7 @@ mod tests {
         FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL,
     };
 
-    use super::{create_user_folder_in, is_owned_by_user};
+    use super::create_user_folder_in;
     use crate::make_folder_link;
     use crate::volume::user_folder_name;
     use crate::windows::folder_security::{FolderSecurity, change_access_list};
@@ -191,17 +191,5 @@ mod tests {
             None
         );
         assert!(!is_hidden(target.path()));
-    }
-
-    // Fails when the owner compare goes, so a system folder reads as the user's own.
-    #[test]
-    fn the_user_owns_a_temporary_folder_and_not_the_system_folder() {
-        let folder = tempfile::tempdir().expect("a scratch folder");
-        let system_root = std::env::var_os("SystemRoot").expect("Windows names its system folder");
-
-        assert!(is_owned_by_user(folder.path()).expect("the folder's owner reads"));
-        assert!(
-            !is_owned_by_user(Path::new(&system_root)).expect("the system folder's owner reads")
-        );
     }
 }

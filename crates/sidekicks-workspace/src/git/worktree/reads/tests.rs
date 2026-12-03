@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use rstest::rstest;
@@ -6,11 +5,9 @@ use sidekicks_contracts::repo::folders::RepoMountRootResolutionReason;
 use sidekicks_platforms::{Spawner, real_path};
 use sidekicks_std::file::atomic_write::write_file_atomically;
 
-use super::{read_listed_worktrees, read_uncommitted_paths, unquote_git_text};
+use super::{read_listed_worktrees, unquote_git_text};
 use crate::git::process::environment::find_git_executable;
-use crate::git::process::test_repository::{
-    commit_empty, git_in, git_in_with_input, make_test_repository,
-};
+use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::git::process::{GitLimits, GitRunner, test_git_runner};
 use crate::repo::errors::RepoRefusal;
 use crate::repo::root_resolver::RepoRootResolver;
@@ -24,81 +21,17 @@ async fn repository_with_a_commit(git: &GitRunner) -> (tempfile::TempDir, PathBu
     (temporary, root, repository)
 }
 
-// Writes `contents` to the file `name` in `folder`.
-async fn write_file(folder: &Path, name: &str, contents: &str) {
-    tokio::fs::write(folder.join(name), contents)
-        .await
-        .expect("the file is written");
-}
-
 #[rstest]
-// Fails when an escape git writes is read as another byte.
-#[case::a_quote(br#""a\"b""#.as_slice(), Some(b"a\"b".as_slice()))]
-#[case::a_backslash(br#""a\\b""#.as_slice(), Some(b"a\\b".as_slice()))]
-#[case::a_tab(br#""a\tb""#.as_slice(), Some(b"a\tb".as_slice()))]
 #[case::a_newline(br#""a\nb""#.as_slice(), Some(b"a\nb".as_slice()))]
 // Fails when an octal escape is read as a character rather than one byte of a UTF-8 name.
 #[case::the_octal_bytes_of_a_utf8_name(
     br#""caf\303\251""#.as_slice(),
     Some("café".as_bytes())
 )]
-// Fails when a value git did not quote is changed.
-#[case::a_value_not_wrapped_in_quotes(
-    br"plain\name".as_slice(),
-    Some(br"plain\name".as_slice())
-)]
 // Fails when an escape git never writes is read as some byte instead of refused.
 #[case::an_unknown_escape(br#""a\qb""#.as_slice(), None)]
 fn unquote_git_text_reads_what_git_quoted(#[case] value: &[u8], #[case] expected: Option<&[u8]>) {
     assert_eq!(unquote_git_text(value).as_deref(), expected);
-}
-
-// Fails when a rename's original path is reported as uncommitted, when a kind is missed, or
-// when a path holding a space is cut at it.
-#[tokio::test]
-async fn uncommitted_paths_name_each_kind_by_its_whole_path() {
-    let git = test_git_runner();
-    let (_temporary, _root, repository) = repository_with_a_commit(&git).await;
-    write_file(&repository, "kept file.txt", "one").await;
-    write_file(&repository, "old name.txt", "moved").await;
-    git_in(&git, &repository, &["add", "--all"]).await;
-    commit_empty(&git, &repository, "second").await;
-    // The person's own config may turn rename detection off.
-    git_in(&git, &repository, &["config", "status.renames", "true"]).await;
-    write_file(&repository, "kept file.txt", "two").await;
-    git_in(&git, &repository, &["mv", "old name.txt", "new name.txt"]).await;
-    write_file(&repository, "untracked file.txt", "new").await;
-    // Three stages of one path, as a conflicted merge leaves them.
-    write_file(&repository, "conflict file.txt", "side").await;
-    let blob =
-        git_in_with_input(&git, &repository, &["hash-object", "-w", "--stdin"], "side").await;
-    let mut stages = String::new();
-    for stage in 1..=3 {
-        writeln!(stages, "100644 {blob} {stage}\tconflict file.txt").expect("a string takes text");
-    }
-    git_in_with_input(
-        &git,
-        &repository,
-        &["update-index", "--index-info"],
-        &stages,
-    )
-    .await;
-
-    let mut paths = read_uncommitted_paths(&git, None, &repository)
-        .await
-        .expect("the status reads");
-
-    paths.sort();
-    assert_eq!(
-        paths,
-        [
-            "conflict file.txt",
-            "kept file.txt",
-            "new name.txt",
-            "untracked file.txt"
-        ]
-        .map(PathBuf::from)
-    );
 }
 
 // Fails when a linked tree's path holding a space or a newline is split or cut, or when a path

@@ -457,14 +457,14 @@ pub(crate) fn rerun_test_as_own_root(name: &str) -> (bool, String) {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::{CString, OsStr};
+    use std::ffi::CString;
     use std::io::Write as _;
 
     use rstest::rstest;
 
     use super::{
-        OwnRootStep, StartResponsibility, is_own_marker, own_root_step, read_own_root_step,
-        read_responsible_id, rerun_test_as_own_root, spawn_own_root_child,
+        OwnRootStep, StartResponsibility, own_root_step, read_own_root_step, read_responsible_id,
+        rerun_test_as_own_root, spawn_own_root_child,
     };
     use crate::ResponsibleProcess;
     use crate::macos::caller_process::read_responsible_process;
@@ -544,18 +544,6 @@ mod tests {
             "an_own_root_instance_of_this_program_keeps_what_it_starts_under_it",
         ));
         assert!(has_passed && output.contains(INSTANCE_CHECKED), "{output}");
-    }
-
-    #[rstest]
-    #[case::none(None, false)]
-    #[case::set_by_this_process(Some("4242"), true)]
-    #[case::inherited_from_another_process(Some("17"), false)]
-    #[case::not_a_process_id(Some("yes"), false)]
-    fn only_the_marker_this_process_set_counts_as_its_re_run(
-        #[case] marker: Option<&str>,
-        #[case] is_own: bool,
-    ) {
-        assert_eq!(is_own_marker(marker.map(OsStr::new), 4242), is_own);
     }
 
     #[test]

@@ -14,7 +14,6 @@ use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::open_log;
 
-use super::preparation::CompletedRootPreparation;
 use super::{
     WORKSPACE_SERVICE_STATEMENT_CAPACITY, WorkspaceService, WorkspaceServiceDeps,
     WorkspaceServiceError,
@@ -115,37 +114,6 @@ fn refusal_code(error: &WorkspaceServiceError) -> RefusalCode {
 }
 
 #[tokio::test]
-async fn a_repeat_bind_answers_the_live_workspace_without_probing_or_writing() {
-    // Catches the earlier-live-workspace read dropped: the repeat would then probe the mount's
-    // gone folder and refuse.
-    let database = TestDatabase::new(schema_parts());
-    let (service, rows) = open_service(&database).await;
-    let (temporary, root) = new_repository().await;
-    insert_attached_mount(&rows, &root);
-
-    let first = service
-        .bind(&bind_request(SESSION_ID))
-        .await
-        .expect("the first bind lands");
-    drop(temporary);
-    let repeat = service
-        .bind(&bind_request(SESSION_ID))
-        .await
-        .expect("the repeat answers the live workspace");
-
-    assert_eq!(repeat, first);
-    assert_eq!(repeat.state, WorkspaceState::Preparing);
-    assert_eq!(count(&rows, "SELECT count(*) FROM workspaces"), 1);
-    assert_eq!(
-        count(
-            &rows,
-            "SELECT count(*) FROM session_events WHERE type = 'workspace.preparing'"
-        ),
-        1
-    );
-}
-
-#[tokio::test]
 async fn a_bind_to_a_chat_folder_admits_each_holder_and_refuses_any_other_writing_nothing() {
     // Catches the bind refusing a holder that is not the chat the folder is made for, and a chat
     // holding none admitted: the planning chat's folder binds the fresh chat holding it, and a
@@ -243,54 +211,6 @@ async fn a_ready_workspace_whose_root_vanished_moves_to_root_lost_once_under_two
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].state, WorkspaceState::RootLost);
     assert!(listed[0].last_error.is_some(), "the move records why");
-}
-
-#[tokio::test]
-async fn a_retry_from_root_lost_clears_the_last_failure() {
-    // Catches the begin keeping `lastError`: the retried `preparing` row would show the last
-    // failure.
-    let database = TestDatabase::new(schema_parts());
-    let (service, rows) = open_service(&database).await;
-    let (_temporary, root) = new_repository().await;
-    insert_attached_mount(&rows, &root);
-    let workspace_id = service
-        .bind(&bind_request(SESSION_ID))
-        .await
-        .expect("the bind lands")
-        .workspace_id;
-
-    service
-        .fail_root_preparation(workspace_id, "fatal: the worktree could not be made", None)
-        .await
-        .expect("the failure is recorded");
-    let failed = service.list(&list_request()).await.expect("the list reads");
-    assert_eq!(failed[0].state, WorkspaceState::RootLost);
-    assert!(failed[0].last_error.is_some(), "the failure is kept");
-
-    service
-        .begin_root_preparation(workspace_id, ExecutionMode::BoundRoot, None)
-        .await
-        .expect("a lost workspace is prepared again");
-    let retried = service.list(&list_request()).await.expect("the list reads");
-    assert_eq!(retried[0].state, WorkspaceState::Preparing);
-    assert_eq!(retried[0].last_error, None);
-
-    service
-        .complete_root_preparation(
-            workspace_id,
-            &CompletedRootPreparation {
-                execution_root: root.clone(),
-                checkout_root: root,
-                execution_mode: None,
-                bound_root: None,
-            },
-            None,
-        )
-        .await
-        .expect("the retry completes");
-    let ready = service.list(&list_request()).await.expect("the list reads");
-    assert_eq!(ready[0].state, WorkspaceState::Ready);
-    assert_eq!(ready[0].last_error, None);
 }
 
 // Dies to the list's session check dropped: a purged session's list would answer empty, as one

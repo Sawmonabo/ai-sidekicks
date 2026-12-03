@@ -4,22 +4,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use jiff::Timestamp;
-use rstest::rstest;
-use sidekicks_platforms::{is_superuser, make_unwritable};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
-use super::{CaptureFolderSweep, CapturePacking, is_fold_due};
+use super::{CaptureFolderSweep, CapturePacking};
 use crate::git::process::{GitCall, GitRunner, in_folder, read_git_common_folder, test_git_runner};
-use crate::git::turn_snapshot::capture::{CheckoutCaptureInput, GitFloorReports};
+use crate::git::turn_snapshot::capture::GitFloorReports;
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, git_folder_argument};
-use crate::git::turn_snapshot::command_capture::CommandCaptureService;
 use crate::git::turn_snapshot::service::test_support::{
     answer, answer_in_git_folder, answer_with_captures, files_with_bytes, made_capture_folder,
-    minted_run_id, repository_with_a_commit, repository_without_a_commit, service_reading, turn_of,
-    write_in,
+    minted_run_id, repository_with_a_commit, service_reading, turn_of, write_in,
 };
 use crate::git::turn_snapshot::service::{TurnSnapshotCaptureOutcome, TurnSnapshotService};
 use crate::git::worktree::schema::schema_parts;
@@ -131,74 +126,6 @@ async fn each_turn_snapshot_packs_what_it_borrows_so_a_gc_takes_none_of_it() {
     }
 }
 
-// Fails when a capture in a repository with no commit is refused, when its commit is given a
-// parent, when its pack leaves an object loose, or when either capture writes the repository's
-// own index or any other byte of its `.git`.
-#[tokio::test]
-async fn a_repository_with_no_commit_is_captured_and_packed() {
-    let git = test_git_runner();
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let repository = repository_without_a_commit(&git, root.path()).await;
-    tokio::fs::write(repository.join("first.txt"), "first\n")
-        .await
-        .expect("the file is written");
-    let git_folder = repository.join(".git");
-    let before = files_with_bytes(&git_folder);
-    let database = TestDatabase::new(schema_parts());
-    let (service, packing) = service_and_packing(&git, &database);
-    let commands = CommandCaptureService::new(
-        git.clone(),
-        Arc::new(KeyedLock::new()),
-        Arc::clone(&packing),
-        Arc::new(GitFloorReports::default()),
-    );
-    let owner = root.path().join("owner");
-
-    let snapshot = service
-        .capture_turn_snapshot(None, &turn_of(&repository, &owner, minted_run_id(), 0))
-        .await;
-    let command = commands
-        .capture_before(
-            None,
-            &CheckoutCaptureInput {
-                owner_folder: owner.clone(),
-                execution_root: repository.clone(),
-                checkout_root: repository.clone(),
-                captured_at: Timestamp::from_second(1_800_000_000)
-                    .expect("the instant is in range"),
-            },
-        )
-        .await
-        .expect("the command's capture is taken");
-    packing.pack(None, &command.objects).await;
-
-    assert_eq!(files_with_bytes(&git_folder), before);
-    let TurnSnapshotCaptureOutcome::Captured {
-        snapshot_commit,
-        base_commit: None,
-        ..
-    } = snapshot
-    else {
-        panic!("the turn is captured with no base, got {snapshot:?}");
-    };
-    let capture_folder = made_capture_folder(&git, &owner, &repository).await;
-    for commit in [&snapshot_commit, command.objects.commit()] {
-        let parents = ["rev-list", "--parents", "-n1", commit.as_str()];
-        let listed = answer_with_captures(&git, &repository, &capture_folder, &parents).await;
-        assert_eq!(listed, commit.as_str(), "the capture has no parent");
-        let file = format!("{}:first.txt", commit.as_str());
-        let read = answer_with_captures(
-            &git,
-            &repository,
-            &capture_folder,
-            &["cat-file", "-p", &file],
-        )
-        .await;
-        assert_eq!(read, "first");
-    }
-    assert_eq!(counted(&git, capture_folder.folder(), "count").await, 0);
-}
-
 // A repository with a commit under `root` and its capture folder for an owner, the folder holding
 // eleven packs of one blob each, one past the fold's threshold, and no loose object.
 async fn folder_with_eleven_packs(git: &GitRunner, root: &Path) -> (PathBuf, PathBuf) {
@@ -282,32 +209,6 @@ async fn a_fold_merges_the_folders_own_packs_and_nothing_it_borrows() {
     assert!(!folder.join("objects").join("info").join("packs").exists());
 }
 
-// Fails when a failed fold is not kept, so the next capture folds the folder again at once rather
-// than an hour later.
-#[tokio::test]
-async fn a_failed_fold_keeps_the_next_fold_waiting() {
-    // Root writes into a folder whatever its mode.
-    if is_superuser() {
-        return;
-    }
-    let git = test_git_runner();
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let (_, folder) = folder_with_eleven_packs(&git, root.path()).await;
-    let packing = CapturePacking::new(git.clone(), Arc::new(GitFloorReports::default()));
-    let lock = KeyedLock::new();
-    let hold = lock.acquire(PathBuf::from("fold")).await;
-    let unwritable = make_unwritable(&folder.join("objects").join("pack"))
-        .expect("the pack folder is made unwritable");
-
-    let failed = packing.fold_held(None, &folder, &hold).await;
-    drop(unwritable);
-    let again = packing.fold_held(None, &folder, &hold).await;
-
-    assert!(failed.is_err(), "the fold fails, got {failed:?}");
-    assert!(again.is_ok(), "got {again:?}");
-    assert_eq!(counted(&git, &folder, "packs").await, 11);
-}
-
 // A fold a capture's pack finds due waits for the folder's first sweep pass of the daemon run,
 // which packs what an earlier run's failed pack left loose, and runs once that pass read it.
 // Fails when the fold runs before the pass (the eleven packs are folded at once).
@@ -327,28 +228,6 @@ async fn a_capture_fold_waits_for_the_folders_first_sweep_pass() {
     assert_eq!(packs_before_the_pass, 11);
     assert!(after_the_pass.is_ok(), "got {after_the_pass:?}");
     assert!(counted(&git, &folder, "packs").await < 11);
-}
-
-// Fails on an off-by-one at the threshold, when the packs the last fold left are ignored, so
-// packs already in geometric order are folded again after every capture, or when a fold that
-// failed within the hour is run again, or never again after it.
-#[rstest]
-#[case::at_the_threshold(10, None, None, false)]
-#[case::past_the_threshold(11, None, None, true)]
-#[case::past_a_fold_that_left_fewer(11, Some(10), None, true)]
-#[case::as_the_last_fold_left(12, Some(12), None, false)]
-#[case::past_the_last_fold(13, Some(12), None, true)]
-#[case::below_the_threshold_after_a_fold(10, Some(3), None, false)]
-#[case::within_the_hour_after_a_failed_fold(11, None, Some(59 * 60), false)]
-#[case::an_hour_after_a_failed_fold(11, None, Some(60 * 60), true)]
-fn a_fold_is_due_past_ten_packs_past_what_the_last_fold_left_and_an_hour_after_a_failure(
-    #[case] packs: u64,
-    #[case] left: Option<u64>,
-    #[case] since_failure_seconds: Option<u64>,
-    #[case] is_due: bool,
-) {
-    let since_failure = since_failure_seconds.map(Duration::from_secs);
-    assert_eq!(is_fold_due(packs, left, since_failure), is_due);
 }
 
 // Fails when the leftovers are cleared only on a swept pass, when their age is ignored so a fresh

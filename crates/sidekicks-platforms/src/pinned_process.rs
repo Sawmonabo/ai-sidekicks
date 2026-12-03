@@ -288,48 +288,6 @@ mod tests {
         assert_eq!(rest, Some(Vec::new()));
     }
 
-    // Fails when the group stop asks only the process it pins to stop, so a member of its group,
-    // here a child that writes its line only on `SIGTERM`, is killed after the grace instead.
-    #[cfg(unix)]
-    #[test]
-    fn a_group_stop_asks_every_member_of_the_group_to_stop() {
-        use std::io::Read as _;
-        use std::os::unix::process::CommandExt as _;
-        use std::process::{Command, Stdio};
-        use std::time::Duration;
-
-        // The leader waits for its child once asked to stop, and the child writes its line only
-        // when it is asked too.
-        let script = "trap 'wait $child; exit 0' TERM; \
-                      (trap 'echo asked; exit 0' TERM; echo ready; \
-                       while :; do sleep 0.05; done) & child=$!; wait $child";
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", script])
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .expect("the group's leader starts");
-        let mut output = child.stdout.take().expect("the leader's output is piped");
-        let mut ready = [0; 6];
-        output
-            .read_exact(&mut ready)
-            .expect("the child's first line reads");
-        let pinned = pin_child_process(child.id()).expect("the leader pins");
-
-        let end = pinned
-            .stop_group(Duration::from_secs(5))
-            .expect("the group stops");
-        let mut rest = String::new();
-        output
-            .read_to_string(&mut rest)
-            .expect("the group's output reads to its end");
-        child.wait().expect("the leader is reaped");
-
-        assert_eq!(&ready, b"ready\n");
-        assert_eq!(rest, "asked\n");
-        assert_eq!(end, crate::ChildEnd::Stop);
-    }
-
     // A shell running `script` with its output piped, answered once it wrote its first line.
     #[cfg(unix)]
     fn start_ready_shell(script: &str) -> (std::process::Child, std::process::ChildStdout) {

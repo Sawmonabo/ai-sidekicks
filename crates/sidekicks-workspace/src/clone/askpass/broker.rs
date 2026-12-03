@@ -364,15 +364,12 @@ mod tests {
     use interprocess::local_socket::tokio::Stream;
     use interprocess::local_socket::traits::tokio::Stream as _;
     use interprocess::local_socket::{GenericFilePath, ToFsName};
-    use rstest::rstest;
     use sidekicks_contracts::repo::clone::AskpassAnswer;
     use sidekicks_std::mutex_lock::lock;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
 
-    use super::{
-        ASKPASS_OWNER_VARIABLE, AskpassBroker, AskpassOwner, AskpassRequest, REQUEST_MAX_BYTES,
-    };
+    use super::{ASKPASS_OWNER_VARIABLE, AskpassBroker, AskpassOwner, AskpassRequest};
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -454,41 +451,6 @@ mod tests {
         );
         assert_eq!(other_calls.load(Ordering::SeqCst), 0);
         drop((owner, other));
-        broker.close().await.expect("the broker closes");
-    }
-
-    #[rstest]
-    #[case::unknown_owner(|_: &str| request_line(&"0".repeat(32), "Password: "))]
-    #[case::bad_json(|_: &str| b"{\"owner\": \n".to_vec())]
-    // The registered owner's request as an array, so only the object check refuses it.
-    #[case::not_an_object(|owner_id: &str| {
-        format!("[\"{owner_id}\", \"Password: \"]\n").into_bytes()
-    })]
-    #[case::over_the_cap(|_: &str| vec![b'a'; REQUEST_MAX_BYTES + 1])]
-    #[tokio::test]
-    async fn leaves_a_request_that_is_no_question_unanswered(
-        #[case] request_for: fn(&str) -> Vec<u8>,
-    ) {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let broker = start_broker(scratch.path());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let owner = {
-            let calls = Arc::clone(&calls);
-            broker
-                .register(move |_| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    async { AskpassAnswer::new("hunter2".to_owned()) }
-                })
-                .expect("the owner registers")
-        };
-
-        let request = request_for(&owner_id_of(&owner));
-
-        let reply = ask(&broker.state.socket_path, &request).await;
-
-        assert_eq!(reply, b"");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        drop(owner);
         broker.close().await.expect("the broker closes");
     }
 

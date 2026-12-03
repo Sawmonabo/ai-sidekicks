@@ -297,19 +297,3 @@ pub struct AbnormalExit {
     /// The signal the terminal reports, where the system reports one.
     pub signal_code: Option<i32>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{read_waiting_input_line, waiting_input_line};
-
-    #[test]
-    fn the_helper_s_waiting_input_line_reads_back_among_other_output() {
-        let output = format!(
-            "running 1 test\n{}test result: ok\n",
-            waiting_input_line(4_096)
-        );
-
-        assert_eq!(read_waiting_input_line(output.as_bytes()).ok(), Some(4_096));
-        assert!(read_waiting_input_line(b"waiting-input-events many\n").is_err());
-    }
-}

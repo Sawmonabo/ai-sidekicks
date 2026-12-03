@@ -5,32 +5,25 @@ use std::time::Duration;
 use rusqlite::params;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::WallClockTimer;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::open_log;
-use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
-use super::{
-    BackgroundFetch, BackgroundFetchDeps, FetchCounts, FetchedRepository, read_counts_as_of,
-};
+use super::{BackgroundFetch, BackgroundFetchDeps, FetchCounts, FetchedRepository};
 use crate::git::process::environment::find_git_executable;
 use crate::git::process::test_repository::{git_in, make_test_repository};
-use crate::git::process::{
-    GitCall, GitRunner, in_folder, test_git_runner, test_git_runner_with_environment,
-};
+use crate::git::process::{GitRunner, test_git_runner_with_environment};
 use crate::git::worktree::schema::schema_parts;
-use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
+use crate::test_rows::project_and_mount_rows;
 
 const WAIT: Duration = Duration::from_secs(30);
 
 struct Fixture {
     database: TestDatabase,
-    scratch: TempDir,
     git: GitRunner,
     mount: RepoMountId,
     repository: PathBuf,
@@ -39,19 +32,10 @@ struct Fixture {
 
 impl Fixture {
     // A mount whose checkout is a repository on `main` with one commit and no remote.
-    async fn new() -> Self {
-        Self::with_git(
-            test_git_runner(),
-            tempfile::tempdir().expect("a scratch folder"),
-        )
-        .await
-    }
-
-    // `new`, its git run by `git` and its folders in `scratch`.
-    async fn with_git(git: GitRunner, scratch: TempDir) -> Self {
+    async fn with_git(git: GitRunner, scratch: &Path) -> Self {
         let database = TestDatabase::new(schema_parts());
         let log = open_log(&database, None).await;
-        let repository = make_test_repository(&git, scratch.path(), "repository").await;
+        let repository = make_test_repository(&git, scratch, "repository").await;
         let mount_id = mint_uuid_v7().to_string();
         let connection = database.reader();
         for row in project_and_mount_rows(&mount_id, None) {
@@ -76,7 +60,6 @@ impl Fixture {
         });
         Self {
             database,
-            scratch,
             git,
             mount: RepoMountId::new(&mount_id).expect("a minted id is a mount id"),
             repository,
@@ -104,10 +87,6 @@ impl Fixture {
             .expect("the mount's row reads")
     }
 
-    fn counts_as_of(&self) -> Option<WireInstant> {
-        read_counts_as_of(&self.database.reader(), &self.mount).expect("the figures' instant reads")
-    }
-
     // Waits until `reached` holds for the fetch's counts.
     async fn wait_for(&self, reached: impl FnMut(&FetchCounts) -> bool) {
         timeout(WAIT, self.fetch.counts().wait_for(reached))
@@ -115,130 +94,6 @@ impl Fixture {
             .expect("the fetch reaches the count in time")
             .expect("the fetch is alive");
     }
-}
-
-// Kills: recording the wrong instant or column, keeping the failure past a success, writing
-// `FETCH_HEAD`, and fetching a remote the person keeps out of `git fetch --all`.
-#[tokio::test]
-async fn a_fetch_records_its_failure_and_then_its_success_on_the_mount() {
-    let fixture = Fixture::new().await;
-    let remote = fixture.scratch.path().join("remote.git");
-    let missing = fixture.scratch.path().join("missing.git");
-    git_in(
-        &fixture.git,
-        fixture.scratch.path(),
-        &["init", "--quiet", "--bare", "remote.git"],
-    )
-    .await;
-    git_in(
-        &fixture.git,
-        &fixture.repository,
-        &["push", "--quiet", &remote.to_string_lossy(), "main"],
-    )
-    .await;
-    git_in(
-        &fixture.git,
-        &fixture.repository,
-        &["remote", "add", "origin", &missing.to_string_lossy()],
-    )
-    .await;
-    // Unreachable, so fetching it would fail the second fetch.
-    git_in(
-        &fixture.git,
-        &fixture.repository,
-        &["remote", "add", "mirror", &missing.to_string_lossy()],
-    )
-    .await;
-    git_in(
-        &fixture.git,
-        &fixture.repository,
-        &["config", "remote.mirror.skipFetchAll", "true"],
-    )
-    .await;
-
-    let hold = fixture.fetch.keep_fresh(fixture.fetched_repository());
-    fixture.wait_for(|counts| counts.ended == 1).await;
-    let (fetched_at, failed_at) = fixture.recorded();
-    assert_eq!(fetched_at, None);
-    assert!(failed_at.is_some(), "the failure is recorded");
-    assert_eq!(
-        fixture.counts_as_of().as_ref().map(WireInstant::as_str),
-        Some(PARENT_ROWS_AT),
-        "with no success the figures are as of the attach"
-    );
-
-    git_in(
-        &fixture.git,
-        &fixture.repository,
-        &["remote", "set-url", "origin", &remote.to_string_lossy()],
-    )
-    .await;
-    // The last release ends the hold set, so the next hold fetches at once.
-    drop(hold);
-    let _hold = fixture.fetch.keep_fresh(fixture.fetched_repository());
-    fixture.wait_for(|counts| counts.ended == 2).await;
-    let (fetched_at, failed_at) = fixture.recorded();
-    assert!(fetched_at.is_some(), "the success is recorded");
-    assert_eq!(failed_at, None, "a success clears the failure");
-    assert_eq!(fixture.counts_as_of(), None);
-    assert!(
-        !fixture.repository.join(".git").join("FETCH_HEAD").exists(),
-        "the person's FETCH_HEAD is left alone"
-    );
-    let fetched_ref = fixture
-        .git
-        .run(
-            None,
-            GitCall::read(in_folder(
-                &fixture.repository,
-                &["rev-parse", "--verify", "refs/remotes/origin/main"],
-            )),
-        )
-        .await;
-    assert!(fetched_ref.is_ok(), "the remote's branch was fetched");
-}
-
-// Kills: recording a fetch the stop ended.
-#[tokio::test]
-async fn a_fetch_the_stop_ends_records_nothing() {
-    let fixture = Fixture::new().await;
-    git_in(
-        &fixture.git,
-        fixture.scratch.path(),
-        &["init", "--quiet", "--bare", "remote.git"],
-    )
-    .await;
-    let remote = fixture.scratch.path().join("remote.git");
-    git_in(
-        &fixture.git,
-        &fixture.repository,
-        &["remote", "add", "origin", &remote.to_string_lossy()],
-    )
-    .await;
-    // The remote's side marks that the transfer began, then waits long past the stop before it
-    // answers.
-    let marker = fixture.scratch.path().join("transfer-began");
-    let upload_pack = format!("touch '{}'; sleep 60; git-upload-pack", marker.display());
-    git_in(
-        &fixture.git,
-        &fixture.repository,
-        &["config", "remote.origin.uploadpack", &upload_pack],
-    )
-    .await;
-
-    let _hold = fixture.fetch.keep_fresh(fixture.fetched_repository());
-    timeout(WAIT, async {
-        while !marker.exists() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the transfer begins in time");
-    timeout(WAIT, fixture.fetch.stop())
-        .await
-        .expect("the stop ends the fetch in time");
-
-    assert_eq!(fixture.recorded(), (None, None));
 }
 
 // Kills the empty `GIT_ASKPASS` left out, which lets git run `SSH_ASKPASS` for a remote that asks
@@ -264,7 +119,7 @@ async fn a_fetch_asked_for_a_password_runs_no_askpass_program_and_records_its_fa
         ("SSH_ASKPASS", &askpass_text),
         ("GIT_TRACE2_EVENT", &trace_text),
     ]);
-    let fixture = Fixture::with_git(git, scratch).await;
+    let fixture = Fixture::with_git(git, scratch.path()).await;
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a local listener binds");

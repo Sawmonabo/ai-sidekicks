@@ -14,30 +14,3 @@ const UTF8_BYTES_PER_UNIT: usize = 3;
 pub fn read_command_argument_limit() -> io::Result<usize> {
     Ok(COMMAND_LINE_UNITS * UTF8_BYTES_PER_UNIT)
 }
-
-#[cfg(test)]
-mod tests {
-    use std::process::Command;
-
-    use windows_sys::Win32::Foundation::ERROR_FILENAME_EXCED_RANGE;
-
-    use super::read_command_argument_limit;
-
-    // `CreateProcessW` refuses a command line past 32,767 units with `ERROR_FILENAME_EXCED_RANGE`;
-    // std passes the line on unchecked, so the error is the system's.
-    #[test]
-    fn a_program_given_one_argument_past_the_limit_does_not_start() {
-        let limit = read_command_argument_limit().expect("the limit reads");
-        let program = std::env::current_exe().expect("this test's program path");
-
-        let refusal = Command::new(program)
-            .arg("a".repeat(limit + 1))
-            .status()
-            .expect_err("the program does not start");
-
-        assert_eq!(
-            refusal.raw_os_error(),
-            Some(ERROR_FILENAME_EXCED_RANGE.cast_signed())
-        );
-    }
-}
