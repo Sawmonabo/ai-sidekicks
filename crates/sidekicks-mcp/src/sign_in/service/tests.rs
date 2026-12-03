@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use reqwest::Url;
+use reqwest::header::CACHE_CONTROL;
+use reqwest::{Client, StatusCode, Url};
 use rstest::rstest;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_provider::captured_logs::CapturedLogs;
@@ -8,6 +9,7 @@ use sidekicks_std::mutex_lock::lock;
 
 use super::{AddressedServer, ProviderAccounts, SignInServer, SignInTarget};
 use crate::errors::{McpRefusal, SignInLaunchError};
+use crate::oauth::address::{is_loopback_ip, literal_ip};
 use crate::sign_in::test_service::{
     FakeServerAnswers, Harness, addressed_target, harness, launch_to_browser,
     serve_authorization_server,
@@ -22,22 +24,27 @@ fn parameters(browser_url: &Url, name: &str) -> Vec<String> {
         .collect()
 }
 
-// The loopback port the receiver of the attempt behind `browser_url` listens on.
-fn receiver_port(browser_url: &Url) -> u16 {
-    let redirect_uri = browser_url
-        .query_pairs()
-        .find_map(|(name, value)| (name == "redirect_uri").then(|| value.into_owned()))
-        .expect("the address names its redirect");
-    Url::parse(&redirect_uri)
-        .expect("the redirect is a URL")
-        .port()
-        .expect("the redirect carries its port")
+// The callback addressed to the attempt's loopback receiver.
+fn receiver_url(browser_url: &Url) -> Url {
+    let redirect = parameters(browser_url, "redirect_uri");
+    let [redirect] = redirect.as_slice() else {
+        panic!("the address names one redirect");
+    };
+    let url = Url::parse(redirect).expect("the redirect is a URL");
+    assert_eq!(url.scheme(), "http");
+    assert!(literal_ip(&url).is_some_and(is_loopback_ip));
+    url
 }
 
-async fn is_listening(port: u16) -> bool {
-    tokio::net::TcpStream::connect(("127.0.0.1", port))
+// A callback without parameters gets the receiver's rejection and leaves the attempt waiting.
+async fn assert_receiver_responds(client: &Client, url: &Url) {
+    let response = client
+        .get(url.clone())
+        .send()
         .await
-        .is_ok()
+        .expect("the redirect receiver answers");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
 }
 
 // The waiting attempt's mark, once the database writer kept it, bounded on the real clock.
@@ -66,13 +73,30 @@ async fn a_second_launch_for_a_server_closes_the_first_attempt_and_marks_nothing
     let server = serve_authorization_server(FakeServerAnswers::default()).await;
     let harness = harness().await;
     let target = addressed_target(&server.base);
-    let first_port = receiver_port(&launch_to_browser(&harness, &target).await);
-    assert!(is_listening(first_port).await);
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("a loopback HTTP client");
+    let first = receiver_url(&launch_to_browser(&harness, &target).await);
+    assert_receiver_responds(&client, &first).await;
 
-    let second_port = receiver_port(&launch_to_browser(&harness, &target).await);
+    let second = receiver_url(&launch_to_browser(&harness, &target).await);
 
-    assert!(!is_listening(first_port).await);
-    assert!(is_listening(second_port).await);
+    // Cancellation closes the first receiver asynchronously. A forwarded socket can still open.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.get(first.clone()).send().await {
+                Err(error) if !error.is_timeout() => break,
+                Err(error) => panic!("the replaced receiver stalled: {error}"),
+                Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("the replaced receiver stops answering HTTP");
+    assert_receiver_responds(&client, &second).await;
     let address = McpServerAddress::new(&server.base).expect("a server address");
     assert_eq!(
         harness
@@ -95,12 +119,14 @@ async fn a_closed_service_frees_its_attempts_port_and_opens_no_attempt_after() {
     let server = serve_authorization_server(FakeServerAnswers::default()).await;
     let harness = harness().await;
     let target = addressed_target(&server.base);
-    let port = receiver_port(&launch_to_browser(&harness, &target).await);
+    let receiver = receiver_url(&launch_to_browser(&harness, &target).await);
+    let ip = literal_ip(&receiver).expect("the receiver has a loopback address");
+    let port = receiver.port().expect("the redirect carries its port");
 
     harness.service.close().await;
 
     drop(
-        tokio::net::TcpListener::bind(("127.0.0.1", port))
+        tokio::net::TcpListener::bind((ip, port))
             .await
             .expect("the attempt's port is free again"),
     );

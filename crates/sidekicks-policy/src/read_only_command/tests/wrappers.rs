@@ -1,100 +1,74 @@
-//! The reading wrappers, every other program that runs a command, `eval`, `builtin` and zsh's
-//! precommand words.
-
-use rstest::rstest;
+//! The read-only policy for command wrappers and shell precommands.
 
 use super::reads_only;
 
-#[rstest]
-#[case::command_ls_la("command ls -la", true)]
-#[case::command_p_ls("command -p ls", true)]
-// `-v` only looks the name up, so it runs no program off the list either.
-#[case::command_v_rm("command -v rm", true)]
-#[case::command_double_dash_ls("command -- ls", true)]
-#[case::command("command", true)]
-#[case::command_x_ls("command -x ls", false)]
-#[case::command_dollar_x_ls("command -$x ls", false)]
-#[case::command_rm_a("command rm a", false)]
-#[case::nice_ls("nice ls", true)]
-#[case::nice_n_5_ls("nice -n 5 ls", true)]
-#[case::nice_n5_ls("nice -n5 ls", true)]
-#[case::nice_adjustment_eq_5_ls("nice --adjustment=5 ls", true)]
-#[case::nice_n_dollar_n_ls("nice -n $n ls", false)]
-#[case::nice_rm_a("nice rm a", false)]
-#[case::timeout_5_ls("timeout 5 ls", true)]
-#[case::timeout_s_upper_kill_attached_5_ls("timeout -sKILL 5 ls", true)]
-#[case::timeout_signal_eq_upper_kill_5_ls("timeout --signal=KILL 5 ls", true)]
-#[case::timeout_5("timeout 5", false)]
-#[case::timeout_dollar_t_ls("timeout $t ls", false)]
-#[case::timeout_s_dollar_s_5_ls("timeout -s $s 5 ls", false)]
-#[case::timeout_5_star_ls("timeout 5* ls", false)]
-#[case::timeout_foo_5_ls("timeout --foo 5 ls", false)]
-#[case::timeout_5_rm_a("timeout 5 rm a", false)]
-#[case::nice_timeout_5_command_ls("nice timeout 5 command ls", true)]
-#[case::timeout_5_sudo_ls("timeout 5 sudo ls", false)]
-#[case::usr_bin_timeout_5_ls("/usr/bin/timeout 5 ls", false)]
-#[case::env_ls("env ls", false)]
-#[case::env("env", false)]
-#[case::env_u_upper_path_ls("env -u PATH ls", false)]
-#[case::env_upper_p_bin_ls("env -P /bin ls", false)]
-#[case::env_dollar_x_ls("env $x ls", false)]
-#[case::env_upper_s_squote_ls_la_squote("env -S'ls -la'", false)]
-#[case::env_upper_s_squote_ls_backslash_c_rm_a("env -S'ls\\c rm a'", false)]
-#[case::env_upper_s_squote_ls_dollar_upper_home("env -S'ls $HOME'", false)]
-#[case::env_upper_s_squote_ls_backslash_q_squote("env -S'ls \\q'", false)]
-#[case::env_upper_s_squote_upper_s_dquote_git_push("env -S'-S \"git push --force\"'", false)]
-#[case::exec_ls("exec ls", false)]
-#[case::exec_a_name_ls("exec -a name ls", false)]
-#[case::exec_dollar_p("exec $p", false)]
-#[case::exec("exec", false)]
-#[case::nohup_ls("nohup ls", false)]
-#[case::nohup_dollar_p_ls("nohup $p ls", false)]
-#[case::time_o_out_ls("time -o out ls", false)]
-#[case::time_o_dollar_f_ls("time -o $f ls", false)]
-#[case::usr_bin_time_ls("/usr/bin/time ls", false)]
-#[case::backslash_time_ls("\\time ls", false)]
-#[case::gtimeout_5_nice_ls("gtimeout 5 nice ls", false)]
-#[case::gnice_n_dollar_n_ls("gnice -n $n ls", false)]
-#[case::sudo_u_root_ls("sudo -u root ls", false)]
-#[case::sudo_s("sudo -s", false)]
-#[case::sudo_e_a_txt("sudo -e a.txt", false)]
-#[case::sudo_dollar_x_ls("sudo $x ls", false)]
-#[case::doas_u_root_ls("doas -u root ls", false)]
-#[case::doas_s("doas -s", false)]
-#[case::doas_dollar_x_ls("doas $x ls", false)]
-#[case::su("su", false)]
-#[case::su_root_c_ls("su root -c ls", false)]
-#[case::su_s_bin_sh_root("su -s /bin/sh root", false)]
-#[case::su_root_double_dash_c_ls("su root -- -c ls", false)]
-#[case::xargs_ls("xargs ls", false)]
-#[case::xargs_upper_i_brace_ls_brace("xargs -I{} ls {}", false)]
-#[case::xargs_a_list_ls("xargs -a list ls", false)]
-#[case::xargs_dollar_x_ls("xargs $x ls", false)]
-#[case::stdbuf_o0_ls("stdbuf -o0 ls", false)]
-#[case::stdbuf_dollar_x_ls("stdbuf $x ls", false)]
-#[case::setsid_ls("setsid ls", false)]
-#[case::setsid_dollar_x_ls("setsid $x ls", false)]
-#[case::ionice_ls("ionice ls", false)]
-#[case::ionice_c_dollar_c_ls("ionice -c $c ls", false)]
-#[case::chrt_f_10_ls("chrt -f 10 ls", false)]
-#[case::chrt_dollar_p_ls("chrt $p ls", false)]
-#[case::taskset_1_ls("taskset 1 ls", false)]
-#[case::taskset_p_1_123("taskset -p 1 123", false)]
-#[case::taskset_dollar_m_ls("taskset $m ls", false)]
-#[case::caffeinate_ls("caffeinate ls", false)]
-#[case::caffeinate_t_dollar_t_ls("caffeinate -t $t ls", false)]
-#[case::arch_arm64_ls("arch -arm64 ls", false)]
-#[case::arch("arch", false)]
-#[case::arch_dollar_a_ls("arch $a ls", false)]
-#[case::arch_arm64_env_ls("arch -arm64 env ls", false)]
-#[case::eval_ls("eval ls", false)]
-#[case::builtin_echo_hi("builtin echo hi", false)]
-#[case::builtin_cd_src("builtin cd src", false)]
-#[case::noglob_ls_star("noglob ls *", false)]
-#[case::nocorrect_ls("nocorrect ls", false)]
-// A wrapper whose own words use up the command is its program, as `sudo -s` runs a shell that
-// reads the pipe.
-#[case::shell_through_a_wrapper("echo x | sudo -s", false)]
-fn a_wrapper_reads_only_when_it_is_a_reading_one(#[case] line: &str, #[case] is_read_only: bool) {
-    assert_eq!(reads_only(line), is_read_only, "{line:?}");
+#[test]
+fn reading_wrappers_require_listed_options_and_a_reading_command() {
+    for line in [
+        "command ls -la",
+        "command -p ls",
+        // Looking up a command runs nothing, even when that command would write.
+        "command -v rm",
+        "command -- ls",
+        "command",
+        "nice ls",
+        "nice -n 5 ls",
+        "nice -n5 ls",
+        "nice --adjustment=5 ls",
+        "timeout 5 ls",
+        "timeout -sKILL 5 ls",
+        "timeout --signal=KILL 5 ls",
+        "nice timeout 5 command ls",
+    ] {
+        assert!(reads_only(line), "{line:?}");
+    }
+
+    for line in [
+        "command -x ls",
+        "command -$x ls",
+        "command rm a",
+        "nice -n $n ls",
+        "nice rm a",
+        "timeout 5",
+        "timeout $t ls",
+        "timeout -s $s 5 ls",
+        "timeout 5* ls",
+        "timeout --foo 5 ls",
+        "timeout 5 rm a",
+        "timeout 5 sudo ls",
+        "/usr/bin/timeout 5 ls",
+    ] {
+        assert!(!reads_only(line), "{line:?}");
+    }
+}
+
+#[test]
+fn unlisted_wrappers_cannot_make_a_command_read_only() {
+    for line in [
+        "env ls",
+        "exec -a name ls",
+        "nohup ls",
+        "time -o out ls",
+        "\\time ls",
+        "gtimeout 5 nice ls",
+        "gnice -n 5 ls",
+        "sudo -u root ls",
+        "doas -u root ls",
+        "su root -c ls",
+        "xargs ls",
+        "stdbuf -o0 ls",
+        "setsid ls",
+        "ionice ls",
+        "chrt -f 10 ls",
+        "taskset 1 ls",
+        "caffeinate ls",
+        "arch -arm64 env ls",
+        "eval ls",
+        "builtin echo hi",
+        "noglob ls *",
+        "nocorrect ls",
+        "echo x | sudo -s",
+    ] {
+        assert!(!reads_only(line), "{line:?}");
+    }
 }

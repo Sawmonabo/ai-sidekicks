@@ -450,3 +450,52 @@ impl TreeCopyFollower for CopyProgress {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use super::{LeftoverKind, leftover_name, list_leftover_copies};
+    use crate::git::worktree::naming::REMOVED_WORKTREES_FOLDER_NAME;
+    use crate::git::worktree::path_holds::PathHolds;
+
+    #[tokio::test]
+    async fn repair_lists_only_leftover_copies_that_are_no_longer_held() {
+        let scratch = tempfile::tempdir().expect("a scratch folder");
+        let worktrees = scratch.path();
+        let project = worktrees.join("app");
+        let kept = project.join(REMOVED_WORKTREES_FOLDER_NAME).join("fix-1");
+        fs::create_dir_all(&kept).expect("the kept folder is made");
+        let in_flight =
+            leftover_name(&project.join("fix"), LeftoverKind::Copying).expect("a leftover name");
+        let interrupted =
+            leftover_name(&kept.join("worktree"), LeftoverKind::Copying).expect("a leftover name");
+        let record_aside =
+            leftover_name(&project.join("other"), LeftoverKind::Removing).expect("an aside name");
+        for folder in [
+            &in_flight,
+            &interrupted,
+            &record_aside,
+            &project.join("fix.copying-not-hex"),
+        ] {
+            fs::create_dir(folder).expect("the folder is made");
+        }
+        let names = Arc::new(PathHolds::default());
+        let hold = names.hold(&in_flight);
+
+        let leftovers = list_leftover_copies(&names, worktrees)
+            .await
+            .expect("the folders read");
+        assert_eq!(leftovers, std::slice::from_ref(&interrupted));
+
+        drop(hold);
+        let mut leftovers = list_leftover_copies(&names, worktrees)
+            .await
+            .expect("the folders read");
+        leftovers.sort();
+        let mut expected = [in_flight, interrupted];
+        expected.sort();
+        assert_eq!(leftovers, expected);
+    }
+}
