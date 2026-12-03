@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use hpke::Kem as _;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
-use sidekicks_platforms::harness_test_name;
+use sidekicks_platforms::{harness_test_name, pin_process_for_inspection};
 
 use super::{
     ChannelKem, ChannelPrivateKey, ChannelPublicKey, CommandChannel, DaemonRequest, Direction,
@@ -93,13 +93,20 @@ pub(crate) fn sealed(
 /// A channel in its own folder under `folder`, bound to `provider` where one is given.
 pub(crate) fn open_channel_bound_to(folder: &Path, provider: Option<u32>) -> CommandChannel {
     let name = provider.map_or_else(|| "unbound".to_owned(), |provider| provider.to_string());
+    let program = std::env::current_exe().expect("the fixture's program");
     let channel = CommandChannel::open(
         folder.join(name),
         Arc::new(ProcessTableReader::for_this_program().expect("a reader")) as _,
+        &program,
+        &program,
     )
     .expect("the channel opens");
     if let Some(provider) = provider {
-        channel.bind(provider);
+        channel.bind(
+            pin_process_for_inspection(provider)
+                .expect("the fixture program can be inspected")
+                .expect("the fixture program is live"),
+        );
     }
     channel
 }
