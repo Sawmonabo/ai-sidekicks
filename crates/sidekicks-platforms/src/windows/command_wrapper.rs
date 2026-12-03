@@ -1,14 +1,11 @@
 //! What a command's wrapper asks of the system, which Windows does not give here: the wrapper runs
 //! only where a provider starts commands through a POSIX shell, on macOS and Linux.
 
-use std::convert::Infallible;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::process::{Command, ExitCode, ExitStatus};
 use std::time::Duration;
-
-use alacritty_terminal::event::WindowSize;
 
 use crate::Pty;
 use crate::terminal::TerminalSignal;
@@ -77,49 +74,9 @@ pub fn end_as_child_ended(status: ExitStatus) -> (ExitCode, Option<io::Error>) {
     (code, None)
 }
 
-/// Reads no window size. Always fails with `Unsupported`.
-pub fn read_standard_input_window_size() -> io::Result<Option<WindowSize>> {
-    Err(unwrapped())
-}
-
-/// A raw standard input no Windows wrapper sets.
-pub struct RawStandardInput(Infallible);
-
-impl RawStandardInput {
-    /// Sets nothing raw. Always fails with `Unsupported`.
-    pub fn enter() -> io::Result<Option<Self>> {
-        Err(unwrapped())
-    }
-
-    /// Puts back nothing, as none is ever set.
-    pub fn leave(self) -> io::Result<()> {
-        match self.0 {}
-    }
-}
-
 /// Makes no second master. Always fails with `Unsupported`.
 pub fn blocking_terminal_master(_pty: &Pty) -> io::Result<File> {
     Err(unwrapped())
-}
-
-/// A watch on a terminal's master no Windows wrapper makes.
-pub struct TerminalOutputWatch(Infallible);
-
-impl TerminalOutputWatch {
-    /// Watches no master. Always fails with `Unsupported`.
-    pub fn new(_master: &File) -> io::Result<Self> {
-        Err(unwrapped())
-    }
-
-    /// Waits for nothing, as no watch is ever made.
-    pub fn wait(&self, _timeout: Option<Duration>) -> io::Result<bool> {
-        match self.0 {}
-    }
-
-    /// Wakes nothing, as no watch is ever made.
-    pub fn wake(&self) -> io::Result<()> {
-        match self.0 {}
-    }
 }
 
 /// Waits for no child. Always fails with `Unsupported`.

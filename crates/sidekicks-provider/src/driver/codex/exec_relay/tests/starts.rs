@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use sidekicks_contracts::command::CommandId;
-use sidekicks_platforms::RUNS_COMMAND_CONSOLE;
+use sidekicks_platforms::wraps_relayed_command;
 use sidekicks_workspace::git::process::environment::NO_PROMPT_ENVIRONMENT;
 
 use super::{
@@ -94,7 +94,7 @@ async fn wraps_a_sessions_start_and_gives_a_copy_s_start_no_way_to_ask() {
     assert!(relay.relayed_command(session_id, &command_id()).is_some());
     session_start.abort();
 
-    if RUNS_COMMAND_CONSOLE {
+    if !wraps_relayed_command(false) {
         let pipe_start = tokio::spawn(relay.forward_process_start(
             executor,
             start(3, THREAD, "call-pipe", "9-pipe", false),

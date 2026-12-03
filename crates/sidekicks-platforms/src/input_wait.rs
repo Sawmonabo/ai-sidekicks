@@ -4,6 +4,26 @@
 use crate::terminal::{TerminalDevice, TerminalMasterReading};
 use std::time::Duration;
 
+/// The cheap checks' delays after the last output; past the last, one comes every gap.
+const CHEAP_CHECK_DELAYS: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+];
+
+/// The gap between cheap checks past their delays.
+const CHEAP_CHECK_GAP: Duration = Duration::from_millis(500);
+
+/// When the cheap check numbered `checks_done` comes after the last output: 50, 100 and 200 ms,
+/// then every 500 ms.
+pub fn cheap_input_check_delay(checks_done: usize) -> Duration {
+    if let Some(delay) = CHEAP_CHECK_DELAYS.get(checks_done) {
+        return *delay;
+    }
+    let past = u32::try_from(checks_done + 1 - CHEAP_CHECK_DELAYS.len()).unwrap_or(u32::MAX);
+    CHEAP_CHECK_DELAYS[CHEAP_CHECK_DELAYS.len() - 1] + CHEAP_CHECK_GAP * past
+}
+
 /// The first gap after a positive cheap input check before reading threads in full.
 pub const FIRST_FULL_INPUT_WAIT_GAP: Duration = Duration::from_secs(1);
 

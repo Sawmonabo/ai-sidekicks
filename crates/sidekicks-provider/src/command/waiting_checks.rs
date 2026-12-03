@@ -15,21 +15,11 @@ use futures::future::BoxFuture;
 use regex::RegexSet;
 use sidekicks_platforms::{
     FIRST_FULL_INPUT_WAIT_GAP, FULL_INPUT_WAIT_WINDOW, FULL_INPUT_WAITS_PER_WINDOW, InputTerminal,
-    InputWaitReading, Spawner, may_wait_for_input, read_input_wait,
+    InputWaitReading, Spawner, cheap_input_check_delay, may_wait_for_input, read_input_wait,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-
-/// The cheap checks' delays after the last output; past the last, one comes every gap.
-const CHEAP_CHECK_DELAYS: [Duration; 3] = [
-    Duration::from_millis(50),
-    Duration::from_millis(100),
-    Duration::from_millis(200),
-];
-
-/// The gap between cheap checks past their delays.
-const CHEAP_CHECK_GAP: Duration = Duration::from_millis(500);
 
 /// The prompt endings a last line reads as: the editor's nine specific ones and its two broad
 /// ones, then the agent's seven, each as the source spells it, case folded only where it was.
@@ -56,16 +46,6 @@ static PROMPT_LINE: LazyLock<RegexSet> = LazyLock::new(|| {
     ])
     .expect("the prompt patterns are valid")
 });
-
-/// When the cheap check numbered `checks_done` comes after the last output: 50, 100 and 200 ms,
-/// then every 500 ms.
-pub(crate) fn cheap_check_delay(checks_done: usize) -> Duration {
-    if let Some(delay) = CHEAP_CHECK_DELAYS.get(checks_done) {
-        return *delay;
-    }
-    let past = u32::try_from(checks_done + 1 - CHEAP_CHECK_DELAYS.len()).unwrap_or(u32::MAX);
-    CHEAP_CHECK_DELAYS[CHEAP_CHECK_DELAYS.len() - 1] + CHEAP_CHECK_GAP * past
-}
 
 /// The line `output` leaves the cursor on, as a terminal shows it: its trailing line ends taken
 /// off, the text after its last line break, then after its last carriage return, every escape
@@ -142,7 +122,7 @@ impl CheckSchedule {
                 (room.map_or(due, |room| room.max(due)), CheckKind::Full)
             }
             None => (
-                self.armed_at + cheap_check_delay(self.cheap_checks_done),
+                self.armed_at + cheap_input_check_delay(self.cheap_checks_done),
                 CheckKind::Cheap,
             ),
         }
