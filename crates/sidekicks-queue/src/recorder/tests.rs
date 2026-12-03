@@ -43,8 +43,7 @@ const READ_STATEMENT_CAPACITY: usize = 1;
 /// More changes than any test's queue holds.
 const CHANGES_READ_MAX: usize = 16;
 
-/// A session taking messages, its lead run running, and a recorder over its database beside an
-/// appender of the session's other events.
+/// A session taking messages, with a running lead and a recorder over its database.
 struct Fixture {
     database: TestDatabase,
     recorder: QueueRecorder,
