@@ -1,7 +1,7 @@
 //! The sender over a test database, a test wall clock its retries are due on, the delivery
 //! secrets' keychain in memory and a receiver on a loopback port, on tokio's real clock, paused
-//! only to run out a timer. Each wait reads a signal: the machine's change count, the sender's
-//! passes, the settings' reads or the receiver's arrivals.
+//! only to run out a timer. Each wait reads the machine's change count, the sender's passes or the
+//! receiver's arrivals.
 
 use std::error::Error;
 use std::path::Path;
@@ -52,11 +52,9 @@ const DECIDE_SENT_SQL: &str = "INSERT INTO attention_deliveries
     (entry_id, banner_state, web_address_state, web_address_attempt_count)
   VALUES (@entry_id, 'withheld', 'pending', 0)";
 
-/// The machine's settings as the test sets them, counting the sender's reads, failing the next one
-/// when the test says so, and the announcement of each change.
+/// The machine's settings and change announcements, with a one-shot read failure.
 struct TestSettings {
     settings: Mutex<MachineSettings>,
-    reads: watch::Sender<usize>,
     fails_next_read: AtomicBool,
     announce: watch::Sender<MachineSettings>,
 }
@@ -65,7 +63,6 @@ impl MachineSettingsReader for TestSettings {
     fn read_machine_settings(
         &self,
     ) -> BoxFuture<'_, Result<MachineSettings, Box<dyn Error + Send + Sync>>> {
-        self.reads.send_modify(|reads| *reads += 1);
         let read = if self.fails_next_read.swap(false, Ordering::SeqCst) {
             Err("the test's settings file does not read".into())
         } else {
@@ -117,7 +114,6 @@ impl Fixture {
         machine_settings.notifications.web_address.enabled = true;
         let settings = Arc::new(TestSettings {
             settings: Mutex::new(machine_settings.clone()),
-            reads: watch::Sender::new(0),
             fails_next_read: AtomicBool::new(false),
             announce: watch::Sender::new(machine_settings),
         });
@@ -198,13 +194,18 @@ impl Fixture {
     /// A run's wait on the person, its entry decided to go to the web address as the gate decides
     /// it, which raises the counts.
     async fn waiting(&self) -> (RunId, String) {
+        let (run_id, entry) = self.raise_waiting_entry().await;
+        self.decide_sent(&entry).await;
+        (run_id, entry)
+    }
+
+    /// A waiting run and the attention entry it raised before the delivery decision.
+    async fn raise_waiting_entry(&self) -> (RunId, String) {
         let run_id = self.log.run(None);
         self.log
             .append(self.log.run_state(run_id, "waitingForInput", 2, json!({})))
             .await;
-        let entry = self.log.entry_of(run_id);
-        self.decide_sent(&entry).await;
-        (run_id, entry)
+        (run_id, self.log.entry_of(run_id))
     }
 
     /// `run_id`'s end, decided to go to the web address.
