@@ -36,7 +36,6 @@ use crate::git::worktree::reads::has_branch;
 use crate::git::worktree::rows::{AttachedMountRow, LIVE_WORKTREE_STATE_PREDICATE};
 use crate::git::worktree::schema::schema_parts;
 use crate::git::worktree::service::{WorktreeService, WorktreeServiceDeps};
-use crate::git::worktree::setup::WorktreeSetupRunner;
 use crate::git::worktree::setup::test_runner::test_setup_runner;
 use crate::test_rows::project_and_mount_rows;
 
@@ -70,7 +69,6 @@ pub(super) struct CreationFixture {
     pub(super) mount: AttachedMountRow,
     session_id: SessionId,
     live_runs: Arc<ScriptedLiveRuns>,
-    setup: Arc<WorktreeSetupRunner<NullWatcher>>,
     creator: WorktreeCreator<NullWatcher>,
 }
 
@@ -130,7 +128,7 @@ impl CreationFixture {
             events,
             naming: WorktreeNaming::new(worktrees_folder, Arc::new(FixedNaming)),
             worktrees,
-            setup: Arc::clone(&setup),
+            setup,
             live_run_folders: Arc::clone(&live_runs) as _,
             checkout_lock: Arc::new(KeyedLock::new()),
         });
@@ -144,7 +142,6 @@ impl CreationFixture {
             mount,
             session_id: test_session_id(),
             live_runs,
-            setup,
             creator,
         }
     }

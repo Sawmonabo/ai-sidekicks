@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use sidekicks_platforms::{Spawner, real_path};
+use sidekicks_platforms::real_path;
 
 use super::{CaptureFolder, git_folder_argument};
 use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::git::process::{
-    GitCall, GitLimits, GitRunner, read_git_common_folder, strip_line_end, test_git_runner,
+    GitCall, GitRunner, read_git_common_folder, strip_line_end, test_git_runner,
 };
 use crate::git::turn_snapshot::capture::TURN_SNAPSHOT_SUBJECT;
 use crate::git::turn_snapshot::capture_steps::SnapshotCheckout;
@@ -54,16 +54,6 @@ fn files_under(folder: &Path) -> Vec<PathBuf> {
     }
     files.sort();
     files
-}
-
-// A runner with no git, so any call it makes fails.
-fn runner_without_git() -> GitRunner {
-    GitRunner::new(
-        Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts"),
-        None,
-        Arc::from([]),
-        GitLimits::DAEMON,
-    )
 }
 
 // A snapshot written through the steps into a capture folder adds nothing to the repository's own

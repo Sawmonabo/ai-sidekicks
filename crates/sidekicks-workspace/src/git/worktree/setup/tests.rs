@@ -2,8 +2,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use WorktreeSetupStepState::{Failed, Pending, Succeeded};
@@ -21,7 +20,6 @@ use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_contracts::worktree::setup::{
     WorktreeSetupStage, WorktreeSetupState, WorktreeSetupStatus, WorktreeSetupStepState,
 };
-use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
@@ -39,12 +37,8 @@ use crate::git::worktree::schema::schema_parts;
 
 const READ_STATEMENT_CAPACITY: usize = 16;
 
-// The project's setup as the test saves it, read again at each read; a read refused while
-// `is_unreadable` is set, as a settings file that cannot be read refuses one.
-struct SavedSetup {
-    setup: Mutex<ProjectSetup>,
-    is_unreadable: AtomicBool,
-}
+// The project's saved setup for the worktree.
+struct SavedSetup(ProjectSetup);
 
 impl WorktreeSetupSources for SavedSetup {
     fn require_worktree<'a>(
@@ -65,18 +59,7 @@ impl WorktreeSetupSources for SavedSetup {
         &'a self,
         _worktree_id: &'a WorktreeId,
     ) -> BoxFuture<'a, Result<ProjectSetup, WorktreeSetupError>> {
-        let setup = lock(&self.setup).clone();
-        let is_unreadable = self.is_unreadable.load(Ordering::SeqCst);
-        async move {
-            if is_unreadable {
-                return Err(WorktreeSetupError::Read(
-                    io::Error::new(io::ErrorKind::InvalidData, "the settings file is not JSON")
-                        .into(),
-                ));
-            }
-            Ok(setup)
-        }
-        .boxed()
+        async { Ok(self.0.clone()) }.boxed()
     }
 
     fn read_command_environment<'a>(
@@ -93,7 +76,6 @@ struct SetupFixture {
     // Held for the runner's watcher, whose events it writes.
     _database: TestDatabase,
     _log: TestLog,
-    sources: Arc<SavedSetup>,
     runner: WorktreeSetupRunner<NullWatcher>,
 }
 
@@ -122,22 +104,17 @@ impl SetupFixture {
             ],
         )
         .await;
-        let sources = Arc::new(SavedSetup {
-            setup: Mutex::new(setup),
-            is_unreadable: AtomicBool::new(false),
-        });
         let runner = test_setup_runner(
             git,
             reads,
             Arc::clone(&log.writer),
             Arc::new(WorktreeEventEmitter::new(Arc::clone(&log.service))),
-            Arc::clone(&sources) as _,
+            Arc::new(SavedSetup(setup)),
         );
         Self {
             scratch,
             _database: database,
             _log: log,
-            sources,
             runner,
         }
     }

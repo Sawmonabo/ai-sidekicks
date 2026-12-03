@@ -3,7 +3,6 @@ use std::ffi::OsString;
 use std::fs::FileTimes;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rstest::rstest;
@@ -440,33 +439,6 @@ async fn a_capture_waits_for_the_gate_holding_its_checkout() {
         matches!(outcome, TurnSnapshotCaptureOutcome::Captured { .. }),
         "the capture runs once the gate lets go, got {outcome:?}"
     );
-}
-
-// Counts the events that report a git below the capture's floor.
-struct FloorReportCount(Arc<AtomicUsize>);
-
-impl tracing::Subscriber for FloorReportCount {
-    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        if event.metadata().fields().field("git_floor").is_some() {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    fn enter(&self, _span: &tracing::span::Id) {}
-
-    fn exit(&self, _span: &tracing::span::Id) {}
 }
 
 // What a failing capture takes.

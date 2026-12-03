@@ -508,10 +508,6 @@ mod tests {
         }
     }
 
-    fn reported(relative_path: &str, kind: ManagedWorkspaceWriteKind) -> ManagedWorkspaceReport {
-        ManagedWorkspaceReport::Write(write(relative_path, kind))
-    }
-
     fn session_folder(root: &Path) -> PathBuf {
         let session = root.join(SESSION);
         fs::create_dir_all(session.join(".git")).expect("the workspace and its .git are made");

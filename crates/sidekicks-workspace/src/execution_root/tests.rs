@@ -11,7 +11,6 @@ use super::ExecutionRootError;
 use super::test_fixture::{ExecutionRootFixture, MOUNT_ID, SESSION_ID};
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
-const WORKSPACE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e82";
 const DAEMON_TREE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e83";
 const DETACHED_MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e84";
 
