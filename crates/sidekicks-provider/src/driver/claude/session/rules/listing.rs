@@ -82,6 +82,19 @@ pub(crate) struct ClaudeRuleListingSources<'a> {
     pub(crate) place: Option<&'a Place>,
 }
 
+// One listed rule with where its revoke edits it: the file it sits in and its list.
+struct ListedRule {
+    rule: ProviderStandingRule,
+    file: PathBuf,
+    list: &'static str,
+}
+
+// One settings file a standing rule can sit in, with its scope, none for a managed file.
+struct RuleFile {
+    scope: Option<ProviderStandingRuleScope>,
+    file: PathBuf,
+}
+
 /// Every entry of `permissions.allow`, `deny` and `ask` in the managed settings, under no scope,
 /// each account home's settings file and each project's shared and local ones, one row per entry,
 /// its decision the list's name. Fails as a file or the managed drop-in folder cannot be read, a
@@ -121,19 +134,6 @@ pub(crate) async fn revoke_claude_standing_rule(
     } else {
         Ok(ProviderStandingRuleRevokeOutcome::AlreadyAbsent)
     }
-}
-
-// One listed rule with where its revoke edits it: the file it sits in and its list.
-struct ListedRule {
-    rule: ProviderStandingRule,
-    file: PathBuf,
-    list: &'static str,
-}
-
-// One settings file a standing rule can sit in, with its scope, none for a managed file.
-struct RuleFile {
-    scope: Option<ProviderStandingRuleScope>,
-    file: PathBuf,
 }
 
 // Every rule of every rule file, each once.

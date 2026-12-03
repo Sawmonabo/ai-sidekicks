@@ -10,6 +10,7 @@ use crate::driver::claude::session::scripted::{
     SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, settle,
 };
 use crate::driver::test_registry::new_run_id;
+
 // Fails when a call the resume held again from its record, or one the daemon had settled, does
 // not close on its restored task's ending. Mutations: `keep_settled` skipped, or daemon-settled
 // calls left out (no row for call-5); `hold_restored` skipped (no row for call-3).

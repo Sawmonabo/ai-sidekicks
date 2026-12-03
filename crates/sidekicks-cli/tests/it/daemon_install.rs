@@ -24,33 +24,6 @@ const NOT_ACCOUNT_HOME_LINE: &str = "error: HOME is not set to your home folder,
                                      service was left as it is. Set HOME to your home folder and \
                                      run the command again.\n";
 
-/// Boots the login agent out of this account's login session and removes its list through the
-/// system's registration itself when it drops, not through the command line, so a failed assert or
-/// a broken uninstall leaves no login agent behind.
-struct AgentBootOut;
-
-impl Drop for AgentBootOut {
-    #[expect(
-        clippy::print_stderr,
-        reason = "a drop cannot fail the test, so a failed removal is said on its output"
-    )]
-    fn drop(&mut self) {
-        if let Err(error) = service_registration()
-            .as_ref()
-            .expect("the tested service registration is available")
-            .uninstall()
-        {
-            eprintln!("the test's login agent could not be removed: {error}");
-        }
-    }
-}
-
-/// The login agent's list in `home`.
-fn agent_list(home: &Path) -> PathBuf {
-    home.join("Library/LaunchAgents")
-        .join(format!("{DAEMON_LAUNCHD_LABEL}.plist"))
-}
-
 // Fails when an install or uninstall under a home that is not the account's goes on, since the
 // install then loads an agent into the account's login session whose service serves another home,
 // and the uninstall reads that agent as not installed and leaves it loaded.
@@ -125,49 +98,6 @@ fn an_uninstall_removes_what_the_install_wrote_and_keeps_the_data_folder() {
     assert_eq!(status.status.code(), Some(69), "{}", text(&status.stdout));
 }
 
-/// The secrets file `daemon status --json` names, present only while the service keeps its
-/// secrets in a file.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StatusSecretsFile {
-    secrets_file: Option<SecretsFile>,
-}
-
-#[derive(Deserialize)]
-struct SecretsFile {
-    path: PathBuf,
-}
-
-/// Runs the built `sidekicks` with `arguments` under this account's own home and folders.
-fn run_sidekicks_as_this_account(arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sidekicks"))
-        .args(arguments)
-        .output()
-        .expect("the program runs")
-}
-
-/// The secrets file the running service names, or `None` when it keeps its secrets in the login
-/// keychain or does not answer.
-fn read_secrets_file() -> Option<PathBuf> {
-    let status = run_sidekicks_as_this_account(&["daemon", "status", "--json"]);
-    serde_json::from_slice::<StatusSecretsFile>(&status.stdout)
-        .ok()
-        .and_then(|status| status.secrets_file)
-        .map(|secrets_file| secrets_file.path)
-}
-
-/// Installs the system service with the built daemon program as its program.
-fn install_while_signed_out() -> Output {
-    let daemon = built_daemon_program();
-    run_sidekicks_as_this_account(&[
-        "daemon",
-        "install",
-        "--while-signed-out",
-        "--daemon-path",
-        path_text(&daemon),
-    ])
-}
-
 // Run with this account's login agent installed and running; the person cancels the password
 // prompt. Fails when the files line is printed after the ask,
 // since a canceled ask then prints nothing on stdout, and when a step is not put back, since the
@@ -227,11 +157,6 @@ fn a_given_password_installs_the_system_service_with_the_secrets_in_a_private_fi
     );
 }
 
-/// The system service's list, which only its install writes.
-fn system_service_list() -> PathBuf {
-    Path::new("/Library/LaunchDaemons").join(format!("{DAEMON_LAUNCHD_LABEL}.plist"))
-}
-
 // Run after the given-password leg, with the login keychain locked by hand first. Fails when the
 // keychain's check is dropped or comes after the removal, since the service is then removed while
 // the secrets cannot go back.
@@ -283,4 +208,79 @@ fn an_uninstall_moves_the_secrets_back_into_the_login_keychain() {
         secrets_file.display()
     );
     assert_eq!(read_secrets_file(), None, "the secrets stayed in a file");
+}
+
+/// Boots the login agent out of this account's login session and removes its list through the
+/// system's registration itself when it drops, not through the command line, so a failed assert or
+/// a broken uninstall leaves no login agent behind.
+struct AgentBootOut;
+
+/// The secrets file `daemon status --json` names, present only while the service keeps its
+/// secrets in a file.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusSecretsFile {
+    secrets_file: Option<SecretsFile>,
+}
+
+#[derive(Deserialize)]
+struct SecretsFile {
+    path: PathBuf,
+}
+
+/// The system service's list, which only its install writes.
+fn system_service_list() -> PathBuf {
+    Path::new("/Library/LaunchDaemons").join(format!("{DAEMON_LAUNCHD_LABEL}.plist"))
+}
+
+/// Runs the built `sidekicks` with `arguments` under this account's own home and folders.
+fn run_sidekicks_as_this_account(arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_sidekicks"))
+        .args(arguments)
+        .output()
+        .expect("the program runs")
+}
+
+/// The secrets file the running service names, or `None` when it keeps its secrets in the login
+/// keychain or does not answer.
+fn read_secrets_file() -> Option<PathBuf> {
+    let status = run_sidekicks_as_this_account(&["daemon", "status", "--json"]);
+    serde_json::from_slice::<StatusSecretsFile>(&status.stdout)
+        .ok()
+        .and_then(|status| status.secrets_file)
+        .map(|secrets_file| secrets_file.path)
+}
+
+/// Installs the system service with the built daemon program as its program.
+fn install_while_signed_out() -> Output {
+    let daemon = built_daemon_program();
+    run_sidekicks_as_this_account(&[
+        "daemon",
+        "install",
+        "--while-signed-out",
+        "--daemon-path",
+        path_text(&daemon),
+    ])
+}
+
+impl Drop for AgentBootOut {
+    #[expect(
+        clippy::print_stderr,
+        reason = "a drop cannot fail the test, so a failed removal is said on its output"
+    )]
+    fn drop(&mut self) {
+        if let Err(error) = service_registration()
+            .as_ref()
+            .expect("the tested service registration is available")
+            .uninstall()
+        {
+            eprintln!("the test's login agent could not be removed: {error}");
+        }
+    }
+}
+
+/// The login agent's list in `home`.
+fn agent_list(home: &Path) -> PathBuf {
+    home.join("Library/LaunchAgents")
+        .join(format!("{DAEMON_LAUNCHD_LABEL}.plist"))
 }

@@ -47,6 +47,12 @@ const WORKSPACE_LEFT: &str = "workspace-of-the-account-left";
 /// The `ChatGPT` workspace a sign-in left in the key account's home names.
 const WORKSPACE_IN_THE_KEY_HOME: &str = "workspace-of-a-sign-in-the-key-home-still-holds";
 
+/// The `ChatGPT` workspaces of the two accounts the turn tests switch to, in order.
+const WORKSPACES_TO: [&str; 2] = ["workspace-of-the-first-account", "workspace-of-the-second"];
+
+/// How long a turn test waits to see that nothing is sent.
+const NOTHING_SENT_WAIT: Duration = Duration::from_millis(300);
+
 /// The switching service, handed nothing yet, over two accounts: the account left, signed in to
 /// `ChatGPT` in its home, and the key account, whose key is sealed and whose home holds no sign-in
 /// until a test writes one.
@@ -58,86 +64,12 @@ struct Fixture {
     _folder: TempDir,
 }
 
-impl Fixture {
-    // The service and its two accounts, the key account the current one where `is_key_current`.
-    fn new(is_key_current: bool) -> Self {
-        let folder = tempfile::tempdir().expect("a scratch folder is made");
-        let left = test_provider_account_id();
-        let key_account = ProviderAccountId::new("account-2".to_owned()).expect("a valid id");
-        let left_home = folder.path().join(WORKSPACE_LEFT);
-        write_sign_in(
-            &left_home,
-            WORKSPACE_LEFT,
-            &compose_access_token(WORKSPACE_LEFT),
-        );
-        let key_home = folder.path().join("home-of-the-key-account");
-        let scripted = start_scripted_switching_service();
-        AccountHomes {
-            homes: HashMap::from([
-                (left.clone(), left_home),
-                (key_account.clone(), key_home.clone()),
-            ]),
-            current: if is_key_current {
-                key_account.clone()
-            } else {
-                left.clone()
-            },
-            api_keys: HashMap::from([(key_account.clone(), SecretString::from(TEST_KEY))]),
-        }
-        .register_on(&scripted.dependencies.provider_accounts);
-        Self {
-            scripted,
-            left,
-            key_account,
-            key_home,
-            _folder: folder,
-        }
-    }
-
-    // Leaves a `ChatGPT` sign-in in the key account's home, as one written there before its key.
-    fn sign_in_the_key_home(&self) {
-        write_sign_in(
-            &self.key_home,
-            WORKSPACE_IN_THE_KEY_HOME,
-            &compose_access_token(WORKSPACE_IN_THE_KEY_HOME),
-        );
-    }
-
-    // The start's hand with nothing carried and the account left current: one tokens login.
-    async fn carry_the_account_left(&mut self) {
-        let service = Arc::clone(&self.scripted.service);
-        let connection = service.connection().expect("the service is up");
-        let switching = Arc::clone(&self.scripted.dependencies.switching);
-        let scripted = &mut self.scripted;
-        let (handed, ()) = tokio::join!(switching.hand_at_start(&service, &connection), async {
-            let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
-            scripted
-                .script
-                .answer(&login, &json!({"type": "chatgptAuthTokens"}));
-        });
-        handed.expect("the start's login is answered");
-    }
-
-    // The start's hand with nothing carried and the key account current. Answers the requests'
-    // methods in order and the login.
-    async fn hand_the_key_at_start(&mut self) -> (Vec<String>, Value) {
-        let service = Arc::clone(&self.scripted.service);
-        let connection = service.connection().expect("the service is up");
-        let switching = Arc::clone(&self.scripted.dependencies.switching);
-        let (handed, answered) = tokio::join!(
-            switching.hand_at_start(&service, &connection),
-            answer_through_login(&mut self.scripted, false)
-        );
-        handed.expect("the key's login is answered");
-        (answered.methods, answered.login)
-    }
-
-    // Every request the connection sent that the test has not read.
-    fn unread_requests(&mut self) -> Vec<Value> {
-        std::iter::from_fn(|| self.scripted.script.sent.try_recv().ok())
-            .map(|text| serde_json::from_str(&text).expect("the connection sends JSON"))
-            .collect()
-    }
+/// A session on the switching service, which carries the account left, and two more accounts
+/// signed in each in a home of its own, the ones the session is switched to.
+struct TurnFixture {
+    session: TestCodexSession,
+    to: [ProviderAccountId; 2],
+    _folder: TempDir,
 }
 
 // Killed by the refusal leaving the previous account carried, which the service, signed out of
@@ -259,18 +191,178 @@ async fn a_resupplied_key_reaches_the_switching_service_only_while_it_carries_th
     assert_eq!(on_another.unread_requests(), Vec::<Value>::new());
 }
 
-/// The `ChatGPT` workspaces of the two accounts the turn tests switch to, in order.
-const WORKSPACES_TO: [&str; 2] = ["workspace-of-the-first-account", "workspace-of-the-second"];
+// Killed by a second switch held beside the first rather than in its place (two logins, the
+// first onto the account the person moved off again), and by the held switch keeping the first
+// account asked.
+#[tokio::test]
+async fn two_switches_asked_mid_turn_land_as_one_login_onto_the_newest() {
+    let mut fixture = TurnFixture::new().await;
+    fixture.run_a_turn("turn-1").await;
+    let switching = Arc::clone(&fixture.session.scripted.dependencies.switching);
+    let service = Arc::clone(&fixture.session.scripted.service);
+    let [first, second] = fixture.to.clone();
+    let first_switch = switching.hand_switch(
+        &service,
+        first,
+        Vec::new(),
+        switching_person(),
+        oneshot::channel().0,
+    );
+    let mut first_switch = std::pin::pin!(first_switch);
+    assert!(futures::poll!(first_switch.as_mut()).is_pending());
+    let second_switch = switching.hand_switch(
+        &service,
+        second.clone(),
+        Vec::new(),
+        switching_person(),
+        oneshot::channel().0,
+    );
+    let mut second_switch = std::pin::pin!(second_switch);
+    assert!(futures::poll!(second_switch.as_mut()).is_pending());
 
-/// How long a turn test waits to see that nothing is sent.
-const NOTHING_SENT_WAIT: Duration = Duration::from_millis(300);
+    let script = &mut fixture.session.scripted.script;
+    let flow = async {
+        tokio::join!(first_switch, second_switch, async {
+            script.send(&turn_completed(TEST_THREAD, "turn-1", "completed"));
+            let sent = answer_until(script, &[CODEX_LOGIN_START_METHOD, "account/read"]).await;
+            (sent, script.next_sent_within(NOTHING_SENT_WAIT).await)
+        })
+    };
+    let (switched_first, switched_second, (sent, sent_after)) =
+        drive(&mut fixture.session.task, flow).await;
 
-/// A session on the switching service, which carries the account left, and two more accounts
-/// signed in each in a home of its own, the ones the session is switched to.
-struct TurnFixture {
-    session: TestCodexSession,
-    to: [ProviderAccountId; 2],
-    _folder: TempDir,
+    switched_first.expect("the first switch lands with the one that took its place");
+    switched_second.expect("the newest switch lands");
+    let login_at = position_of(&sent, CODEX_LOGIN_START_METHOD).expect("a login was sent");
+    assert_eq!(
+        sent[login_at]["params"]["accessToken"],
+        compose_access_token(WORKSPACES_TO[1])
+    );
+    assert_eq!(sent_after, None, "a second login followed");
+    assert_eq!(service.provider_account_id(), Some(second));
+}
+
+// A copy's turn leased before its start is sent holds a switch's login until the lease goes, with
+// no frame of the copy's on the connection yet. Killed by the lease counting nothing, which lets
+// the login go before the copy's turn starts.
+#[tokio::test]
+async fn a_copy_turn_leased_holds_the_switch_until_the_lease_goes() {
+    let mut fixture = TurnFixture::new().await;
+    let switching = Arc::clone(&fixture.session.scripted.dependencies.switching);
+    let service = Arc::clone(&fixture.session.scripted.service);
+    let lease = switching.lease_copy_turn(&service).await;
+    let to = fixture.to[0].clone();
+    let switch = switching.hand_switch(
+        &service,
+        to.clone(),
+        Vec::new(),
+        switching_person(),
+        oneshot::channel().0,
+    );
+
+    let script = &mut fixture.session.scripted.script;
+    let flow = async {
+        tokio::join!(switch, async {
+            let sent_while_leased = script.next_sent_within(NOTHING_SENT_WAIT).await;
+            drop(lease);
+            let sent = answer_until(script, &[CODEX_LOGIN_START_METHOD, "account/read"]).await;
+            (sent_while_leased, sent)
+        })
+    };
+    let (switched, (sent_while_leased, sent)) = drive(&mut fixture.session.task, flow).await;
+
+    assert_eq!(
+        sent_while_leased, None,
+        "the login went while the copy's lease stood"
+    );
+    switched.expect("the switch lands");
+    assert!(
+        position_of(&sent, CODEX_LOGIN_START_METHOD).is_some(),
+        "{sent:?}"
+    );
+    assert_eq!(service.provider_account_id(), Some(to));
+}
+
+impl Fixture {
+    // The service and its two accounts, the key account the current one where `is_key_current`.
+    fn new(is_key_current: bool) -> Self {
+        let folder = tempfile::tempdir().expect("a scratch folder is made");
+        let left = test_provider_account_id();
+        let key_account = ProviderAccountId::new("account-2".to_owned()).expect("a valid id");
+        let left_home = folder.path().join(WORKSPACE_LEFT);
+        write_sign_in(
+            &left_home,
+            WORKSPACE_LEFT,
+            &compose_access_token(WORKSPACE_LEFT),
+        );
+        let key_home = folder.path().join("home-of-the-key-account");
+        let scripted = start_scripted_switching_service();
+        AccountHomes {
+            homes: HashMap::from([
+                (left.clone(), left_home),
+                (key_account.clone(), key_home.clone()),
+            ]),
+            current: if is_key_current {
+                key_account.clone()
+            } else {
+                left.clone()
+            },
+            api_keys: HashMap::from([(key_account.clone(), SecretString::from(TEST_KEY))]),
+        }
+        .register_on(&scripted.dependencies.provider_accounts);
+        Self {
+            scripted,
+            left,
+            key_account,
+            key_home,
+            _folder: folder,
+        }
+    }
+
+    // Leaves a `ChatGPT` sign-in in the key account's home, as one written there before its key.
+    fn sign_in_the_key_home(&self) {
+        write_sign_in(
+            &self.key_home,
+            WORKSPACE_IN_THE_KEY_HOME,
+            &compose_access_token(WORKSPACE_IN_THE_KEY_HOME),
+        );
+    }
+
+    // The start's hand with nothing carried and the account left current: one tokens login.
+    async fn carry_the_account_left(&mut self) {
+        let service = Arc::clone(&self.scripted.service);
+        let connection = service.connection().expect("the service is up");
+        let switching = Arc::clone(&self.scripted.dependencies.switching);
+        let scripted = &mut self.scripted;
+        let (handed, ()) = tokio::join!(switching.hand_at_start(&service, &connection), async {
+            let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
+            scripted
+                .script
+                .answer(&login, &json!({"type": "chatgptAuthTokens"}));
+        });
+        handed.expect("the start's login is answered");
+    }
+
+    // The start's hand with nothing carried and the key account current. Answers the requests'
+    // methods in order and the login.
+    async fn hand_the_key_at_start(&mut self) -> (Vec<String>, Value) {
+        let service = Arc::clone(&self.scripted.service);
+        let connection = service.connection().expect("the service is up");
+        let switching = Arc::clone(&self.scripted.dependencies.switching);
+        let (handed, answered) = tokio::join!(
+            switching.hand_at_start(&service, &connection),
+            answer_through_login(&mut self.scripted, false)
+        );
+        handed.expect("the key's login is answered");
+        (answered.methods, answered.login)
+    }
+
+    // Every request the connection sent that the test has not read.
+    fn unread_requests(&mut self) -> Vec<Value> {
+        std::iter::from_fn(|| self.scripted.script.sent.try_recv().ok())
+            .map(|text| serde_json::from_str(&text).expect("the connection sends JSON"))
+            .collect()
+    }
 }
 
 impl TurnFixture {
@@ -405,96 +497,4 @@ async fn answer_until(script: &mut ScriptedService, methods: &[&str]) -> Vec<Val
 // Where `method`'s request is among `sent`.
 fn position_of(sent: &[Value], method: &str) -> Option<usize> {
     sent.iter().position(|request| request["method"] == method)
-}
-
-// Killed by a second switch held beside the first rather than in its place (two logins, the
-// first onto the account the person moved off again), and by the held switch keeping the first
-// account asked.
-#[tokio::test]
-async fn two_switches_asked_mid_turn_land_as_one_login_onto_the_newest() {
-    let mut fixture = TurnFixture::new().await;
-    fixture.run_a_turn("turn-1").await;
-    let switching = Arc::clone(&fixture.session.scripted.dependencies.switching);
-    let service = Arc::clone(&fixture.session.scripted.service);
-    let [first, second] = fixture.to.clone();
-    let first_switch = switching.hand_switch(
-        &service,
-        first,
-        Vec::new(),
-        switching_person(),
-        oneshot::channel().0,
-    );
-    let mut first_switch = std::pin::pin!(first_switch);
-    assert!(futures::poll!(first_switch.as_mut()).is_pending());
-    let second_switch = switching.hand_switch(
-        &service,
-        second.clone(),
-        Vec::new(),
-        switching_person(),
-        oneshot::channel().0,
-    );
-    let mut second_switch = std::pin::pin!(second_switch);
-    assert!(futures::poll!(second_switch.as_mut()).is_pending());
-
-    let script = &mut fixture.session.scripted.script;
-    let flow = async {
-        tokio::join!(first_switch, second_switch, async {
-            script.send(&turn_completed(TEST_THREAD, "turn-1", "completed"));
-            let sent = answer_until(script, &[CODEX_LOGIN_START_METHOD, "account/read"]).await;
-            (sent, script.next_sent_within(NOTHING_SENT_WAIT).await)
-        })
-    };
-    let (switched_first, switched_second, (sent, sent_after)) =
-        drive(&mut fixture.session.task, flow).await;
-
-    switched_first.expect("the first switch lands with the one that took its place");
-    switched_second.expect("the newest switch lands");
-    let login_at = position_of(&sent, CODEX_LOGIN_START_METHOD).expect("a login was sent");
-    assert_eq!(
-        sent[login_at]["params"]["accessToken"],
-        compose_access_token(WORKSPACES_TO[1])
-    );
-    assert_eq!(sent_after, None, "a second login followed");
-    assert_eq!(service.provider_account_id(), Some(second));
-}
-
-// A copy's turn leased before its start is sent holds a switch's login until the lease goes, with
-// no frame of the copy's on the connection yet. Killed by the lease counting nothing, which lets
-// the login go before the copy's turn starts.
-#[tokio::test]
-async fn a_copy_turn_leased_holds_the_switch_until_the_lease_goes() {
-    let mut fixture = TurnFixture::new().await;
-    let switching = Arc::clone(&fixture.session.scripted.dependencies.switching);
-    let service = Arc::clone(&fixture.session.scripted.service);
-    let lease = switching.lease_copy_turn(&service).await;
-    let to = fixture.to[0].clone();
-    let switch = switching.hand_switch(
-        &service,
-        to.clone(),
-        Vec::new(),
-        switching_person(),
-        oneshot::channel().0,
-    );
-
-    let script = &mut fixture.session.scripted.script;
-    let flow = async {
-        tokio::join!(switch, async {
-            let sent_while_leased = script.next_sent_within(NOTHING_SENT_WAIT).await;
-            drop(lease);
-            let sent = answer_until(script, &[CODEX_LOGIN_START_METHOD, "account/read"]).await;
-            (sent_while_leased, sent)
-        })
-    };
-    let (switched, (sent_while_leased, sent)) = drive(&mut fixture.session.task, flow).await;
-
-    assert_eq!(
-        sent_while_leased, None,
-        "the login went while the copy's lease stood"
-    );
-    switched.expect("the switch lands");
-    assert!(
-        position_of(&sent, CODEX_LOGIN_START_METHOD).is_some(),
-        "{sent:?}"
-    );
-    assert_eq!(service.provider_account_id(), Some(to));
 }

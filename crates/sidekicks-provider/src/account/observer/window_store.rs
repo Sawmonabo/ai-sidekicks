@@ -107,6 +107,11 @@ const CLEAR_WINDOWS_SQL: &str = "DELETE FROM provider_account_usage_windows";
 
 const USAGE_WINDOW_EVENT_TYPES: [SessionEventType; 1] = [SessionEventType::UsageRateLimitUpdated];
 
+/// The `provider_account_usage_windows` rows the sentinel session's quota events leave, as a
+/// rebuild replaces them. Its fold keeps no state, so the projection is its own fold.
+#[derive(Clone, Copy, Debug)]
+pub struct UsageWindowsProjection;
+
 /// The statements that write the window of a `usage.rateLimit.updated` event in the append's own
 /// write; none for any other event. Fails when the stored payload does not read as its variant,
 /// which the append's own checks rule out.
@@ -122,10 +127,25 @@ pub fn usage_window_projection_statements(
     Ok(statements)
 }
 
-/// The `provider_account_usage_windows` rows the sentinel session's quota events leave, as a
-/// rebuild replaces them. Its fold keeps no state, so the projection is its own fold.
-#[derive(Clone, Copy, Debug)]
-pub struct UsageWindowsProjection;
+/// Every stored quota reading of a registered account, or of `provider`'s accounts alone, in key
+/// order. Fails when the readings cannot be read or a stored one does not read as its type.
+pub async fn read_usage_windows(
+    reads: &DatabaseReadPool,
+    provider: Option<ProviderId>,
+) -> Result<Vec<ProviderAccountUsageWindow>, ProviderAccountRegistryError> {
+    reads
+        .read(ReadLength::Short, move |connection| {
+            let mut statement = connection.prepare_cached(SELECT_USAGE_WINDOWS_SQL)?;
+            let windows = statement
+                .query_map(
+                    [provider.as_ref().map(ProviderId::as_str)],
+                    read_usage_window,
+                )?
+                .collect::<Result<_, _>>()?;
+            Ok(windows)
+        })
+        .await
+}
 
 impl SessionProjection for UsageWindowsProjection {
     fn name(&self) -> &'static str {
@@ -247,26 +267,6 @@ fn compose_named_windows(whole_set: &[UsageRateLimitWindowKey]) -> String {
 // The limit a reading names, the reserved one where it names none.
 fn limit_id(limit_id: Option<&BoundedText<1, EVENT_FIELD_MAX_LEN>>) -> &str {
     limit_id.map_or(PROVIDER_QUOTA_DEFAULT_LIMIT_ID, BoundedText::as_str)
-}
-
-/// Every stored quota reading of a registered account, or of `provider`'s accounts alone, in key
-/// order. Fails when the readings cannot be read or a stored one does not read as its type.
-pub async fn read_usage_windows(
-    reads: &DatabaseReadPool,
-    provider: Option<ProviderId>,
-) -> Result<Vec<ProviderAccountUsageWindow>, ProviderAccountRegistryError> {
-    reads
-        .read(ReadLength::Short, move |connection| {
-            let mut statement = connection.prepare_cached(SELECT_USAGE_WINDOWS_SQL)?;
-            let windows = statement
-                .query_map(
-                    [provider.as_ref().map(ProviderId::as_str)],
-                    read_usage_window,
-                )?
-                .collect::<Result<_, _>>()?;
-            Ok(windows)
-        })
-        .await
 }
 
 fn read_usage_window(row: &Row<'_>) -> rusqlite::Result<ProviderAccountUsageWindow> {

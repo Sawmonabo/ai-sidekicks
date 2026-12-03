@@ -78,32 +78,6 @@ pub(crate) enum ReseedScope {
     EveryCommand,
 }
 
-/// The running-commands intake, registered through a `PortRegistration`. It never blocks or fails
-/// back into the provider's stream; a fact about a command the set holds no row for is dropped,
-/// except where it adds the row.
-pub(crate) trait RunningCommandPublisher: Send + Sync {
-    /// Publishes `data`, a piece of `command_id`'s output in `session_id` as it printed, as the
-    /// stream's output frame.
-    fn publish_output(&self, session_id: SessionId, command_id: CommandId, data: String);
-
-    /// Adds the command `start` names; a command the set already holds is left as it is.
-    fn command_started(&self, start: CommandStart);
-
-    /// Moves the command `start` names to the background, adding it there when its start was
-    /// missed.
-    fn command_moved_to_background(&self, start: CommandStart);
-
-    /// Ends `command_id` as the provider reported it, appending its ending once.
-    fn command_ended(&self, session_id: SessionId, command_id: CommandId, end: ProviderCommandEnd);
-
-    /// Takes the provider's whole list of `session_id`'s running commands over `scope`: a listed
-    /// command the set lacks is added in the background, and one held in scope but not listed ends.
-    fn commands_listed(&self, session_id: SessionId, scope: ReseedScope, listed: Vec<CommandStart>);
-
-    /// Ends every command of `session_id`: its provider's process exited.
-    fn provider_exited(&self, session_id: SessionId);
-}
-
 /// The running command one of the person's acts addresses: its session, the binding the session
 /// runs on now and the provider's own id for the command.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,19 +114,6 @@ pub struct StopCommandParams {
     pub(crate) cause: CommandStopCause,
 }
 
-#[cfg(any(test, feature = "test-support"))]
-impl StopCommandParams {
-    /// The command stopped, for another crate's test driver to read.
-    pub fn command_id(&self) -> &CommandId {
-        &self.command.command_id
-    }
-
-    /// Why it is stopped, for another crate's test driver to read.
-    pub fn cause(&self) -> CommandStopCause {
-        self.cause
-    }
-}
-
 /// A running command as a reader of the set sees it: its id, the run and tool call that started
 /// it, and when it started.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,6 +138,45 @@ pub struct WriteCommandInputParams {
     pub(crate) text: Option<String>,
     /// Whether the input ends after the text.
     pub(crate) is_end_of_input: bool,
+}
+
+/// The running-commands intake, registered through a `PortRegistration`. It never blocks or fails
+/// back into the provider's stream; a fact about a command the set holds no row for is dropped,
+/// except where it adds the row.
+pub(crate) trait RunningCommandPublisher: Send + Sync {
+    /// Publishes `data`, a piece of `command_id`'s output in `session_id` as it printed, as the
+    /// stream's output frame.
+    fn publish_output(&self, session_id: SessionId, command_id: CommandId, data: String);
+
+    /// Adds the command `start` names; a command the set already holds is left as it is.
+    fn command_started(&self, start: CommandStart);
+
+    /// Moves the command `start` names to the background, adding it there when its start was
+    /// missed.
+    fn command_moved_to_background(&self, start: CommandStart);
+
+    /// Ends `command_id` as the provider reported it, appending its ending once.
+    fn command_ended(&self, session_id: SessionId, command_id: CommandId, end: ProviderCommandEnd);
+
+    /// Takes the provider's whole list of `session_id`'s running commands over `scope`: a listed
+    /// command the set lacks is added in the background, and one held in scope but not listed ends.
+    fn commands_listed(&self, session_id: SessionId, scope: ReseedScope, listed: Vec<CommandStart>);
+
+    /// Ends every command of `session_id`: its provider's process exited.
+    fn provider_exited(&self, session_id: SessionId);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl StopCommandParams {
+    /// The command stopped, for another crate's test driver to read.
+    pub fn command_id(&self) -> &CommandId {
+        &self.command.command_id
+    }
+
+    /// Why it is stopped, for another crate's test driver to read.
+    pub fn cause(&self) -> CommandStopCause {
+        self.cause
+    }
 }
 
 /// The refusal of an act on `command_id` the provider cannot carry out

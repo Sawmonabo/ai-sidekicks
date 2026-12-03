@@ -5,10 +5,7 @@
 //! turn's hold itself and never waits on the task, so the queue is unbounded, as Codex's own
 //! client keeps its event queue; its depth is logged once it passes a mark and at each doubling.
 
-pub(crate) mod task;
-
 use std::sync::atomic::{AtomicUsize, Ordering};
-
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
@@ -36,6 +33,8 @@ use crate::driver::claude::session::transport::inbound::ClaudeInboundRequestEven
 use crate::driver::delivery_dispatch::dispatch_delivery;
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::run::delivery::{InboundDelivery, InboundOutcome};
+
+pub(crate) mod task;
 
 /// The depth past which a session's queue is logged, then again at each doubling.
 const CLAUDE_SESSION_ARRIVALS_DEPTH_MARK: usize = 1_024;
@@ -117,11 +116,55 @@ pub(crate) struct ClaudeDeliveryPlace {
     account: ClaudeProcessAccount,
 }
 
-impl ClaudeDeliveryPlace {
-    // Runs `work` on this session's task, so the deliveries it makes for the session go in place.
-    async fn scope<Output>(self, work: impl Future<Output = Output>) -> Output {
-        CLAUDE_DELIVERY_PLACE.scope(self, work).await
-    }
+/// The sending half of a session's queue, which its reader and every caller off its task hold.
+#[derive(Clone, Debug)]
+pub(crate) struct ClaudeArrivalSender {
+    session_id: SessionId,
+    sender: mpsc::UnboundedSender<ClaudeSessionArrival>,
+    depth: Arc<QueueDepth>,
+}
+
+/// The receiving half, which the session's task drains.
+#[derive(Debug)]
+pub(crate) struct ClaudeArrivalReceiver {
+    session_id: SessionId,
+    receiver: mpsc::UnboundedReceiver<ClaudeSessionArrival>,
+    depth: Arc<QueueDepth>,
+}
+
+// How deep a queue is, and the depth at which it is next logged.
+#[derive(Debug)]
+struct QueueDepth {
+    items: AtomicUsize,
+    next_mark: AtomicUsize,
+}
+
+/// What a session's task does with each arrival, and the timed work the arrivals leave: streamed
+/// text pieces and held tool results come due without a new frame.
+pub(crate) trait ClaudeSessionArrivalHandler: Send {
+    /// Handles one arrival whole.
+    fn arrive(&mut self, arrival: ClaudeSessionArrival) -> BoxFuture<'_, ()>;
+
+    /// When timed work next comes due, `None` when none waits.
+    fn next_deadline(&self) -> Option<Instant>;
+
+    /// Does the timed work due at `now`.
+    fn deadline_reached(&mut self, now: Instant) -> BoxFuture<'_, ()>;
+}
+
+/// Where one process's reader hands what it reads: each frame routed through the session's band
+/// under its lock, then queued with what routing read off it, and a turn-ending lead `result`
+/// followed by the turn's settlement.
+pub(crate) struct ClaudeSessionListener {
+    session_id: SessionId,
+    provider_session_id: String,
+    band: Arc<Mutex<ClaudeSessionRoutingBand>>,
+    routing: Arc<ClaudeFrameRouting>,
+    stream: Arc<ClaudeSessionStream>,
+    arrivals: ClaudeArrivalSender,
+    // The reader's verdict on the lead `result` it is reading and the run that held the turn
+    // before the reader released it, so the queued frame carries the same verdict and run.
+    turn_ending: Mutex<Option<(bool, Option<ClaudeBoundRun>)>>,
 }
 
 /// Delivers `delivery` in `session_id`'s order among its process's frames: in place on the
@@ -146,39 +189,6 @@ pub(crate) fn deliver_in_session_order<'dispatch>(
     }
 }
 
-/// The sending half of a session's queue, which its reader and every caller off its task hold.
-#[derive(Clone, Debug)]
-pub(crate) struct ClaudeArrivalSender {
-    session_id: SessionId,
-    sender: mpsc::UnboundedSender<ClaudeSessionArrival>,
-    depth: Arc<QueueDepth>,
-}
-
-/// The receiving half, which the session's task drains.
-#[derive(Debug)]
-pub(crate) struct ClaudeArrivalReceiver {
-    session_id: SessionId,
-    receiver: mpsc::UnboundedReceiver<ClaudeSessionArrival>,
-    depth: Arc<QueueDepth>,
-}
-
-// How deep a queue is, and the depth at which it is next logged.
-#[derive(Debug)]
-struct QueueDepth {
-    items: AtomicUsize,
-    next_mark: AtomicUsize,
-}
-
-impl QueueDepth {
-    // Counts one item taken; a drained queue logs its next burst from the first mark again.
-    fn taken(&self) {
-        if self.items.fetch_sub(1, Ordering::Relaxed) == 1 {
-            self.next_mark
-                .store(CLAUDE_SESSION_ARRIVALS_DEPTH_MARK, Ordering::Relaxed);
-        }
-    }
-}
-
 /// A new queue for `session_id`'s process.
 pub(crate) fn claude_session_arrivals(
     session_id: SessionId,
@@ -200,6 +210,16 @@ pub(crate) fn claude_session_arrivals(
             depth,
         },
     )
+}
+
+impl QueueDepth {
+    // Counts one item taken; a drained queue logs its next burst from the first mark again.
+    fn taken(&self) {
+        if self.items.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.next_mark
+                .store(CLAUDE_SESSION_ARRIVALS_DEPTH_MARK, Ordering::Relaxed);
+        }
+    }
 }
 
 impl ClaudeArrivalSender {
@@ -258,20 +278,6 @@ impl ClaudeArrivalSender {
         }
     }
 }
-
-/// What a session's task does with each arrival, and the timed work the arrivals leave: streamed
-/// text pieces and held tool results come due without a new frame.
-pub(crate) trait ClaudeSessionArrivalHandler: Send {
-    /// Handles one arrival whole.
-    fn arrive(&mut self, arrival: ClaudeSessionArrival) -> BoxFuture<'_, ()>;
-
-    /// When timed work next comes due, `None` when none waits.
-    fn next_deadline(&self) -> Option<Instant>;
-
-    /// Does the timed work due at `now`.
-    fn deadline_reached(&mut self, now: Instant) -> BoxFuture<'_, ()>;
-}
-
 /// Drains `receiver` into `handler` until its `Exit` is handled or every sender is gone, each
 /// arrival and each deadline awaited whole before the next, as the session's own place for a
 /// process running on the account `account` names now.
@@ -310,27 +316,19 @@ pub(crate) async fn drain_claude_session_arrivals(
     }
 }
 
+impl ClaudeDeliveryPlace {
+    // Runs `work` on this session's task, so the deliveries it makes for the session go in place.
+    async fn scope<Output>(self, work: impl Future<Output = Output>) -> Output {
+        CLAUDE_DELIVERY_PLACE.scope(self, work).await
+    }
+}
+
 // Waits until `deadline`, or forever when there is none.
 async fn sleep_until_due(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
     }
-}
-
-/// Where one process's reader hands what it reads: each frame routed through the session's band
-/// under its lock, then queued with what routing read off it, and a turn-ending lead `result`
-/// followed by the turn's settlement.
-pub(crate) struct ClaudeSessionListener {
-    session_id: SessionId,
-    provider_session_id: String,
-    band: Arc<Mutex<ClaudeSessionRoutingBand>>,
-    routing: Arc<ClaudeFrameRouting>,
-    stream: Arc<ClaudeSessionStream>,
-    arrivals: ClaudeArrivalSender,
-    // The reader's verdict on the lead `result` it is reading and the run that held the turn
-    // before the reader released it, so the queued frame carries the same verdict and run.
-    turn_ending: Mutex<Option<(bool, Option<ClaudeBoundRun>)>>,
 }
 
 impl ClaudeSessionListener {

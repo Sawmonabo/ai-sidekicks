@@ -299,6 +299,17 @@ pub(crate) struct ClaudeTurnEndDelivery {
     pub(crate) turn_number: Option<SafeInt<1>>,
 }
 
+/// How a turn's end left its run, which decides what of its readings stay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeEndedAs {
+    /// Paused: its next turn reads on.
+    Paused,
+    /// Interrupted: continuable by a send or the turn Claude Code starts with the kept steers.
+    Interrupted,
+    /// Any other end.
+    Ended,
+}
+
 impl ClaudeStreamSession {
     /// Empty readings for a process.
     pub(crate) fn new() -> Self {
@@ -385,17 +396,6 @@ impl ClaudeStreamSession {
         self.initialized_runs.remove(&run_id);
         self.open_tool_calls.clear();
     }
-}
-
-/// How a turn's end left its run, which decides what of its readings stay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeEndedAs {
-    /// Paused: its next turn reads on.
-    Paused,
-    /// Interrupted: continuable by a send or the turn Claude Code starts with the kept steers.
-    Interrupted,
-    /// Any other end.
-    Ended,
 }
 
 impl ClaudeEndedAs {

@@ -39,6 +39,80 @@ pub struct ContentDescriptionSeededError {
     pub(crate) seeded_key: &'static str,
 }
 
+/// A content partition on an event type whose registered payload declares no content members,
+/// which would be stored carrying members its own schema rejects.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "refuses a content partition on event type {event_type}: machine-authored prose is kept only \
+     for {}, the types whose registered payload declares the content members",
+    body_bearing_type_names()
+)]
+pub struct ContentPartitionRefusedError {
+    /// The envelope's type.
+    pub(crate) event_type: String,
+}
+
+/// A patch-bearing completion whose body is not a list of the files its payload names, which only
+/// a producer's mistake can send.
+#[derive(Debug, thiserror::Error)]
+pub enum PatchFilesRefusedError {
+    /// The body does not read as `{"files": [...]}`.
+    #[error("a tool completion naming patches carries a body that is not its file list")]
+    Body(#[source] serde_json::Error),
+    /// The body holds another count of files than the payload names.
+    #[error("a tool completion names {named} patched files and its body holds {held}")]
+    FileCount {
+        /// How many files `omittedPatches` names.
+        named: usize,
+        /// How many the body holds.
+        held: usize,
+    },
+    /// A file of the body reads as no file's shape.
+    #[error("file {file_index} of a tool completion's file list is not a file's patch")]
+    File {
+        /// The file's place in the list.
+        file_index: usize,
+        /// Why it does not read.
+        #[source]
+        cause: serde_json::Error,
+    },
+}
+
+/// Where one stored part of a patch-bearing completion sits in its file list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PatchPartPlace {
+    /// The file it stores part of, by its place in the list.
+    pub(crate) file_index: usize,
+    /// On a part of the file's text, the UTF-8 offset in the text of its first byte.
+    pub(crate) text_offset: Option<usize>,
+}
+
+/// One stored part of a patch-bearing completion: its payload, its place and its body.
+pub(crate) struct PatchPartRow {
+    /// The completion's payload without the files it names, describing this part's body alone.
+    pub(crate) payload: Map<String, Value>,
+    /// Where it sits.
+    pub(crate) place: PatchPartPlace,
+    /// Its stored body.
+    pub(crate) body: StoredBody,
+}
+
+/// A patch-bearing completion's body as its rows store it.
+pub(crate) struct PatchFileRows {
+    /// The completion's own stored body: the opening of the file list.
+    pub(crate) opening: StoredBody,
+    /// Every part of every file, in the body's order.
+    pub(crate) parts: Vec<PatchPartRow>,
+}
+
+/// The body of a patch-bearing completion as read for its cut.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchFilesBody<'body> {
+    #[serde(borrow)]
+    files: Vec<&'body RawValue>,
+}
+
 /// Refuses a payload that pre-seeds a content description member, so a false length or encoding
 /// cannot be stored on either append path.
 pub(crate) fn assert_no_seeded_content_description(
@@ -55,19 +129,6 @@ pub(crate) fn assert_no_seeded_content_description(
         }),
         None => Ok(()),
     }
-}
-
-/// A content partition on an event type whose registered payload declares no content members,
-/// which would be stored carrying members its own schema rejects.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "refuses a content partition on event type {event_type}: machine-authored prose is kept only \
-     for {}, the types whose registered payload declares the content members",
-    body_bearing_type_names()
-)]
-pub struct ContentPartitionRefusedError {
-    /// The envelope's type.
-    pub(crate) event_type: String,
 }
 
 fn body_bearing_type_names() -> String {
@@ -121,71 +182,10 @@ pub(crate) fn is_patch_bearing(event_type: SessionEventType, payload: &Map<Strin
             .is_some_and(|named| !named.is_empty())
 }
 
-/// A patch-bearing completion whose body is not a list of the files its payload names, which only
-/// a producer's mistake can send.
-#[derive(Debug, thiserror::Error)]
-pub enum PatchFilesRefusedError {
-    /// The body does not read as `{"files": [...]}`.
-    #[error("a tool completion naming patches carries a body that is not its file list")]
-    Body(#[source] serde_json::Error),
-    /// The body holds another count of files than the payload names.
-    #[error("a tool completion names {named} patched files and its body holds {held}")]
-    FileCount {
-        /// How many files `omittedPatches` names.
-        named: usize,
-        /// How many the body holds.
-        held: usize,
-    },
-    /// A file of the body reads as no file's shape.
-    #[error("file {file_index} of a tool completion's file list is not a file's patch")]
-    File {
-        /// The file's place in the list.
-        file_index: usize,
-        /// Why it does not read.
-        #[source]
-        cause: serde_json::Error,
-    },
-}
-
-/// Where one stored part of a patch-bearing completion sits in its file list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PatchPartPlace {
-    /// The file it stores part of, by its place in the list.
-    pub(crate) file_index: usize,
-    /// On a part of the file's text, the UTF-8 offset in the text of its first byte.
-    pub(crate) text_offset: Option<usize>,
-}
-
 /// A file's place or a text offset of a `PatchPartPlace` as its column stores it; panics only on
 /// a value past `i64`, which no stored file list or text reaches.
 pub fn stored_index(index: usize) -> i64 {
     i64::try_from(index).expect("a file's place or a text offset lies far below 2^63")
-}
-
-/// One stored part of a patch-bearing completion: its payload, its place and its body.
-pub(crate) struct PatchPartRow {
-    /// The completion's payload without the files it names, describing this part's body alone.
-    pub(crate) payload: Map<String, Value>,
-    /// Where it sits.
-    pub(crate) place: PatchPartPlace,
-    /// Its stored body.
-    pub(crate) body: StoredBody,
-}
-
-/// A patch-bearing completion's body as its rows store it.
-pub(crate) struct PatchFileRows {
-    /// The completion's own stored body: the opening of the file list.
-    pub(crate) opening: StoredBody,
-    /// Every part of every file, in the body's order.
-    pub(crate) parts: Vec<PatchPartRow>,
-}
-
-/// The body of a patch-bearing completion as read for its cut.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PatchFilesBody<'body> {
-    #[serde(borrow)]
-    files: Vec<&'body RawValue>,
 }
 
 /// Cuts `body`, the `{"files": [...]}` body of a tool completion whose `payload` names each of its

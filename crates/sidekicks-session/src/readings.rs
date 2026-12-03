@@ -4,11 +4,6 @@
 //! a slow one never reads a queue of stale readings. A reading published after its session closed
 //! is dropped, the closed sessions kept until purged.
 
-pub mod context;
-mod latest;
-pub mod tool_call_status;
-pub mod turn;
-
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +18,11 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 
 use crate::directory::lookups::session_exists;
+
+pub mod context;
+mod latest;
+pub mod tool_call_status;
+pub mod turn;
 
 /// The statements the readings prepare on the shared read pool: a session's row and a run's state.
 pub const READINGS_STATEMENT_CAPACITY: usize = 2;

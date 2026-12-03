@@ -27,15 +27,6 @@ pub const DESCRIPTION: ToolDescription = ToolDescription {
            outcome is unknown: check what it did before redoing its work.",
 };
 
-/// The words a model reads about the sessions to wait on.
-fn sessions_words() -> String {
-    format!(
-        "Session names or ids. Returns as soon as any one finishes or needs the person. Omit to \
-         list what you are waiting on. At least one when given, each {}",
-        text_limits(SESSION_NAME_MAX_LEN)
-    )
-}
-
 /// `session_wait`'s arguments.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -58,5 +49,13 @@ pub struct SessionWaitArguments {
 pub fn not_waiting_self(name: &str) -> String {
     format!(
         "Not waiting: {name} is this session, and this turn cannot end while it waits on itself."
+    )
+}
+/// The words a model reads about the sessions to wait on.
+fn sessions_words() -> String {
+    format!(
+        "Session names or ids. Returns as soon as any one finishes or needs the person. Omit to \
+         list what you are waiting on. At least one when given, each {}",
+        text_limits(SESSION_NAME_MAX_LEN)
     )
 }

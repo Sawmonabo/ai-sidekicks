@@ -15,17 +15,6 @@ use super::{
 };
 use crate::delivery::UndoHoldId;
 
-/// Holds the fixture's session under a fresh undo hold and answers it, failing the test if the
-/// hold waits.
-async fn hold_for_undo(fixture: &Fixture) -> UndoHoldId {
-    let hold_id = fixture.delivery.mint_undo_hold_id();
-    let hold = fixture.session_lock.hold_session(fixture.session_id).await;
-    timeout(WAIT, fixture.delivery.hold_for_undo(&hold, hold_id))
-        .await
-        .expect("no hand is inside its driver call");
-    hold_id
-}
-
 // The undo's hold waits out a hand of the session already inside its driver call and answers once
 // that call returns. Killed by a hold that does not wait for the hand in flight.
 #[tokio::test]
@@ -90,4 +79,15 @@ async fn a_session_two_undos_hold_stays_held_until_both_let_go() {
     assert!(second_released);
     assert!(!released_again);
     assert!(!fixture.delivery.is_held_for_undo(fixture.session_id));
+}
+
+/// Holds the fixture's session under a fresh undo hold and answers it, failing the test if the
+/// hold waits.
+async fn hold_for_undo(fixture: &Fixture) -> UndoHoldId {
+    let hold_id = fixture.delivery.mint_undo_hold_id();
+    let hold = fixture.session_lock.hold_session(fixture.session_id).await;
+    timeout(WAIT, fixture.delivery.hold_for_undo(&hold, hold_id))
+        .await
+        .expect("no hand is inside its driver call");
+    hold_id
 }

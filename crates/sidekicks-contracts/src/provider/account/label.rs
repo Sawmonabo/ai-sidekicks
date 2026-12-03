@@ -9,32 +9,6 @@ use crate::wire::text::compose_sentence_case_words;
 /// The plan id a provider sends when it cannot say which plan the account is on.
 const UNKNOWN_PLAN: &str = "unknown";
 
-/// The plan in its provider's own word from `plan_words`; a plan the list names no word for reads
-/// as its own words in sentence case (`edu_max` as `Edu max`), so a plan a provider adds is still
-/// drawn.
-fn plan_word(plan_words: &[ProviderPlanWord], plan: &str) -> Option<String> {
-    if plan == UNKNOWN_PLAN {
-        return None;
-    }
-    if let Some(named) = plan_words.iter().find(|named| named.plan.as_str() == plan) {
-        return Some(named.word.as_str().to_owned());
-    }
-    Some(compose_sentence_case_words(plan))
-}
-
-/// The kind of credential a token or API-key account holds, drawn beside its typed name after the
-/// provider's name; every other mode draws none.
-fn credential_kind(provider_name: &str, mode: ProviderAuthMode) -> Option<String> {
-    match mode {
-        ProviderAuthMode::OauthToken => Some(format!("{provider_name} token")),
-        ProviderAuthMode::ApiKey => Some(format!("{provider_name} API key")),
-        ProviderAuthMode::OauthSubscription
-        | ProviderAuthMode::External
-        | ProviderAuthMode::None
-        | ProviderAuthMode::Unknown => None,
-    }
-}
-
 /// The label every screen names an account by, drawn from its `fields`, its provider's name as a
 /// person reads it and its provider's `plan_words`, both from the provider read; `None` for an
 /// account still signing in that its provider has not named yet. A token or API-key account reads
@@ -67,6 +41,32 @@ pub fn account_label(
     .flatten()
     .collect();
     (!identity.is_empty()).then(|| identity.join(" · "))
+}
+
+/// The plan in its provider's own word from `plan_words`; a plan the list names no word for reads
+/// as its own words in sentence case (`edu_max` as `Edu max`), so a plan a provider adds is still
+/// drawn.
+fn plan_word(plan_words: &[ProviderPlanWord], plan: &str) -> Option<String> {
+    if plan == UNKNOWN_PLAN {
+        return None;
+    }
+    if let Some(named) = plan_words.iter().find(|named| named.plan.as_str() == plan) {
+        return Some(named.word.as_str().to_owned());
+    }
+    Some(compose_sentence_case_words(plan))
+}
+
+/// The kind of credential a token or API-key account holds, drawn beside its typed name after the
+/// provider's name; every other mode draws none.
+fn credential_kind(provider_name: &str, mode: ProviderAuthMode) -> Option<String> {
+    match mode {
+        ProviderAuthMode::OauthToken => Some(format!("{provider_name} token")),
+        ProviderAuthMode::ApiKey => Some(format!("{provider_name} API key")),
+        ProviderAuthMode::OauthSubscription
+        | ProviderAuthMode::External
+        | ProviderAuthMode::None
+        | ProviderAuthMode::Unknown => None,
+    }
 }
 
 #[cfg(test)]

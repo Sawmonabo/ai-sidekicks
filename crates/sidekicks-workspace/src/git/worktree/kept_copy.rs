@@ -19,11 +19,6 @@
 //! completely. The caller removes git's record, and the payload refs with it, once the move is
 //! recorded.
 
-pub mod folder_move;
-pub(crate) mod held_work;
-pub(crate) mod pins;
-pub(crate) mod saved_state;
-
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -53,6 +48,11 @@ use crate::git::worktree::reads::{
     LinkedTreeRecordError, RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME,
     common_folder_of_record, read_linked_tree_record,
 };
+
+pub mod folder_move;
+pub(crate) mod held_work;
+pub(crate) mod pins;
+pub(crate) mod saved_state;
 
 /// The entry of a kept folder that holds the tree itself.
 pub(crate) const KEPT_TREE_ENTRY: &str = "worktree";

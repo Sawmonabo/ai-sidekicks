@@ -8,49 +8,6 @@ use sidekicks_provider::port::permission_ask::ProviderPermissionAsk;
 use super::{AsksFixture, approval, command, device, plain_allow};
 use crate::service::test_fixture::SETTLE_WAIT;
 
-impl AsksFixture {
-    /// The call of `npm publish` on `Bash` under `request_id` and tool call `tool_call_id`, its
-    /// input the same each time.
-    fn publish(&self, request_id: &str, tool_call_id: &str) -> ProviderPermissionAsk {
-        ProviderPermissionAsk {
-            input: json!({"command": "npm publish"}),
-            tool_call_id: Some(tool_call_id.to_owned()),
-            ..self.check.ask(request_id, command("npm publish"))
-        }
-    }
-
-    /// The cards whose answer is kept.
-    fn orphaned_cards(&self) -> Vec<String> {
-        self.read_texts("SELECT approval_request_id FROM approval_orphaned_answers")
-    }
-
-    /// The cards whose orphaned answer the session's continue still owes.
-    async fn owed_cards(&self) -> Vec<String> {
-        let approvals = &self.check.approvals;
-        approvals
-            .service
-            .orphaned_answers()
-            .owed_continues(approvals.session_id)
-            .await
-            .expect("the owed continues read")
-            .into_iter()
-            .map(|owed| owed.approval_request_id.text().as_str().to_owned())
-            .collect()
-    }
-
-    /// Waits until the fixture's run reads `state`.
-    async fn wait_for_run_state(&self, state: &str) {
-        let approvals = &self.check.approvals;
-        tokio::time::timeout(SETTLE_WAIT, async {
-            while approvals.run_state(approvals.run_id) != state {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the run moves");
-    }
-}
-
 // An answer to a pending card whose ask the restarted intake does not hold is recorded and kept,
 // not refused, and its run reads `running` once the answer returns; the call made again under a
 // new tool call id with the same input takes the orphaned answer at once with no card, and a third
@@ -144,4 +101,47 @@ async fn a_live_answer_writes_no_orphaned_row() {
         .expect("the later call raises its card");
     assert_eq!(fixture.pending_cards().len(), 1);
     assert_eq!(fixture.handed(), [plain_allow()]);
+}
+
+impl AsksFixture {
+    /// The call of `npm publish` on `Bash` under `request_id` and tool call `tool_call_id`, its
+    /// input the same each time.
+    fn publish(&self, request_id: &str, tool_call_id: &str) -> ProviderPermissionAsk {
+        ProviderPermissionAsk {
+            input: json!({"command": "npm publish"}),
+            tool_call_id: Some(tool_call_id.to_owned()),
+            ..self.check.ask(request_id, command("npm publish"))
+        }
+    }
+
+    /// The cards whose answer is kept.
+    fn orphaned_cards(&self) -> Vec<String> {
+        self.read_texts("SELECT approval_request_id FROM approval_orphaned_answers")
+    }
+
+    /// The cards whose orphaned answer the session's continue still owes.
+    async fn owed_cards(&self) -> Vec<String> {
+        let approvals = &self.check.approvals;
+        approvals
+            .service
+            .orphaned_answers()
+            .owed_continues(approvals.session_id)
+            .await
+            .expect("the owed continues read")
+            .into_iter()
+            .map(|owed| owed.approval_request_id.text().as_str().to_owned())
+            .collect()
+    }
+
+    /// Waits until the fixture's run reads `state`.
+    async fn wait_for_run_state(&self, state: &str) {
+        let approvals = &self.check.approvals;
+        tokio::time::timeout(SETTLE_WAIT, async {
+            while approvals.run_state(approvals.run_id) != state {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the run moves");
+    }
 }

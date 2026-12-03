@@ -89,6 +89,13 @@ pub(crate) enum McpServerBaseEnvironment<'a> {
     ProviderProcess(&'a [(String, String)]),
 }
 
+/// A running stdio server's process, waited on by a task of its own that takes each end asked of
+/// it and publishes how it ended. Dropped, the process is killed.
+pub(crate) struct StdioProcess {
+    ends: mpsc::Sender<ChildEnd>,
+    end: watch::Receiver<Option<ProcessEnd>>,
+}
+
 impl McpServerConnection {
     /// Starts `server` on `spawner`'s thread in `base` with the server's own values over it, and
     /// opens a connection over its standard streams, its output teed into the raw copy. Fails when
@@ -151,73 +158,6 @@ impl McpServerConnection {
     pub(crate) async fn wait_for_process_end(&self) -> Option<ProcessEnd> {
         Some(self.process.as_ref()?.end().await)
     }
-}
-
-// The server's program as an absolute path, so the start sets `PATH` and still runs through the
-// system's spawn rather than a fork: as configured when it is one; else, when it holds a separator,
-// joined onto the server's folder; else the first executable file along `environment`'s `PATH`, a
-// relative entry joined onto the server's folder as `execvp` resolves it. The server's folder is
-// joined onto the daemon's own when it is relative or missing. Reads the file system, so it runs on
-// the spawner's thread. Fails with `NotFound` when no search finds it, `InvalidInput` for a program
-// that is not text, and with the read of the daemon's folder.
-fn find_server_program(
-    server: &McpStdioServer,
-    environment: &[(String, String)],
-) -> io::Result<PathBuf> {
-    if server.program.is_absolute() {
-        return Ok(server.program.clone());
-    }
-    let name = server.program.to_str().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the tool server's program is not text",
-        )
-    })?;
-    let folder = match &server.working_folder {
-        Some(working_folder) if working_folder.is_absolute() => working_folder.clone(),
-        Some(working_folder) => std::env::current_dir()?.join(working_folder),
-        None => std::env::current_dir()?,
-    };
-    find_executables(name, environment, &folder, &[])
-        .next()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("the tool server's program {name} names no executable file"),
-            )
-        })
-}
-
-/// The server's environment: `base`, with every value starting with `()` left out, as a shell
-/// exports a function, then the server's own values over it.
-fn compose_server_environment(
-    base: McpServerBaseEnvironment<'_>,
-    server_environment: &[(String, String)],
-) -> Result<Vec<(String, String)>, SpawnEnvironmentError> {
-    let (mut environment, rules) = match base {
-        McpServerBaseEnvironment::Conversation(request) => (
-            build_conversation_command_environment(request)?,
-            request.session.rules,
-        ),
-        McpServerBaseEnvironment::ProviderProcess(environment) => {
-            (environment.to_vec(), PathRules::NATIVE)
-        }
-    };
-    environment.retain(|(_, value)| !value.starts_with("()"));
-    let server_names: Vec<&str> = server_environment
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
-    remove_environment_names(&mut environment, &server_names, rules);
-    environment.extend(server_environment.iter().cloned());
-    Ok(environment)
-}
-
-/// A running stdio server's process, waited on by a task of its own that takes each end asked of
-/// it and publishes how it ended. Dropped, the process is killed.
-pub(crate) struct StdioProcess {
-    ends: mpsc::Sender<ChildEnd>,
-    end: watch::Receiver<Option<ProcessEnd>>,
 }
 
 impl StdioProcess {
@@ -287,6 +227,66 @@ impl StdioProcess {
             tracing::debug!("a tool server's process had ended before it was asked to");
         }
     }
+}
+
+// The server's program as an absolute path, so the start sets `PATH` and still runs through the
+// system's spawn rather than a fork: as configured when it is one; else, when it holds a separator,
+// joined onto the server's folder; else the first executable file along `environment`'s `PATH`, a
+// relative entry joined onto the server's folder as `execvp` resolves it. The server's folder is
+// joined onto the daemon's own when it is relative or missing. Reads the file system, so it runs on
+// the spawner's thread. Fails with `NotFound` when no search finds it, `InvalidInput` for a program
+// that is not text, and with the read of the daemon's folder.
+fn find_server_program(
+    server: &McpStdioServer,
+    environment: &[(String, String)],
+) -> io::Result<PathBuf> {
+    if server.program.is_absolute() {
+        return Ok(server.program.clone());
+    }
+    let name = server.program.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the tool server's program is not text",
+        )
+    })?;
+    let folder = match &server.working_folder {
+        Some(working_folder) if working_folder.is_absolute() => working_folder.clone(),
+        Some(working_folder) => std::env::current_dir()?.join(working_folder),
+        None => std::env::current_dir()?,
+    };
+    find_executables(name, environment, &folder, &[])
+        .next()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the tool server's program {name} names no executable file"),
+            )
+        })
+}
+
+/// The server's environment: `base`, with every value starting with `()` left out, as a shell
+/// exports a function, then the server's own values over it.
+fn compose_server_environment(
+    base: McpServerBaseEnvironment<'_>,
+    server_environment: &[(String, String)],
+) -> Result<Vec<(String, String)>, SpawnEnvironmentError> {
+    let (mut environment, rules) = match base {
+        McpServerBaseEnvironment::Conversation(request) => (
+            build_conversation_command_environment(request)?,
+            request.session.rules,
+        ),
+        McpServerBaseEnvironment::ProviderProcess(environment) => {
+            (environment.to_vec(), PathRules::NATIVE)
+        }
+    };
+    environment.retain(|(_, value)| !value.starts_with("()"));
+    let server_names: Vec<&str> = server_environment
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    remove_environment_names(&mut environment, &server_names, rules);
+    environment.extend(server_environment.iter().cloned());
+    Ok(environment)
 }
 
 /// Waits on `child` until it ends, sending each end `asked` brings and killing it when `asked`

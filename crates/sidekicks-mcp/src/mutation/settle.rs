@@ -54,6 +54,41 @@ pub(crate) trait McpIntentSettler: Send + Sync {
 /// Each receipt operation's settler, by the `mcp.*` method the receipt was spent on.
 pub(crate) struct McpIntentSettlers(HashMap<&'static str, Box<dyn McpIntentSettler>>);
 
+/// What a landed mutation commits with its receipt: the response it answers and the rows it
+/// writes in the same write.
+pub(crate) struct McpLandedCommit {
+    /// The response, as it goes on the wire.
+    pub(crate) response: Value,
+    /// The mutation's own rows.
+    pub(crate) rows: Vec<WriteStatement>,
+}
+
+/// The pass over the receipts left `pending`, run as one background task at a time: at the
+/// daemon's start, and after a mutation's receipt key read while a pass is owed.
+pub(crate) struct McpPendingSettle {
+    /// What the pass's task reads, locks and settles with.
+    pass: Arc<McpPendingPass>,
+    /// The pass's task, while it runs.
+    tracker: TaskTracker,
+}
+
+/// What one pass reads, locks and settles with, shared with its task.
+struct McpPendingPass {
+    /// The receipts listed and read again under each lock.
+    receipts: McpMutationReceipts,
+    /// The receipt key, read before anything is listed or locked.
+    receipt_keys: Arc<McpReceiptKeys>,
+    /// The idempotency keys' locks every mutation shares.
+    key_locks: Arc<KeyedLock<ClientUuid>>,
+    /// Each operation's settler.
+    settlers: McpIntentSettlers,
+    /// Whether a pass could not read the receipt key, list the receipts or settle one of them,
+    /// so the next mutation starts one.
+    is_owed: AtomicBool,
+    /// Whether a pass's task runs.
+    is_running: AtomicBool,
+}
+
 impl McpIntentSettlers {
     /// The registry holding each `(operation, settler)` of `settlers`.
     pub(crate) fn new(
@@ -66,15 +101,6 @@ impl McpIntentSettlers {
     fn settler(&self, operation: &str) -> Option<&dyn McpIntentSettler> {
         self.0.get(operation).map(Box::as_ref)
     }
-}
-
-/// What a landed mutation commits with its receipt: the response it answers and the rows it
-/// writes in the same write.
-pub(crate) struct McpLandedCommit {
-    /// The response, as it goes on the wire.
-    pub(crate) response: Value,
-    /// The mutation's own rows.
-    pub(crate) rows: Vec<WriteStatement>,
 }
 
 /// How `intent` settles against what `driver` observes for its binding, the declaration digested
@@ -131,32 +157,6 @@ pub(crate) async fn observe_settlement(
         intent.after_digest.as_ref(),
         &observation,
     )
-}
-
-// What the provider's config holds for `intent`'s binding; `None` where the binding does not
-// rebuild from its stored key or the config cannot be read.
-async fn observe_entry(
-    driver: &dyn ProviderDriver,
-    intent: &McpIntentReceipt,
-) -> Option<McpServerObservedEntry> {
-    let Some(binding) = intent.binding.binding_ref() else {
-        tracing::warn!(
-            operation = intent.operation.as_str(),
-            "an MCP change's stored binding no longer reads as a binding, so it stays unsettled"
-        );
-        return None;
-    };
-    match driver.observe_mcp_server(binding).await {
-        Ok(observed) => Some(observed.entry),
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                operation = intent.operation.as_str(),
-                "the provider's config could not be read to settle an MCP change"
-            );
-            None
-        }
-    }
 }
 
 /// Answers `intent` by `settlement` and keeps its receipt so: a landed one committed with what
@@ -274,32 +274,6 @@ pub(crate) fn rebuilt_binding(
         }
         .into()
     })
-}
-
-/// The pass over the receipts left `pending`, run as one background task at a time: at the
-/// daemon's start, and after a mutation's receipt key read while a pass is owed.
-pub(crate) struct McpPendingSettle {
-    /// What the pass's task reads, locks and settles with.
-    pass: Arc<McpPendingPass>,
-    /// The pass's task, while it runs.
-    tracker: TaskTracker,
-}
-
-/// What one pass reads, locks and settles with, shared with its task.
-struct McpPendingPass {
-    /// The receipts listed and read again under each lock.
-    receipts: McpMutationReceipts,
-    /// The receipt key, read before anything is listed or locked.
-    receipt_keys: Arc<McpReceiptKeys>,
-    /// The idempotency keys' locks every mutation shares.
-    key_locks: Arc<KeyedLock<ClientUuid>>,
-    /// Each operation's settler.
-    settlers: McpIntentSettlers,
-    /// Whether a pass could not read the receipt key, list the receipts or settle one of them,
-    /// so the next mutation starts one.
-    is_owed: AtomicBool,
-    /// Whether a pass's task runs.
-    is_running: AtomicBool,
 }
 
 impl McpPendingSettle {
@@ -426,6 +400,32 @@ impl McpPendingPass {
                     );
                 }
             }
+        }
+    }
+}
+
+// What the provider's config holds for `intent`'s binding; `None` where the binding does not
+// rebuild from its stored key or the config cannot be read.
+async fn observe_entry(
+    driver: &dyn ProviderDriver,
+    intent: &McpIntentReceipt,
+) -> Option<McpServerObservedEntry> {
+    let Some(binding) = intent.binding.binding_ref() else {
+        tracing::warn!(
+            operation = intent.operation.as_str(),
+            "an MCP change's stored binding no longer reads as a binding, so it stays unsettled"
+        );
+        return None;
+    };
+    match driver.observe_mcp_server(binding).await {
+        Ok(observed) => Some(observed.entry),
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                operation = intent.operation.as_str(),
+                "the provider's config could not be read to settle an MCP change"
+            );
+            None
         }
     }
 }

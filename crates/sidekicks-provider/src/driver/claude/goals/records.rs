@@ -16,6 +16,8 @@ use crate::driver::claude::session::conversation_file::lines::{
 };
 use crate::lenient_json::{lenient_object, read_lenient};
 
+const GOAL_STATUS_ATTACHMENT_TYPE: &str = "goal_status";
+
 /// One `goal_status` record: a set or a compaction's rewrite is a sentinel, unmet; a clear a
 /// sentinel, met; a check's outcome met, unmet, or unmet and failed when the goal is impossible.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -42,6 +44,34 @@ pub(crate) struct GoalStatusTail {
     /// The offset after the last line read through its newline, where the next read starts.
     pub(crate) end: u64,
 }
+
+// The members of an entry the goal reads use.
+#[derive(Deserialize)]
+struct AttachmentEntry {
+    #[serde(default, deserialize_with = "read_lenient")]
+    attachment: Option<EntryAttachment>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    uuid: Option<String>,
+}
+
+// An attachment's members as a `goal_status` one carries them, each read leniently.
+#[derive(Deserialize)]
+struct EntryAttachment {
+    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
+    attachment_type: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    met: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    failed: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    sentinel: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    condition: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    reason: Option<String>,
+}
+
+lenient_object!(AttachmentEntry, EntryAttachment);
 
 /// Reads the conversation `file` from byte `from` to its end and keeps its `goal_status` records in
 /// order; every other entry, a line past the ceiling and a last line not yet ended by its newline
@@ -103,36 +133,6 @@ fn read_goal_status_record(
         }
     })
 }
-
-const GOAL_STATUS_ATTACHMENT_TYPE: &str = "goal_status";
-
-// The members of an entry the goal reads use.
-#[derive(Deserialize)]
-struct AttachmentEntry {
-    #[serde(default, deserialize_with = "read_lenient")]
-    attachment: Option<EntryAttachment>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    uuid: Option<String>,
-}
-
-// An attachment's members as a `goal_status` one carries them, each read leniently.
-#[derive(Deserialize)]
-struct EntryAttachment {
-    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
-    attachment_type: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    met: Option<bool>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    failed: Option<bool>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    sentinel: Option<bool>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    condition: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    reason: Option<String>,
-}
-
-lenient_object!(AttachmentEntry, EntryAttachment);
 
 #[cfg(test)]
 pub(crate) mod tests {

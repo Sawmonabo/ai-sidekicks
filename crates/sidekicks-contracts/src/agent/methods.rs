@@ -204,6 +204,21 @@ pub struct AgentConfigUpdateRequest {
     pub interrupt_and_switch: Option<bool>,
 }
 
+/// The switch the update became, and when the agent row recorded it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct AgentConfigUpdateResponse {
+    /// The agent.
+    pub agent_id: AgentId,
+    /// When the row recorded it.
+    #[garde(dive)]
+    pub updated_at: WireInstant,
+    /// The switch.
+    #[garde(dive)]
+    pub switch: AgentBindingSwitchDisposition,
+}
+
 /// Whether an update moves at least one member, and names its window on a model move.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
@@ -238,21 +253,6 @@ fn add_moves_a_member_rule(schema: &mut Schema) {
     .map(required_member)
     .to_vec();
     schema.insert("anyOf".into(), Value::Array(moves));
-}
-
-/// The switch the update became, and when the agent row recorded it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct AgentConfigUpdateResponse {
-    /// The agent.
-    pub agent_id: AgentId,
-    /// When the row recorded it.
-    #[garde(dive)]
-    pub updated_at: WireInstant,
-    /// The switch.
-    #[garde(dive)]
-    pub switch: AgentBindingSwitchDisposition,
 }
 
 methods! {

@@ -38,18 +38,6 @@ pub(super) async fn sign_out_codex_home(
     .await
 }
 
-// Sends the sign-out once `service` is up, waiting out a start or restart under way.
-async fn log_out(service: &CodexService) -> Result<(), DriverError> {
-    service
-        .ensure_started(service.dependencies().startup_timeout)
-        .await?;
-    service
-        .connection()?
-        .request(CODEX_ACCOUNT_LOGOUT_METHOD, &())
-        .await?;
-    Ok(())
-}
-
 /// Runs `codex logout` in `folders`' Codex home with the account home's own switches, its sign-in
 /// kept in the home's `auth.json` among them, the build `program` resolves for that home, started
 /// on `spawner` in the folder the short-lived services run in under `data_folder`; its output is
@@ -76,6 +64,18 @@ pub(super) async fn run_codex_sign_out(
     run_codex_command_to_exit(spawner, launch)
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))
+}
+
+// Sends the sign-out once `service` is up, waiting out a start or restart under way.
+async fn log_out(service: &CodexService) -> Result<(), DriverError> {
+    service
+        .ensure_started(service.dependencies().startup_timeout)
+        .await?;
+    service
+        .connection()?
+        .request(CODEX_ACCOUNT_LOGOUT_METHOD, &())
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

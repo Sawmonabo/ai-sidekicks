@@ -4,11 +4,6 @@
 //! fork, `inner` starts a command in a terminal of its own, and `test_programs` holds the programs
 //! the terminal tests run.
 
-pub(crate) mod inner;
-pub(crate) mod pty;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) mod test_programs;
-
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -40,6 +35,57 @@ use crate::terminal::{
     TerminalSignalRoute, TerminalWake, TerminalWaker,
 };
 
+pub(crate) mod inner;
+pub(crate) mod pty;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_programs;
+
+/// Whether a terminal's paused read holds the program's input back too: no on macOS and Linux,
+/// where the terminal takes input while its output waits unread.
+pub const DOES_PAUSED_READ_HOLD_INPUT: bool = false;
+
+/// Whether the system counts the input waiting on a shell's console, which the console helper
+/// reads: no on macOS and Linux, which have no console.
+pub const DOES_CONSOLE_COUNT_WAITING_INPUT: bool = false;
+
+/// Whether a background process that ignores its hangup keeps a terminal open past its session
+/// leader's exit: on Linux, which sends the terminal no hangup then; not on macOS, which revokes
+/// the terminal at its leader's exit.
+#[cfg(any(test, feature = "test-support"))]
+pub const DOES_TERMINAL_OUTLIVE_ITS_LEADER: bool = cfg!(target_os = "linux");
+
+/// The key the terminal's input and output are registered under.
+const TERMINAL_KEY: usize = 0;
+
+/// The key the program's exit event is registered under.
+const CHILD_KEY: usize = 1;
+
+/// What a terminal's read loop waits on: the terminal's output and input, the program's exit
+/// event, its waker and a deadline, all through one poller whose descriptor the runtime watches.
+/// It ends through [`Self::release`]: dropped while its program runs, it drops the PTY in place,
+/// which blocks until the program exits.
+pub struct TerminalWatch {
+    /// The PTY until its program is reaped.
+    pty: Option<Pty>,
+    /// The program's exit event on the poller, until the program is reaped.
+    exit_event: Option<ExitEvent>,
+    /// Set once the program's exit event came, or the program was already exiting as the watch
+    /// began, which leaves no event to come; the program is then reaped at once.
+    has_exit_event: bool,
+    /// A duplicate of the PTY's non-blocking master, registered on the poller for the watch's
+    /// life; it reads the output that is left once the PTY is gone, and takes the window size.
+    master: File,
+    poller: AsyncFd<Arc<Poller>>,
+    waker: TerminalWaker,
+    /// Set while the terminal can take none of a waiting write.
+    input_refusal: TerminalInputRefusal,
+    events: Events,
+    /// The interest the terminal is registered with.
+    interest: Event,
+    /// Set once a master reading has logged that its program's side could not be opened.
+    peer_failure_noted: Once,
+}
+
 /// How `signal` reaches a shell's program: on macOS and Linux every signal is sent as itself.
 pub fn terminal_signal_route(signal: TerminalSignal) -> TerminalSignalRoute {
     TerminalSignalRoute::Signal(signal)
@@ -63,20 +109,6 @@ pub fn send_signal(pid: u32, signal: TerminalSignal) -> io::Result<()> {
         Err(errno) => Err(io::Error::from(errno)),
     }
 }
-
-/// Whether a terminal's paused read holds the program's input back too: no on macOS and Linux,
-/// where the terminal takes input while its output waits unread.
-pub const DOES_PAUSED_READ_HOLD_INPUT: bool = false;
-
-/// Whether the system counts the input waiting on a shell's console, which the console helper
-/// reads: no on macOS and Linux, which have no console.
-pub const DOES_CONSOLE_COUNT_WAITING_INPUT: bool = false;
-
-/// Whether a background process that ignores its hangup keeps a terminal open past its session
-/// leader's exit: on Linux, which sends the terminal no hangup then; not on macOS, which revokes
-/// the terminal at its leader's exit.
-#[cfg(any(test, feature = "test-support"))]
-pub const DOES_TERMINAL_OUTLIVE_ITS_LEADER: bool = cfg!(target_os = "linux");
 
 /// Ends the process group `pid` leads with `SIGKILL`, on a blocking thread; no stop takes this
 /// route on macOS or Linux, and a job an interactive shell moved into a group of its own is
@@ -230,38 +262,6 @@ pub fn release_terminal(pty: Pty, mark_exited: impl FnOnce()) {
         );
     }
     drop(pty);
-}
-
-/// The key the terminal's input and output are registered under.
-const TERMINAL_KEY: usize = 0;
-
-/// The key the program's exit event is registered under.
-const CHILD_KEY: usize = 1;
-
-/// What a terminal's read loop waits on: the terminal's output and input, the program's exit
-/// event, its waker and a deadline, all through one poller whose descriptor the runtime watches.
-/// It ends through [`Self::release`]: dropped while its program runs, it drops the PTY in place,
-/// which blocks until the program exits.
-pub struct TerminalWatch {
-    /// The PTY until its program is reaped.
-    pty: Option<Pty>,
-    /// The program's exit event on the poller, until the program is reaped.
-    exit_event: Option<ExitEvent>,
-    /// Set once the program's exit event came, or the program was already exiting as the watch
-    /// began, which leaves no event to come; the program is then reaped at once.
-    has_exit_event: bool,
-    /// A duplicate of the PTY's non-blocking master, registered on the poller for the watch's
-    /// life; it reads the output that is left once the PTY is gone, and takes the window size.
-    master: File,
-    poller: AsyncFd<Arc<Poller>>,
-    waker: TerminalWaker,
-    /// Set while the terminal can take none of a waiting write.
-    input_refusal: TerminalInputRefusal,
-    events: Events,
-    /// The interest the terminal is registered with.
-    interest: Event,
-    /// Set once a master reading has logged that its program's side could not be opened.
-    peer_failure_noted: Once,
 }
 
 impl TerminalWatch {

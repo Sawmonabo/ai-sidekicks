@@ -21,20 +21,6 @@ const START_FAILED: RecordedQueueItemState = RecordedQueueItemState::NotDelivere
     reason: QueueItemNotDeliveredReason::Failed {},
 };
 
-impl Fixture {
-    /// Withdraws the session's hand-off seed of `plan_id` as the hand-off's end does.
-    async fn withdraw_seed(&self, plan_id: PlanId) -> Option<CancelOutcome> {
-        timeout(
-            WAIT,
-            self.queue
-                .withdraw_plan_message(self.session_id, plan_id, PlanMessageKind::Seed),
-        )
-        .await
-        .expect("the withdrawal answers")
-        .expect("the withdrawal reads and writes")
-    }
-}
-
 // A seed waiting behind a running turn is taken back and reads canceled, its cancel recorded,
 // while a person's message waiting beside it stays queued. Killed by a waiting seed left for a
 // run to open with, and by the withdrawal taking the person's message with it.
@@ -173,4 +159,18 @@ async fn a_seed_a_starting_run_opens_with_is_answered_taken() {
         RecordedQueueItemState::Admitted
     );
     assert_eq!(fixture.count_events(None, None), events);
+}
+
+impl Fixture {
+    /// Withdraws the session's hand-off seed of `plan_id` as the hand-off's end does.
+    async fn withdraw_seed(&self, plan_id: PlanId) -> Option<CancelOutcome> {
+        timeout(
+            WAIT,
+            self.queue
+                .withdraw_plan_message(self.session_id, plan_id, PlanMessageKind::Seed),
+        )
+        .await
+        .expect("the withdrawal answers")
+        .expect("the withdrawal reads and writes")
+    }
 }

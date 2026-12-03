@@ -3,9 +3,6 @@
 //! daemon's tool-server client hands the questions a tool server's task asks, whose answer goes
 //! back through the client, each under a request id minted here in one shape both sides check.
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_card;
-
 use std::error::Error;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, LazyLock};
@@ -19,32 +16,15 @@ use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::{KeyHold, KeyWait, KeyedLock};
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_card;
+
 // Each run's line of questions taken in its turn, which every driver's question and each tool
 // server's question taken in its run's turn joins, so they open in the order they came.
 static RUN_QUESTION_LINE: LazyLock<KeyedLock<RunId>> = LazyLock::new(KeyedLock::new);
 
 // What begins every request id the tool-server client asks a question under.
 const TOOL_SERVER_REQUEST_ID_PREFIX: &str = "mcp:";
-
-/// A new request id for a question the tool-server client asks: `mcp:` and a version 7 UUID in
-/// its lowercase text form.
-pub fn mint_tool_server_request_id() -> String {
-    format!(
-        "{TOOL_SERVER_REQUEST_ID_PREFIX}{}",
-        UuidTextForm::from(mint_uuid_v7()).text().as_str()
-    )
-}
-
-/// Whether `request_id` has exactly the shape [`mint_tool_server_request_id`] writes. A driver's
-/// own request id is never one, even one that begins `mcp:`.
-pub fn is_tool_server_request_id(request_id: &str) -> bool {
-    request_id
-        .strip_prefix(TOOL_SERVER_REQUEST_ID_PREFIX)
-        .is_some_and(|rest| {
-            UuidTextForm::new(rest)
-                .is_ok_and(|form| form.version() == 7 && rest == form.text().as_str())
-        })
-}
 
 /// The questions one provider request asks, in its order, with the provider's own request id the
 /// answer goes back under, and whether the agent waits for the answer.
@@ -80,17 +60,6 @@ pub enum ToolServerAnswerDelivery {
     Delivered,
     /// No request waits; the answer is kept for the server's next ask of the same form.
     Kept,
-}
-
-/// Where the person's answers to a tool server task's question go: the tool-server client, which
-/// sends them to the server that asked.
-pub trait ToolServerQuestionAnswer: Send + Sync {
-    /// Sends `answers`, one per question in the question's order, or keeps them for the server's
-    /// next ask, and answers which. An error when the server could not be sent them.
-    fn answer(
-        &self,
-        answers: Vec<QuestionAnswer>,
-    ) -> BoxFuture<'_, Result<ToolServerAnswerDelivery, Box<dyn Error + Send + Sync>>>;
 }
 
 /// What an attempt to open a question that waits for its run came to.
@@ -141,12 +110,15 @@ pub enum QuestionTurnError {
 /// handed to [`take_question_in_turn`].
 pub struct QuestionLinePlace(Result<KeyHold<'static, RunId>, KeyWait<'static, RunId>>);
 
-impl QuestionLinePlace {
-    /// Takes the place of a question `run_id` asks now, behind every question of the run that
-    /// came before it and has not yet opened.
-    pub fn line_up(run_id: RunId) -> Self {
-        Self(RUN_QUESTION_LINE.try_acquire(run_id))
-    }
+/// Where the person's answers to a tool server task's question go: the tool-server client, which
+/// sends them to the server that asked.
+pub trait ToolServerQuestionAnswer: Send + Sync {
+    /// Sends `answers`, one per question in the question's order, or keeps them for the server's
+    /// next ask, and answers which. An error when the server could not be sent them.
+    fn answer(
+        &self,
+        answers: Vec<QuestionAnswer>,
+    ) -> BoxFuture<'_, Result<ToolServerAnswerDelivery, Box<dyn Error + Send + Sync>>>;
 }
 
 /// The questions card's intake, registered through a `PortRegistration`. Until it is registered, a
@@ -213,6 +185,34 @@ pub trait QuestionPort: Send + Sync {
         session_id: SessionId,
         request_id: String,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
+}
+
+impl QuestionLinePlace {
+    /// Takes the place of a question `run_id` asks now, behind every question of the run that
+    /// came before it and has not yet opened.
+    pub fn line_up(run_id: RunId) -> Self {
+        Self(RUN_QUESTION_LINE.try_acquire(run_id))
+    }
+}
+
+/// A new request id for a question the tool-server client asks: `mcp:` and a version 7 UUID in
+/// its lowercase text form.
+pub fn mint_tool_server_request_id() -> String {
+    format!(
+        "{TOOL_SERVER_REQUEST_ID_PREFIX}{}",
+        UuidTextForm::from(mint_uuid_v7()).text().as_str()
+    )
+}
+
+/// Whether `request_id` has exactly the shape [`mint_tool_server_request_id`] writes. A driver's
+/// own request id is never one, even one that begins `mcp:`.
+pub fn is_tool_server_request_id(request_id: &str) -> bool {
+    request_id
+        .strip_prefix(TOOL_SERVER_REQUEST_ID_PREFIX)
+        .is_some_and(|rest| {
+            UuidTextForm::new(rest)
+                .is_ok_and(|form| form.version() == 7 && rest == form.text().as_str())
+        })
 }
 
 /// Takes `question` through `port` in its run's turn, answered through `answer`, or the run's

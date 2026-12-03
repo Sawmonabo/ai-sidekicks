@@ -55,19 +55,6 @@ struct StreamedMessage<K> {
     due_at: Option<Instant>,
 }
 
-impl<K> StreamedMessage<K> {
-    // Hands out what is waiting as one piece; `None` when nothing waits.
-    fn take_piece(&mut self) -> Option<String> {
-        self.due_at = None;
-        if self.waiting.is_empty() {
-            return None;
-        }
-        let piece = std::mem::take(&mut self.waiting);
-        self.sent.push_str(&piece);
-        Some(piece)
-    }
-}
-
 /// The messages a provider is streaming on one session, in the order they opened, each under the
 /// provider's key for it.
 pub(crate) struct StreamedText<K = String> {
@@ -206,6 +193,19 @@ impl<K: Eq + Clone> StreamedText<K> {
         self.messages
             .iter()
             .position(|message| message.key.borrow() == key)
+    }
+}
+
+impl<K> StreamedMessage<K> {
+    // Hands out what is waiting as one piece; `None` when nothing waits.
+    fn take_piece(&mut self) -> Option<String> {
+        self.due_at = None;
+        if self.waiting.is_empty() {
+            return None;
+        }
+        let piece = std::mem::take(&mut self.waiting);
+        self.sent.push_str(&piece);
+        Some(piece)
     }
 }
 

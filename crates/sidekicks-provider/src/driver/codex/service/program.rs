@@ -28,20 +28,6 @@ const DAEMON_HOME_TELEMETRY_WITHHELD: WithheldEnvironmentNames<'static> =
         names: &[],
     };
 
-// What a service's process on a home of `kind` withholds: the person's telemetry settings on every
-// home the daemon owns, nothing on the person's own folder, which keeps theirs.
-fn telemetry_withheld(kind: &CodexHomeKind) -> WithheldEnvironmentNames<'static> {
-    match kind {
-        CodexHomeKind::Account(_)
-        | CodexHomeKind::ApiKeyAccount(_)
-        | CodexHomeKind::Switching
-        | CodexHomeKind::CapabilityRead
-        | CodexHomeKind::McpSignIn
-        | CodexHomeKind::TokenStatusRead => DAEMON_HOME_TELEMETRY_WITHHELD,
-        CodexHomeKind::PersonalFolder => WithheldEnvironmentNames::NONE,
-    }
-}
-
 /// The build the configured Codex command names, resolved at every start in the home's
 /// environment: the login shell's, with the home as `CODEX_HOME`.
 pub(crate) struct CodexInstalledProgram {
@@ -118,6 +104,20 @@ impl CodexProgramResolver for CodexInstalledProgram {
             .await
         }
         .boxed()
+    }
+}
+
+// What a service's process on a home of `kind` withholds: the person's telemetry settings on every
+// home the daemon owns, nothing on the person's own folder, which keeps theirs.
+fn telemetry_withheld(kind: &CodexHomeKind) -> WithheldEnvironmentNames<'static> {
+    match kind {
+        CodexHomeKind::Account(_)
+        | CodexHomeKind::ApiKeyAccount(_)
+        | CodexHomeKind::Switching
+        | CodexHomeKind::CapabilityRead
+        | CodexHomeKind::McpSignIn
+        | CodexHomeKind::TokenStatusRead => DAEMON_HOME_TELEMETRY_WITHHELD,
+        CodexHomeKind::PersonalFolder => WithheldEnvironmentNames::NONE,
     }
 }
 

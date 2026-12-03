@@ -60,56 +60,6 @@ pub(crate) enum ClaudeSessionUnavailableReason {
     CredentialFolderUnresolvable,
 }
 
-impl ClaudeSessionUnavailableReason {
-    // The words a refusal for this reason reads.
-    fn message(self) -> &'static str {
-        match self {
-            Self::NoLiveSession => "No live Claude session is bound to this session.",
-            Self::NoLiveRun => "No live Claude session is bound to this run.",
-            Self::RunAlreadyDispatched => {
-                "This run's turn is already dispatched and has not settled."
-            }
-            Self::SessionTurnInFlight => {
-                "Another run's turn is still in flight on this Claude session; it has not settled."
-            }
-            Self::ExecutionPostureMismatch => {
-                "The run's execution posture does not match the posture the Claude session was \
-                 spawned with."
-            }
-            Self::OutputSchemaUnbound => {
-                "The run requires schema-constrained output but the Claude session was spawned \
-                 without a schema."
-            }
-            Self::OutputSchemaMismatch => {
-                "The run's output schema differs from the schema the Claude session was spawned \
-                 with."
-            }
-            Self::ProviderAccountAmbiguous => {
-                "Two resolvers name different provider accounts for this Claude session."
-            }
-            Self::ProcessExited => "The Claude Code process exited before it answered.",
-            Self::ExecutionPostureAbsent => {
-                "The Claude session holds no execution posture, so a turn the daemon starts has \
-                 no level to run at."
-            }
-            Self::ReviewSkillAbsent => {
-                "The installed Claude Code lists no code-review skill for this session."
-            }
-            Self::CommandAbsent => {
-                "The installed Claude Code lists no such command for this session."
-            }
-            Self::LargerWindowFigureUnsupported => {
-                "Claude Code's model id names its window, so a Claude session takes no \
-                 larger-window figure."
-            }
-            Self::CredentialFolderUnresolvable => {
-                "A folder the session's commands are kept from could not be resolved, so the \
-                 Claude Code process was not started."
-            }
-        }
-    }
-}
-
 /// Which state holds a session's slot when a create or resume is refused, since a second process
 /// would orphan the first; a resume waits out a bring-up or close in flight instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,11 +145,54 @@ pub(crate) enum ClaudeSessionError {
     },
 }
 
-// A refusal's further words after its reason's, set off by a space.
-fn detail_suffix(detail: Option<&str>) -> String {
-    detail
-        .map(|detail| format!(" {detail}"))
-        .unwrap_or_default()
+impl ClaudeSessionUnavailableReason {
+    // The words a refusal for this reason reads.
+    fn message(self) -> &'static str {
+        match self {
+            Self::NoLiveSession => "No live Claude session is bound to this session.",
+            Self::NoLiveRun => "No live Claude session is bound to this run.",
+            Self::RunAlreadyDispatched => {
+                "This run's turn is already dispatched and has not settled."
+            }
+            Self::SessionTurnInFlight => {
+                "Another run's turn is still in flight on this Claude session; it has not settled."
+            }
+            Self::ExecutionPostureMismatch => {
+                "The run's execution posture does not match the posture the Claude session was \
+                 spawned with."
+            }
+            Self::OutputSchemaUnbound => {
+                "The run requires schema-constrained output but the Claude session was spawned \
+                 without a schema."
+            }
+            Self::OutputSchemaMismatch => {
+                "The run's output schema differs from the schema the Claude session was spawned \
+                 with."
+            }
+            Self::ProviderAccountAmbiguous => {
+                "Two resolvers name different provider accounts for this Claude session."
+            }
+            Self::ProcessExited => "The Claude Code process exited before it answered.",
+            Self::ExecutionPostureAbsent => {
+                "The Claude session holds no execution posture, so a turn the daemon starts has \
+                 no level to run at."
+            }
+            Self::ReviewSkillAbsent => {
+                "The installed Claude Code lists no code-review skill for this session."
+            }
+            Self::CommandAbsent => {
+                "The installed Claude Code lists no such command for this session."
+            }
+            Self::LargerWindowFigureUnsupported => {
+                "Claude Code's model id names its window, so a Claude session takes no \
+                 larger-window figure."
+            }
+            Self::CredentialFolderUnresolvable => {
+                "A folder the session's commands are kept from could not be resolved, so the \
+                 Claude Code process was not started."
+            }
+        }
+    }
 }
 
 impl ClaudeSessionError {
@@ -310,6 +303,13 @@ impl From<ClaudeSessionError> for DriverError {
             ClaudeSessionError::SessionAlreadyLive { .. } => Self::Internal(Box::new(error)),
         }
     }
+}
+
+// A refusal's further words after its reason's, set off by a space.
+fn detail_suffix(detail: Option<&str>) -> String {
+    detail
+        .map(|detail| format!(" {detail}"))
+        .unwrap_or_default()
 }
 
 /// Whether `error` is, or was caused by, the refusal of a session that is unavailable for

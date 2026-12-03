@@ -8,6 +8,15 @@
 //! call is a [`KeychainRefusal`], which names no feature; each caller turns it into its own refusal
 //! with the cause.
 
+use std::borrow::Cow;
+use std::error::Error;
+
+use futures::future::BoxFuture;
+use secrecy::{ExposeSecret, SecretString};
+use sidekicks_contracts::keychain::KeychainRefusalCause;
+use sidekicks_std::keyed_lock::HeldWorkEnd;
+use subtle::ConstantTimeEq as _;
+
 pub(crate) mod file;
 pub mod items;
 pub mod os;
@@ -17,15 +26,6 @@ pub mod seed_item;
 pub mod service;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_keychain;
-
-use std::borrow::Cow;
-use std::error::Error;
-
-use futures::future::BoxFuture;
-use secrecy::{ExposeSecret, SecretString};
-use sidekicks_contracts::keychain::KeychainRefusalCause;
-use sidekicks_std::keyed_lock::HeldWorkEnd;
-use subtle::ConstantTimeEq as _;
 
 /// One keychain service's items, each addressed by an account name. Every call fails with
 /// [`KeychainRefusal`] when the keychain is locked, missing or silent; the operating system's
@@ -74,18 +74,6 @@ pub trait SecretKeychain: Send + Sync {
             }
         })
     }
-}
-
-/// Whether `kept`, a value read back, is `value`, compared in constant time so the check leaks
-/// nothing about either through timing.
-pub(crate) fn holds_value(kept: Option<&SecretString>, value: &SecretString) -> bool {
-    kept.is_some_and(|kept| {
-        bool::from(
-            kept.expose_secret()
-                .as_bytes()
-                .ct_eq(value.expose_secret().as_bytes()),
-        )
-    })
 }
 
 /// The keychain could not be used: it is locked, or the machine has none the daemon can use. It
@@ -180,4 +168,15 @@ impl KeychainRefusal {
     ) -> (KeychainRefusalCause, Option<Box<dyn Error + Send + Sync>>) {
         (self.cause, self.failure)
     }
+}
+/// Whether `kept`, a value read back, is `value`, compared in constant time so the check leaks
+/// nothing about either through timing.
+pub(crate) fn holds_value(kept: Option<&SecretString>, value: &SecretString) -> bool {
+    kept.is_some_and(|kept| {
+        bool::from(
+            kept.expose_secret()
+                .as_bytes()
+                .ct_eq(value.expose_secret().as_bytes()),
+        )
+    })
 }

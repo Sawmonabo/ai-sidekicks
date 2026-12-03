@@ -25,42 +25,6 @@ use crate::runtime_binding::store::mint_runtime_binding_id;
 /// The newest turn of each helper.
 const HELPER_TURN: &str = "turn-helper";
 
-// Starts the helper on its conversation `thread_id` beneath a run of the lead's, by that run's
-// spawn call and Codex's completed spawn item, answering the helper's `thread/read`, and answers
-// its child run.
-pub(super) async fn start_helper(session: &mut TestCodexSession, thread_id: &str) -> RunId {
-    let mut lead = test_row_run();
-    lead.session_id = session.task.record.session_id;
-    let spawn_call = format!("spawn-{thread_id}");
-    session
-        .task
-        .record
-        .note_spawn_call(TEST_THREAD, &spawn_call, &lead);
-    let spawned = json!({"threadId": TEST_THREAD, "item": {
-        "type": "subAgentActivity", "id": spawn_call, "kind": "started",
-        "agentThreadId": thread_id, "agentPath": format!("/root/{thread_id}"),
-    }});
-    let script = &mut session.scripted.script;
-    let answer_read = async {
-        let read = script
-            .next_sent_within(Duration::from_secs(1))
-            .await
-            .expect("the spawned helper's conversation is read");
-        assert_eq!(read["method"], "thread/read", "{read}");
-        script.answer(&read, &json!({"thread": {"id": thread_id}}));
-    };
-    let handled = session.task.handle(CodexSessionInbound::Frame {
-        method: "item/completed".to_owned(),
-        params: RawValue::from_string(spawned.to_string()).expect("the params are JSON"),
-    });
-    tokio::join!(handled, answer_read);
-    session.task.record.delivery.child_run_by_thread_id[thread_id]
-        .bound
-        .as_ref()
-        .expect("the helper's child run started")
-        .child_run_id
-}
-
 // After a reconnect the resume in place reopens each helper whose child run is still bound, and
 // the one whose newest turn ended while the daemon was away has its child run ended completed,
 // while the running one goes on. Kills: no reopen (no helper's resume comes), and the owed end not
@@ -138,4 +102,40 @@ async fn a_reconnect_reopens_bound_helpers_and_ends_the_finished_one() {
         }]
     );
     assert_eq!(session.engine.moves_of_run(running_run), Vec::new());
+}
+
+// Starts the helper on its conversation `thread_id` beneath a run of the lead's, by that run's
+// spawn call and Codex's completed spawn item, answering the helper's `thread/read`, and answers
+// its child run.
+pub(super) async fn start_helper(session: &mut TestCodexSession, thread_id: &str) -> RunId {
+    let mut lead = test_row_run();
+    lead.session_id = session.task.record.session_id;
+    let spawn_call = format!("spawn-{thread_id}");
+    session
+        .task
+        .record
+        .note_spawn_call(TEST_THREAD, &spawn_call, &lead);
+    let spawned = json!({"threadId": TEST_THREAD, "item": {
+        "type": "subAgentActivity", "id": spawn_call, "kind": "started",
+        "agentThreadId": thread_id, "agentPath": format!("/root/{thread_id}"),
+    }});
+    let script = &mut session.scripted.script;
+    let answer_read = async {
+        let read = script
+            .next_sent_within(Duration::from_secs(1))
+            .await
+            .expect("the spawned helper's conversation is read");
+        assert_eq!(read["method"], "thread/read", "{read}");
+        script.answer(&read, &json!({"thread": {"id": thread_id}}));
+    };
+    let handled = session.task.handle(CodexSessionInbound::Frame {
+        method: "item/completed".to_owned(),
+        params: RawValue::from_string(spawned.to_string()).expect("the params are JSON"),
+    });
+    tokio::join!(handled, answer_read);
+    session.task.record.delivery.child_run_by_thread_id[thread_id]
+        .bound
+        .as_ref()
+        .expect("the helper's child run started")
+        .child_run_id
 }

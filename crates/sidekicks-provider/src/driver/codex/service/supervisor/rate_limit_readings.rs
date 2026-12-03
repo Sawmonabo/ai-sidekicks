@@ -38,6 +38,17 @@ pub(super) struct CodexRateLimitReadings {
     reads_sent: u64,
 }
 
+/// The readings as one filing takes them: the account they are read under, the readings, and
+/// their place in the service's arrival order.
+pub(crate) struct CodexRateLimitReading {
+    /// The account the service ran on when the readings were taken.
+    pub(crate) provider_account_id: Option<ProviderAccountId>,
+    /// The readings.
+    pub(crate) observation: CodexRateLimitObservation,
+    /// How many changes the service's readings had taken; a larger one is newer.
+    pub(crate) arrival: u64,
+}
+
 impl CodexRateLimitReadings {
     /// Merges a pushed `account/rateLimits/updated` into the readings, and into what each read
     /// still out lays over its answer, or drops every such read where it is a hard stop; answers
@@ -97,17 +108,6 @@ impl CodexRateLimitReadings {
         self.reads_out.clear();
         self.arrival += 1;
     }
-}
-
-/// The readings as one filing takes them: the account they are read under, the readings, and
-/// their place in the service's arrival order.
-pub(crate) struct CodexRateLimitReading {
-    /// The account the service ran on when the readings were taken.
-    pub(crate) provider_account_id: Option<ProviderAccountId>,
-    /// The readings.
-    pub(crate) observation: CodexRateLimitObservation,
-    /// How many changes the service's readings had taken; a larger one is newer.
-    pub(crate) arrival: u64,
 }
 
 impl CodexService {

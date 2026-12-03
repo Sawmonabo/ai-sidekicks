@@ -58,16 +58,6 @@ pub(crate) enum ClaudeRequestSource {
     Span,
 }
 
-impl ClaudeRequestSource {
-    /// The wire type a refusal of a request from this source names.
-    pub(crate) fn wire_type(self) -> &'static str {
-        match self {
-            Self::Record => API_REQUEST_WIRE_TYPE,
-            Self::Span => LLM_REQUEST_SPAN,
-        }
-    }
-}
-
 /// One request as one record or span of Claude Code's export states it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClaudeExportedRequest {
@@ -95,25 +85,6 @@ pub(crate) struct ClaudeExportedRequest {
     pub(crate) ended_at_ms: u64,
     /// The trace of the interaction it ran in.
     pub(crate) trace_id: Vec<u8>,
-}
-
-impl ClaudeExportedRequest {
-    /// Logs the request's one line read for price, which carries only its named fields.
-    pub(crate) fn log_read_for_price(&self) {
-        let counts = &self.counts;
-        tracing::info!(
-            source = ?self.source,
-            request_id = self.request_id.as_str(),
-            model = self.model_id.as_str(),
-            speed = self.speed.as_ref().map(BoundedText::as_str),
-            agent_id = self.agent_id.as_deref(),
-            input_tokens = counts.input,
-            cached_input_tokens = counts.cached_input,
-            cache_write_input_tokens = counts.cache_write_input,
-            output_tokens = counts.output,
-            "claude code request read for price"
-        );
-    }
 }
 
 /// One interaction's place among its process's prompts, by its trace.
@@ -183,6 +154,35 @@ pub(crate) fn read_claude_span_requests(
         }
     }
     (requests, interactions)
+}
+
+impl ClaudeRequestSource {
+    /// The wire type a refusal of a request from this source names.
+    pub(crate) fn wire_type(self) -> &'static str {
+        match self {
+            Self::Record => API_REQUEST_WIRE_TYPE,
+            Self::Span => LLM_REQUEST_SPAN,
+        }
+    }
+}
+
+impl ClaudeExportedRequest {
+    /// Logs the request's one line read for price, which carries only its named fields.
+    pub(crate) fn log_read_for_price(&self) {
+        let counts = &self.counts;
+        tracing::info!(
+            source = ?self.source,
+            request_id = self.request_id.as_str(),
+            model = self.model_id.as_str(),
+            speed = self.speed.as_ref().map(BoundedText::as_str),
+            agent_id = self.agent_id.as_deref(),
+            input_tokens = counts.input,
+            cached_input_tokens = counts.cached_input,
+            cache_write_input_tokens = counts.cache_write_input,
+            output_tokens = counts.output,
+            "claude code request read for price"
+        );
+    }
 }
 
 // Reports `refusal` as Claude Code's, for a record of `wire_type`.

@@ -42,16 +42,6 @@ pub(crate) struct FolderShellsClosed {
     _released: watch::Sender<()>,
 }
 
-impl Drop for FolderShellsClosed {
-    fn drop(&mut self) {
-        if let Some(table) = self.table.upgrade() {
-            table
-                .lock_folder_holds()
-                .retain(|hold| hold.sequence != self.sequence);
-        }
-    }
-}
-
 /// Why what the shells run in a folder was not all ended.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FolderShellsCloseError {
@@ -68,6 +58,28 @@ pub(crate) enum FolderShellsCloseError {
     /// A shell working in the folder could not be ended.
     #[error(transparent)]
     NotEnded(#[from] SettleFailures<HandlerError>),
+}
+
+// What a close's kills answer: the shells that work inside themselves, left running for the caller
+// to close, and the nonces some process still carried.
+struct FolderKillOutcome {
+    roots_inside: HashSet<u32>,
+    carried_nonces: HashSet<String>,
+}
+
+// One process of a tree, with its parent and its working folder; `None` where the process ended
+// or the system will not tell its folder.
+struct TreeProcess {
+    id: Pid,
+    parent: Option<Pid>,
+    working_folder: Option<PathBuf>,
+}
+
+// The processes under one root: a shell's, or one that carries a shell's nonce outside every
+// shell's tree.
+struct ProcessTree {
+    is_shell: bool,
+    processes: Vec<TreeProcess>,
 }
 
 impl ShellTable {
@@ -233,6 +245,16 @@ impl TableShared {
     }
 }
 
+impl Drop for FolderShellsClosed {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.upgrade() {
+            table
+                .lock_folder_holds()
+                .retain(|hold| hold.sequence != self.sequence);
+        }
+    }
+}
+
 impl FolderProcessOwner for ShellTable {
     fn end_processes_in_folder<'a>(
         &'a self,
@@ -243,28 +265,6 @@ impl FolderProcessOwner for ShellTable {
             Ok(Box::new(self.close_shells_in_folder(folder).await?) as FolderProcessHold)
         })
     }
-}
-
-// What a close's kills answer: the shells that work inside themselves, left running for the caller
-// to close, and the nonces some process still carried.
-struct FolderKillOutcome {
-    roots_inside: HashSet<u32>,
-    carried_nonces: HashSet<String>,
-}
-
-// One process of a tree, with its parent and its working folder; `None` where the process ended
-// or the system will not tell its folder.
-struct TreeProcess {
-    id: Pid,
-    parent: Option<Pid>,
-    working_folder: Option<PathBuf>,
-}
-
-// The processes under one root: a shell's, or one that carries a shell's nonce outside every
-// shell's tree.
-struct ProcessTree {
-    is_shell: bool,
-    processes: Vec<TreeProcess>,
 }
 
 // Ends, under each of the shells `roots` and each process outside their trees that carries one of
@@ -424,25 +424,22 @@ fn read_trees(roots: &[u32], nonces: &HashSet<String>) -> (Vec<ProcessTree>, Has
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::io::{self, BufRead as _, BufReader, Write as _};
     use std::path::Path;
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::sync::Arc;
     use std::sync::mpsc;
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
-
-    use sidekicks_platforms::{harness_test_name, pass_through_start};
-    use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
-
-    use std::collections::HashSet;
-
-    use std::sync::Arc;
 
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::terminal::{TerminalId, TerminalOpenRequest};
     use sidekicks_contracts::wire::id::ClientUuid;
     use sidekicks_ipc::registry::HandlerError;
+    use sidekicks_platforms::{harness_test_name, pass_through_start};
     use sidekicks_provider::driver::child_records::SPAWN_NONCE_ENVIRONMENT_NAME;
+    use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
     use tokio::sync::watch;
 
     use super::end_processes_inside;

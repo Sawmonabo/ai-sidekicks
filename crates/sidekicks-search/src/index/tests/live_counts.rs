@@ -23,34 +23,6 @@ const SIZE: SeededSetSize = SeededSetSize {
 // The set's largest session, which every fiftieth message goes to, and another.
 const PURGED_SESSIONS: [u64; 2] = [2, 5];
 
-fn assert_same_counts(
-    deleted: &IndexVersion,
-    rebuilt: &IndexVersion,
-    queries: &[SearchQuery],
-    when: &str,
-) {
-    for query in queries {
-        let counts = live_counts(rebuilt, query);
-        assert!(
-            counts.2.iter().all(|rows| *rows > 0),
-            "{when}: {:?} matches",
-            query.words
-        );
-        assert_eq!(
-            live_counts(deleted, query),
-            counts,
-            "{when}: counts of {:?}",
-            query.words
-        );
-        assert_eq!(
-            rank_all(deleted, query),
-            rank_all(rebuilt, query),
-            "{when}: {:?}",
-            query.words
-        );
-    }
-}
-
 #[test]
 fn live_counts_after_deletes_equal_an_index_built_without_the_deleted_rows() {
     let mut rows: Vec<IndexRow> = Vec::new();
@@ -190,4 +162,32 @@ fn live_counts_after_deletes_equal_an_index_built_without_the_deleted_rows() {
     assert_eq!(merged_version.searcher.segment_readers().len(), 1);
     assert_eq!(merged_version.live_tokens, rebuilt_version.live_tokens);
     assert_same_counts(&merged_version, &rebuilt_version, &queries, "after merging");
+}
+
+fn assert_same_counts(
+    deleted: &IndexVersion,
+    rebuilt: &IndexVersion,
+    queries: &[SearchQuery],
+    when: &str,
+) {
+    for query in queries {
+        let counts = live_counts(rebuilt, query);
+        assert!(
+            counts.2.iter().all(|rows| *rows > 0),
+            "{when}: {:?} matches",
+            query.words
+        );
+        assert_eq!(
+            live_counts(deleted, query),
+            counts,
+            "{when}: counts of {:?}",
+            query.words
+        );
+        assert_eq!(
+            rank_all(deleted, query),
+            rank_all(rebuilt, query),
+            "{when}: {:?}",
+            query.words
+        );
+    }
 }

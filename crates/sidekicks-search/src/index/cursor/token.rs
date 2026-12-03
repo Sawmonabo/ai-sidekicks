@@ -13,6 +13,50 @@ use tantivy_common::BitSet;
 use crate::index::cursor::RowsAsked;
 use crate::index::schema::{IndexFields, PREFIX_FIELD_COUNT};
 
+/// Below one posting in this many rows of a segment, a prefix's summed postings are sorted rather
+/// than added into an array as long as the segment.
+const SPARSE_POSTINGS_PER_ROW: u64 = 128;
+
+/// One token's rows: a single term's postings, the postings of every term a prefix begins merged,
+/// or, where only counts are read at many rows, the terms a longer prefix begins summed per row.
+pub(crate) enum TokenCursor {
+    /// One term's postings, boxed: they hold a decoded block inline, many times a union's size.
+    Term(Box<SegmentPostings>),
+    /// A prefix's words' postings merged.
+    Union(UnionCursor),
+    /// A longer prefix's words summed per row.
+    Summed(Box<SummedRows>),
+}
+
+/// Every row a prefix's words hold in one segment, deleted rows included, with the words' counts
+/// summed per row.
+pub(crate) enum SummedRows {
+    /// The rows as a bit set, and a count for every row of the segment, zero where no word is.
+    Dense {
+        /// The rows any word holds.
+        rows: BitSetDocSet,
+        /// The words' summed count, indexed by row.
+        counts: Vec<u32>,
+    },
+    /// The rows ascending, each row's count, and the place of the current row.
+    Listed {
+        /// The rows any word holds, ascending.
+        rows: Vec<DocId>,
+        /// The words' summed count in each row, in `rows` order.
+        counts: Vec<u32>,
+        /// The place in `rows` of the current row.
+        place: usize,
+    },
+}
+
+// A long prefix's words in a segment's text: `Pinned` where its first four characters, the cut a
+// prefix field or pair term holds, begin no word it does not, so a term holding the cut holds
+// exactly the prefix's places; otherwise every word it begins, in term order.
+pub(super) enum PrefixWords {
+    Pinned,
+    Listed(Vec<TermInfo>),
+}
+
 /// The postings of one term in `segment`, or `None` when the segment lacks the term.
 pub(crate) fn term_cursor(
     segment: &SegmentReader,
@@ -40,10 +84,6 @@ pub(super) fn text_cursor(
     let term_infos = prefix_term_infos(segment, fields.text, token)?;
     word_union(segment, fields.text, &term_infos, record)
 }
-
-/// Below one posting in this many rows of a segment, a prefix's summed postings are sorted rather
-/// than added into an array as long as the segment.
-const SPARSE_POSTINGS_PER_ROW: u64 = 128;
 
 // The terms of `field` in `term_infos`, every one a prefix begins, as one token, its counts in a
 // row summed over them, read the cheaper of two ways for the rows `asked`. Sought at few rows, each
@@ -116,41 +156,6 @@ pub(super) fn word_union(
     })
 }
 
-// Hands `visit` each word's rows with its count there, a term at a time, through one block reader
-// reset to each term in turn.
-fn for_each_posting(
-    inverted: &InvertedIndexReader,
-    term_infos: &[TermInfo],
-    mut visit: impl FnMut(DocId, u32),
-) -> tantivy::Result<()> {
-    let Some((first, rest)) = term_infos.split_first() else {
-        return Ok(());
-    };
-    let mut block =
-        inverted.read_block_postings_from_terminfo(first, IndexRecordOption::WithFreqs)?;
-    let mut terms = rest.iter();
-    loop {
-        while !block.docs().is_empty() {
-            for (doc, frequency) in block.docs().iter().zip(block.freqs()) {
-                visit(*doc, *frequency);
-            }
-            block.advance();
-        }
-        let Some(term_info) = terms.next() else {
-            return Ok(());
-        };
-        inverted.reset_block_postings_from_terminfo(term_info, &mut block)?;
-    }
-}
-
-// A long prefix's words in a segment's text: `Pinned` where its first four characters, the cut a
-// prefix field or pair term holds, begin no word it does not, so a term holding the cut holds
-// exactly the prefix's places; otherwise every word it begins, in term order.
-pub(super) enum PrefixWords {
-    Pinned,
-    Listed(Vec<TermInfo>),
-}
-
 impl PrefixWords {
     // One walk of the term dictionary from the cut: the prefix's words are one run among the cut's,
     // so the walk ends at the first word past that run.
@@ -203,38 +208,6 @@ pub(super) fn prefix_term_infos(
         term_infos.push(stream.value().clone());
     }
     Ok(term_infos)
-}
-
-/// One token's rows: a single term's postings, the postings of every term a prefix begins merged,
-/// or, where only counts are read at many rows, the terms a longer prefix begins summed per row.
-pub(crate) enum TokenCursor {
-    /// One term's postings, boxed: they hold a decoded block inline, many times a union's size.
-    Term(Box<SegmentPostings>),
-    /// A prefix's words' postings merged.
-    Union(UnionCursor),
-    /// A longer prefix's words summed per row.
-    Summed(Box<SummedRows>),
-}
-
-/// Every row a prefix's words hold in one segment, deleted rows included, with the words' counts
-/// summed per row.
-pub(crate) enum SummedRows {
-    /// The rows as a bit set, and a count for every row of the segment, zero where no word is.
-    Dense {
-        /// The rows any word holds.
-        rows: BitSetDocSet,
-        /// The words' summed count, indexed by row.
-        counts: Vec<u32>,
-    },
-    /// The rows ascending, each row's count, and the place of the current row.
-    Listed {
-        /// The rows any word holds, ascending.
-        rows: Vec<DocId>,
-        /// The words' summed count in each row, in `rows` order.
-        counts: Vec<u32>,
-        /// The place in `rows` of the current row.
-        place: usize,
-    },
 }
 
 impl SummedRows {
@@ -451,5 +424,32 @@ impl UnionCursor {
         }
         self.settle();
         self.doc
+    }
+}
+
+// Hands `visit` each word's rows with its count there, a term at a time, through one block reader
+// reset to each term in turn.
+fn for_each_posting(
+    inverted: &InvertedIndexReader,
+    term_infos: &[TermInfo],
+    mut visit: impl FnMut(DocId, u32),
+) -> tantivy::Result<()> {
+    let Some((first, rest)) = term_infos.split_first() else {
+        return Ok(());
+    };
+    let mut block =
+        inverted.read_block_postings_from_terminfo(first, IndexRecordOption::WithFreqs)?;
+    let mut terms = rest.iter();
+    loop {
+        while !block.docs().is_empty() {
+            for (doc, frequency) in block.docs().iter().zip(block.freqs()) {
+                visit(*doc, *frequency);
+            }
+            block.advance();
+        }
+        let Some(term_info) = terms.next() else {
+            return Ok(());
+        };
+        inverted.reset_block_postings_from_terminfo(term_info, &mut block)?;
     }
 }

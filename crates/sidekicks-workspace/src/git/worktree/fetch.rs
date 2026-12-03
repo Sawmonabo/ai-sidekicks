@@ -143,14 +143,6 @@ pub struct FetchHold {
     id: u64,
 }
 
-impl Drop for FetchHold {
-    fn drop(&mut self) {
-        if let Some(shared) = self.shared.upgrade() {
-            shared.release(&self.repo_mount_id, self.id);
-        }
-    }
-}
-
 // How one fetch of a repository ended.
 enum FetchOutcome {
     // Every remote fetched.
@@ -250,6 +242,14 @@ impl BackgroundFetch {
             .lock_state()
             .held_by_mount
             .contains_key(repo_mount_id)
+    }
+}
+
+impl Drop for FetchHold {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.release(&self.repo_mount_id, self.id);
+        }
     }
 }
 

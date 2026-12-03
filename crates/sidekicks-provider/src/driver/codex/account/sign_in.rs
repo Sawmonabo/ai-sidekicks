@@ -92,20 +92,6 @@ enum CodexAccountSignInError {
     StatusUnreadable,
 }
 
-impl From<CodexAccountSignInError> for DriverError {
-    fn from(error: CodexAccountSignInError) -> Self {
-        Self::Internal(Box::new(error))
-    }
-}
-
-// How long Codex waits on `arm` before failing the login itself.
-fn login_ceiling(arm: ProviderSignInArm) -> Duration {
-    match arm {
-        ProviderSignInArm::Browser => BROWSER_CEILING,
-        ProviderSignInArm::DeviceCode => DEVICE_CODE_CEILING,
-    }
-}
-
 // The members of the start's reply the sign-in reads, by its arm.
 #[derive(Deserialize)]
 #[serde(tag = "type")]
@@ -136,6 +122,33 @@ struct LoginCompleted {
     success: bool,
     #[serde(default)]
     error: Option<String>,
+}
+
+// The input of one running login, handed to its task.
+struct CodexSignInInput {
+    inputs: mpsc::Sender<CancelInput>,
+}
+
+// A cancel of a running login, answered on its own channel.
+struct CancelInput(oneshot::Sender<Result<ProviderSignInCancelStatus, CodexError>>);
+
+// A started login, run to its end on its own task.
+struct Login {
+    connection: Arc<CodexAppServerConnection>,
+    id: String,
+    started_at: Instant,
+    notices: mpsc::Receiver<LoginNotice>,
+    inputs: mpsc::Receiver<CancelInput>,
+    end: oneshot::Sender<ProviderSignInEnd>,
+    home_service: HomeService,
+    arm: ProviderSignInArm,
+}
+
+// What a started login shows the person: its address, its device code and its bound.
+struct ShownLogin {
+    verification_uri: HttpsAddress<PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN>,
+    user_code: Option<FreeFormText<PROVIDER_SIGN_IN_USER_CODE_MAX_LEN>>,
+    expires_at: Option<WireInstant>,
 }
 
 /// Starts Codex's own sign-in for `provider_account_id`'s `home` on the service of that home,
@@ -219,21 +232,6 @@ pub(super) async fn observe_codex_sign_in(
     .await
 }
 
-// Reads the account once `service` is up.
-async fn read_signed_in_account(
-    service: &CodexService,
-) -> Result<ProviderSignInObservation, DriverError> {
-    service
-        .ensure_started(service.dependencies().startup_timeout)
-        .await?;
-    let connection = service.connection()?;
-    let (mode, is_named) = match read_signed_in_mode(&connection).await? {
-        Some((mode, is_named)) => (Some(mode), is_named),
-        None => (None, false),
-    };
-    Ok(ProviderSignInObservation::read_now(mode, is_named))
-}
-
 /// How the service on `connection` signs in, through `account/read`: its mode, with whether Codex
 /// names who signed in, by its email or, with none, its plan, or `None` signed out. Fails as the
 /// request does, and where the reply cannot be read, which says nothing of the sign-in.
@@ -250,11 +248,144 @@ pub(super) async fn read_signed_in_mode(
     }
 }
 
-// What a started login shows the person: its address, its device code and its bound.
-struct ShownLogin {
-    verification_uri: HttpsAddress<PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN>,
-    user_code: Option<FreeFormText<PROVIDER_SIGN_IN_USER_CODE_MAX_LEN>>,
-    expires_at: Option<WireInstant>,
+impl Login {
+    // Waits for Codex's completion of this login, a cancel, the bound or the handle's drop, then
+    // closes the connection and stops a short-lived service before answering the end, so the
+    // callback port of the one browser sign-in the broker keeps per machine is free once the
+    // broker hears it.
+    async fn run(mut self) {
+        let ceiling = login_ceiling(self.arm);
+        let bound = tokio::time::sleep(ceiling + BOUND_MARGIN);
+        tokio::pin!(bound);
+        let mut is_input_open = true;
+        let end = loop {
+            // Codex's completion first, so a cancel racing it never reads a finished login as
+            // canceled.
+            tokio::select! {
+                biased;
+                notice = self.notices.recv() => match notice {
+                    Some(LoginNotice::Completed(params)) => {
+                        let Some(completed) = read_codex_object::<LoginCompleted>(params.get())
+                        else {
+                            continue;
+                        };
+                        // A completion naming no login, or another, is not this one's.
+                        if completed.login_id.as_deref() != Some(self.id.as_str()) {
+                            continue;
+                        }
+                        break if completed.success {
+                            ProviderSignInEnd::Finished
+                        } else if self.started_at.elapsed() >= ceiling {
+                            ProviderSignInEnd::Expired
+                        } else {
+                            // Codex's own words for why, which the person reads under the failure.
+                            ProviderSignInEnd::Failed {
+                                reason: completed.error.as_deref().and_then(bound_provider_words),
+                            }
+                        };
+                    }
+                    Some(LoginNotice::Closed(_)) | None => {
+                        break ProviderSignInEnd::Failed { reason: None };
+                    }
+                },
+                input = self.inputs.recv(), if is_input_open => match input {
+                    Some(CancelInput(answer)) => {
+                        let sent = send_cancel(&self.connection, &self.id).await;
+                        // A login Codex no longer ran has ended; its completion settles it.
+                        let is_canceled = matches!(sent, Ok(true));
+                        let status = sent.map(|is_running| {
+                            if is_running {
+                                ProviderSignInCancelStatus::Canceled
+                            } else {
+                                ProviderSignInCancelStatus::NotFound
+                            }
+                        });
+                        if answer.send(status).is_err() {
+                            tracing::debug!("a Codex sign-in's cancel stopped waiting");
+                        }
+                        if is_canceled {
+                            break ProviderSignInEnd::Canceled;
+                        }
+                    }
+                    None => is_input_open = false,
+                },
+                () = &mut bound => {
+                    self.cancel_unasked().await;
+                    break ProviderSignInEnd::Expired;
+                }
+                // No one waits for the end: the login is canceled as a cancel cancels it.
+                () = self.end.closed() => {
+                    self.cancel_unasked().await;
+                    break ProviderSignInEnd::Canceled;
+                }
+            }
+        };
+        let Self {
+            connection,
+            end: end_sender,
+            home_service,
+            ..
+        } = self;
+        close(&connection).await;
+        home_service.release().await;
+        if end_sender.send(end).is_err() {
+            tracing::debug!("a Codex sign-in ended after its handle was dropped");
+        }
+    }
+
+    // Cancels the login where no one asked for it, logging a cancel that failed.
+    async fn cancel_unasked(&self) {
+        if let Err(error) = send_cancel(&self.connection, &self.id).await {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "a Codex sign-in could not be canceled"
+            );
+        }
+    }
+}
+
+impl ProviderSignInInput for CodexSignInInput {
+    fn write_code(
+        &self,
+        _code: FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        async { Err(CodexAccountSignInError::TakesNoCode.into()) }.boxed()
+    }
+
+    fn cancel(&self) -> BoxFuture<'_, Result<ProviderSignInCancelStatus, DriverError>> {
+        async move {
+            let (answer, answered) = oneshot::channel();
+            self.inputs
+                .send(CancelInput(answer))
+                .await
+                .map_err(|_unsent| CodexAccountSignInError::Ended)?;
+            Ok(answered
+                .await
+                .map_err(|_unanswered| CodexAccountSignInError::Ended)??)
+        }
+        .boxed()
+    }
+}
+
+impl From<CodexAccountSignInError> for DriverError {
+    fn from(error: CodexAccountSignInError) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+// Reads the account once `service` is up.
+async fn read_signed_in_account(
+    service: &CodexService,
+) -> Result<ProviderSignInObservation, DriverError> {
+    service
+        .ensure_started(service.dependencies().startup_timeout)
+        .await?;
+    let connection = service.connection()?;
+    let (mode, is_named) = match read_signed_in_mode(&connection).await? {
+        Some((mode, is_named)) => (Some(mode), is_named),
+        None => (None, false),
+    };
+    Ok(ProviderSignInObservation::read_now(mode, is_named))
 }
 
 // Sends the start on `arm` and reads its reply into the login's id and what it shows; a reply on
@@ -372,142 +503,11 @@ async fn close(connection: &CodexAppServerConnection) {
     }
 }
 
-// A cancel of a running login, answered on its own channel.
-struct CancelInput(oneshot::Sender<Result<ProviderSignInCancelStatus, CodexError>>);
-
-// A started login, run to its end on its own task.
-struct Login {
-    connection: Arc<CodexAppServerConnection>,
-    id: String,
-    started_at: Instant,
-    notices: mpsc::Receiver<LoginNotice>,
-    inputs: mpsc::Receiver<CancelInput>,
-    end: oneshot::Sender<ProviderSignInEnd>,
-    home_service: HomeService,
-    arm: ProviderSignInArm,
-}
-
-impl Login {
-    // Waits for Codex's completion of this login, a cancel, the bound or the handle's drop, then
-    // closes the connection and stops a short-lived service before answering the end, so the
-    // callback port of the one browser sign-in the broker keeps per machine is free once the
-    // broker hears it.
-    async fn run(mut self) {
-        let ceiling = login_ceiling(self.arm);
-        let bound = tokio::time::sleep(ceiling + BOUND_MARGIN);
-        tokio::pin!(bound);
-        let mut is_input_open = true;
-        let end = loop {
-            // Codex's completion first, so a cancel racing it never reads a finished login as
-            // canceled.
-            tokio::select! {
-                biased;
-                notice = self.notices.recv() => match notice {
-                    Some(LoginNotice::Completed(params)) => {
-                        let Some(completed) = read_codex_object::<LoginCompleted>(params.get())
-                        else {
-                            continue;
-                        };
-                        // A completion naming no login, or another, is not this one's.
-                        if completed.login_id.as_deref() != Some(self.id.as_str()) {
-                            continue;
-                        }
-                        break if completed.success {
-                            ProviderSignInEnd::Finished
-                        } else if self.started_at.elapsed() >= ceiling {
-                            ProviderSignInEnd::Expired
-                        } else {
-                            // Codex's own words for why, which the person reads under the failure.
-                            ProviderSignInEnd::Failed {
-                                reason: completed.error.as_deref().and_then(bound_provider_words),
-                            }
-                        };
-                    }
-                    Some(LoginNotice::Closed(_)) | None => {
-                        break ProviderSignInEnd::Failed { reason: None };
-                    }
-                },
-                input = self.inputs.recv(), if is_input_open => match input {
-                    Some(CancelInput(answer)) => {
-                        let sent = send_cancel(&self.connection, &self.id).await;
-                        // A login Codex no longer ran has ended; its completion settles it.
-                        let is_canceled = matches!(sent, Ok(true));
-                        let status = sent.map(|is_running| {
-                            if is_running {
-                                ProviderSignInCancelStatus::Canceled
-                            } else {
-                                ProviderSignInCancelStatus::NotFound
-                            }
-                        });
-                        if answer.send(status).is_err() {
-                            tracing::debug!("a Codex sign-in's cancel stopped waiting");
-                        }
-                        if is_canceled {
-                            break ProviderSignInEnd::Canceled;
-                        }
-                    }
-                    None => is_input_open = false,
-                },
-                () = &mut bound => {
-                    self.cancel_unasked().await;
-                    break ProviderSignInEnd::Expired;
-                }
-                // No one waits for the end: the login is canceled as a cancel cancels it.
-                () = self.end.closed() => {
-                    self.cancel_unasked().await;
-                    break ProviderSignInEnd::Canceled;
-                }
-            }
-        };
-        let Self {
-            connection,
-            end: end_sender,
-            home_service,
-            ..
-        } = self;
-        close(&connection).await;
-        home_service.release().await;
-        if end_sender.send(end).is_err() {
-            tracing::debug!("a Codex sign-in ended after its handle was dropped");
-        }
-    }
-
-    // Cancels the login where no one asked for it, logging a cancel that failed.
-    async fn cancel_unasked(&self) {
-        if let Err(error) = send_cancel(&self.connection, &self.id).await {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "a Codex sign-in could not be canceled"
-            );
-        }
-    }
-}
-
-// The input of one running login, handed to its task.
-struct CodexSignInInput {
-    inputs: mpsc::Sender<CancelInput>,
-}
-
-impl ProviderSignInInput for CodexSignInInput {
-    fn write_code(
-        &self,
-        _code: FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        async { Err(CodexAccountSignInError::TakesNoCode.into()) }.boxed()
-    }
-
-    fn cancel(&self) -> BoxFuture<'_, Result<ProviderSignInCancelStatus, DriverError>> {
-        async move {
-            let (answer, answered) = oneshot::channel();
-            self.inputs
-                .send(CancelInput(answer))
-                .await
-                .map_err(|_unsent| CodexAccountSignInError::Ended)?;
-            Ok(answered
-                .await
-                .map_err(|_unanswered| CodexAccountSignInError::Ended)??)
-        }
-        .boxed()
+// How long Codex waits on `arm` before failing the login itself.
+fn login_ceiling(arm: ProviderSignInArm) -> Duration {
+    match arm {
+        ProviderSignInArm::Browser => BROWSER_CEILING,
+        ProviderSignInArm::DeviceCode => DEVICE_CODE_CEILING,
     }
 }
 

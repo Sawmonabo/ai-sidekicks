@@ -265,68 +265,6 @@ struct FailedCapture {
     commit: GitObjectId,
 }
 
-async fn capture_with_a_failed_pack(
-    git: &GitRunner,
-    root: &Path,
-    repository: &Path,
-    database: &TestDatabase,
-) -> FailedCapture {
-    let common = read_git_common_folder(git, None, repository, None)
-        .await
-        .expect("the repository's git folder is read");
-    let (service, packing) = service_and_packing(git, database);
-    let owner = root.join("owner");
-    let capture_folder = CaptureFolder::open_or_create(git, None, &packing, &owner, &common)
-        .await
-        .expect("the capture folder is made");
-    let unwritable = make_unwritable(&capture_folder.folder().join("objects").join("pack"))
-        .expect("the pack folder is made unwritable");
-    let outcome = service
-        .capture_turn_snapshot(None, &turn_of(repository, &owner, minted_run_id(), 0))
-        .await;
-    drop(unwritable);
-    let TurnSnapshotCaptureOutcome::Captured {
-        snapshot_commit, ..
-    } = outcome
-    else {
-        panic!("the turn is captured, got {outcome:?}");
-    };
-    assert!(
-        !lock(&packing.failed_packs).is_empty(),
-        "the failed pack is kept"
-    );
-    FailedCapture {
-        packing,
-        capture_folder,
-        owner,
-        common,
-        commit: snapshot_commit,
-    }
-}
-
-// One sweep pass over the failed capture's folder, as the first of the daemon run.
-async fn sweep(failed: &FailedCapture) -> Result<CaptureFolderSweep, PackingError> {
-    failed
-        .packing
-        .sweep_capture_folder(
-            None,
-            &failed.owner,
-            &failed.common,
-            None,
-            &[],
-            &[],
-            &[],
-            SystemTime::now(),
-        )
-        .await
-}
-
-// Removes the loose object `object` from the object folder `objects`.
-fn remove_loose_object(objects: &Path, object: &str) {
-    let (fan_out, rest) = object.split_at(2);
-    fs::remove_file(objects.join(fan_out).join(rest)).expect("the loose object is removed");
-}
-
 // A capture whose own pack failed and that borrows one object gone from the repository is packed
 // at the next sweep with everything else it borrows, the gone object logged, and leaves the
 // record, so one gone object stops no later pack of its folder. Fails when the pack of the
@@ -465,4 +403,66 @@ async fn a_failed_capture_whose_tree_or_base_is_gone_leaves_the_record(
         .await;
         assert_eq!(read, "only staged");
     }
+}
+
+async fn capture_with_a_failed_pack(
+    git: &GitRunner,
+    root: &Path,
+    repository: &Path,
+    database: &TestDatabase,
+) -> FailedCapture {
+    let common = read_git_common_folder(git, None, repository, None)
+        .await
+        .expect("the repository's git folder is read");
+    let (service, packing) = service_and_packing(git, database);
+    let owner = root.join("owner");
+    let capture_folder = CaptureFolder::open_or_create(git, None, &packing, &owner, &common)
+        .await
+        .expect("the capture folder is made");
+    let unwritable = make_unwritable(&capture_folder.folder().join("objects").join("pack"))
+        .expect("the pack folder is made unwritable");
+    let outcome = service
+        .capture_turn_snapshot(None, &turn_of(repository, &owner, minted_run_id(), 0))
+        .await;
+    drop(unwritable);
+    let TurnSnapshotCaptureOutcome::Captured {
+        snapshot_commit, ..
+    } = outcome
+    else {
+        panic!("the turn is captured, got {outcome:?}");
+    };
+    assert!(
+        !lock(&packing.failed_packs).is_empty(),
+        "the failed pack is kept"
+    );
+    FailedCapture {
+        packing,
+        capture_folder,
+        owner,
+        common,
+        commit: snapshot_commit,
+    }
+}
+
+// One sweep pass over the failed capture's folder, as the first of the daemon run.
+async fn sweep(failed: &FailedCapture) -> Result<CaptureFolderSweep, PackingError> {
+    failed
+        .packing
+        .sweep_capture_folder(
+            None,
+            &failed.owner,
+            &failed.common,
+            None,
+            &[],
+            &[],
+            &[],
+            SystemTime::now(),
+        )
+        .await
+}
+
+// Removes the loose object `object` from the object folder `objects`.
+fn remove_loose_object(objects: &Path, object: &str) {
+    let (fan_out, rest) = object.split_at(2);
+    fs::remove_file(objects.join(fan_out).join(rest)).expect("the loose object is removed");
 }

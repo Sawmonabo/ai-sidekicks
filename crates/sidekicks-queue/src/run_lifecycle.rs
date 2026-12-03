@@ -142,6 +142,9 @@ pub(crate) struct QueueRunLifecycle {
     tasks: TaskTracker,
 }
 
+/// The run lifecycle as the drivers' port holds it: weakly, since the port outlives no queue.
+pub(crate) struct RunLifecycleListener(pub(crate) Weak<QueueRunLifecycle>);
+
 impl QueueRunLifecycle {
     /// A lifecycle over `deps`, following nothing yet.
     pub(crate) fn new(deps: QueueRunLifecycleDeps) -> Self {
@@ -805,9 +808,6 @@ impl QueueRunLifecycle {
         lock(&self.state)
     }
 }
-
-/// The run lifecycle as the drivers' port holds it: weakly, since the port outlives no queue.
-pub(crate) struct RunLifecycleListener(pub(crate) Weak<QueueRunLifecycle>);
 
 // A driver tells of a process that ended through the port.
 impl ProcessGoneListener for RunLifecycleListener {

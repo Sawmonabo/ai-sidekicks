@@ -214,44 +214,6 @@ pub struct ProviderSignInObservation {
     pub observed_auth_mode: Option<ProviderAuthMode>,
 }
 
-impl ProviderSignInObservation {
-    /// The status read taken now: signed in with `signed_in_mode`, the account named only where
-    /// `is_account_named` and it is signed in, or signed out where `signed_in_mode` is `None`.
-    pub(crate) fn read_now(
-        signed_in_mode: Option<ProviderAuthMode>,
-        is_account_named: bool,
-    ) -> Self {
-        let (state, observed_auth_mode) = match signed_in_mode {
-            Some(mode) => (ProviderAccountHealthState::Authenticated, mode),
-            None => (
-                ProviderAccountHealthState::ReauthRequired,
-                ProviderAuthMode::None,
-            ),
-        };
-        Self {
-            health: HealthObservation {
-                state,
-                observed_at: WireInstant::now(),
-            },
-            is_account_named: is_account_named && signed_in_mode.is_some(),
-            observed_auth_mode: Some(observed_auth_mode),
-        }
-    }
-}
-
-/// `text` as a sign-in address when it parses as an `https:` address on one of `hosts` with no
-/// port of its own, else `None`, so a flow never hands the person an address its provider did not
-/// name.
-pub(crate) fn read_sign_in_address(
-    text: &str,
-    hosts: &[&str],
-) -> Option<HttpsAddress<PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN>> {
-    let address = HttpsAddress::new(text)?;
-    let parsed = url::Url::parse(address.as_str()).ok()?;
-    let is_provider_host = parsed.host_str().is_some_and(|host| hosts.contains(&host));
-    (is_provider_host && parsed.port().is_none()).then_some(address)
-}
-
 /// A provider's legs for a pasted token or API key: the status read that observes whether the
 /// provider accepts it, run once per registration and once per re-supply, and the hand-over of a
 /// re-supplied one to the account's processes running on the one before it.
@@ -326,18 +288,6 @@ pub struct ObservedAccountIdentity {
     pub org_id: Option<FreeFormText<PROVIDER_ACCOUNT_ORG_ID_MAX_LEN>>,
     /// The organization's name.
     pub org_name: Option<FreeFormText<PROVIDER_ACCOUNT_ORG_NAME_MAX_LEN>>,
-}
-
-impl std::fmt::Debug for ObservedAccountIdentity {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ObservedAccountIdentity")
-            .field("has_email", &self.email.is_some())
-            .field("has_plan", &self.plan.is_some())
-            .field("has_org_id", &self.org_id.is_some())
-            .field("has_org_name", &self.org_name.is_some())
-            .finish()
-    }
 }
 
 /// A provider's limits read of one account's home, the background observer's one read, run in the
@@ -502,6 +452,80 @@ pub enum SessionAccountMoveOutcome {
     },
 }
 
+/// Told once every move a switch asked has landed or waits in the driver for a turn to end, where
+/// a newer switch asked meanwhile replaces it; dropped unsent, it says the same.
+pub type SwitchMovesAccepted = oneshot::Sender<()>;
+
+/// A provider's move of its running sessions from one account to another between their turns,
+/// its bindings moving with it.
+pub trait ProviderSwitchLegs: Send + Sync {
+    /// Moves each of `sessions` from account `from` onto `to` for `actor`, telling `accepted` once
+    /// every move has landed or waits for a turn to end, and answering once every move landed: when
+    /// the session runs on `to`, at once for a session running no process. A move a newer switch
+    /// replaced while it waited answers where the session landed by that switch. A session's move
+    /// fails with the driver's error, leaving it on `from`, where the provider refused it or the
+    /// session could not be moved; the other moves go on. A session the switch moves without
+    /// naming it is reported as moved by `actor`.
+    fn move_sessions(
+        &self,
+        from: ProviderAccountId,
+        to: ProviderAccountId,
+        sessions: Vec<SessionToMove>,
+        actor: DeviceId,
+        accepted: SwitchMovesAccepted,
+    ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>>;
+}
+
+impl ProviderSignInObservation {
+    /// The status read taken now: signed in with `signed_in_mode`, the account named only where
+    /// `is_account_named` and it is signed in, or signed out where `signed_in_mode` is `None`.
+    pub(crate) fn read_now(
+        signed_in_mode: Option<ProviderAuthMode>,
+        is_account_named: bool,
+    ) -> Self {
+        let (state, observed_auth_mode) = match signed_in_mode {
+            Some(mode) => (ProviderAccountHealthState::Authenticated, mode),
+            None => (
+                ProviderAccountHealthState::ReauthRequired,
+                ProviderAuthMode::None,
+            ),
+        };
+        Self {
+            health: HealthObservation {
+                state,
+                observed_at: WireInstant::now(),
+            },
+            is_account_named: is_account_named && signed_in_mode.is_some(),
+            observed_auth_mode: Some(observed_auth_mode),
+        }
+    }
+}
+
+/// `text` as a sign-in address when it parses as an `https:` address on one of `hosts` with no
+/// port of its own, else `None`, so a flow never hands the person an address its provider did not
+/// name.
+pub(crate) fn read_sign_in_address(
+    text: &str,
+    hosts: &[&str],
+) -> Option<HttpsAddress<PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN>> {
+    let address = HttpsAddress::new(text)?;
+    let parsed = url::Url::parse(address.as_str()).ok()?;
+    let is_provider_host = parsed.host_str().is_some_and(|host| hosts.contains(&host));
+    (is_provider_host && parsed.port().is_none()).then_some(address)
+}
+
+impl std::fmt::Debug for ObservedAccountIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ObservedAccountIdentity")
+            .field("has_email", &self.email.is_some())
+            .field("has_plan", &self.plan.is_some())
+            .field("has_org_id", &self.org_id.is_some())
+            .field("has_org_name", &self.org_name.is_some())
+            .finish()
+    }
+}
+
 impl SessionAccountMove {
     /// `session_id`'s move onto `provider_account_id`'s account whose first request settles as
     /// `first_request` does.
@@ -566,28 +590,4 @@ impl SessionAccountMove {
         };
         first_request
     }
-}
-
-/// Told once every move a switch asked has landed or waits in the driver for a turn to end, where
-/// a newer switch asked meanwhile replaces it; dropped unsent, it says the same.
-pub type SwitchMovesAccepted = oneshot::Sender<()>;
-
-/// A provider's move of its running sessions from one account to another between their turns,
-/// its bindings moving with it.
-pub trait ProviderSwitchLegs: Send + Sync {
-    /// Moves each of `sessions` from account `from` onto `to` for `actor`, telling `accepted` once
-    /// every move has landed or waits for a turn to end, and answering once every move landed: when
-    /// the session runs on `to`, at once for a session running no process. A move a newer switch
-    /// replaced while it waited answers where the session landed by that switch. A session's move
-    /// fails with the driver's error, leaving it on `from`, where the provider refused it or the
-    /// session could not be moved; the other moves go on. A session the switch moves without
-    /// naming it is reported as moved by `actor`.
-    fn move_sessions(
-        &self,
-        from: ProviderAccountId,
-        to: ProviderAccountId,
-        sessions: Vec<SessionToMove>,
-        actor: DeviceId,
-        accepted: SwitchMovesAccepted,
-    ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>>;
 }

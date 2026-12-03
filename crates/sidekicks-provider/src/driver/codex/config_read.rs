@@ -24,6 +24,16 @@ const CONFIG_READ_METHOD: &str = "config/read";
 /// The file each of Codex's config layers keeps its settings in, in the layer's folder.
 pub(crate) const CODEX_CONFIG_FILE_NAME: &str = "config.toml";
 
+/// The API's own host, which processes requests with no regional processing.
+const OPENAI_API_HOST: &str = "api.openai.com";
+
+/// The API's data-residency domain prefixes, each labeling a host `<prefix>.api.openai.com`.
+pub(crate) const OPENAI_REGION_PREFIXES: [&str; 10] =
+    ["us", "eu", "ae", "au", "ca", "jp", "in", "sg", "kr", "gb"];
+
+/// Codex's built-in model provider, whose base URL is `openai_base_url`.
+const OPENAI_PROVIDER_ID: &str = "openai";
+
 /// Why a Codex `config.toml` could not be read. No variant quotes the file's text, which can hold
 /// an MCP server's token: a parse failure keeps the line and the TOML reader's own words alone.
 #[derive(Debug, thiserror::Error)]
@@ -59,36 +69,6 @@ pub(crate) enum CodexConfigFileError {
         /// The dotted key whose value has the wrong type.
         key: String,
     },
-}
-
-/// The table of the `config.toml` at `path`, `None` where there is no file. Fails with
-/// [`CodexConfigFileError::Read`] where it cannot be read and
-/// [`CodexConfigFileError::Unparsable`] where it is not TOML.
-pub(crate) async fn read_codex_config_file(
-    path: &Path,
-) -> Result<Option<toml::Table>, CodexConfigFileError> {
-    let text = match tokio::fs::read_to_string(path).await {
-        Ok(text) => text,
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(failure) => {
-            return Err(CodexConfigFileError::Read {
-                path: path.to_path_buf(),
-                failure,
-            });
-        }
-    };
-    // The parse error is dropped once its line and words are read: it holds the file's text and
-    // shows it.
-    toml::from_str(&text)
-        .map(Some)
-        .map_err(|failure| CodexConfigFileError::Unparsable {
-            path: path.to_path_buf(),
-            line: failure
-                .span()
-                .and_then(|span| text.get(..span.start))
-                .map(|before| before.matches('\n').count() + 1),
-            message: failure.message().to_owned(),
-        })
 }
 
 /// A `config/read` reply: the effective config as `Config` reads it, the layer that set each key,
@@ -146,12 +126,34 @@ pub(crate) struct CodexConfigLayerSource {
     pub(crate) dot_codex_folder: Option<String>,
 }
 
-impl CodexConfigLayerSource {
-    /// The kind of the layer that holds the person's own Codex config.
-    pub(crate) const USER_KIND: &'static str = "user";
+/// Where a Codex service's model requests are processed, by the host of its model provider's base
+/// URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CodexProcessingRegion {
+    /// The API's own host, `api.openai.com`, set or by default: no regional processing.
+    NoRegion,
+    /// A data-residency host of the API, by its domain prefix (`eu` for `eu.api.openai.com`).
+    Region(String),
+    /// Any other host, or a base URL that does not parse, whose region is unknown.
+    UnknownHost,
+}
 
-    /// The kind of a layer that holds a project's own Codex config.
-    pub(crate) const PROJECT_KIND: &'static str = "project";
+// The effective config's keys that name where model requests go: the provider, the built-in
+// provider's base URL and each other provider's.
+#[derive(Deserialize)]
+struct CodexEndpointConfig {
+    #[serde(default)]
+    model_provider: Option<String>,
+    #[serde(default)]
+    openai_base_url: Option<String>,
+    #[serde(default)]
+    model_providers: HashMap<String, CodexModelProviderEndpoint>,
+}
+
+#[derive(Deserialize)]
+struct CodexModelProviderEndpoint {
+    #[serde(default)]
+    base_url: Option<String>,
 }
 
 /// Codex's settings for `cwd` as `connection`'s service resolves them, each layer listed in the
@@ -178,44 +180,34 @@ pub(crate) async fn read_codex_config<Config: DeserializeOwned>(
     })
 }
 
-/// Where a Codex service's model requests are processed, by the host of its model provider's base
-/// URL.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CodexProcessingRegion {
-    /// The API's own host, `api.openai.com`, set or by default: no regional processing.
-    NoRegion,
-    /// A data-residency host of the API, by its domain prefix (`eu` for `eu.api.openai.com`).
-    Region(String),
-    /// Any other host, or a base URL that does not parse, whose region is unknown.
-    UnknownHost,
-}
-
-/// The API's own host, which processes requests with no regional processing.
-const OPENAI_API_HOST: &str = "api.openai.com";
-
-/// The API's data-residency domain prefixes, each labeling a host `<prefix>.api.openai.com`.
-pub(crate) const OPENAI_REGION_PREFIXES: [&str; 10] =
-    ["us", "eu", "ae", "au", "ca", "jp", "in", "sg", "kr", "gb"];
-
-/// Codex's built-in model provider, whose base URL is `openai_base_url`.
-const OPENAI_PROVIDER_ID: &str = "openai";
-
-// The effective config's keys that name where model requests go: the provider, the built-in
-// provider's base URL and each other provider's.
-#[derive(Deserialize)]
-struct CodexEndpointConfig {
-    #[serde(default)]
-    model_provider: Option<String>,
-    #[serde(default)]
-    openai_base_url: Option<String>,
-    #[serde(default)]
-    model_providers: HashMap<String, CodexModelProviderEndpoint>,
-}
-
-#[derive(Deserialize)]
-struct CodexModelProviderEndpoint {
-    #[serde(default)]
-    base_url: Option<String>,
+/// The table of the `config.toml` at `path`, `None` where there is no file. Fails with
+/// [`CodexConfigFileError::Read`] where it cannot be read and
+/// [`CodexConfigFileError::Unparsable`] where it is not TOML.
+pub(crate) async fn read_codex_config_file(
+    path: &Path,
+) -> Result<Option<toml::Table>, CodexConfigFileError> {
+    let text = match tokio::fs::read_to_string(path).await {
+        Ok(text) => text,
+        Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(failure) => {
+            return Err(CodexConfigFileError::Read {
+                path: path.to_path_buf(),
+                failure,
+            });
+        }
+    };
+    // The parse error is dropped once its line and words are read: it holds the file's text and
+    // shows it.
+    toml::from_str(&text)
+        .map(Some)
+        .map_err(|failure| CodexConfigFileError::Unparsable {
+            path: path.to_path_buf(),
+            line: failure
+                .span()
+                .and_then(|span| text.get(..span.start))
+                .map(|before| before.matches('\n').count() + 1),
+            message: failure.message().to_owned(),
+        })
 }
 
 /// The processing region of the Codex service `connection` reaches, read from its settings for
@@ -226,6 +218,14 @@ pub(crate) async fn read_codex_processing_region(
 ) -> Result<CodexProcessingRegion, CodexError> {
     let read = read_codex_config::<CodexEndpointConfig>(connection, cwd, false).await?;
     Ok(processing_region_of(&read.config))
+}
+
+impl CodexConfigLayerSource {
+    /// The kind of the layer that holds the person's own Codex config.
+    pub(crate) const USER_KIND: &'static str = "user";
+
+    /// The kind of a layer that holds a project's own Codex config.
+    pub(crate) const PROJECT_KIND: &'static str = "project";
 }
 
 // The region of the base URL `config`'s model provider sends to: the built-in provider's own

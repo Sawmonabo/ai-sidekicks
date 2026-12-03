@@ -58,24 +58,6 @@ const SESSION_TOKEN: &str = "the-session-token";
 /// A mutation admitted in arrival order, its admit step logged.
 struct OrderedWrite;
 
-impl Method for OrderedWrite {
-    type Params = Nothing;
-    type Result = Nothing;
-    const DESCRIPTOR: MethodDescriptor = MethodDescriptor {
-        method: "test.write",
-        procedure_type: ProcedureType::Mutation,
-        is_mutating: true,
-        params: TypeName::of::<Nothing>(),
-        result: TypeName::of::<Nothing>(),
-        emission: None,
-        refusals: &[],
-        received_check: received_check::<Nothing>,
-        check_params: check_received::<Nothing>,
-        keyed: false,
-        takes_call_slot: true,
-    };
-}
-
 /// The dispatch every test connection runs: `test.wait` and the slotless `terminal.write` hold
 /// their call until canceled, `test.big` and `test.large` answer past one chunk and a lane's
 /// first credit, respectively, and `test.subscribe`
@@ -89,89 +71,10 @@ struct Script {
     next_subscription: AtomicU64,
 }
 
-impl Script {
-    fn prepare(&self, feed: Box<dyn EncodedFeed>) {
-        lock(&self.feeds).push_back(feed);
-    }
-
-    fn dispatched(&self, method: &str) -> Vec<CancellationToken> {
-        lock(&self.dispatched)
-            .iter()
-            .filter(|(dispatched, _token)| dispatched == method)
-            .map(|(_method, token)| token.clone())
-            .collect()
-    }
-}
-
-impl Dispatch for Script {
-    fn dispatch(
-        &self,
-        request: Request,
-        context: HandlerContext,
-    ) -> BoxFuture<'static, Result<Reply, DispatchError>> {
-        let method = request.method.clone();
-        lock(&self.dispatched).push((method.clone(), context.cancellation.clone()));
-        match method.as_str() {
-            "test.wait" | "terminal.write" => async move {
-                context.cancellation.cancelled().await;
-                Err::<Reply, _>(DispatchError::Canceled)
-            }
-            .boxed(),
-            "test.big" => ready_result(&json!({ "text": "b".repeat(70_000) })),
-            "test.large" => ready_result(&json!({ "text": "l".repeat(300_000) })),
-            SUBSCRIBE_METHOD => {
-                let number = self.next_subscription.fetch_add(1, Ordering::SeqCst);
-                let subscription_id = subscription_id(u128::from(number));
-                let feed = lock(&self.feeds)
-                    .pop_front()
-                    .expect("the test prepared a feed for each subscription");
-                futures::future::ready(Ok(Reply::Subscription {
-                    acknowledgment: encoded(&json!({ "subscriptionId": subscription_id })),
-                    method: SUBSCRIBE_METHOD,
-                    subscription_id,
-                    feed,
-                }))
-                .boxed()
-            }
-            _ if self.registry.descriptor(&method).is_some() => {
-                self.registry.dispatch(request, context)
-            }
-            _ => ready_result(&json!({ "method": method })),
-        }
-    }
-}
-
-fn ready_result(value: &Value) -> BoxFuture<'static, Result<Reply, DispatchError>> {
-    futures::future::ready(Ok(Reply::Result(encoded(value)))).boxed()
-}
-
-fn encoded(value: &Value) -> EncodedValue {
-    EncodedValue {
-        json: serde_json::to_vec(value).expect("a test value writes"),
-        attachments: Vec::new(),
-    }
-}
-
 /// A feed with a value of `bytes` characters ready each time its gate opens.
 struct RepeatingFeed {
     bytes: usize,
     taken: Arc<AtomicUsize>,
-}
-
-impl EncodedFeed for RepeatingFeed {
-    fn next<'a>(
-        &'a mut self,
-        gate: &'a dyn SendGate,
-    ) -> BoxFuture<'a, Result<Option<EncodedValue>, DispatchError>> {
-        async move {
-            if gate.ready().await.is_err() {
-                return Ok(None);
-            }
-            self.taken.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(encoded(&json!("r".repeat(self.bytes)))))
-        }
-        .boxed()
-    }
 }
 
 /// One hook call.
@@ -187,30 +90,6 @@ struct RecordedHooks {
     calls: Mutex<Vec<HookCall>>,
 }
 
-impl RecordedHooks {
-    fn of(&self, transport: TransportId) -> Vec<HookCall> {
-        lock(&self.calls)
-            .iter()
-            .filter(|call| match call {
-                HookCall::Error(of) | HookCall::Disconnect(of, _) => *of == transport,
-            })
-            .copied()
-            .collect()
-    }
-}
-
-impl SupervisionHooks for RecordedHooks {
-    fn on_disconnect(&self, transport: TransportId, reason: SupervisionDisconnectReason) {
-        lock(&self.calls).push(HookCall::Disconnect(transport, reason));
-    }
-
-    fn on_error(&self, transport: TransportId, _error: &(dyn Error + 'static)) {
-        lock(&self.calls).push(HookCall::Error(transport));
-    }
-
-    fn on_listener_error(&self, _error: &(dyn Error + 'static)) {}
-}
-
 /// What one test's connections share: the services, the script behind them, and the admit steps
 /// `test.write` logged.
 struct Harness {
@@ -219,6 +98,45 @@ struct Harness {
     negotiator: Arc<ProtocolNegotiator>,
     hooks: Arc<RecordedHooks>,
     admitted: Arc<Mutex<Vec<String>>>,
+}
+
+/// One served connection and the client at its other end.
+struct Connection {
+    client: TestClient,
+    transport: TransportId,
+    outbox: Arc<Outbox>,
+    stop: CancellationToken,
+    serving: JoinHandle<()>,
+}
+
+/// What the client read.
+#[derive(Debug)]
+enum Event {
+    Message {
+        lane: LaneId,
+        json: Value,
+        closes_lane: bool,
+    },
+    Abort(LaneId),
+}
+
+/// One frame the client read: its lane, its body's bytes and whether it ended a message; an ABORT
+/// is `None` bytes.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    lane: LaneId,
+    bytes: Option<usize>,
+    is_end: bool,
+}
+
+/// A client of the frame codec: it reassembles the daemon's messages and, when it grants credit,
+/// returns each message's credit as it takes it.
+struct TestClient {
+    frames: Framed<DuplexStream, FrameCodec>,
+    incoming: IncomingLanes,
+    outgoing: OutgoingLanes,
+    grants_credit: bool,
+    seen: Vec<Seen>,
 }
 
 fn harness() -> Harness {
@@ -284,15 +202,6 @@ fn harness() -> Harness {
     }
 }
 
-/// One served connection and the client at its other end.
-struct Connection {
-    client: TestClient,
-    transport: TransportId,
-    outbox: Arc<Outbox>,
-    stop: CancellationToken,
-    serving: JoinHandle<()>,
-}
-
 impl Harness {
     /// A connection whose stream holds `buffer` bytes each way.
     fn connect(&self, buffer: usize) -> Connection {
@@ -316,36 +225,6 @@ impl Harness {
             serving,
         }
     }
-}
-
-/// What the client read.
-#[derive(Debug)]
-enum Event {
-    Message {
-        lane: LaneId,
-        json: Value,
-        closes_lane: bool,
-    },
-    Abort(LaneId),
-}
-
-/// One frame the client read: its lane, its body's bytes and whether it ended a message; an ABORT
-/// is `None` bytes.
-#[derive(Clone, Copy, Debug)]
-struct Seen {
-    lane: LaneId,
-    bytes: Option<usize>,
-    is_end: bool,
-}
-
-/// A client of the frame codec: it reassembles the daemon's messages and, when it grants credit,
-/// returns each message's credit as it takes it.
-struct TestClient {
-    frames: Framed<DuplexStream, FrameCodec>,
-    incoming: IncomingLanes,
-    outgoing: OutgoingLanes,
-    grants_credit: bool,
-    seen: Vec<Seen>,
 }
 
 impl TestClient {
@@ -516,6 +395,127 @@ impl TestClient {
             .await
             .is_ok()
         {}
+    }
+}
+
+impl Method for OrderedWrite {
+    type Params = Nothing;
+    type Result = Nothing;
+    const DESCRIPTOR: MethodDescriptor = MethodDescriptor {
+        method: "test.write",
+        procedure_type: ProcedureType::Mutation,
+        is_mutating: true,
+        params: TypeName::of::<Nothing>(),
+        result: TypeName::of::<Nothing>(),
+        emission: None,
+        refusals: &[],
+        received_check: received_check::<Nothing>,
+        check_params: check_received::<Nothing>,
+        keyed: false,
+        takes_call_slot: true,
+    };
+}
+
+impl Script {
+    fn prepare(&self, feed: Box<dyn EncodedFeed>) {
+        lock(&self.feeds).push_back(feed);
+    }
+
+    fn dispatched(&self, method: &str) -> Vec<CancellationToken> {
+        lock(&self.dispatched)
+            .iter()
+            .filter(|(dispatched, _token)| dispatched == method)
+            .map(|(_method, token)| token.clone())
+            .collect()
+    }
+}
+
+impl Dispatch for Script {
+    fn dispatch(
+        &self,
+        request: Request,
+        context: HandlerContext,
+    ) -> BoxFuture<'static, Result<Reply, DispatchError>> {
+        let method = request.method.clone();
+        lock(&self.dispatched).push((method.clone(), context.cancellation.clone()));
+        match method.as_str() {
+            "test.wait" | "terminal.write" => async move {
+                context.cancellation.cancelled().await;
+                Err::<Reply, _>(DispatchError::Canceled)
+            }
+            .boxed(),
+            "test.big" => ready_result(&json!({ "text": "b".repeat(70_000) })),
+            "test.large" => ready_result(&json!({ "text": "l".repeat(300_000) })),
+            SUBSCRIBE_METHOD => {
+                let number = self.next_subscription.fetch_add(1, Ordering::SeqCst);
+                let subscription_id = subscription_id(u128::from(number));
+                let feed = lock(&self.feeds)
+                    .pop_front()
+                    .expect("the test prepared a feed for each subscription");
+                futures::future::ready(Ok(Reply::Subscription {
+                    acknowledgment: encoded(&json!({ "subscriptionId": subscription_id })),
+                    method: SUBSCRIBE_METHOD,
+                    subscription_id,
+                    feed,
+                }))
+                .boxed()
+            }
+            _ if self.registry.descriptor(&method).is_some() => {
+                self.registry.dispatch(request, context)
+            }
+            _ => ready_result(&json!({ "method": method })),
+        }
+    }
+}
+
+impl EncodedFeed for RepeatingFeed {
+    fn next<'a>(
+        &'a mut self,
+        gate: &'a dyn SendGate,
+    ) -> BoxFuture<'a, Result<Option<EncodedValue>, DispatchError>> {
+        async move {
+            if gate.ready().await.is_err() {
+                return Ok(None);
+            }
+            self.taken.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(encoded(&json!("r".repeat(self.bytes)))))
+        }
+        .boxed()
+    }
+}
+
+impl RecordedHooks {
+    fn of(&self, transport: TransportId) -> Vec<HookCall> {
+        lock(&self.calls)
+            .iter()
+            .filter(|call| match call {
+                HookCall::Error(of) | HookCall::Disconnect(of, _) => *of == transport,
+            })
+            .copied()
+            .collect()
+    }
+}
+
+impl SupervisionHooks for RecordedHooks {
+    fn on_disconnect(&self, transport: TransportId, reason: SupervisionDisconnectReason) {
+        lock(&self.calls).push(HookCall::Disconnect(transport, reason));
+    }
+
+    fn on_error(&self, transport: TransportId, _error: &(dyn Error + 'static)) {
+        lock(&self.calls).push(HookCall::Error(transport));
+    }
+
+    fn on_listener_error(&self, _error: &(dyn Error + 'static)) {}
+}
+
+fn ready_result(value: &Value) -> BoxFuture<'static, Result<Reply, DispatchError>> {
+    futures::future::ready(Ok(Reply::Result(encoded(value)))).boxed()
+}
+
+fn encoded(value: &Value) -> EncodedValue {
+    EncodedValue {
+        json: serde_json::to_vec(value).expect("a test value writes"),
+        attachments: Vec::new(),
     }
 }
 

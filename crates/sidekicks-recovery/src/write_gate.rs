@@ -57,6 +57,20 @@ pub struct RecoveryWriteGate {
     status: Arc<RecoveryStatusTracker>,
 }
 
+/// The `sessionId` member of a call's params, read before the registry parses them: the last one
+/// written, as a JSON object reader keeps it, every member borrowed or skipped unread.
+struct NamedSession(Option<SessionId>);
+
+struct NamedSessionVisitor;
+
+// A member's name as the peek tells them apart, compared where it is read.
+enum MemberName {
+    SessionId,
+    Other,
+}
+
+struct MemberNameVisitor;
+
 impl RecoveryWriteGate {
     /// The gate over `next`; `registry` says which method mutates and `status` where the recovery
     /// stands.
@@ -106,17 +120,11 @@ impl Dispatch for RecoveryWriteGate {
     }
 }
 
-/// The `sessionId` member of a call's params, read before the registry parses them: the last one
-/// written, as a JSON object reader keeps it, every member borrowed or skipped unread.
-struct NamedSession(Option<SessionId>);
-
 impl<'de> Deserialize<'de> for NamedSession {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_map(NamedSessionVisitor)
     }
 }
-
-struct NamedSessionVisitor;
 
 impl<'de> Visitor<'de> for NamedSessionVisitor {
     type Value = NamedSession;
@@ -142,19 +150,11 @@ impl<'de> Visitor<'de> for NamedSessionVisitor {
     }
 }
 
-// A member's name as the peek tells them apart, compared where it is read.
-enum MemberName {
-    SessionId,
-    Other,
-}
-
 impl<'de> Deserialize<'de> for MemberName {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_identifier(MemberNameVisitor)
     }
 }
-
-struct MemberNameVisitor;
 
 impl Visitor<'_> for MemberNameVisitor {
     type Value = MemberName;

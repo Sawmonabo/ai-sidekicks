@@ -118,6 +118,21 @@ pub(crate) struct CodexCallChecks {
     held_by_request_id: Mutex<HashMap<String, HeldCall>>,
 }
 
+/// A held call's card, taken back when the call stops waiting before its answer: the dispatch
+/// drops a canceled call's answer, and this hold with it.
+struct HeldCallWithdrawal<'checks> {
+    checks: &'checks CodexCallChecks,
+    asks: Arc<dyn PermissionAskPort>,
+    session_id: SessionId,
+    request_id: String,
+}
+
+/// The member of a hooked call's input the checks read.
+#[derive(Deserialize)]
+struct HookToolInput {
+    command: Option<Value>,
+}
+
 impl CodexCallChecks {
     /// The checks over `dependencies`.
     #[cfg_attr(
@@ -376,15 +391,6 @@ impl CodexHookAnswerer for CodexCallChecks {
     }
 }
 
-/// A held call's card, taken back when the call stops waiting before its answer: the dispatch
-/// drops a canceled call's answer, and this hold with it.
-struct HeldCallWithdrawal<'checks> {
-    checks: &'checks CodexCallChecks,
-    asks: Arc<dyn PermissionAskPort>,
-    session_id: SessionId,
-    request_id: String,
-}
-
 impl Drop for HeldCallWithdrawal<'_> {
     fn drop(&mut self) {
         // An answered or forgotten call left the map already, and its card is settled.
@@ -405,12 +411,6 @@ impl Drop for HeldCallWithdrawal<'_> {
             }
         });
     }
-}
-
-/// The member of a hooked call's input the checks read.
-#[derive(Deserialize)]
-struct HookToolInput {
-    command: Option<Value>,
 }
 
 // What a hooked call would do: a command as the line its shell runs, past the `-lc` wrapper of
@@ -467,6 +467,7 @@ mod tests {
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_policy::ask_rule::ProviderAskRule;
     use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
+    use sidekicks_std::port_registration::PortRegistration;
     use tokio_util::sync::CancellationToken;
     use tokio_util::task::TaskTracker;
 
@@ -482,7 +483,6 @@ mod tests {
         ProviderPermissionAskWithdrawal,
     };
     use crate::port::session_rules::SessionRulePort;
-    use sidekicks_std::port_registration::PortRegistration;
 
     type PortFailure = Box<dyn Error + Send + Sync>;
 

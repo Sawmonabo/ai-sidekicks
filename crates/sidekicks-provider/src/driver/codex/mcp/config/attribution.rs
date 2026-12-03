@@ -48,12 +48,6 @@ struct RankedLayer<'read> {
     origin: Option<McpOverrideOrigin>,
 }
 
-impl RankedLayer<'_> {
-    fn server(&self, name: &str) -> Option<&Value> {
-        self.servers.and_then(|servers| servers.get(name))
-    }
-}
-
 // A declaration being gathered across the reads, the transport its view declares, and whether its
 // view came from a read where no project layer names its server, the view a server outside any
 // project has.
@@ -61,6 +55,12 @@ struct DeclarationDraft {
     declaration: McpServerDeclaration,
     transport: Option<CodexServerTransport>,
     is_view_outside_projects: bool,
+}
+
+impl RankedLayer<'_> {
+    fn server(&self, name: &str) -> Option<&Value> {
+        self.servers.and_then(|servers| servers.get(name))
+    }
 }
 
 /// The bindings, views, per-root provider-loaded sets and loaded servers the `config/read` replies

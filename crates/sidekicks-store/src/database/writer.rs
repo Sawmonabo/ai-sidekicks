@@ -9,18 +9,6 @@
 //! checkpoint while it runs; a passive checkpoint asked while either holds is answered at once,
 //! without running.
 
-mod backpressure;
-pub mod backup;
-pub mod jobs;
-pub mod messages;
-mod queue;
-pub mod repack;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_file;
-#[cfg(test)]
-mod tests;
-mod thread;
-
 use std::error::Error;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -47,6 +35,16 @@ use crate::database::writer::queue::{ThreadLink, WriteQueue};
 use crate::database::writer::repack::RepackEnd;
 use crate::events::session::insert::SessionEventRow;
 
+mod backpressure;
+pub mod backup;
+pub mod jobs;
+pub mod messages;
+mod queue;
+pub mod repack;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_file;
+mod thread;
+
 /// The most entries the write queue holds; each event is one entry, and a write with none is one.
 pub(crate) const WRITE_QUEUE_CAPACITY: usize = 10_000;
 
@@ -72,19 +70,6 @@ pub struct CommitRead {
 }
 
 type ConnectionRead = Box<dyn FnMut(&Connection) -> rusqlite::Result<()> + Send>;
-
-impl CommitRead {
-    /// The read `read`, which a failure's log names by `name`, what it is for in plain words.
-    pub fn new(
-        name: &'static str,
-        read: impl FnMut(&Connection) -> rusqlite::Result<()> + Send + 'static,
-    ) -> Self {
-        Self {
-            name,
-            read: Box::new(read),
-        }
-    }
-}
 
 /// Told of each failure SQLite raised for a write, a batch or a checkpoint, before its caller. It
 /// runs on the write queue's task, so it does only quick work, and one that ends the writer holds
@@ -158,44 +143,6 @@ pub enum WriteError {
     /// The writer is closed; the write was not taken.
     #[error("the database writer is closed; the write was not taken")]
     Closed,
-}
-
-impl WriteError {
-    /// The position of the statement whose row count refused the write, `None` for any other
-    /// failure.
-    pub fn refused_statement_index(&self) -> Option<usize> {
-        match self {
-            Self::Refused {
-                statement_index, ..
-            } => Some(*statement_index),
-            Self::Failed(_)
-            | Self::BatchFailed(_)
-            | Self::TooLarge { .. }
-            | Self::Ended(_)
-            | Self::ClosedWhileHeld
-            | Self::ClosedAtDrainBound
-            | Self::Closed => None,
-        }
-    }
-
-    /// The position of the statement SQLite failed and SQLite's error, for a write SQLite failed
-    /// alone at a statement; `None` for any other failure.
-    pub fn failed_statement(&self) -> Option<(usize, &rusqlite::Error)> {
-        match self {
-            Self::Failed(WriteJobFailure::Statement {
-                statement_index,
-                source,
-            }) => Some((*statement_index, source)),
-            Self::Failed(WriteJobFailure::Savepoint(_) | WriteJobFailure::EventRow(_))
-            | Self::Refused { .. }
-            | Self::BatchFailed(_)
-            | Self::TooLarge { .. }
-            | Self::Ended(_)
-            | Self::ClosedWhileHeld
-            | Self::ClosedAtDrainBound
-            | Self::Closed => None,
-        }
-    }
 }
 
 /// Why a checkpoint or a repack, the writer's work on its connection between batches, did not run
@@ -275,20 +222,8 @@ pub struct PendingWrite {
     answer: oneshot::Receiver<Result<CommittedWrite, WriteError>>,
 }
 
-impl Future for PendingWrite {
-    type Output = Result<CommittedWrite, WriteError>;
-
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        // A queue gone without an answer has closed.
-        Pin::new(&mut self.answer)
-            .poll(context)
-            .map(|answer| answer.unwrap_or_else(|_closed| Err(WriteError::Closed)))
-    }
-}
-
-/// The daemon's one way to write its database. Open it with [`DatabaseWriter::open`]; share it as
-/// an `Arc`. Dropping every handle without a close closes it as `DatabaseWriter::close` does
-/// with no bound.
+/// The daemon's database writer. Open it with [`DatabaseWriter::open`] and share it as an `Arc`.
+/// Dropping every handle closes it as [`DatabaseWriter::close`] does with no bound.
 pub struct DatabaseWriter {
     messages: mpsc::UnboundedSender<QueueMessage>,
     shared: Arc<WriterShared>,
@@ -296,6 +231,104 @@ pub struct DatabaseWriter {
     closed: watch::Receiver<Option<CloseOutcome>>,
     next_hold: AtomicU64,
 }
+
+/// Lets the writes go once the work it guards ends or its future is dropped.
+struct HoldGuard {
+    messages: mpsc::UnboundedSender<QueueMessage>,
+    id: u64,
+}
+
+/// What a writer's handles ask of its write queue, in the order they asked; a maintenance request
+/// carries the meter of the metered run that asked for it, if any.
+enum QueueMessage {
+    /// A write to queue.
+    Write(WriteRequest),
+    /// Answer once every write sent before this has settled.
+    Flush(oneshot::Sender<()>),
+    /// Hold the writes once every write sent before this has settled, and answer then.
+    Hold {
+        id: u64,
+        started: oneshot::Sender<()>,
+    },
+    /// Let the hold `id` go, or withdraw it if it has not started.
+    Release(u64),
+    /// Run a checkpoint between batches.
+    Checkpoint {
+        mode: CheckpointMode,
+        meter: Option<ProcessorMeter>,
+        reply: oneshot::Sender<Result<CheckpointReport, MaintenanceError>>,
+    },
+    /// Run `PRAGMA optimize` between batches.
+    Optimize {
+        meter: Option<ProcessorMeter>,
+        reply: oneshot::Sender<Result<(), MaintenanceError>>,
+    },
+    /// Repack the file between batches, unless `cancel` is canceled first.
+    Repack {
+        cancel: CancellationToken,
+        meter: Option<ProcessorMeter>,
+        reply: oneshot::Sender<Result<RepackEnd, MaintenanceError>>,
+    },
+    /// Copy the database into a new file, beside the writes, until `cancel` is canceled.
+    Backup {
+        destination: PathBuf,
+        cancel: CancellationToken,
+        meter: Option<ProcessorMeter>,
+        reply: oneshot::Sender<Result<BackupCopy, MaintenanceError>>,
+    },
+    /// The writer was ended: fail what is queued and let the thread go.
+    End,
+    /// Close, within a bound when one is given.
+    Close { drain_within: Option<Duration> },
+}
+
+/// A write as its caller sends it.
+struct WriteRequest {
+    job: MeteredWrite,
+    size: usize,
+    on_commit: Option<CommitHook>,
+    reply: oneshot::Sender<Result<CommittedWrite, WriteError>>,
+}
+
+/// What the writer's handles and its write queue share: the thread's stop and interrupt, whether
+/// the queue has let the thread go, and the reason the writer was ended.
+struct WriterShared {
+    stop: Arc<ThreadStop>,
+    interrupt: InterruptHandle,
+    is_thread_released: AtomicBool,
+    failure: watch::Sender<Option<EndReason>>,
+}
+
+/// Why the writer's thread stops what it runs, read before each statement, each write and the
+/// commit, and whether its close skips the closing checkpoint.
+struct ThreadStop {
+    state: AtomicU8,
+    /// Whether the drain bound's stop interrupted a batch or checkpoint in flight.
+    is_cut_at_bound: AtomicBool,
+}
+
+/// How the writer's thread was stopped; a later, stronger stop replaces an earlier one.
+#[derive(Clone, Copy)]
+enum StopKind {
+    /// A close's drain bound passed.
+    DrainBound = 1,
+    /// The writer was ended.
+    Ended = 2,
+}
+
+/// The writer's thread as its write queue reaches it.
+struct WriterThread {
+    requests: mpsc::Sender<ThreadRequest>,
+    interrupt: InterruptHandle,
+    stop: Arc<ThreadStop>,
+    exit: oneshot::Receiver<ThreadExit>,
+    /// `None` for a task standing in for the thread in a test.
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The writer's thread until it is handed on to be joined. Dropped before that, as when `open`'s
+/// future is dropped mid-open, it joins the thread on the blocking pool while a runtime runs.
+struct UnjoinedThread(Option<std::thread::JoinHandle<()>>);
 
 impl DatabaseWriter {
     /// Starts the writer's thread, which runs `open` and then holds its connection, and returns
@@ -671,10 +704,66 @@ impl DatabaseWriter {
     }
 }
 
-/// Lets the writes go once the work it guards ends or its future is dropped.
-struct HoldGuard {
-    messages: mpsc::UnboundedSender<QueueMessage>,
-    id: u64,
+impl CommitRead {
+    /// The read `read`, which a failure's log names by `name`, what it is for in plain words.
+    pub fn new(
+        name: &'static str,
+        read: impl FnMut(&Connection) -> rusqlite::Result<()> + Send + 'static,
+    ) -> Self {
+        Self {
+            name,
+            read: Box::new(read),
+        }
+    }
+}
+
+impl WriteError {
+    /// The position of the statement whose row count refused the write, `None` for any other
+    /// failure.
+    pub fn refused_statement_index(&self) -> Option<usize> {
+        match self {
+            Self::Refused {
+                statement_index, ..
+            } => Some(*statement_index),
+            Self::Failed(_)
+            | Self::BatchFailed(_)
+            | Self::TooLarge { .. }
+            | Self::Ended(_)
+            | Self::ClosedWhileHeld
+            | Self::ClosedAtDrainBound
+            | Self::Closed => None,
+        }
+    }
+
+    /// The position of the statement SQLite failed and SQLite's error, for a write SQLite failed
+    /// alone at a statement; `None` for any other failure.
+    pub fn failed_statement(&self) -> Option<(usize, &rusqlite::Error)> {
+        match self {
+            Self::Failed(WriteJobFailure::Statement {
+                statement_index,
+                source,
+            }) => Some((*statement_index, source)),
+            Self::Failed(WriteJobFailure::Savepoint(_) | WriteJobFailure::EventRow(_))
+            | Self::Refused { .. }
+            | Self::BatchFailed(_)
+            | Self::TooLarge { .. }
+            | Self::Ended(_)
+            | Self::ClosedWhileHeld
+            | Self::ClosedAtDrainBound
+            | Self::Closed => None,
+        }
+    }
+}
+
+impl Future for PendingWrite {
+    type Output = Result<CommittedWrite, WriteError>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // A queue gone without an answer has closed.
+        Pin::new(&mut self.answer)
+            .poll(context)
+            .map(|answer| answer.unwrap_or_else(|_closed| Err(WriteError::Closed)))
+    }
 }
 
 impl Drop for HoldGuard {
@@ -683,67 +772,6 @@ impl Drop for HoldGuard {
             tracing::debug!("the database writer had stopped, so its hold had nothing to let go");
         }
     }
-}
-
-/// What a writer's handles ask of its write queue, in the order they asked; a maintenance request
-/// carries the meter of the metered run that asked for it, if any.
-enum QueueMessage {
-    /// A write to queue.
-    Write(WriteRequest),
-    /// Answer once every write sent before this has settled.
-    Flush(oneshot::Sender<()>),
-    /// Hold the writes once every write sent before this has settled, and answer then.
-    Hold {
-        id: u64,
-        started: oneshot::Sender<()>,
-    },
-    /// Let the hold `id` go, or withdraw it if it has not started.
-    Release(u64),
-    /// Run a checkpoint between batches.
-    Checkpoint {
-        mode: CheckpointMode,
-        meter: Option<ProcessorMeter>,
-        reply: oneshot::Sender<Result<CheckpointReport, MaintenanceError>>,
-    },
-    /// Run `PRAGMA optimize` between batches.
-    Optimize {
-        meter: Option<ProcessorMeter>,
-        reply: oneshot::Sender<Result<(), MaintenanceError>>,
-    },
-    /// Repack the file between batches, unless `cancel` is canceled first.
-    Repack {
-        cancel: CancellationToken,
-        meter: Option<ProcessorMeter>,
-        reply: oneshot::Sender<Result<RepackEnd, MaintenanceError>>,
-    },
-    /// Copy the database into a new file, beside the writes, until `cancel` is canceled.
-    Backup {
-        destination: PathBuf,
-        cancel: CancellationToken,
-        meter: Option<ProcessorMeter>,
-        reply: oneshot::Sender<Result<BackupCopy, MaintenanceError>>,
-    },
-    /// The writer was ended: fail what is queued and let the thread go.
-    End,
-    /// Close, within a bound when one is given.
-    Close { drain_within: Option<Duration> },
-}
-
-/// A write as its caller sends it.
-struct WriteRequest {
-    job: MeteredWrite,
-    size: usize,
-    on_commit: Option<CommitHook>,
-    reply: oneshot::Sender<Result<CommittedWrite, WriteError>>,
-}
-
-/// What the writer's handles and its write queue share: the thread's stop and interrupt, whether
-/// the queue has let the thread go, and the reason the writer was ended.
-struct WriterShared {
-    stop: Arc<ThreadStop>,
-    interrupt: InterruptHandle,
-    is_thread_released: AtomicBool,
-    failure: watch::Sender<Option<EndReason>>,
 }
 
 impl WriterShared {
@@ -781,23 +809,6 @@ impl WriterShared {
     fn end_reason(&self) -> Option<EndReason> {
         self.failure.borrow().clone()
     }
-}
-
-/// Why the writer's thread stops what it runs, read before each statement, each write and the
-/// commit, and whether its close skips the closing checkpoint.
-struct ThreadStop {
-    state: AtomicU8,
-    /// Whether the drain bound's stop interrupted a batch or checkpoint in flight.
-    is_cut_at_bound: AtomicBool,
-}
-
-/// How the writer's thread was stopped; a later, stronger stop replaces an earlier one.
-#[derive(Clone, Copy)]
-enum StopKind {
-    /// A close's drain bound passed.
-    DrainBound = 1,
-    /// The writer was ended.
-    Ended = 2,
 }
 
 impl ThreadStop {
@@ -849,20 +860,6 @@ fn is_interrupt(error: &(dyn Error + 'static)) -> bool {
     sqlite_error_code(error) == Some(ErrorCode::OperationInterrupted)
 }
 
-/// The writer's thread as its write queue reaches it.
-struct WriterThread {
-    requests: mpsc::Sender<ThreadRequest>,
-    interrupt: InterruptHandle,
-    stop: Arc<ThreadStop>,
-    exit: oneshot::Receiver<ThreadExit>,
-    /// `None` for a task standing in for the thread in a test.
-    join: Option<std::thread::JoinHandle<()>>,
-}
-
-/// The writer's thread until it is handed on to be joined. Dropped before that, as when `open`'s
-/// future is dropped mid-open, it joins the thread on the blocking pool while a runtime runs.
-struct UnjoinedThread(Option<std::thread::JoinHandle<()>>);
-
 impl UnjoinedThread {
     fn into_handle(mut self) -> std::thread::JoinHandle<()> {
         self.0.take().expect("the thread is handed on once")
@@ -898,3 +895,6 @@ async fn join_thread(thread: std::thread::JoinHandle<()>) -> Result<(), ThreadJo
         Err(join_failure) => Err(ThreadJoinError::Join(join_failure)),
     }
 }
+
+#[cfg(test)]
+mod tests;

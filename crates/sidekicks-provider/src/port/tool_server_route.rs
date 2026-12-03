@@ -21,33 +21,6 @@ use crate::port::hook_tool_server::HookToolServer;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ToolServerConversation(Uuid);
 
-impl ToolServerConversation {
-    /// The session's own conversation.
-    pub fn of_session(session_id: SessionId) -> Self {
-        Self(session_id.into())
-    }
-
-    /// A key of its own, for a conversation that runs beside another of the session's: a copy, or
-    /// a spawn whose entry is admitted beside the one it follows until its owner lets that go.
-    pub fn mint() -> Self {
-        Self(mint_uuid_v7())
-    }
-}
-
-impl fmt::Display for ToolServerConversation {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.hyphenated().fmt(formatter)
-    }
-}
-
-impl FromStr for ToolServerConversation {
-    type Err = uuid::Error;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Uuid::parse_str(text).map(Self)
-    }
-}
-
 /// One spawn as the daemon's tool servers admit it: the session and conversation it runs, its
 /// provider, the dispatcher bound to its own callback-tool installation, and the tools of its
 /// hooks entry where its driver gave it hook rows.
@@ -87,6 +60,22 @@ pub struct OpenedToolServerRoute {
     _hold: Box<dyn Send + Sync>,
 }
 
+/// The daemon's tool servers at an address, registered through a `PortRegistration`. Until it is
+/// registered, a session starts with no daemon tool server entry.
+pub trait ToolServerRoute: Send + Sync {
+    /// Opens `spawn`'s entry on each of `server_names`, each under a secret derived from the
+    /// daemon's key for its address, so a later start of the daemon makes the same secret again,
+    /// and replaces any earlier spawn's entry of the same conversation there.
+    fn open(&self, spawn: ToolServerSpawn, server_names: &[&'static str]) -> OpenedToolServerRoute;
+
+    /// Opens `spawn`'s entries as [`Self::open`] does, for a conversation the provider already
+    /// runs under an address an earlier start of the daemon gave it: while the hold is kept, a
+    /// request at any other conversation's address of the session with no live entry is answered
+    /// by this spawn when it presents the secret the daemon's key derives for that address.
+    fn adopt(&self, spawn: ToolServerSpawn, server_names: &[&'static str])
+    -> OpenedToolServerRoute;
+}
+
 impl OpenedToolServerRoute {
     /// The opened `entries`, admitted while `hold` is kept.
     pub fn new(entries: Vec<ToolServerRouteEntry>, hold: Box<dyn Send + Sync>) -> Self {
@@ -104,18 +93,29 @@ impl OpenedToolServerRoute {
     }
 }
 
-/// The daemon's tool servers at an address, registered through a `PortRegistration`. Until it is
-/// registered, a session starts with no daemon tool server entry.
-pub trait ToolServerRoute: Send + Sync {
-    /// Opens `spawn`'s entry on each of `server_names`, each under a secret derived from the
-    /// daemon's key for its address, so a later start of the daemon makes the same secret again,
-    /// and replaces any earlier spawn's entry of the same conversation there.
-    fn open(&self, spawn: ToolServerSpawn, server_names: &[&'static str]) -> OpenedToolServerRoute;
+impl ToolServerConversation {
+    /// The session's own conversation.
+    pub fn of_session(session_id: SessionId) -> Self {
+        Self(session_id.into())
+    }
 
-    /// Opens `spawn`'s entries as [`Self::open`] does, for a conversation the provider already
-    /// runs under an address an earlier start of the daemon gave it: while the hold is kept, a
-    /// request at any other conversation's address of the session with no live entry is answered
-    /// by this spawn when it presents the secret the daemon's key derives for that address.
-    fn adopt(&self, spawn: ToolServerSpawn, server_names: &[&'static str])
-    -> OpenedToolServerRoute;
+    /// A key of its own, for a conversation that runs beside another of the session's: a copy, or
+    /// a spawn whose entry is admitted beside the one it follows until its owner lets that go.
+    pub fn mint() -> Self {
+        Self(mint_uuid_v7())
+    }
+}
+
+impl fmt::Display for ToolServerConversation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.hyphenated().fmt(formatter)
+    }
+}
+
+impl FromStr for ToolServerConversation {
+    type Err = uuid::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(text).map(Self)
+    }
 }

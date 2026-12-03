@@ -64,6 +64,10 @@ const UPSERT_AUTO_MEMORY_SQL: &str = "INSERT INTO session_console_state
   ON CONFLICT(session_id) DO UPDATE
     SET auto_memory = excluded.auto_memory, updated_at = excluded.updated_at";
 
+/// The advisors a provider resolved, kept on each session's console state through the database
+/// writer.
+pub struct ConsoleStateAdvisors(pub Arc<DatabaseWriter>);
+
 /// The statement storing the advisor the session's advisor command set, `None` for off,
 /// committed in its event's own write.
 pub(crate) fn advisor_model_change_statement(
@@ -77,23 +81,6 @@ pub(crate) fn advisor_model_change_statement(
         advisor_model,
         updated_at,
     )
-}
-
-fn advisor_statement(
-    sql: &'static str,
-    session_id: &SessionId,
-    advisor_model: Option<&str>,
-    updated_at: &str,
-) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed(sql),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@sessionId", session_id.text().as_str()),
-            nullable_text_binding("@advisorModel", advisor_model),
-            text_binding("@updatedAt", updated_at),
-        ]),
-        expected_row_count: None,
-    }
 }
 
 /// The session's own advisor: `None` when the session's advisor was never set, `Some(None)` when it
@@ -116,10 +103,6 @@ pub(crate) fn read_session_advisor_model(
         })
         .optional()
 }
-
-/// The advisors a provider resolved, kept on each session's console state through the database
-/// writer.
-pub struct ConsoleStateAdvisors(pub Arc<DatabaseWriter>);
 
 impl SessionAdvisorStore for ConsoleStateAdvisors {
     /// Keeps the resolved advisor while the session has a directory row, so a purged session gains
@@ -254,4 +237,20 @@ pub fn read_session_auto_memory(
         })
         .optional()?;
     Ok(auto_memory.flatten())
+}
+fn advisor_statement(
+    sql: &'static str,
+    session_id: &SessionId,
+    advisor_model: Option<&str>,
+    updated_at: &str,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(sql),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session_id.text().as_str()),
+            nullable_text_binding("@advisorModel", advisor_model),
+            text_binding("@updatedAt", updated_at),
+        ]),
+        expected_row_count: None,
+    }
 }

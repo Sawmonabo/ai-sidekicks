@@ -25,6 +25,28 @@ use crate::driver::{
 /// The plan every test sign-in's identity token names.
 pub(crate) const TEST_PLAN: &str = "pro";
 
+/// An accounts reader resolving each account it holds to its Codex home, with `current` the
+/// provider's current account; an account in `api_keys` signs in with its pasted key, every other
+/// through `ChatGPT`.
+pub(crate) struct AccountHomes {
+    /// Each account's Codex home.
+    pub(crate) homes: HashMap<ProviderAccountId, PathBuf>,
+    /// The current account.
+    pub(crate) current: ProviderAccountId,
+    /// The key sealed for each account that signs in with a pasted API key.
+    pub(crate) api_keys: HashMap<ProviderAccountId, SecretString>,
+}
+
+/// What a hand sent the switching service up to its login, as [`answer_through_login`] met it.
+pub(crate) struct AnsweredHand {
+    /// The methods of the requests, in order.
+    pub(crate) methods: Vec<String>,
+    /// The login.
+    pub(crate) login: Value,
+    /// The account the service carried when the login came, before its answer.
+    pub(crate) carried_at_login: Option<ProviderAccountId>,
+}
+
 /// Writes into `codex_home` the `auth.json` Codex's `file` store keeps for a `ChatGPT` sign-in
 /// to `workspace` with `access_token`, its identity token naming [`TEST_PLAN`].
 pub(crate) fn write_sign_in(codex_home: &Path, workspace: &str, access_token: &str) {
@@ -48,26 +70,6 @@ pub(crate) fn write_sign_in(codex_home: &Path, workspace: &str, access_token: &s
 /// in their signature.
 pub(crate) fn compose_access_token(marker: &str) -> String {
     compose_jwt(&json!({"sub": marker, "exp": 4_102_444_800_i64}))
-}
-
-fn compose_jwt(claims: &Value) -> String {
-    format!(
-        "{}.{}.signature",
-        URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#),
-        URL_SAFE_NO_PAD.encode(claims.to_string())
-    )
-}
-
-/// An accounts reader resolving each account it holds to its Codex home, with `current` the
-/// provider's current account; an account in `api_keys` signs in with its pasted key, every other
-/// through `ChatGPT`.
-pub(crate) struct AccountHomes {
-    /// Each account's Codex home.
-    pub(crate) homes: HashMap<ProviderAccountId, PathBuf>,
-    /// The current account.
-    pub(crate) current: ProviderAccountId,
-    /// The key sealed for each account that signs in with a pasted API key.
-    pub(crate) api_keys: HashMap<ProviderAccountId, SecretString>,
 }
 
 impl AccountHomes {
@@ -137,16 +139,6 @@ impl ProviderAccountReader for AccountHomes {
     }
 }
 
-/// What a hand sent the switching service up to its login, as [`answer_through_login`] met it.
-pub(crate) struct AnsweredHand {
-    /// The methods of the requests, in order.
-    pub(crate) methods: Vec<String>,
-    /// The login.
-    pub(crate) login: Value,
-    /// The account the service carried when the login came, before its answer.
-    pub(crate) carried_at_login: Option<ProviderAccountId>,
-}
-
 /// Answers each request the switching service sends up to its login: a sign-out at once, and the
 /// login, answered or refused where `is_login_refused`, once it noted the account the service
 /// carried when the login came. Any other request before the login fails the test, an account
@@ -189,4 +181,12 @@ pub(crate) async fn answer_through_login(
             carried_at_login,
         };
     }
+}
+
+fn compose_jwt(claims: &Value) -> String {
+    format!(
+        "{}.{}.signature",
+        URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    )
 }

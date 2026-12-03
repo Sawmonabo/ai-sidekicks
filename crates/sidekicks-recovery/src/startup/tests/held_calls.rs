@@ -23,45 +23,15 @@ type Settles = Vec<(SessionId, HeldCallsSettle)>;
 // Each resumed session, in the order resumed, with the settles asked before its resume, sorted.
 type ResumesAfterSettles = Arc<Mutex<Vec<(SessionId, Settles)>>>;
 
-impl PassFixture {
-    // Moves `run_id`'s call `tool_call_id` to the background in `session_id`, with no close after.
-    async fn hold_in_background(&self, session_id: SessionId, run_id: RunId, tool_call_id: &str) {
-        self.append(
-            session_id,
-            json!({
-                "type": "agent.toolCall.backgrounded",
-                "payload": {"sessionId": session_id, "runId": run_id, "toolName": "Bash",
-                            "toolCallId": tool_call_id, "taskId": format!("task-of-{tool_call_id}"),
-                            "survivesRestart": true},
-            }),
-        )
-        .await;
-    }
-
-    // A new session whose one run completed on a binding of the first provider holding its
-    // conversation; answers the session and the run.
-    async fn resting_session(&self) -> (SessionId, RunId) {
-        let session_id = self.new_session();
-        let run_id = test_run_id();
-        insert_runs(&self.store.database, session_id, &[(run_id, "completed")]);
-        self.bind_resumable(run_id, 0).await;
-        (session_id, run_id)
-    }
-
-    // Closes `session_id`.
-    fn close_session(&self, session_id: SessionId) {
-        self.store
-            .database
-            .reader()
-            .execute(
-                "UPDATE sessions SET state = ?1 WHERE id = ?2",
-                params![
-                    <&'static str>::from(SessionState::Closed),
-                    session_id.text().as_str()
-                ],
-            )
-            .expect("the test closes the session");
-    }
+// What the person's Stop left over a session at rest holding a background call.
+#[derive(Clone, Copy, Debug)]
+enum HeldCallsIntent {
+    // A whole intent.
+    Whole,
+    // An intent naming another session.
+    NamingAnother,
+    // A whole intent over the session, closed.
+    WholeOverClosed,
 }
 
 // Four sessions each hold a call moved to the background with no close: one at rest, one with a
@@ -151,17 +121,6 @@ async fn a_held_call_settles_before_its_sessions_resume_and_a_closed_sessions_af
     assert_eq!(settled, every_session);
 }
 
-// What the person's Stop left over a session at rest holding a background call.
-#[derive(Clone, Copy, Debug)]
-enum HeldCallsIntent {
-    // A whole intent.
-    Whole,
-    // An intent naming another session.
-    NamingAnother,
-    // A whole intent over the session, closed.
-    WholeOverClosed,
-}
-
 // The pass settles a resting session's held calls by the intent it read: as the Stop left them
 // under a whole intent, as the restart left them where the intent names another session, and as
 // closed for a closed session whatever the intent. Killed by the intent ignored (the whole case
@@ -215,4 +174,45 @@ async fn the_pass_settles_held_calls_by_its_intent(
         .await;
 
     assert_eq!(*lock(&settled), vec![(resting, expected)]);
+}
+
+impl PassFixture {
+    // Moves `run_id`'s call `tool_call_id` to the background in `session_id`, with no close after.
+    async fn hold_in_background(&self, session_id: SessionId, run_id: RunId, tool_call_id: &str) {
+        self.append(
+            session_id,
+            json!({
+                "type": "agent.toolCall.backgrounded",
+                "payload": {"sessionId": session_id, "runId": run_id, "toolName": "Bash",
+                            "toolCallId": tool_call_id, "taskId": format!("task-of-{tool_call_id}"),
+                            "survivesRestart": true},
+            }),
+        )
+        .await;
+    }
+
+    // A new session whose one run completed on a binding of the first provider holding its
+    // conversation; answers the session and the run.
+    async fn resting_session(&self) -> (SessionId, RunId) {
+        let session_id = self.new_session();
+        let run_id = test_run_id();
+        insert_runs(&self.store.database, session_id, &[(run_id, "completed")]);
+        self.bind_resumable(run_id, 0).await;
+        (session_id, run_id)
+    }
+
+    // Closes `session_id`.
+    fn close_session(&self, session_id: SessionId) {
+        self.store
+            .database
+            .reader()
+            .execute(
+                "UPDATE sessions SET state = ?1 WHERE id = ?2",
+                params![
+                    <&'static str>::from(SessionState::Closed),
+                    session_id.text().as_str()
+                ],
+            )
+            .expect("the test closes the session");
+    }
 }

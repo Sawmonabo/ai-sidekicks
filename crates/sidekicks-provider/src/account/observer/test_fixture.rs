@@ -65,30 +65,6 @@ use crate::usage_delta_accountant::UsageAxisCounts;
 // A wall clock the test sets; nothing here arms its timer.
 pub(super) struct TestClock(Mutex<SystemTime>);
 
-impl TestClock {
-    pub(super) fn advance(&self, by: Duration) {
-        *lock(&self.0) += by;
-    }
-}
-
-impl WallClock for TestClock {
-    fn now(&self) -> SystemTime {
-        *lock(&self.0)
-    }
-
-    fn arm(&self, _instant: SystemTime) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    fn disarm(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    fn wait(&self) -> WallClockWait<'_> {
-        Box::pin(std::future::pending())
-    }
-}
-
 // Limits reads answering the scripted answers in turn, `None` a read that failed; with a gate, each
 // read tells `entered` and waits for a permit.
 #[derive(Default)]
@@ -100,130 +76,12 @@ pub(super) struct ScriptedLegs {
     pub(super) gate: Option<(Arc<Semaphore>, Arc<Notify>)>,
 }
 
-impl ScriptedLegs {
-    pub(super) fn answering(
-        answers: impl IntoIterator<Item = Option<ProviderObservation>>,
-    ) -> Self {
-        Self {
-            answers: Mutex::new(answers.into_iter().collect()),
-            ..Self::default()
-        }
-    }
-
-    pub(super) fn reads(&self) -> usize {
-        self.read_count.load(Ordering::SeqCst)
-    }
-}
-
-// What each scripted smallest turn spends.
-pub(super) fn turn_spend() -> WindowTurnSpend {
-    let count = |count| SafeInt::new(count);
-    WindowTurnSpend {
-        model_id: Some(FreeFormText::new("haiku".to_owned()).expect("a model id")),
-        speed: None,
-        input_tokens: count(395),
-        output_tokens: count(51),
-        cache_read_tokens: None,
-        cache_write_tokens: None,
-        reasoning_tokens: None,
-    }
-}
-
 // Smallest turns that each spend `turn_spend()`, counting the window starts and keeping each
 // token a limits read was handed.
 #[derive(Default)]
 pub(super) struct ScriptedTurns {
     window_starts: AtomicUsize,
     tokens_read: Mutex<Vec<String>>,
-}
-
-impl ScriptedTurns {
-    pub(super) fn window_starts(&self) -> usize {
-        self.window_starts.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn tokens_read(&self) -> Vec<String> {
-        lock(&self.tokens_read).clone()
-    }
-}
-
-impl ProviderWindowTurnLegs for ScriptedTurns {
-    fn start_window(
-        &self,
-        _provider_account_id: ProviderAccountId,
-        _folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>> {
-        self.window_starts.fetch_add(1, Ordering::SeqCst);
-        async { Ok(WindowTurnAnswer::Spent(vec![turn_spend()])) }.boxed()
-    }
-}
-
-impl ProviderTokenLimitsLegs for ScriptedTurns {
-    fn read_token_limits<'call>(
-        &'call self,
-        _provider_account_id: &'call ProviderAccountId,
-        _folders: &'call ProviderAccountFolders,
-        token: &'call SecretString,
-    ) -> BoxFuture<'call, Result<TokenLimitsReading, DriverError>> {
-        lock(&self.tokens_read).push(token.expose_secret().to_owned());
-        async {
-            Ok(TokenLimitsReading {
-                observation: ProviderObservation::Figures(figures()),
-                spend: Some(turn_spend()),
-            })
-        }
-        .boxed()
-    }
-}
-
-impl ProviderObserveLegs for ScriptedLegs {
-    fn observe(
-        &self,
-        _provider_account_id: ProviderAccountId,
-        _folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<ProviderObservation, DriverError>> {
-        async move {
-            self.read_count.fetch_add(1, Ordering::SeqCst);
-            let at_once = self.reading_now.fetch_add(1, Ordering::SeqCst) + 1;
-            self.most_at_once.fetch_max(at_once, Ordering::SeqCst);
-            if let Some((permits, entered)) = &self.gate {
-                entered.notify_one();
-                permits
-                    .acquire()
-                    .await
-                    .expect("the gate stays open")
-                    .forget();
-            }
-            self.reading_now.fetch_sub(1, Ordering::SeqCst);
-            let answer = lock(&self.answers)
-                .pop_front()
-                .unwrap_or(Some(ProviderObservation::Figures(figures())));
-            answer.ok_or_else(|| DriverError::from(AccountFoldersError::NotFound))
-        }
-        .boxed()
-    }
-
-    fn reads_one_at_a_time(&self) -> bool {
-        true
-    }
-
-    fn reads_at_turn_end(&self) -> bool {
-        true
-    }
-}
-
-// A read's figures that name one five-hour window and nothing of the account.
-pub(super) fn figures() -> ProviderAccountFigures {
-    ProviderAccountFigures {
-        windows: vec![ProviderQuotaWindow {
-            limit_id: "session".to_owned(),
-            window_mins: Some(300),
-            label: None,
-            used_percent: 40.0,
-            resets_at: None,
-        }],
-        ..ProviderAccountFigures::default()
-    }
 }
 
 // One set of quota windows the observer recorded, with its account.
@@ -237,121 +95,13 @@ pub(super) struct RecordedQuotaSets {
     partial: Mutex<Vec<RecordedQuotaSet>>,
 }
 
-impl RecordedQuotaSets {
-    pub(super) fn whole_sets(&self) -> Vec<RecordedQuotaSet> {
-        lock(&self.whole).clone()
-    }
-
-    pub(super) fn partial_sets(&self) -> Vec<RecordedQuotaSet> {
-        lock(&self.partial).clone()
-    }
-}
-
-impl UsageSink for RecordedQuotaSets {
-    fn record_metered(
-        &self,
-        _metered: MeteredUsage,
-    ) -> BoxFuture<'_, Result<Option<RecordedUsage>, Box<dyn Error + Send + Sync>>> {
-        async { Ok(None) }.boxed()
-    }
-
-    fn record_cost(
-        &self,
-        _request: PricedRequest,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async { Err("the recorded whole sets price no request".into()) }.boxed()
-    }
-
-    fn record_quota_windows(
-        &self,
-        _provider: ProviderId,
-        provider_account_id: ProviderAccountId,
-        windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.partial).push((provider_account_id, windows));
-        async { Ok(()) }.boxed()
-    }
-
-    fn record_whole_quota_windows(
-        &self,
-        _provider: ProviderId,
-        provider_account_id: ProviderAccountId,
-        windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.whole).push((provider_account_id, windows));
-        async { Ok(()) }.boxed()
-    }
-
-    fn read_prior_emitted(
-        &self,
-        _session_id: SessionId,
-        _thread_id: String,
-    ) -> BoxFuture<'_, Result<UsageAxisCounts, Box<dyn Error + Send + Sync>>> {
-        async { Ok(UsageAxisCounts::default()) }.boxed()
-    }
-
-    fn read_thread_speed_at(
-        &self,
-        _session_id: SessionId,
-        _at: sidekicks_contracts::wire::instant::WireInstant,
-    ) -> BoxFuture<'_, Result<Option<String>, Box<dyn Error + Send + Sync>>> {
-        async { Ok(None) }.boxed()
-    }
-
-    fn read_run_at(
-        &self,
-        _session_id: SessionId,
-        _at: sidekicks_contracts::wire::instant::WireInstant,
-    ) -> BoxFuture<
-        '_,
-        Result<Option<sidekicks_contracts::run::id::RunId>, Box<dyn Error + Send + Sync>>,
-    > {
-        async { Ok(None) }.boxed()
-    }
-}
-
 // Each notification the observer published, in order.
 #[derive(Default)]
 pub(super) struct RecordedNotifications(Mutex<Vec<ProviderAccountNotification>>);
 
-impl RecordedNotifications {
-    pub(super) fn published(&self) -> Vec<ProviderAccountNotification> {
-        lock(&self.0).clone()
-    }
-}
-
-impl ProviderAccountNotificationPublisher for RecordedNotifications {
-    fn publish(&self, notification: ProviderAccountNotification) {
-        lock(&self.0).push(notification);
-    }
-}
-
 // Each request handed to the repricing, its provider and account.
 #[derive(Default)]
 pub(super) struct RecordedHeldRequests(Mutex<Vec<(ProviderId, ProviderAccountId)>>);
-
-impl RecordedHeldRequests {
-    pub(super) fn handed_over(&self) -> Vec<(ProviderId, ProviderAccountId)> {
-        lock(&self.0).clone()
-    }
-}
-
-impl RequestHeldListener for RecordedHeldRequests {
-    fn request_held(
-        &self,
-        held: HeldRequest,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.0).push((held.key.provider, held.key.account_id));
-        async { Ok(()) }.boxed()
-    }
-
-    fn sessionless_requests_held(
-        &self,
-        _requests: Vec<SessionlessRequest>,
-    ) -> BoxFuture<'_, Result<Vec<SessionlessOutcome>, Box<dyn Error + Send + Sync>>> {
-        unreachable!("the observer writes its own rows no session owns")
-    }
-}
 
 // Whether a turn reads as live on every account, and a run's end a test has happen once, inside
 // the next check that finds a turn live, after that check read it as live.
@@ -361,79 +111,9 @@ pub(super) struct TestLiveTurns {
     pub(super) run_end_during_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-impl AccountLiveTurns for TestLiveTurns {
-    fn sessions_with_live_turns(&self, _provider_account_id: &ProviderAccountId) -> Vec<SessionId> {
-        if !self.is_live.load(Ordering::SeqCst) {
-            return Vec::new();
-        }
-        let run_end = lock(&self.run_end_during_check).take();
-        if let Some(run_end) = run_end {
-            run_end();
-        }
-        vec![new_session_id()]
-    }
-}
-
 // An accounts reader answering each registered account's folders as the daemon's own reader does,
 // with no look at whether its home stands.
 struct HomeFolders(Arc<ProviderAccountRegistry>);
-
-impl ProviderAccountReader for HomeFolders {
-    fn resolve_account_folders(
-        &self,
-        provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<ProviderAccountFolders, AccountFoldersError>> {
-        async move {
-            let account = self
-                .0
-                .read(provider_account_id)
-                .await
-                .map_err(|_unregistered| AccountFoldersError::NotFound)?;
-            Ok(credential_home_folders(
-                &account.provider,
-                &account.credential_home,
-            ))
-        }
-        .boxed()
-    }
-
-    fn current_account(
-        &self,
-        _provider_id: ProviderId,
-    ) -> BoxFuture<'_, Result<CurrentProviderAccount, Box<dyn Error + Send + Sync>>> {
-        async { Err("no current account in the observer's tests".into()) }.boxed()
-    }
-
-    fn read_credential_generation(
-        &self,
-        _provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<CredentialGeneration, Box<dyn Error + Send + Sync>>> {
-        async { Err("no generation in the observer's tests".into()) }.boxed()
-    }
-
-    fn read_observed_auth_mode(
-        &self,
-
-        _provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<Option<ProviderAuthMode>, Box<dyn Error + Send + Sync>>> {
-        async { Ok(None) }.boxed()
-    }
-
-    fn read_sealed_token(
-        &self,
-        _provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Result<Option<SecretString>, Box<dyn Error + Send + Sync>>> {
-        async { Ok(None) }.boxed()
-    }
-}
-
-pub(super) fn claude() -> ProviderId {
-    ProviderId::new("claude".to_owned()).expect("the Claude Code provider id")
-}
-
-pub(super) fn codex() -> ProviderId {
-    ProviderId::new("codex".to_owned()).expect("the Codex provider id")
-}
 
 pub(super) struct Fixture {
     pub(super) registry: Arc<ProviderAccountRegistry>,
@@ -596,6 +276,326 @@ impl Fixture {
             .await
             .expect("the account is observed")
     }
+}
+
+impl TestClock {
+    pub(super) fn advance(&self, by: Duration) {
+        *lock(&self.0) += by;
+    }
+}
+
+impl WallClock for TestClock {
+    fn now(&self) -> SystemTime {
+        *lock(&self.0)
+    }
+
+    fn arm(&self, _instant: SystemTime) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn disarm(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn wait(&self) -> WallClockWait<'_> {
+        Box::pin(std::future::pending())
+    }
+}
+
+impl ScriptedLegs {
+    pub(super) fn answering(
+        answers: impl IntoIterator<Item = Option<ProviderObservation>>,
+    ) -> Self {
+        Self {
+            answers: Mutex::new(answers.into_iter().collect()),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn reads(&self) -> usize {
+        self.read_count.load(Ordering::SeqCst)
+    }
+}
+
+// What each scripted smallest turn spends.
+pub(super) fn turn_spend() -> WindowTurnSpend {
+    let count = |count| SafeInt::new(count);
+    WindowTurnSpend {
+        model_id: Some(FreeFormText::new("haiku".to_owned()).expect("a model id")),
+        speed: None,
+        input_tokens: count(395),
+        output_tokens: count(51),
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        reasoning_tokens: None,
+    }
+}
+
+impl ScriptedTurns {
+    pub(super) fn window_starts(&self) -> usize {
+        self.window_starts.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn tokens_read(&self) -> Vec<String> {
+        lock(&self.tokens_read).clone()
+    }
+}
+
+impl ProviderWindowTurnLegs for ScriptedTurns {
+    fn start_window(
+        &self,
+        _provider_account_id: ProviderAccountId,
+        _folders: ProviderAccountFolders,
+    ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>> {
+        self.window_starts.fetch_add(1, Ordering::SeqCst);
+        async { Ok(WindowTurnAnswer::Spent(vec![turn_spend()])) }.boxed()
+    }
+}
+
+impl ProviderTokenLimitsLegs for ScriptedTurns {
+    fn read_token_limits<'call>(
+        &'call self,
+        _provider_account_id: &'call ProviderAccountId,
+        _folders: &'call ProviderAccountFolders,
+        token: &'call SecretString,
+    ) -> BoxFuture<'call, Result<TokenLimitsReading, DriverError>> {
+        lock(&self.tokens_read).push(token.expose_secret().to_owned());
+        async {
+            Ok(TokenLimitsReading {
+                observation: ProviderObservation::Figures(figures()),
+                spend: Some(turn_spend()),
+            })
+        }
+        .boxed()
+    }
+}
+
+impl ProviderObserveLegs for ScriptedLegs {
+    fn observe(
+        &self,
+        _provider_account_id: ProviderAccountId,
+        _folders: ProviderAccountFolders,
+    ) -> BoxFuture<'_, Result<ProviderObservation, DriverError>> {
+        async move {
+            self.read_count.fetch_add(1, Ordering::SeqCst);
+            let at_once = self.reading_now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_at_once.fetch_max(at_once, Ordering::SeqCst);
+            if let Some((permits, entered)) = &self.gate {
+                entered.notify_one();
+                permits
+                    .acquire()
+                    .await
+                    .expect("the gate stays open")
+                    .forget();
+            }
+            self.reading_now.fetch_sub(1, Ordering::SeqCst);
+            let answer = lock(&self.answers)
+                .pop_front()
+                .unwrap_or(Some(ProviderObservation::Figures(figures())));
+            answer.ok_or_else(|| DriverError::from(AccountFoldersError::NotFound))
+        }
+        .boxed()
+    }
+
+    fn reads_one_at_a_time(&self) -> bool {
+        true
+    }
+
+    fn reads_at_turn_end(&self) -> bool {
+        true
+    }
+}
+
+// A read's figures that name one five-hour window and nothing of the account.
+pub(super) fn figures() -> ProviderAccountFigures {
+    ProviderAccountFigures {
+        windows: vec![ProviderQuotaWindow {
+            limit_id: "session".to_owned(),
+            window_mins: Some(300),
+            label: None,
+            used_percent: 40.0,
+            resets_at: None,
+        }],
+        ..ProviderAccountFigures::default()
+    }
+}
+
+impl RecordedQuotaSets {
+    pub(super) fn whole_sets(&self) -> Vec<RecordedQuotaSet> {
+        lock(&self.whole).clone()
+    }
+
+    pub(super) fn partial_sets(&self) -> Vec<RecordedQuotaSet> {
+        lock(&self.partial).clone()
+    }
+}
+
+impl UsageSink for RecordedQuotaSets {
+    fn record_metered(
+        &self,
+        _metered: MeteredUsage,
+    ) -> BoxFuture<'_, Result<Option<RecordedUsage>, Box<dyn Error + Send + Sync>>> {
+        async { Ok(None) }.boxed()
+    }
+
+    fn record_cost(
+        &self,
+        _request: PricedRequest,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        async { Err("the recorded whole sets price no request".into()) }.boxed()
+    }
+
+    fn record_quota_windows(
+        &self,
+        _provider: ProviderId,
+        provider_account_id: ProviderAccountId,
+        windows: Vec<ProviderQuotaWindow>,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        lock(&self.partial).push((provider_account_id, windows));
+        async { Ok(()) }.boxed()
+    }
+
+    fn record_whole_quota_windows(
+        &self,
+        _provider: ProviderId,
+        provider_account_id: ProviderAccountId,
+        windows: Vec<ProviderQuotaWindow>,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        lock(&self.whole).push((provider_account_id, windows));
+        async { Ok(()) }.boxed()
+    }
+
+    fn read_prior_emitted(
+        &self,
+        _session_id: SessionId,
+        _thread_id: String,
+    ) -> BoxFuture<'_, Result<UsageAxisCounts, Box<dyn Error + Send + Sync>>> {
+        async { Ok(UsageAxisCounts::default()) }.boxed()
+    }
+
+    fn read_thread_speed_at(
+        &self,
+        _session_id: SessionId,
+        _at: sidekicks_contracts::wire::instant::WireInstant,
+    ) -> BoxFuture<'_, Result<Option<String>, Box<dyn Error + Send + Sync>>> {
+        async { Ok(None) }.boxed()
+    }
+
+    fn read_run_at(
+        &self,
+        _session_id: SessionId,
+        _at: sidekicks_contracts::wire::instant::WireInstant,
+    ) -> BoxFuture<
+        '_,
+        Result<Option<sidekicks_contracts::run::id::RunId>, Box<dyn Error + Send + Sync>>,
+    > {
+        async { Ok(None) }.boxed()
+    }
+}
+
+impl RecordedNotifications {
+    pub(super) fn published(&self) -> Vec<ProviderAccountNotification> {
+        lock(&self.0).clone()
+    }
+}
+
+impl ProviderAccountNotificationPublisher for RecordedNotifications {
+    fn publish(&self, notification: ProviderAccountNotification) {
+        lock(&self.0).push(notification);
+    }
+}
+
+impl RecordedHeldRequests {
+    pub(super) fn handed_over(&self) -> Vec<(ProviderId, ProviderAccountId)> {
+        lock(&self.0).clone()
+    }
+}
+
+impl RequestHeldListener for RecordedHeldRequests {
+    fn request_held(
+        &self,
+        held: HeldRequest,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        lock(&self.0).push((held.key.provider, held.key.account_id));
+        async { Ok(()) }.boxed()
+    }
+
+    fn sessionless_requests_held(
+        &self,
+        _requests: Vec<SessionlessRequest>,
+    ) -> BoxFuture<'_, Result<Vec<SessionlessOutcome>, Box<dyn Error + Send + Sync>>> {
+        unreachable!("the observer writes its own rows no session owns")
+    }
+}
+
+impl AccountLiveTurns for TestLiveTurns {
+    fn sessions_with_live_turns(&self, _provider_account_id: &ProviderAccountId) -> Vec<SessionId> {
+        if !self.is_live.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let run_end = lock(&self.run_end_during_check).take();
+        if let Some(run_end) = run_end {
+            run_end();
+        }
+        vec![new_session_id()]
+    }
+}
+
+impl ProviderAccountReader for HomeFolders {
+    fn resolve_account_folders(
+        &self,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<ProviderAccountFolders, AccountFoldersError>> {
+        async move {
+            let account = self
+                .0
+                .read(provider_account_id)
+                .await
+                .map_err(|_unregistered| AccountFoldersError::NotFound)?;
+            Ok(credential_home_folders(
+                &account.provider,
+                &account.credential_home,
+            ))
+        }
+        .boxed()
+    }
+
+    fn current_account(
+        &self,
+        _provider_id: ProviderId,
+    ) -> BoxFuture<'_, Result<CurrentProviderAccount, Box<dyn Error + Send + Sync>>> {
+        async { Err("no current account in the observer's tests".into()) }.boxed()
+    }
+
+    fn read_credential_generation(
+        &self,
+        _provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<CredentialGeneration, Box<dyn Error + Send + Sync>>> {
+        async { Err("no generation in the observer's tests".into()) }.boxed()
+    }
+
+    fn read_observed_auth_mode(
+        &self,
+
+        _provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<Option<ProviderAuthMode>, Box<dyn Error + Send + Sync>>> {
+        async { Ok(None) }.boxed()
+    }
+
+    fn read_sealed_token(
+        &self,
+        _provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<Option<SecretString>, Box<dyn Error + Send + Sync>>> {
+        async { Ok(None) }.boxed()
+    }
+}
+
+pub(super) fn claude() -> ProviderId {
+    ProviderId::new("claude".to_owned()).expect("the Claude Code provider id")
+}
+
+pub(super) fn codex() -> ProviderId {
+    ProviderId::new("codex".to_owned()).expect("the Codex provider id")
 }
 
 // Each usage row of `account`: its session and the generation it was charged to.

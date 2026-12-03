@@ -47,6 +47,42 @@ pub(crate) struct CodexModelWindow {
     pub(crate) auto_compact_token_limit: Option<u64>,
 }
 
+/// Each model's windows by its slug.
+pub(crate) type CodexModelWindows = HashMap<String, CodexModelWindow>;
+
+/// One read of a home's catalog: the dump as Codex printed it and each model's windows in it.
+#[derive(Clone)]
+pub(crate) struct CodexCatalogReading {
+    /// The dump, as `codex debug models` printed it.
+    pub(crate) dump: Arc<str>,
+    /// Each model's windows the dump gives.
+    pub(crate) windows: Arc<CodexModelWindows>,
+}
+
+/// The windows each Codex home's catalog last gave, kept for the build that printed them.
+pub(crate) struct CodexModelWindowCache {
+    /// Never held across an await.
+    readings: Mutex<HashMap<PathBuf, CachedModelWindows>>,
+    compaction_limits: Arc<CodexCompactionLimits>,
+}
+
+struct CachedModelWindows {
+    provider_version: String,
+    windows: Arc<CodexModelWindows>,
+}
+
+/// A catalog row left out of the windows, named by its slug when one could be read.
+struct RejectedModelRow {
+    slug: Option<String>,
+    detail: String,
+}
+
+/// One dump read: each model's windows by slug, and the rows that could not be read.
+struct ModelWindowReading {
+    windows: CodexModelWindows,
+    rejected_rows: Vec<RejectedModelRow>,
+}
+
 impl CodexModelWindow {
     /// The whole window a conversation runs, as Codex resolves it: `requested` within the
     /// largest, else the default, else the largest.
@@ -87,30 +123,6 @@ impl CodexModelWindow {
         };
         (max_context_window > context_window).then_some(max_context_window)
     }
-}
-
-/// Each model's windows by its slug.
-pub(crate) type CodexModelWindows = HashMap<String, CodexModelWindow>;
-
-/// One read of a home's catalog: the dump as Codex printed it and each model's windows in it.
-#[derive(Clone)]
-pub(crate) struct CodexCatalogReading {
-    /// The dump, as `codex debug models` printed it.
-    pub(crate) dump: Arc<str>,
-    /// Each model's windows the dump gives.
-    pub(crate) windows: Arc<CodexModelWindows>,
-}
-
-/// The windows each Codex home's catalog last gave, kept for the build that printed them.
-pub(crate) struct CodexModelWindowCache {
-    /// Never held across an await.
-    readings: Mutex<HashMap<PathBuf, CachedModelWindows>>,
-    compaction_limits: Arc<CodexCompactionLimits>,
-}
-
-struct CachedModelWindows {
-    provider_version: String,
-    windows: Arc<CodexModelWindows>,
 }
 
 impl CodexModelWindowCache {
@@ -174,18 +186,6 @@ impl CodexModelWindowCache {
         );
         windows
     }
-}
-
-/// A catalog row left out of the windows, named by its slug when one could be read.
-struct RejectedModelRow {
-    slug: Option<String>,
-    detail: String,
-}
-
-/// One dump read: each model's windows by slug, and the rows that could not be read.
-struct ModelWindowReading {
-    windows: CodexModelWindows,
-    rejected_rows: Vec<RejectedModelRow>,
 }
 
 /// Each model's windows from the service's own catalog dump, as `codex debug models` printed it

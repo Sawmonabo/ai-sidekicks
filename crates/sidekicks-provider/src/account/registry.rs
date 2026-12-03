@@ -42,6 +42,7 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
+use self::record::{query_accounts, query_registered_account};
 use crate::account::credential_home::marks::{clear_minted_mark, mark_minted};
 use crate::account::credential_home::{
     ACCOUNT_SIGN_OUT_BOUND, CredentialHome, create_credential_home, remove_unadmitted_home,
@@ -54,8 +55,6 @@ mod health;
 pub(crate) mod read_hold;
 pub mod record;
 pub mod removal;
-
-use self::record::{query_accounts, query_registered_account};
 
 /// The statements the account plane prepares on a read connection: every account, a provider's
 /// accounts, one account, every account id with its removal intent, the workflow runs waiting on
@@ -164,23 +163,6 @@ pub struct MintedAccount {
     home: CredentialHome,
 }
 
-impl MintedAccount {
-    /// The account's minted id.
-    pub fn account_id(&self) -> &ProviderAccountId {
-        &self.account_id
-    }
-
-    /// The provider the account signs in to.
-    pub fn provider(&self) -> &ProviderId {
-        &self.provider
-    }
-
-    /// The home its sign-in runs in.
-    pub fn home(&self) -> &CredentialHome {
-        &self.home
-    }
-}
-
 /// One observation of an account's health: the state and when it was seen, always together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HealthObservation {
@@ -275,23 +257,6 @@ pub struct RegisteredAccount {
     pub memory_import: Option<ProviderAccountMemoryImportOutcome>,
 }
 
-impl RegisteredAccount {
-    /// Whether the account signs in with a pasted token or API key, which cannot refresh itself
-    /// and is replaced only by pasting a new one; an unrecognized or unobserved mode is not.
-    pub fn has_pasted_credential(&self) -> bool {
-        match self.observed_auth_mode {
-            Some(ProviderAuthMode::OauthToken | ProviderAuthMode::ApiKey) => true,
-            Some(
-                ProviderAuthMode::OauthSubscription
-                | ProviderAuthMode::External
-                | ProviderAuthMode::None
-                | ProviderAuthMode::Unknown,
-            )
-            | None => false,
-        }
-    }
-}
-
 /// The registry of provider accounts, over the daemon's read connections and its one writer; it
 /// holds no write handle of its own.
 pub struct ProviderAccountRegistry {
@@ -300,6 +265,11 @@ pub struct ProviderAccountRegistry {
     data_folder: PathBuf,
     observed_auth_modes: Arc<ObservedAuthModes>,
 }
+
+/// A stored value its type refuses: a damaged row, never a caller's input.
+#[derive(Debug, thiserror::Error)]
+#[error("the stored {0} is not valid")]
+pub(crate) struct StoredValueRefused(pub(crate) &'static str);
 
 impl ProviderAccountRegistry {
     /// A registry reading through `reads`, writing through `writer`, and minting homes under
@@ -649,6 +619,40 @@ impl ProviderAccountRegistry {
     }
 }
 
+impl RegisteredAccount {
+    /// Whether the account signs in with a pasted token or API key, which cannot refresh itself
+    /// and is replaced only by pasting a new one; an unrecognized or unobserved mode is not.
+    pub fn has_pasted_credential(&self) -> bool {
+        match self.observed_auth_mode {
+            Some(ProviderAuthMode::OauthToken | ProviderAuthMode::ApiKey) => true,
+            Some(
+                ProviderAuthMode::OauthSubscription
+                | ProviderAuthMode::External
+                | ProviderAuthMode::None
+                | ProviderAuthMode::Unknown,
+            )
+            | None => false,
+        }
+    }
+}
+
+impl MintedAccount {
+    /// The account's minted id.
+    pub fn account_id(&self) -> &ProviderAccountId {
+        &self.account_id
+    }
+
+    /// The provider the account signs in to.
+    pub fn provider(&self) -> &ProviderId {
+        &self.provider
+    }
+
+    /// The home its sign-in runs in.
+    pub fn home(&self) -> &CredentialHome {
+        &self.home
+    }
+}
+
 // A statement that matched no registered account, or the write's own failure.
 pub(super) fn refusal_or_failure(error: WriteError) -> ProviderAccountRegistryError {
     if error.refused_statement_index().is_some() {
@@ -705,11 +709,6 @@ pub fn credential_generation(index: usize, stored: i64) -> rusqlite::Result<Cred
             )
         })
 }
-
-/// A stored value its type refuses: a damaged row, never a caller's input.
-#[derive(Debug, thiserror::Error)]
-#[error("the stored {0} is not valid")]
-pub(crate) struct StoredValueRefused(pub(crate) &'static str);
 
 /// A registry over the test `database` with homes minted under `data_folder`, and the writer it
 /// shares, for the account tests here and in the crates above.

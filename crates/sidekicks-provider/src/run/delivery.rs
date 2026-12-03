@@ -238,30 +238,6 @@ pub enum InboundDelivery<'key> {
     },
 }
 
-impl InboundDelivery<'_> {
-    /// The delivery's kind as a diagnostic names it.
-    pub(crate) fn kind_name(&self) -> &'static str {
-        match self {
-            Self::TurnBoundary { .. } => "turnBoundary",
-            Self::TurnSteered { .. } => "turnSteered",
-            Self::RunLifecycle { .. } => "runLifecycle",
-            Self::RunContinued { .. } => "runContinued",
-            Self::ChildRun { .. } => "childRun",
-            Self::ChildRunParentCorrected { .. } => "childRunParentCorrected",
-            Self::RunMarker { .. } => "runMarker",
-            Self::LiveRunState { .. } => "liveRunState",
-            Self::ThinkingUpdate { .. } => "thinkingUpdate",
-            Self::SessionNotice { .. } => "sessionNotice",
-            Self::SessionEvent { .. } => "sessionEvent",
-            Self::MachineEvent { .. } => "machineEvent",
-            Self::PermissionAsk { .. } => "permissionAsk",
-            Self::SessionRow { .. } => "sessionRow",
-            Self::AfterRunRow { .. } => "afterRunRow",
-            Self::UnstampedRow { .. } => "unstampedRow",
-        }
-    }
-}
-
 /// Why a delivery was absorbed: it came from before an undo's cut, its run had already ended, or
 /// it reported a pause or a turn under way that a resume had already moved past.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,23 +314,6 @@ pub struct RunSetupRefusal {
     pub is_posture_rejection: bool,
 }
 
-impl InboundOutcome {
-    /// The id of the event a delivery was written as; `None` where nothing was written.
-    pub fn event_id(&self) -> Option<&FreeFormText<EVENT_FIELD_MAX_LEN>> {
-        match self {
-            Self::Appended { event_id } | Self::AppendedStamped { event_id, .. } => Some(event_id),
-            Self::TurnOpened
-            | Self::Transitioned { .. }
-            | Self::ChildRunStarted { .. }
-            | Self::ChildRunRefused { .. }
-            | Self::Published
-            | Self::AskAdmitted
-            | Self::Absorbed { .. }
-            | Self::NotSentByPerson => None,
-        }
-    }
-}
-
 /// A marker a provider reports on a live run, which changes no state; the engine reads the run's
 /// session and version when it records it. A turn's start is no marker: the engine numbers it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -375,17 +334,6 @@ pub enum RunMarker {
         /// The provider's reason, where it sent one.
         reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
-}
-
-impl RunMarker {
-    /// The run the marker is on.
-    pub fn run_id(&self) -> RunId {
-        match self {
-            Self::ProviderInitialized { run_id, .. } | Self::WorkerShuttingDown { run_id, .. } => {
-                *run_id
-            }
-        }
-    }
 }
 
 // Declares the rows a late delivery may carry, each the registered event whose payload takes the
@@ -529,6 +477,83 @@ pub enum SessionScopedRow {
     GoalCleared(SessionGoalClearedPayload),
 }
 
+/// A row about the machine rather than a session, on no binding: an account's quota reading, which
+/// carries the account's credential generation and is filed under the machine's sentinel session.
+#[derive(Debug)]
+pub enum MachineScopedRow {
+    /// `usage.rateLimit.updated`.
+    UsageRateLimitUpdated(UsageRateLimitUpdatedPayload),
+}
+
+/// Stamps a payload's source pair with `source` and answers the pair it took; a payload that
+/// carries its own pair, where its provider named the run position it belongs to, keeps it. Epochs
+/// are run-local, so a stamp on a row that names no run fails that row's draft.
+pub fn stamp(
+    source_epoch: &mut Option<SourceEpoch>,
+    source_position: &mut Option<SourcePosition>,
+    source: Option<EpochPosition>,
+) -> Option<EpochPosition> {
+    if let (Some(epoch), Some(position)) = (*source_epoch, *source_position) {
+        return Some(EpochPosition { epoch, position });
+    }
+    let source = source?;
+    *source_epoch = Some(source.epoch);
+    *source_position = Some(source.position);
+    Some(source)
+}
+
+impl InboundDelivery<'_> {
+    /// The delivery's kind as a diagnostic names it.
+    pub(crate) fn kind_name(&self) -> &'static str {
+        match self {
+            Self::TurnBoundary { .. } => "turnBoundary",
+            Self::TurnSteered { .. } => "turnSteered",
+            Self::RunLifecycle { .. } => "runLifecycle",
+            Self::RunContinued { .. } => "runContinued",
+            Self::ChildRun { .. } => "childRun",
+            Self::ChildRunParentCorrected { .. } => "childRunParentCorrected",
+            Self::RunMarker { .. } => "runMarker",
+            Self::LiveRunState { .. } => "liveRunState",
+            Self::ThinkingUpdate { .. } => "thinkingUpdate",
+            Self::SessionNotice { .. } => "sessionNotice",
+            Self::SessionEvent { .. } => "sessionEvent",
+            Self::MachineEvent { .. } => "machineEvent",
+            Self::PermissionAsk { .. } => "permissionAsk",
+            Self::SessionRow { .. } => "sessionRow",
+            Self::AfterRunRow { .. } => "afterRunRow",
+            Self::UnstampedRow { .. } => "unstampedRow",
+        }
+    }
+}
+
+impl InboundOutcome {
+    /// The id of the event a delivery was written as; `None` where nothing was written.
+    pub fn event_id(&self) -> Option<&FreeFormText<EVENT_FIELD_MAX_LEN>> {
+        match self {
+            Self::Appended { event_id } | Self::AppendedStamped { event_id, .. } => Some(event_id),
+            Self::TurnOpened
+            | Self::Transitioned { .. }
+            | Self::ChildRunStarted { .. }
+            | Self::ChildRunRefused { .. }
+            | Self::Published
+            | Self::AskAdmitted
+            | Self::Absorbed { .. }
+            | Self::NotSentByPerson => None,
+        }
+    }
+}
+
+impl RunMarker {
+    /// The run the marker is on.
+    pub fn run_id(&self) -> RunId {
+        match self {
+            Self::ProviderInitialized { run_id, .. } | Self::WorkerShuttingDown { run_id, .. } => {
+                *run_id
+            }
+        }
+    }
+}
+
 impl SessionScopedRow {
     /// The row's session, the events written before its last in the same write, in order, and
     /// its last event.
@@ -578,14 +603,6 @@ impl SessionScopedRow {
     }
 }
 
-/// A row about the machine rather than a session, on no binding: an account's quota reading, which
-/// carries the account's credential generation and is filed under the machine's sentinel session.
-#[derive(Debug)]
-pub enum MachineScopedRow {
-    /// `usage.rateLimit.updated`.
-    UsageRateLimitUpdated(UsageRateLimitUpdatedPayload),
-}
-
 impl MachineScopedRow {
     /// The sentinel session the row is filed under, and its event.
     pub fn into_event(self) -> (SessionId, SessionEvent) {
@@ -596,21 +613,4 @@ impl MachineScopedRow {
             ),
         }
     }
-}
-
-/// Stamps a payload's source pair with `source` and answers the pair it took; a payload that
-/// carries its own pair, where its provider named the run position it belongs to, keeps it. Epochs
-/// are run-local, so a stamp on a row that names no run fails that row's draft.
-pub fn stamp(
-    source_epoch: &mut Option<SourceEpoch>,
-    source_position: &mut Option<SourcePosition>,
-    source: Option<EpochPosition>,
-) -> Option<EpochPosition> {
-    if let (Some(epoch), Some(position)) = (*source_epoch, *source_position) {
-        return Some(EpochPosition { epoch, position });
-    }
-    let source = source?;
-    *source_epoch = Some(source.epoch);
-    *source_position = Some(source.position);
-    Some(source)
 }

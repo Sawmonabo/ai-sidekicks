@@ -24,11 +24,6 @@ use crate::pricing::store::{HeldPriceList, PriceListConfig};
 const SEED_COPY: &[u8] =
     br#"{"m1": {"input_cost_per_token": 3e-06}, "seed-only": {"input_cost_per_token": 2e-06}}"#;
 
-// The built-in copy the tests' list starts from: `m1` and `seed-only`.
-fn test_seed() -> Vec<u8> {
-    SEED_COPY.to_vec()
-}
-
 // One answer the list's server gives, in the order the test scripts them.
 struct ScriptedAnswer {
     status: StatusCode,
@@ -59,26 +54,6 @@ impl ListServer {
     pub(crate) fn if_none_match(&self) -> Vec<Option<String>> {
         lock(&self.if_none_match).clone()
     }
-}
-
-async fn answer(State(server): State<Arc<ListServer>>, headers: HeaderMap) -> Response {
-    let if_none_match = headers.get(header::IF_NONE_MATCH).map(|value| {
-        value
-            .to_str()
-            .expect("the tag sent is visible ASCII")
-            .to_owned()
-    });
-    lock(&server.if_none_match).push(if_none_match);
-    let answer = lock(&server.answers)
-        .pop_front()
-        .expect("the test scripted an answer for each request");
-    let mut response = (answer.status, answer.body).into_response();
-    if let Some(etag) = answer.etag {
-        response
-            .headers_mut()
-            .insert(header::ETAG, HeaderValue::from_static(etag));
-    }
-    response
 }
 
 /// Serves `server` on a loopback port and answers the list's address on it.
@@ -138,4 +113,29 @@ pub(crate) async fn started_list(
     )
     .await;
     (price_list, server)
+}
+
+async fn answer(State(server): State<Arc<ListServer>>, headers: HeaderMap) -> Response {
+    let if_none_match = headers.get(header::IF_NONE_MATCH).map(|value| {
+        value
+            .to_str()
+            .expect("the tag sent is visible ASCII")
+            .to_owned()
+    });
+    lock(&server.if_none_match).push(if_none_match);
+    let answer = lock(&server.answers)
+        .pop_front()
+        .expect("the test scripted an answer for each request");
+    let mut response = (answer.status, answer.body).into_response();
+    if let Some(etag) = answer.etag {
+        response
+            .headers_mut()
+            .insert(header::ETAG, HeaderValue::from_static(etag));
+    }
+    response
+}
+
+// The built-in copy the tests' list starts from: `m1` and `seed-only`.
+fn test_seed() -> Vec<u8> {
+    SEED_COPY.to_vec()
 }

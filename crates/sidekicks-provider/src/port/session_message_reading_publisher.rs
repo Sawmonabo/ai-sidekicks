@@ -7,13 +7,6 @@
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 
-/// The session message readings' intake, registered through a `PortRegistration`. It never blocks
-/// or fails back into the provider's stream.
-pub trait SessionMessageReadingPublisher: Send + Sync {
-    /// Takes one reading.
-    fn publish(&self, reading: SessionMessageReading);
-}
-
 /// One thing the provider told of a message between sessions, each message named by the id the
 /// provider gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,4 +119,11 @@ pub struct SessionFarReply {
     pub hop_chain: Vec<String>,
     /// The sending session's name, where it has one.
     pub from_name: Option<String>,
+}
+
+/// The session message readings' intake, registered through a `PortRegistration`. It never blocks
+/// or fails back into the provider's stream.
+pub trait SessionMessageReadingPublisher: Send + Sync {
+    /// Takes one reading.
+    fn publish(&self, reading: SessionMessageReading);
 }

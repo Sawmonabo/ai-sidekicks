@@ -4,9 +4,6 @@
 //! `ScriptedService`, its frames and asks routed as a dialed one's are, a former daemon's service
 //! kept in a home's record, and the stand-in Codex service a test program runs as itself.
 
-mod answers;
-mod stand_in;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,19 +42,6 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::task::TaskTracker;
 
-#[cfg(test)]
-pub(crate) use self::answers::STAND_IN_CODEX;
-pub(crate) use self::answers::{StandInReplies, answer_as_codex_service};
-#[cfg(test)]
-pub(crate) use self::stand_in::{
-    CODEX_HOME_NAME, CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME, LAUNCH_ARGUMENTS_FILE,
-    ProgramPerHome, STOP_IGNORED_NAME, StandInLaunches, WRITER_LET_GO_NAME, read_tree,
-    request_record,
-};
-pub use self::stand_in::{
-    CodexServiceScript, CodexServiceStandIn, CodexServicesBeside, RESUMED_TURN_NAME,
-    serve_as_codex_service_stand_in, stand_in_codex_service, write_codex_service_script,
-};
 use crate::command::askpass::command_askpass_program_path;
 use crate::command::channel::command_channel_root;
 use crate::command::waiting_checks::SystemInputWaitReader;
@@ -107,6 +91,23 @@ use crate::spawned_version::ResolvedProviderExecutable;
 #[cfg(test)]
 use crate::spawned_version::{SpawnedProviderVersionReading, parse_cli_version_report};
 
+mod answers;
+mod stand_in;
+
+#[cfg(test)]
+pub(crate) use self::answers::STAND_IN_CODEX;
+pub(crate) use self::answers::{StandInReplies, answer_as_codex_service};
+#[cfg(test)]
+pub(crate) use self::stand_in::{
+    CODEX_HOME_NAME, CONVERSATION_WRITERS_NAME, HANG_UP_GRACE_NAME, LAUNCH_ARGUMENTS_FILE,
+    ProgramPerHome, STOP_IGNORED_NAME, StandInLaunches, WRITER_LET_GO_NAME, read_tree,
+    request_record,
+};
+pub use self::stand_in::{
+    CodexServiceScript, CodexServiceStandIn, CodexServicesBeside, RESUMED_TURN_NAME,
+    serve_as_codex_service_stand_in, stand_in_codex_service, write_codex_service_script,
+};
+
 /// Whether the test services' daemon runs the hook mode a hook command starts: the tests' program
 /// runs none, so a terminal service starts, and is answered, with no hooks.
 pub(super) const TEST_DISPATCHES_HOOK_MODE: bool = false;
@@ -133,6 +134,37 @@ pub struct ScriptedCodexService {
     /// What the service runs on, the conversations its sessions moved off among them.
     pub(crate) dependencies: Arc<CodexServiceDependencies>,
     _folder: TempDir,
+}
+
+/// The program a test names, run as the Codex build with `environment` its whole environment.
+pub(crate) struct TestCodexProgram {
+    /// The program.
+    pub(crate) program: PathBuf,
+    /// Its environment.
+    pub(crate) environment: Vec<(String, String)>,
+}
+
+/// A program a scripted service never runs, so a start on its dependencies fails at the resolve;
+/// it counts the starts that reached it.
+#[derive(Default)]
+pub(crate) struct UnstartedProgram {
+    /// The starts that reached the resolve.
+    pub(crate) starts: AtomicUsize,
+}
+
+// A program whose resolve never answers, so a start on it stays starting.
+#[cfg(test)]
+struct WaitingProgram;
+
+/// Events no test reads: a service that never ends or recovers, or one whose test reads what it
+/// does elsewhere.
+pub(crate) struct UnheardEvents;
+
+/// Tells a test how each service process ended, and each time a service is back after a crash.
+#[cfg(test)]
+pub(crate) struct ExitsHeard {
+    exits: mpsc::UnboundedSender<Option<ProcessExit>>,
+    recoveries: mpsc::UnboundedSender<()>,
 }
 
 #[cfg(test)]
@@ -307,32 +339,6 @@ pub(crate) fn test_codex_service_dependencies(
         request_held,
         raw_messages: Arc::new(PortRegistration::new("raw provider messages")),
     })
-}
-
-/// The program a test names, run as the Codex build with `environment` its whole environment.
-pub(crate) struct TestCodexProgram {
-    /// The program.
-    pub(crate) program: PathBuf,
-    /// Its environment.
-    pub(crate) environment: Vec<(String, String)>,
-}
-
-impl CodexProgramResolver for TestCodexProgram {
-    fn resolve<'call>(
-        &'call self,
-        _home: &'call CodexServiceHome,
-    ) -> BoxFuture<'call, Result<ResolvedProviderExecutable, DriverError>> {
-        let resolved = ResolvedProviderExecutable {
-            requested_command: "codex".to_owned(),
-            resolved_executable_path: self.program.clone(),
-            start: ProgramStart {
-                program: self.program.clone(),
-                leading_arguments: Vec::new(),
-            },
-            environment: self.environment.clone(),
-        };
-        Box::pin(async move { Ok(resolved) })
-    }
 }
 
 /// Starts a service on an account's home whose connection the test scripts. Must be called within
@@ -529,14 +535,6 @@ pub(crate) fn script_codex_service(
     (service, script)
 }
 
-/// A program a scripted service never runs, so a start on its dependencies fails at the resolve;
-/// it counts the starts that reached it.
-#[derive(Default)]
-pub(crate) struct UnstartedProgram {
-    /// The starts that reached the resolve.
-    pub(crate) starts: AtomicUsize,
-}
-
 impl CodexProgramResolver for UnstartedProgram {
     fn resolve<'call>(
         &'call self,
@@ -551,10 +549,6 @@ impl CodexProgramResolver for UnstartedProgram {
     }
 }
 
-// A program whose resolve never answers, so a start on it stays starting.
-#[cfg(test)]
-struct WaitingProgram;
-
 #[cfg(test)]
 impl CodexProgramResolver for WaitingProgram {
     fn resolve<'call>(
@@ -564,10 +558,6 @@ impl CodexProgramResolver for WaitingProgram {
         Box::pin(std::future::pending())
     }
 }
-
-/// Events no test reads: a service that never ends or recovers, or one whose test reads what it
-/// does elsewhere.
-pub(crate) struct UnheardEvents;
 
 impl CodexServiceEvents for UnheardEvents {
     fn process_exited(&self, _service: &Arc<CodexService>, _exit: Option<&ProcessExit>) {}
@@ -585,13 +575,6 @@ impl CodexServiceEvents for UnheardEvents {
     fn executor_ended(&self, _service: &Arc<CodexService>) {}
 }
 
-/// Tells a test how each service process ended, and each time a service is back after a crash.
-#[cfg(test)]
-pub(crate) struct ExitsHeard {
-    exits: mpsc::UnboundedSender<Option<ProcessExit>>,
-    recoveries: mpsc::UnboundedSender<()>,
-}
-
 #[cfg(test)]
 impl ExitsHeard {
     /// The events, with the receivers of each exit and of each recovery.
@@ -603,6 +586,24 @@ impl ExitsHeard {
         let (exits, exits_heard) = mpsc::unbounded_channel();
         let (recoveries, recoveries_heard) = mpsc::unbounded_channel();
         (Self { exits, recoveries }, exits_heard, recoveries_heard)
+    }
+}
+
+impl CodexProgramResolver for TestCodexProgram {
+    fn resolve<'call>(
+        &'call self,
+        _home: &'call CodexServiceHome,
+    ) -> BoxFuture<'call, Result<ResolvedProviderExecutable, DriverError>> {
+        let resolved = ResolvedProviderExecutable {
+            requested_command: "codex".to_owned(),
+            resolved_executable_path: self.program.clone(),
+            start: ProgramStart {
+                program: self.program.clone(),
+                leading_arguments: Vec::new(),
+            },
+            environment: self.environment.clone(),
+        };
+        Box::pin(async move { Ok(resolved) })
     }
 }
 

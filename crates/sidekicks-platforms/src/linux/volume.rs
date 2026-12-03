@@ -23,7 +23,8 @@ const DEVICES_BY_UUID_FOLDER: &str = "/dev/disk/by-uuid";
 /// the mount point of the mount a lookup of the path ends in, and its id that mount's source, root
 /// and file system type as the mount table writes them, a device node's source written as
 /// `UUID=<its file system's UUID>` where udev names one, so a disk plugged in again under another
-/// node keeps its id. A tmpfs uses its filesystem instance ID, shared by binds of any of its folders.
+/// node keeps its id. A tmpfs uses its filesystem instance ID, shared by binds of any of its
+/// folders.
 /// Fails with `NotFound` when no mount holds the path or its tmpfs mount
 /// changes during the read, `Unsupported` when tmpfs reports no instance id, and other system
 /// errors as the reads fail.

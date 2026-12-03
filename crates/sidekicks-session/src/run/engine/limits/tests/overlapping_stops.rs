@@ -22,34 +22,6 @@ use crate::run::engine::tests::{
 };
 use crate::run::limit_interrupter::HandedCut;
 
-// A limit stop of `run_id` the test runs beside others: once `goes_first` reports that the stop
-// before it reached its hand, the stop goes, and its end is reported on `ended`.
-async fn stop_after(
-    engine: &Arc<RunEngine>,
-    run_id: RunId,
-    stop: LimitStop,
-    goes_first: Option<oneshot::Receiver<()>>,
-    ended: oneshot::Sender<()>,
-) -> Result<(), RunEngineError> {
-    if let Some(goes_first) = goes_first {
-        goes_first
-            .await
-            .expect("the stop before this one reaches its hand");
-    }
-    let stopped = engine.stop_at_limit(run_id, stop).await;
-    ended.send(()).expect("the test waits for the stop's end");
-    stopped
-}
-
-// Answers `hand`, then waits for its stop's end on `ended`.
-async fn answer(hand: oneshot::Sender<bool>, is_refused: bool, ended: oneshot::Receiver<()>) {
-    hand.send(is_refused)
-        .expect("the stop waits for the test's answer");
-    ended
-        .await
-        .expect("the stop ends once its hand is answered");
-}
-
 // Killed by a withdrawal that forgets the turn, which leaves it no cut, and by one that puts back
 // the cut the stop's own went in over, which leaves it the first token stop's: either way the turn
 // does not end with the spend limit the one stop whose hand went has a row naming it with.
@@ -139,23 +111,6 @@ async fn a_turn_keeps_the_cut_of_its_one_handed_stop_after_two_later_stops_fail(
         .map(|cuts| cuts.iter().map(|cut| cut.limit).collect());
     assert_eq!(limits, Some(vec![RunLimit::SpendLimit]));
     assert_eq!(live.current_limit(&key), Some(RunLimit::SpendLimit));
-}
-
-// The run's limit rows: each row's state and the turn it names.
-fn limit_rows(database: &TestDatabase, run_id: &RunId) -> Vec<(String, Option<i64>)> {
-    database
-        .reader()
-        .prepare(
-            "SELECT state, json_extract(payload, '$.turnNumber') FROM interventions
-              WHERE target_run_id = ?1",
-        )
-        .expect("the test reads the run's limit rows")
-        .query_map([run_id.text().as_str()], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .expect("the run's limit rows read")
-        .collect::<Result<_, _>>()
-        .expect("each limit row reads")
 }
 
 // Killed by a stop that runs on its caller's future instead of a task of its own: the caller's
@@ -282,4 +237,49 @@ async fn a_late_failed_hand_withdraws_its_own_cut_and_leaves_another_of_its_limi
         live.reached_limits
             .contains(&(run_id, RunLimit::TokenLimit))
     );
+}
+
+// The run's limit rows: each row's state and the turn it names.
+fn limit_rows(database: &TestDatabase, run_id: &RunId) -> Vec<(String, Option<i64>)> {
+    database
+        .reader()
+        .prepare(
+            "SELECT state, json_extract(payload, '$.turnNumber') FROM interventions
+              WHERE target_run_id = ?1",
+        )
+        .expect("the test reads the run's limit rows")
+        .query_map([run_id.text().as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("the run's limit rows read")
+        .collect::<Result<_, _>>()
+        .expect("each limit row reads")
+}
+
+// A limit stop of `run_id` the test runs beside others: once `goes_first` reports that the stop
+// before it reached its hand, the stop goes, and its end is reported on `ended`.
+async fn stop_after(
+    engine: &Arc<RunEngine>,
+    run_id: RunId,
+    stop: LimitStop,
+    goes_first: Option<oneshot::Receiver<()>>,
+    ended: oneshot::Sender<()>,
+) -> Result<(), RunEngineError> {
+    if let Some(goes_first) = goes_first {
+        goes_first
+            .await
+            .expect("the stop before this one reaches its hand");
+    }
+    let stopped = engine.stop_at_limit(run_id, stop).await;
+    ended.send(()).expect("the test waits for the stop's end");
+    stopped
+}
+
+// Answers `hand`, then waits for its stop's end on `ended`.
+async fn answer(hand: oneshot::Sender<bool>, is_refused: bool, ended: oneshot::Receiver<()>) {
+    hand.send(is_refused)
+        .expect("the stop waits for the test's answer");
+    ended
+        .await
+        .expect("the stop ends once its hand is answered");
 }

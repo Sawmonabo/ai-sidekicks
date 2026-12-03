@@ -4,8 +4,6 @@
 //! terminal's write queue, so a connection's write past [`TERMINAL_WRITES_WAITING_LIMIT`] of them
 //! is refused. An agent's run writes its command through the same line.
 
-pub mod run_command;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -26,6 +24,8 @@ use tokio::runtime::Handle;
 use crate::control_lease::{ShellControlLease, ShellLeaseCaller, ShellWriter, WriteAdmission};
 use crate::paste::{PasteInput, ShellPastePart, ShellPastes};
 use crate::refusals::terminal_not_found;
+
+pub mod run_command;
 
 /// Hands bytes to a shell's terminal at once, behind every write before them, answering a future
 /// that resolves once the terminal's write queue takes them; the shell table passes
@@ -66,6 +66,21 @@ pub struct ShellInput {
     waiting_writes: Mutex<HashMap<TransportId, usize>>,
     /// The daemon's runtime, which a paste's close started from a drop runs on.
     runtime: Handle,
+}
+
+/// A write past its admission step, a connection's counted as waiting until it is answered.
+pub struct AdmittedShellWrite {
+    terminal_id: TerminalId,
+    admission: WriteAdmission<BoxFuture<'static, Result<(), TerminalWriteError>>>,
+    /// The count of a connection's write; a run is no connection, so its write has none.
+    _waiting: Option<WaitingWrite>,
+}
+
+/// One write counted as waiting on its shell until the terminal's write queue answers it or its
+/// call ends; dropping it counts it off.
+struct WaitingWrite {
+    shell: Arc<ShellInput>,
+    transport_id: TransportId,
 }
 
 impl ShellInput {
@@ -253,33 +268,6 @@ impl ShellInput {
     }
 }
 
-/// One write counted as waiting on its shell until the terminal's write queue answers it or its
-/// call ends; dropping it counts it off.
-struct WaitingWrite {
-    shell: Arc<ShellInput>,
-    transport_id: TransportId,
-}
-
-impl Drop for WaitingWrite {
-    fn drop(&mut self) {
-        let mut waiting_writes = self.shell.lock_waiting_writes();
-        if let Some(waiting) = waiting_writes.get_mut(&self.transport_id) {
-            *waiting -= 1;
-            if *waiting == 0 {
-                waiting_writes.remove(&self.transport_id);
-            }
-        }
-    }
-}
-
-/// A write past its admission step, a connection's counted as waiting until it is answered.
-pub struct AdmittedShellWrite {
-    terminal_id: TerminalId,
-    admission: WriteAdmission<BoxFuture<'static, Result<(), TerminalWriteError>>>,
-    /// The count of a connection's write; a run is no connection, so its write has none.
-    _waiting: Option<WaitingWrite>,
-}
-
 impl AdmittedShellWrite {
     /// Answers once the terminal's write queue takes the write. Fails with a refusal the write met
     /// in line, `terminal.notFound` once the shell closed, and as a fault when the system refused
@@ -299,6 +287,18 @@ impl AdmittedShellWrite {
             Err(error @ TerminalWriteError::Failed(_)) => Err(HandlerError::Internal(
                 Box::new(error) as Box<dyn Error + Send + Sync>,
             )),
+        }
+    }
+}
+
+impl Drop for WaitingWrite {
+    fn drop(&mut self) {
+        let mut waiting_writes = self.shell.lock_waiting_writes();
+        if let Some(waiting) = waiting_writes.get_mut(&self.transport_id) {
+            *waiting -= 1;
+            if *waiting == 0 {
+                waiting_writes.remove(&self.transport_id);
+            }
         }
     }
 }

@@ -249,15 +249,6 @@ pub(super) fn tools_server(
     })
 }
 
-/// The ids of the requests the client told `server` it canceled.
-fn canceled_requests(server: &TestServer) -> Vec<Value> {
-    server
-        .requests("notifications/cancelled")
-        .into_iter()
-        .map(|(_, message)| message["params"]["requestId"].clone())
-        .collect()
-}
-
 // Mutations: in `call_task_tool`, observe the acceptance after the follow; or never write the
 // end in `complete`.
 #[tokio::test(start_paused = true)]
@@ -748,4 +739,13 @@ async fn mark_tools_changed(server: &TestServer) {
         .send(json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }).to_string())
         .expect("the server writes");
     tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+/// The ids of the requests the client told `server` it canceled.
+fn canceled_requests(server: &TestServer) -> Vec<Value> {
+    server
+        .requests("notifications/cancelled")
+        .into_iter()
+        .map(|(_, message)| message["params"]["requestId"].clone())
+        .collect()
 }

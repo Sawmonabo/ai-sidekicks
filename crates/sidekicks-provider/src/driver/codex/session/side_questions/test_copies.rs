@@ -42,6 +42,9 @@ pub(crate) const COPY_TURN: &str = "copy-turn";
 /// The copy's answer.
 pub(super) const ANSWER: &str = "It reads the worktree.";
 
+/// The service's side of a copy's connection.
+pub(crate) type CopySocket = WebSocketStream<interprocess::local_socket::tokio::Stream>;
+
 /// The resume material of `session_id` at rest in `folder` on the test's account.
 pub(crate) fn resting_session(session_id: SessionId, folder: &Path) -> ResumeSessionParams {
     ResumeSessionParams {
@@ -106,9 +109,6 @@ pub(crate) fn read_only_profile(folder: &Path) -> String {
     )
 }
 
-/// The service's side of a copy's connection.
-pub(crate) type CopySocket = WebSocketStream<interprocess::local_socket::tokio::Stream>;
-
 /// Serves the next connection the daemon dials, a copy's or any other detached one, as Codex
 /// through the connection's start; answers the connection.
 pub(crate) async fn accept_copy(listener: &Listener) -> CopySocket {
@@ -127,35 +127,6 @@ pub(crate) async fn accept_copy(listener: &Listener) -> CopySocket {
     )
     .await;
     socket
-}
-
-// Serves the copy's connection as Codex through its fork: the connection's start and a fork of the
-// stored conversation at the `priority` tier whose reply names `profile`, or no profile; answers
-// the connection and the fork's params.
-async fn fork_copy(listener: &Listener, profile: Option<&str>) -> (CopySocket, Map<String, Value>) {
-    let mut socket = accept_copy(listener).await;
-    let read = next_socket_request(&mut socket).await;
-    assert_eq!(read["method"], "config/read");
-    send_on_socket(
-        &mut socket,
-        json!({"id": read["id"], "result": {"config": {}, "origins": {}}}),
-    )
-    .await;
-    let fork = next_socket_request(&mut socket).await;
-    assert_eq!(fork["method"], "thread/fork");
-    let mut reply = json!({
-        "thread": {"id": COPY_THREAD, "sessionId": "codex-session"},
-        "serviceTier": "priority",
-    });
-    if let Some(profile) = profile {
-        reply["activePermissionProfile"] = json!({"id": profile});
-    }
-    send_on_socket(&mut socket, json!({"id": fork["id"], "result": reply})).await;
-    let fork = fork["params"]
-        .as_object()
-        .expect("the fork's params are an object")
-        .clone();
-    (socket, fork)
 }
 
 /// Serves the copy's connection as Codex up to its turn's start: the connection's start and a fork
@@ -215,4 +186,33 @@ pub(crate) async fn serve_copy(listener: Listener, profile: String) -> Map<Strin
     // The copy is let go with its connection once its turn ended.
     while let Some(Ok(_message)) = socket.next().await {}
     fork
+}
+
+// Serves the copy's connection as Codex through its fork: the connection's start and a fork of the
+// stored conversation at the `priority` tier whose reply names `profile`, or no profile; answers
+// the connection and the fork's params.
+async fn fork_copy(listener: &Listener, profile: Option<&str>) -> (CopySocket, Map<String, Value>) {
+    let mut socket = accept_copy(listener).await;
+    let read = next_socket_request(&mut socket).await;
+    assert_eq!(read["method"], "config/read");
+    send_on_socket(
+        &mut socket,
+        json!({"id": read["id"], "result": {"config": {}, "origins": {}}}),
+    )
+    .await;
+    let fork = next_socket_request(&mut socket).await;
+    assert_eq!(fork["method"], "thread/fork");
+    let mut reply = json!({
+        "thread": {"id": COPY_THREAD, "sessionId": "codex-session"},
+        "serviceTier": "priority",
+    });
+    if let Some(profile) = profile {
+        reply["activePermissionProfile"] = json!({"id": profile});
+    }
+    send_on_socket(&mut socket, json!({"id": fork["id"], "result": reply})).await;
+    let fork = fork["params"]
+        .as_object()
+        .expect("the fork's params are an object")
+        .clone();
+    (socket, fork)
 }

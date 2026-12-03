@@ -260,57 +260,6 @@ impl ApprovalFixture {
     }
 }
 
-/// Answers that every provider ask is held by a live call, as the intake does while its call waits.
-pub(crate) fn held_by_a_live_call(_run_id: RunId, _ask_id: &NonEmptyText) -> bool {
-    true
-}
-
-/// A value read from `value`, as a client or the daemon would send it.
-pub(crate) fn from_json<T: DeserializeOwned>(value: Value) -> T {
-    serde_json::from_value(value).expect("the test's value reads as its type")
-}
-
-/// An answer to `card`, approving or declining it as `decision` says, under `client_resolution_id`.
-fn answer(
-    card: &RaisedCard,
-    decision: ApprovalDecision,
-    client_resolution_id: &str,
-    extra: Value,
-) -> ApprovalResolveRequest {
-    let mut request = json!({
-        "decision": decision,
-        "approvalRequestId": card.approval_request_id,
-        "clientResolutionId": client_resolution_id,
-    });
-    if let (Some(members), Value::Object(extra)) = (request.as_object_mut(), extra) {
-        members.extend(extra);
-    }
-    from_json(request)
-}
-
-fn device() -> DeviceId {
-    from_json(json!("device-1"))
-}
-
-fn client_id() -> String {
-    mint_uuid_v7().to_string()
-}
-
-/// The refusal `error` carries; a test that expects a refusal fails on any fault.
-pub(crate) fn refusal(error: ApprovalServiceError) -> DomainError {
-    match error {
-        ApprovalServiceError::Refused(refusal) => refusal,
-        other @ (ApprovalServiceError::Read(_)
-        | ApprovalServiceError::Pool(_)
-        | ApprovalServiceError::Draft(_)
-        | ApprovalServiceError::Cancel(_)
-        | ApprovalServiceError::WaitsUnregistered(_)
-        | ApprovalServiceError::Wait(_)) => {
-            panic!("the call failed rather than refused: {other}")
-        }
-    }
-}
-
 // A create after its session closed or its run ended raises no ask and names which. Killed by
 // swapping the two guards' indexes and by mapping either to persistence-unavailable.
 #[rstest]
@@ -766,4 +715,55 @@ async fn a_card_offers_the_project_scope_only_for_a_providers_ask_on_a_project(
             .map(|card| card["projectScopeOffered"].clone())
             .collect();
     assert_eq!(offers, [json!(is_offered)]);
+}
+
+/// Answers that every provider ask is held by a live call, as the intake does while its call waits.
+pub(crate) fn held_by_a_live_call(_run_id: RunId, _ask_id: &NonEmptyText) -> bool {
+    true
+}
+
+/// A value read from `value`, as a client or the daemon would send it.
+pub(crate) fn from_json<T: DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).expect("the test's value reads as its type")
+}
+
+/// An answer to `card`, approving or declining it as `decision` says, under `client_resolution_id`.
+fn answer(
+    card: &RaisedCard,
+    decision: ApprovalDecision,
+    client_resolution_id: &str,
+    extra: Value,
+) -> ApprovalResolveRequest {
+    let mut request = json!({
+        "decision": decision,
+        "approvalRequestId": card.approval_request_id,
+        "clientResolutionId": client_resolution_id,
+    });
+    if let (Some(members), Value::Object(extra)) = (request.as_object_mut(), extra) {
+        members.extend(extra);
+    }
+    from_json(request)
+}
+
+fn device() -> DeviceId {
+    from_json(json!("device-1"))
+}
+
+fn client_id() -> String {
+    mint_uuid_v7().to_string()
+}
+
+/// The refusal `error` carries; a test that expects a refusal fails on any fault.
+pub(crate) fn refusal(error: ApprovalServiceError) -> DomainError {
+    match error {
+        ApprovalServiceError::Refused(refusal) => refusal,
+        other @ (ApprovalServiceError::Read(_)
+        | ApprovalServiceError::Pool(_)
+        | ApprovalServiceError::Draft(_)
+        | ApprovalServiceError::Cancel(_)
+        | ApprovalServiceError::WaitsUnregistered(_)
+        | ApprovalServiceError::Wait(_)) => {
+            panic!("the call failed rather than refused: {other}")
+        }
+    }
 }

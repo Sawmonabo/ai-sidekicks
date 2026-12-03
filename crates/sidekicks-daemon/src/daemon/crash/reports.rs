@@ -166,32 +166,6 @@ pub(crate) fn crash_report_job(
     )
 }
 
-// One metered pass: its workload is the bytes of the dumps it built, none when it built none.
-async fn run_crash_report_pass(
-    deps: &CrashReportDeps,
-    stop: &CancellationToken,
-) -> MeteredJobOutcome<CrashReportWorkUnit> {
-    let pass = build_crash_reports(deps, stop).await?;
-    if let Some(failures) = &pass.removal_failures {
-        tracing::warn!(
-            error = failures as &(dyn Error + 'static),
-            "the crash pass could not remove every file it deletes"
-        );
-    }
-    if pass.built == 0 && pass.failed == 0 {
-        return Ok(None);
-    }
-    tracing::info!(
-        built = pass.built,
-        failed = pass.failed,
-        "the crash dumps were built into reports"
-    );
-    Ok(Some(JobWorkload::of(
-        CrashReportWorkUnit::DumpBytes,
-        pass.dump_bytes,
-    )))
-}
-
 /// One pass over the crash dumps folder, as the module's doc says, its blocking work measured on
 /// the meter of the metered run whose task calls, if any; checks `stop` between dumps. Fails when
 /// the settings, a folder or the key cannot be read or written; a leftover that cannot be removed
@@ -292,17 +266,6 @@ pub(crate) async fn build_crash_reports(
     Ok(pass)
 }
 
-// The pass's removal failures as one, the first carrying the rest; `None` for none.
-fn removal_failures_of(failures: Vec<io::Error>) -> Option<CleanupFailures<io::Error>> {
-    let mut failures = failures.into_iter();
-    let first = failures.next()?;
-    Some(CleanupFailures::new(
-        first,
-        failures.collect(),
-        "the crash pass's removals",
-    ))
-}
-
 /// The crash reports in the data folder `data_folder`, newest first; a report that does not read
 /// is named in the service log and passed over. Fails when the folder does not list.
 pub(crate) fn read_crash_reports(data_folder: &Path) -> io::Result<Vec<CrashReport>> {
@@ -340,6 +303,43 @@ pub(crate) fn read_crash_reports(data_folder: &Path) -> io::Result<Vec<CrashRepo
             .cmp(&left.crashed_at.unix_millisecond())
     });
     Ok(reports)
+}
+
+// The pass's removal failures as one, the first carrying the rest; `None` for none.
+fn removal_failures_of(failures: Vec<io::Error>) -> Option<CleanupFailures<io::Error>> {
+    let mut failures = failures.into_iter();
+    let first = failures.next()?;
+    Some(CleanupFailures::new(
+        first,
+        failures.collect(),
+        "the crash pass's removals",
+    ))
+}
+
+// One metered pass: its workload is the bytes of the dumps it built, none when it built none.
+async fn run_crash_report_pass(
+    deps: &CrashReportDeps,
+    stop: &CancellationToken,
+) -> MeteredJobOutcome<CrashReportWorkUnit> {
+    let pass = build_crash_reports(deps, stop).await?;
+    if let Some(failures) = &pass.removal_failures {
+        tracing::warn!(
+            error = failures as &(dyn Error + 'static),
+            "the crash pass could not remove every file it deletes"
+        );
+    }
+    if pass.built == 0 && pass.failed == 0 {
+        return Ok(None);
+    }
+    tracing::info!(
+        built = pass.built,
+        failed = pass.failed,
+        "the crash dumps were built into reports"
+    );
+    Ok(Some(JobWorkload::of(
+        CrashReportWorkUnit::DumpBytes,
+        pass.dump_bytes,
+    )))
 }
 
 // Every finished dump under `folder`, at any depth, with its size in bytes, Crashpad's `new` folder

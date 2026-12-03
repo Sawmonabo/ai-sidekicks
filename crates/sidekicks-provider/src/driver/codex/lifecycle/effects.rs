@@ -24,6 +24,11 @@ pub(crate) struct CodexDriverLink {
     parts: OnceLock<Weak<CodexDriverParts>>,
 }
 
+/// The frame delivery's effects and a session's disposal, through the link.
+pub(crate) struct CodexDriverEffects {
+    link: Arc<CodexDriverLink>,
+}
+
 impl CodexDriverLink {
     /// Links the composed pieces; a second link is ignored, since the first pieces stay.
     pub(crate) fn set(&self, parts: &Arc<CodexDriverParts>) {
@@ -35,11 +40,6 @@ impl CodexDriverLink {
     pub(crate) fn parts(&self) -> Option<Arc<CodexDriverParts>> {
         self.parts.get().and_then(Weak::upgrade)
     }
-}
-
-/// The frame delivery's effects and a session's disposal, through the link.
-pub(crate) struct CodexDriverEffects {
-    link: Arc<CodexDriverLink>,
 }
 
 impl CodexDriverEffects {

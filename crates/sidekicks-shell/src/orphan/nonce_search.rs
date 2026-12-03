@@ -32,6 +32,23 @@ pub(crate) fn find_processes_carrying_nonces(nonces: &HashSet<&str>) -> HashMap<
     }
 }
 
+/// The environment entry that carries `nonce`, `NAME=nonce`.
+pub(crate) fn carried_nonce_entry(nonce: &str) -> String {
+    format!("{SPAWN_NONCE_ENVIRONMENT_NAME}={nonce}")
+}
+
+/// The nonce process `process_id`'s environment carries, `None` when it carries none or the
+/// system shows none. Blocks on the read; fails with the system's error.
+pub(crate) fn read_carried_nonce(process_id: u32) -> io::Result<Option<String>> {
+    let prefix = carried_nonce_entry("");
+    Ok(read_process_start(process_id)?.and_then(|start| {
+        start
+            .environment
+            .into_iter()
+            .find_map(|entry| entry.strip_prefix(&prefix).map(str::to_owned))
+    }))
+}
+
 // Which of `nonces` each of `process_ids` carries, as `read` reads it, skipping a process whose
 // read fails, as one that exits mid-read does.
 fn find_carriers_among(
@@ -55,23 +72,6 @@ fn find_carriers_among(
         }
     }
     carriers
-}
-
-/// The environment entry that carries `nonce`, `NAME=nonce`.
-pub(crate) fn carried_nonce_entry(nonce: &str) -> String {
-    format!("{SPAWN_NONCE_ENVIRONMENT_NAME}={nonce}")
-}
-
-/// The nonce process `process_id`'s environment carries, `None` when it carries none or the
-/// system shows none. Blocks on the read; fails with the system's error.
-pub(crate) fn read_carried_nonce(process_id: u32) -> io::Result<Option<String>> {
-    let prefix = carried_nonce_entry("");
-    Ok(read_process_start(process_id)?.and_then(|start| {
-        start
-            .environment
-            .into_iter()
-            .find_map(|entry| entry.strip_prefix(&prefix).map(str::to_owned))
-    }))
 }
 
 #[cfg(test)]

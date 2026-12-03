@@ -23,24 +23,6 @@ pub(crate) enum GuardianAssessmentStatus {
     Aborted,
 }
 
-impl GuardianAssessmentStatus {
-    /// The status a review's wire word names, `None` for a word Codex does not send.
-    pub(crate) fn read_wire(word: &str) -> Option<Self> {
-        serde_json::from_value(Value::from(word)).ok()
-    }
-
-    /// Whether the review blocked the action.
-    pub(crate) fn is_block(self) -> bool {
-        matches!(self, Self::Denied | Self::TimedOut)
-    }
-
-    /// Whether the review settled the action itself, so a warning about it draws no row: an
-    /// approval, as in Codex's own app, or a block, whose words the blocked action's row shows.
-    pub(crate) fn is_settled_by_review(self) -> bool {
-        matches!(self, Self::Approved) || self.is_block()
-    }
-}
-
 /// The review's risk label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -283,6 +265,24 @@ pub(crate) struct GuardianAssessmentEvent {
     decision_source: Option<GuardianAssessmentDecisionSource>,
     /// The reviewed action.
     action: GuardianAssessmentAction,
+}
+
+impl GuardianAssessmentStatus {
+    /// The status a review's wire word names, `None` for a word Codex does not send.
+    pub(crate) fn read_wire(word: &str) -> Option<Self> {
+        serde_json::from_value(Value::from(word)).ok()
+    }
+
+    /// Whether the review blocked the action.
+    pub(crate) fn is_block(self) -> bool {
+        matches!(self, Self::Denied | Self::TimedOut)
+    }
+
+    /// Whether the review settled the action itself, so a warning about it draws no row: an
+    /// approval, as in Codex's own app, or a block, whose words the blocked action's row shows.
+    pub(crate) fn is_settled_by_review(self) -> bool {
+        matches!(self, Self::Approved) || self.is_block()
+    }
 }
 
 impl From<ReviewCompletedParams> for GuardianAssessmentEvent {

@@ -366,30 +366,6 @@ pub enum DeclarationValueError {
     PlaceNotTaken,
 }
 
-/// Checks `value` against the options of a choice: `None` only where it offers none, else one of
-/// its options that can be picked.
-fn check_choice(
-    value: Option<&ProviderValue>,
-    none_label: Option<&ProviderDeclarationText>,
-    options: &ProviderChoiceOptions,
-) -> Result<(), DeclarationValueError> {
-    let picked = match value {
-        None if none_label.is_some() => return Ok(()),
-        None => return Err(DeclarationValueError::NoneNotOffered),
-        Some(ProviderValue::Switch(_)) => return Err(DeclarationValueError::WrongKind),
-        Some(ProviderValue::Text(text)) => text,
-    };
-    let option = options
-        .as_slice()
-        .iter()
-        .find(|option| option.value == *picked)
-        .ok_or(DeclarationValueError::NotAnOption)?;
-    match option.unavailable_reason {
-        Some(_) => Err(DeclarationValueError::OptionUnavailable),
-        None => Ok(()),
-    }
-}
-
 impl ProviderRow {
     /// Checks a value `provider.update` sends for this row in `place`, `None` being its `null`: a
     /// switch takes on or off in any place, a choice one of its options that can be picked (or none
@@ -559,6 +535,30 @@ impl ListKey for ObservedProviderOption {
 pub type ProviderOptionSettings = UniqueList<ProviderOptionSetting, 1, { usize::MAX }>;
 /// The session options a live binding reports, at most one per option.
 pub type ObservedProviderOptions = UniqueList<ObservedProviderOption, 1, { usize::MAX }>;
+
+/// Checks `value` against the options of a choice: `None` only where it offers none, else one of
+/// its options that can be picked.
+fn check_choice(
+    value: Option<&ProviderValue>,
+    none_label: Option<&ProviderDeclarationText>,
+    options: &ProviderChoiceOptions,
+) -> Result<(), DeclarationValueError> {
+    let picked = match value {
+        None if none_label.is_some() => return Ok(()),
+        None => return Err(DeclarationValueError::NoneNotOffered),
+        Some(ProviderValue::Switch(_)) => return Err(DeclarationValueError::WrongKind),
+        Some(ProviderValue::Text(text)) => text,
+    };
+    let option = options
+        .as_slice()
+        .iter()
+        .find(|option| option.value == *picked)
+        .ok_or(DeclarationValueError::NotAnOption)?;
+    match option.unavailable_reason {
+        Some(_) => Err(DeclarationValueError::OptionUnavailable),
+        None => Ok(()),
+    }
+}
 
 /// The TypeScript module of the declarations.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {

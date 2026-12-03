@@ -1,23 +1,6 @@
 //! The engine's tick: each turn of its loop walks what committed, admits and dispatches the
 //! steps the walk readied, and commits what they reported in one write.
 
-mod admission;
-mod branch_cancellation;
-pub(crate) mod commit;
-mod dispatch;
-mod live_runs;
-pub(crate) mod node_settings;
-pub(crate) mod run_status;
-pub(crate) mod step_failure;
-mod turns;
-mod walk;
-
-pub(crate) use self::turns::{
-    EngineTickInput, RepinReadError, RepinRefusal, RunCancelIntake, RunCancelRefusal,
-    RunResumeIntake, RunResumeRefusal,
-};
-pub(crate) use self::walk::{ReusedSeedStep, ReusedStepRecord, RunGraph, RunGraphError};
-
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,6 +36,23 @@ use crate::expressions::lineage::StepOutputs;
 use crate::kinds::step_context::{StepRecords, StepRunVariable};
 use crate::kinds::{PersonWait, StepFailure};
 use crate::secrets::redaction::RunRedaction;
+
+mod admission;
+mod branch_cancellation;
+pub(crate) mod commit;
+mod dispatch;
+mod live_runs;
+pub(crate) mod node_settings;
+pub(crate) mod run_status;
+pub(crate) mod step_failure;
+mod turns;
+mod walk;
+
+pub(crate) use self::turns::{
+    EngineTickInput, RepinReadError, RepinRefusal, RunCancelIntake, RunCancelRefusal,
+    RunResumeIntake, RunResumeRefusal,
+};
+pub(crate) use self::walk::{ReusedSeedStep, ReusedStepRecord, RunGraph, RunGraphError};
 
 /// What one run's steps share, built once by the run's start or its restart and held as an `Arc`
 /// by every step the run dispatches.

@@ -25,18 +25,6 @@ pub(crate) struct ClaudeMcpStatusReply {
     pub(crate) servers: Option<LenientList<ClaudeMcpServerStatusRow>>,
 }
 
-impl ClaudeMcpStatusReply {
-    /// Reads an `mcp_status` answer; an absent one, or one that is no object, carries no list.
-    pub(crate) fn read(reply: Option<&RawValue>) -> Self {
-        reply
-            .and_then(|reply| {
-                let mut deserializer = serde_json::Deserializer::from_str(reply.get());
-                <Self as Lenient>::read(&mut deserializer).ok().flatten()
-            })
-            .unwrap_or_default()
-    }
-}
-
 /// One MCP server's row in an `mcp_status` answer: its name, status, error text, scope, source,
 /// stripped configuration and tool names; every other member is left unread.
 #[derive(Debug, Deserialize)]
@@ -66,17 +54,6 @@ pub(crate) struct ClaudeMcpServerStatusRow {
     pub(crate) tools: Option<LenientList<ClaudeMcpServerTool>>,
 }
 
-impl ClaudeMcpServerStatusRow {
-    /// The names of the row's tools that pass the wire bound; empty where it sends none.
-    pub(crate) fn tool_names(&self) -> Vec<McpToolName> {
-        self.tools
-            .iter()
-            .flat_map(|tools| &tools.0)
-            .filter_map(|tool| McpToolName::new(tool.name.clone()?).ok())
-            .collect()
-    }
-}
-
 /// One tool of an `mcp_status` row, by name; its description, annotations and metadata are left
 /// unread.
 #[derive(Debug, Deserialize)]
@@ -100,29 +77,6 @@ pub(crate) struct ClaudeMcpServerStatusConfig {
     pub(crate) command: Option<String>,
     /// A program's arguments.
     pub(crate) args: Option<Vec<String>>,
-}
-
-impl fmt::Debug for ClaudeMcpServerStatusConfig {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ClaudeMcpServerStatusConfig")
-            .field("transport", &self.transport)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Lenient for ClaudeMcpServerStatusConfig {
-    fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Self>, D::Error> {
-        Ok(
-            ClaudeMcpServerStatusConfigMembers::read(deserializer)?.map(|members| Self {
-                transport: members.transport,
-                connector_id: members.id,
-                address: members.url.as_deref().map(read_server_address),
-                command: members.command,
-                args: members.args.map(|args| args.0),
-            }),
-        )
-    }
 }
 
 // The members of a row's `config` the read takes, the address whole only until it is folded.
@@ -154,6 +108,52 @@ pub(crate) enum ClaudeMcpServerStatus {
     Pending,
     /// Switched off for the project.
     Disabled,
+}
+
+impl ClaudeMcpStatusReply {
+    /// Reads an `mcp_status` answer; an absent one, or one that is no object, carries no list.
+    pub(crate) fn read(reply: Option<&RawValue>) -> Self {
+        reply
+            .and_then(|reply| {
+                let mut deserializer = serde_json::Deserializer::from_str(reply.get());
+                <Self as Lenient>::read(&mut deserializer).ok().flatten()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl ClaudeMcpServerStatusRow {
+    /// The names of the row's tools that pass the wire bound; empty where it sends none.
+    pub(crate) fn tool_names(&self) -> Vec<McpToolName> {
+        self.tools
+            .iter()
+            .flat_map(|tools| &tools.0)
+            .filter_map(|tool| McpToolName::new(tool.name.clone()?).ok())
+            .collect()
+    }
+}
+
+impl fmt::Debug for ClaudeMcpServerStatusConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClaudeMcpServerStatusConfig")
+            .field("transport", &self.transport)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Lenient for ClaudeMcpServerStatusConfig {
+    fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Self>, D::Error> {
+        Ok(
+            ClaudeMcpServerStatusConfigMembers::read(deserializer)?.map(|members| Self {
+                transport: members.transport,
+                connector_id: members.id,
+                address: members.url.as_deref().map(read_server_address),
+                command: members.command,
+                args: members.args.map(|args| args.0),
+            }),
+        )
+    }
 }
 
 impl ClaudeMcpServerStatus {

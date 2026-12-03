@@ -13,11 +13,6 @@
 //! holds, unless the log shows its tool call opened in a turn an undo superseded: then it is
 //! absorbed.
 
-mod absorb;
-#[cfg(test)]
-pub(crate) mod tests;
-mod work;
-
 use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -62,6 +57,9 @@ use crate::run::inbound::work::RunWork;
 use crate::run::provider_choice::ProviderChoiceResolver;
 use crate::run::refusals::RunRefusal;
 use crate::transcript::reasoning::split_reasoning_text;
+
+mod absorb;
+mod work;
 
 /// Why a delivery was neither written, routed nor absorbed; nothing of it is kept.
 #[derive(Debug, thiserror::Error)]
@@ -846,3 +844,6 @@ fn is_resumed_run_refusal(error: &RunEngineError) -> bool {
         })
     )
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

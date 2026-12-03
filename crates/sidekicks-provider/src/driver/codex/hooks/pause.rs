@@ -78,14 +78,6 @@ struct PauseState {
     words_by_thread_id: HashMap<String, WaitingWords>,
 }
 
-impl PauseState {
-    // Ends `thread_id`'s pause, the interrupt sent for it forgotten with it.
-    fn end_pause(&mut self, thread_id: &str) -> Option<EndedHookPause<CodexHookPause, HeldCall>> {
-        self.interrupt_sent_threads.remove(thread_id);
-        self.pauses.resume(&thread_id.to_owned())
-    }
-}
-
 /// What a continue answers of the pause it ended: whether it had taken effect, and whether it lost
 /// a held call that stopped waiting, its hook connection gone; both `false` when none was in force.
 #[cfg_attr(
@@ -342,6 +334,14 @@ impl CodexHookAnswerer for CodexRunPauses {
                 async move { Ok(words) }.boxed()
             }
         }
+    }
+}
+
+impl PauseState {
+    // Ends `thread_id`'s pause, the interrupt sent for it forgotten with it.
+    fn end_pause(&mut self, thread_id: &str) -> Option<EndedHookPause<CodexHookPause, HeldCall>> {
+        self.interrupt_sent_threads.remove(thread_id);
+        self.pauses.resume(&thread_id.to_owned())
     }
 }
 

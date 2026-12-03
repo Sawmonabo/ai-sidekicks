@@ -56,6 +56,14 @@ pub(crate) enum ClaudeDaemonEndSettlement {
     Interrupted,
 }
 
+/// The ports the session's dialogs deliver through, each delivery in its session's order; the
+/// daemon-end marks and settlements are the stream's.
+pub(crate) struct ClaudeStreamDialogPorts {
+    dispatch: Arc<dyn InboundDispatch>,
+    routes: Arc<ClaudeRunRoutes>,
+    streams: Arc<ClaudeSessionStreams>,
+}
+
 impl ClaudeStreamSession {
     /// Marks `run_id`'s end as the daemon's: `is_confirmed` when nothing will confirm or release
     /// it, `is_for_interrupt` when an interrupt's answer writes it; a mark already made takes the
@@ -300,14 +308,6 @@ impl ClaudeDeliveryStream {
             }
         }
     }
-}
-
-/// The ports the session's dialogs deliver through, each delivery in its session's order; the
-/// daemon-end marks and settlements are the stream's.
-pub(crate) struct ClaudeStreamDialogPorts {
-    dispatch: Arc<dyn InboundDispatch>,
-    routes: Arc<ClaudeRunRoutes>,
-    streams: Arc<ClaudeSessionStreams>,
 }
 
 impl ClaudeStreamDialogPorts {

@@ -40,30 +40,6 @@ pub struct TableFixture {
     _scratch: TempDir,
 }
 
-/// The session's working folder, read only once `gate` opens, refusing any session but
-/// [`SESSION`].
-fn working_folder_read(folder: PathBuf, gate: watch::Receiver<bool>) -> ReadSessionWorkingFolder {
-    Arc::new(move |session_id: SessionId| {
-        let folder = folder.clone();
-        let mut gate = gate.clone();
-        async move {
-            if session_id != session() {
-                return Err(session_not_found(&session_id).into());
-            }
-            gate.wait_for(|is_open| *is_open)
-                .await
-                .expect("the gate's sender outlives the table");
-            Ok(SessionWorkingFolder {
-                shape: SessionShape::Project,
-                working_folder: Some(folder),
-                place: None,
-                repository: None,
-            })
-        }
-        .boxed()
-    })
-}
-
 /// A shell table over a scratch folder, whose session's working folder reads only once `gate`
 /// opens.
 pub async fn table_fixture(gate: watch::Receiver<bool>) -> TableFixture {
@@ -139,4 +115,28 @@ pub async fn table_fixture(gate: watch::Receiver<bool>) -> TableFixture {
 /// The one session the table reads a working folder for.
 pub(crate) fn session() -> SessionId {
     SessionId::new(SESSION).expect("a session id")
+}
+
+/// The session's working folder, read only once `gate` opens, refusing any session but
+/// [`SESSION`].
+fn working_folder_read(folder: PathBuf, gate: watch::Receiver<bool>) -> ReadSessionWorkingFolder {
+    Arc::new(move |session_id: SessionId| {
+        let folder = folder.clone();
+        let mut gate = gate.clone();
+        async move {
+            if session_id != session() {
+                return Err(session_not_found(&session_id).into());
+            }
+            gate.wait_for(|is_open| *is_open)
+                .await
+                .expect("the gate's sender outlives the table");
+            Ok(SessionWorkingFolder {
+                shape: SessionShape::Project,
+                working_folder: Some(folder),
+                place: None,
+                repository: None,
+            })
+        }
+        .boxed()
+    })
 }

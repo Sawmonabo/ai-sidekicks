@@ -31,10 +31,6 @@
 //!   project's root that the session's reads leave out, with no sweep and no held move, since the
 //!   session's own workspace is not the one it works in.
 
-pub mod context;
-#[cfg(test)]
-mod tests;
-
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -82,6 +78,8 @@ use crate::repo::mount::reattach::RepoMountReattachService;
 use crate::row_guards::{CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH};
 use crate::service::{WorkspaceService, root_mismatch};
 use crate::trust_envelope::components_equal;
+
+pub mod context;
 
 /// The statements the gate's reads keep prepared on each read connection: the run's workspace,
 /// the session's newest workspace of any state, the session's title, the root's ids and a
@@ -832,3 +830,6 @@ fn unresolved(workspace_id: WorkspaceId, cause: RunSetupGateError) -> RunSetupGa
         .into(),
     )
 }
+
+#[cfg(test)]
+mod tests;

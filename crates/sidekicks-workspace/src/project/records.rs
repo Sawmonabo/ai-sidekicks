@@ -46,26 +46,142 @@ use crate::schema::{CloneOutcome, MountOrigin};
 /// activity port counts its own.
 pub const PROJECT_RECORDS_STATEMENT_CAPACITY: usize = 15;
 
-/// The subquery answering the project id of the session whose id `session_id_sql` reads (a bound
-/// parameter such as `@sessionId`, or a column such as `s.id`), or NULL for a chat, a session whose
-/// project was forgotten, or one not bound to a project yet.
-pub fn session_project_sql(session_id_sql: &str) -> String {
-    let attached = <&'static str>::from(MountOrigin::Attached);
+// Each project with its attached mount; `@project_ids` NULL reads every project.
+static PROJECT_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "(SELECT project.id FROM projects AS project
-    WHERE project.id = COALESCE(
-      (SELECT mount.project_id
-         FROM workspaces AS workspace
-         JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
-        WHERE workspace.session_id = {session_id_sql} AND mount.origin = '{attached}'
-          AND workspace.workflow_run_id IS NULL
-        ORDER BY workspace.created_at DESC, workspace.id DESC
-        LIMIT 1),
-      (SELECT request.project_id
-         FROM session_create_requests AS request
-        WHERE request.session_id = {session_id_sql})))"
+        "SELECT project.id, project.name, project.folder_path, project.state, project.setup,
+       project.environment_rows, project.branch_pattern, project.place, project.created_at,
+       (SELECT mount.id FROM repo_mounts AS mount
+         WHERE mount.project_id = project.id AND mount.state = '{}') AS repo_mount_id
+  FROM projects AS project
+ WHERE @project_ids IS NULL OR project.id IN (SELECT value FROM json_each(@project_ids))
+ ORDER BY project.created_at ASC, project.id ASC",
+        <&'static str>::from(RepoMountState::Attached)
     )
-}
+});
+
+// Each run whose execution root is unreleased, with the project of its workspace's mount, oldest
+// first; `run_id` breaks ties between runs started in the same tick.
+const RUNNING_SESSIONS_SQL: &str = "SELECT mount.project_id, run_context.session_id
+  FROM run_execution_contexts AS run_context
+  JOIN workspaces AS workspace ON workspace.id = run_context.workspace_id
+  JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
+ WHERE run_context.released_at IS NULL
+   AND mount.project_id IS NOT NULL
+   AND (@project_ids IS NULL
+        OR mount.project_id IN (SELECT value FROM json_each(@project_ids)))
+ ORDER BY run_context.created_at ASC, run_context.run_id ASC";
+
+// The project each named session sits in now.
+static SESSION_PROJECTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {} FROM json_each(@session_ids) AS given",
+        session_project_sql("given.value")
+    )
+});
+
+// The project of the mount each named session's workflow runs work on in a workspace of their own
+// while the run's context is live, which may be another than the session's own.
+const SESSION_RUN_PROJECTS_SQL: &str = "SELECT DISTINCT mount.project_id
+  FROM json_each(@session_ids) AS given
+  JOIN workspaces AS workspace ON workspace.session_id = given.value
+  JOIN run_execution_contexts AS run_context ON run_context.workspace_id = workspace.id
+  JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
+ WHERE workspace.workflow_run_id IS NOT NULL AND run_context.released_at IS NULL
+   AND mount.project_id IS NOT NULL";
+
+// One project's row.
+const PROJECT_ROW_SQL: &str =
+    "SELECT state, folder_path, place, branch_pattern, clone_outcome, clone_failure
+  FROM projects
+ WHERE id = @project_id";
+
+// Every project as a check of the machine's branch pattern reads it, oldest first.
+const PATTERN_PROJECTS_SQL: &str =
+    "SELECT id, folder_path, place, state, branch_pattern IS NOT NULL
+  FROM projects
+ ORDER BY created_at ASC, id ASC";
+
+const NAMING_OF_MOUNT_SQL: &str = "SELECT project.slug, project.branch_pattern
+  FROM repo_mounts AS mount JOIN projects AS project ON project.id = mount.project_id
+ WHERE mount.id = @repo_mount_id";
+
+// The setup steps and environment rows of the project a worktree belongs to.
+const PROJECT_OF_WORKTREE_SQL: &str = "SELECT project.setup, project.environment_rows
+  FROM worktrees AS worktree
+  JOIN repo_mounts AS mount ON mount.id = worktree.repo_mount_id
+  JOIN projects AS project ON project.id = mount.project_id
+ WHERE worktree.id = @worktree_id";
+
+static ENVIRONMENT_ROWS_OF_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT environment_rows FROM projects WHERE id = {}",
+        session_project_sql("@session_id")
+    )
+});
+
+const PROJECT_OF_MOUNT_SQL: &str = "SELECT project_id FROM repo_mounts WHERE id = @repo_mount_id";
+
+// The project's sessions a detach archives: the active ones, and those still provisioning, whose
+// bind can never come once the project is forgotten.
+static ARCHIVABLE_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT s.id FROM sessions s
+ WHERE s.shape = '{}' AND s.state IN ('{}', '{}')
+   AND {} = @project_id
+ ORDER BY s.created_at ASC, s.id ASC",
+        <&'static str>::from(SessionShape::Project),
+        <&'static str>::from(SessionState::Active),
+        <&'static str>::from(SessionState::Provisioning),
+        session_project_sql("s.id")
+    )
+});
+
+const SLUG_TAKEN_SQL: &str = "SELECT 1 FROM projects WHERE slug = @slug";
+
+// The attached projects' folders, the most recently attached first; `@project_id` NULL reads every
+// one.
+static ATTACHED_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT mount.project_id, mount.id, mount.canonical_root, mount.place
+  FROM repo_mounts AS mount
+ WHERE mount.state = '{}' AND mount.origin = '{}'
+   AND (@project_id IS NULL OR mount.project_id = @project_id)
+ ORDER BY mount.attached_at DESC, mount.id DESC",
+        <&'static str>::from(RepoMountState::Attached),
+        <&'static str>::from(MountOrigin::Attached)
+    )
+});
+
+// The detached projects' folders no attached project holds, each once, in path order.
+static DETACHED_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT DISTINCT mount.canonical_root, mount.place
+  FROM repo_mounts AS mount
+ WHERE mount.state = '{detached}' AND mount.origin = '{origin}'
+   AND NOT EXISTS (
+     SELECT 1 FROM repo_mounts AS held
+      WHERE held.state = '{attached}' AND held.origin = '{origin}'
+        AND held.canonical_root = mount.canonical_root AND held.place IS mount.place)
+ ORDER BY mount.canonical_root, mount.place",
+        detached = <&'static str>::from(RepoMountState::Detached),
+        attached = <&'static str>::from(RepoMountState::Attached),
+        origin = <&'static str>::from(MountOrigin::Attached)
+    )
+});
+
+// A clone recorded running, or holding a staged folder: at the clone service's start no git runs,
+// so the last stop cut it short.
+static CUT_SHORT_CLONES_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT id, clone_outcome = '{running}', folder_path, clone_staging_folder,
+       clone_staging_identity
+  FROM projects
+ WHERE state = '{}' AND (clone_outcome = '{running}' OR clone_staging_folder IS NOT NULL)",
+        <&'static str>::from(ProjectState::Cloning),
+        running = <&'static str>::from(CloneOutcome::Running)
+    )
+});
 
 /// The session directory's reading of each project session's activity, which the project list
 /// counts and tallies.
@@ -219,143 +335,6 @@ pub(crate) struct CutShortClone {
     /// `None` before it named one.
     pub(crate) staged: Option<(PathBuf, Option<EntryIdentity>)>,
 }
-
-// Each project with its attached mount; `@project_ids` NULL reads every project.
-static PROJECT_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT project.id, project.name, project.folder_path, project.state, project.setup,
-       project.environment_rows, project.branch_pattern, project.place, project.created_at,
-       (SELECT mount.id FROM repo_mounts AS mount
-         WHERE mount.project_id = project.id AND mount.state = '{}') AS repo_mount_id
-  FROM projects AS project
- WHERE @project_ids IS NULL OR project.id IN (SELECT value FROM json_each(@project_ids))
- ORDER BY project.created_at ASC, project.id ASC",
-        <&'static str>::from(RepoMountState::Attached)
-    )
-});
-
-// Each run whose execution root is unreleased, with the project of its workspace's mount, oldest
-// first; `run_id` breaks ties between runs started in the same tick.
-const RUNNING_SESSIONS_SQL: &str = "SELECT mount.project_id, run_context.session_id
-  FROM run_execution_contexts AS run_context
-  JOIN workspaces AS workspace ON workspace.id = run_context.workspace_id
-  JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
- WHERE run_context.released_at IS NULL
-   AND mount.project_id IS NOT NULL
-   AND (@project_ids IS NULL
-        OR mount.project_id IN (SELECT value FROM json_each(@project_ids)))
- ORDER BY run_context.created_at ASC, run_context.run_id ASC";
-
-// The project each named session sits in now.
-static SESSION_PROJECTS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT {} FROM json_each(@session_ids) AS given",
-        session_project_sql("given.value")
-    )
-});
-
-// The project of the mount each named session's workflow runs work on in a workspace of their own
-// while the run's context is live, which may be another than the session's own.
-const SESSION_RUN_PROJECTS_SQL: &str = "SELECT DISTINCT mount.project_id
-  FROM json_each(@session_ids) AS given
-  JOIN workspaces AS workspace ON workspace.session_id = given.value
-  JOIN run_execution_contexts AS run_context ON run_context.workspace_id = workspace.id
-  JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
- WHERE workspace.workflow_run_id IS NOT NULL AND run_context.released_at IS NULL
-   AND mount.project_id IS NOT NULL";
-
-// One project's row.
-const PROJECT_ROW_SQL: &str =
-    "SELECT state, folder_path, place, branch_pattern, clone_outcome, clone_failure
-  FROM projects
- WHERE id = @project_id";
-
-// Every project as a check of the machine's branch pattern reads it, oldest first.
-const PATTERN_PROJECTS_SQL: &str =
-    "SELECT id, folder_path, place, state, branch_pattern IS NOT NULL
-  FROM projects
- ORDER BY created_at ASC, id ASC";
-
-const NAMING_OF_MOUNT_SQL: &str = "SELECT project.slug, project.branch_pattern
-  FROM repo_mounts AS mount JOIN projects AS project ON project.id = mount.project_id
- WHERE mount.id = @repo_mount_id";
-
-// The setup steps and environment rows of the project a worktree belongs to.
-const PROJECT_OF_WORKTREE_SQL: &str = "SELECT project.setup, project.environment_rows
-  FROM worktrees AS worktree
-  JOIN repo_mounts AS mount ON mount.id = worktree.repo_mount_id
-  JOIN projects AS project ON project.id = mount.project_id
- WHERE worktree.id = @worktree_id";
-
-static ENVIRONMENT_ROWS_OF_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT environment_rows FROM projects WHERE id = {}",
-        session_project_sql("@session_id")
-    )
-});
-
-const PROJECT_OF_MOUNT_SQL: &str = "SELECT project_id FROM repo_mounts WHERE id = @repo_mount_id";
-
-// The project's sessions a detach archives: the active ones, and those still provisioning, whose
-// bind can never come once the project is forgotten.
-static ARCHIVABLE_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT s.id FROM sessions s
- WHERE s.shape = '{}' AND s.state IN ('{}', '{}')
-   AND {} = @project_id
- ORDER BY s.created_at ASC, s.id ASC",
-        <&'static str>::from(SessionShape::Project),
-        <&'static str>::from(SessionState::Active),
-        <&'static str>::from(SessionState::Provisioning),
-        session_project_sql("s.id")
-    )
-});
-
-const SLUG_TAKEN_SQL: &str = "SELECT 1 FROM projects WHERE slug = @slug";
-
-// The attached projects' folders, the most recently attached first; `@project_id` NULL reads every
-// one.
-static ATTACHED_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT mount.project_id, mount.id, mount.canonical_root, mount.place
-  FROM repo_mounts AS mount
- WHERE mount.state = '{}' AND mount.origin = '{}'
-   AND (@project_id IS NULL OR mount.project_id = @project_id)
- ORDER BY mount.attached_at DESC, mount.id DESC",
-        <&'static str>::from(RepoMountState::Attached),
-        <&'static str>::from(MountOrigin::Attached)
-    )
-});
-
-// The detached projects' folders no attached project holds, each once, in path order.
-static DETACHED_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT DISTINCT mount.canonical_root, mount.place
-  FROM repo_mounts AS mount
- WHERE mount.state = '{detached}' AND mount.origin = '{origin}'
-   AND NOT EXISTS (
-     SELECT 1 FROM repo_mounts AS held
-      WHERE held.state = '{attached}' AND held.origin = '{origin}'
-        AND held.canonical_root = mount.canonical_root AND held.place IS mount.place)
- ORDER BY mount.canonical_root, mount.place",
-        detached = <&'static str>::from(RepoMountState::Detached),
-        attached = <&'static str>::from(RepoMountState::Attached),
-        origin = <&'static str>::from(MountOrigin::Attached)
-    )
-});
-
-// A clone recorded running, or holding a staged folder: at the clone service's start no git runs,
-// so the last stop cut it short.
-static CUT_SHORT_CLONES_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT id, clone_outcome = '{running}', folder_path, clone_staging_folder,
-       clone_staging_identity
-  FROM projects
- WHERE state = '{}' AND (clone_outcome = '{running}' OR clone_staging_folder IS NOT NULL)",
-        <&'static str>::from(ProjectState::Cloning),
-        running = <&'static str>::from(CloneOutcome::Running)
-    )
-});
 
 /// The project reads, on the daemon's read pool.
 pub struct ProjectRecords {
@@ -700,6 +679,27 @@ impl ProjectRecords {
             })
             .await
     }
+}
+
+/// The subquery answering the project id of the session whose id `session_id_sql` reads (a bound
+/// parameter such as `@sessionId`, or a column such as `s.id`), or NULL for a chat, a session whose
+/// project was forgotten, or one not bound to a project yet.
+pub fn session_project_sql(session_id_sql: &str) -> String {
+    let attached = <&'static str>::from(MountOrigin::Attached);
+    format!(
+        "(SELECT project.id FROM projects AS project
+    WHERE project.id = COALESCE(
+      (SELECT mount.project_id
+         FROM workspaces AS workspace
+         JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
+        WHERE workspace.session_id = {session_id_sql} AND mount.origin = '{attached}'
+          AND workspace.workflow_run_id IS NULL
+        ORDER BY workspace.created_at DESC, workspace.id DESC
+        LIMIT 1),
+      (SELECT request.project_id
+         FROM session_create_requests AS request
+        WHERE request.session_id = {session_id_sql})))"
+    )
 }
 
 /// The folder of the project `project_id` read on `connection`, or `None` while it has no attached

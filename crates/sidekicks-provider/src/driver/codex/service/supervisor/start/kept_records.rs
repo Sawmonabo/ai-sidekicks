@@ -12,8 +12,6 @@
 //! reads as none to every start; the daemon's stop and the erase answer it as a failure, the stop
 //! leaving it for the next start.
 
-pub(crate) mod stop;
-
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,6 +42,8 @@ use crate::driver::codex::service::supervisor::start::{
     StartFailure, start_failed, take_start_lock,
 };
 use crate::driver::codex::session::errors::CodexError;
+
+pub(crate) mod stop;
 
 /// One record kept for the folder, held under the folder's lock, with what it keeps.
 pub(super) type KeptRecord = (Arc<LockedServiceRecord>, LastingServiceRecord);
@@ -93,6 +93,32 @@ pub(super) struct RunningRecord {
     pub(super) lasting: LastingCodexService,
 }
 
+// What one kept record's end came to: each failure that left its service, or a process a gone one
+// left, running though its record goes, and the record's own outcome.
+struct KeptRecordEnd {
+    unended: Vec<CodexError>,
+    settled: Result<(), StartFailure>,
+}
+
+/// A service a record of a home keeps running: the daemon's own, or one a former daemon kept,
+/// draining or not.
+pub(crate) struct RunningKeptService {
+    /// Its process's id.
+    pub(crate) process_id: u32,
+    /// Where its record says its socket really is; `None` until it answered on one.
+    pub(crate) physical_socket: Option<PathBuf>,
+}
+
+/// A running record a start drained: its file, where its socket really is, and its drain's end.
+pub(super) struct DrainedRecord {
+    /// The record's file.
+    pub(super) record_file: LastingServiceRecordFile,
+    /// Where its record says its socket really is.
+    pub(super) physical_socket: Option<PathBuf>,
+    /// The drain's end.
+    pub(super) end: LastingServiceDrainWatch,
+}
+
 /// Takes the lock of the folder's records for `record_file` on the blocking pool. Fails as the
 /// lock does.
 pub(in super::super) async fn lock_record(
@@ -127,13 +153,6 @@ pub(super) async fn repin(
         .map_err(io::Error::other)
         .and_then(|repinned| repinned)
         .map_err(|error| start_failed("The Codex service could not be found again.", error))
-}
-
-// What one kept record's end came to: each failure that left its service, or a process a gone one
-// left, running though its record goes, and the record's own outcome.
-struct KeptRecordEnd {
-    unended: Vec<CodexError>,
-    settled: Result<(), StartFailure>,
 }
 
 impl KeptRecordEnd {
@@ -275,15 +294,6 @@ pub(super) async fn remove_record(locked: &Arc<LockedServiceRecord>) -> Result<(
     on_record(locked, LockedServiceRecord::remove)
         .await
         .map_err(|error| start_failed("The Codex service's record could not be removed.", error))
-}
-
-/// A service a record of a home keeps running: the daemon's own, or one a former daemon kept,
-/// draining or not.
-pub(crate) struct RunningKeptService {
-    /// Its process's id.
-    pub(crate) process_id: u32,
-    /// Where its record says its socket really is; `None` until it answered on one.
-    pub(crate) physical_socket: Option<PathBuf>,
 }
 
 /// Every service the records of the Codex folder `codex_home` keep running, under `data_folder`,
@@ -463,16 +473,6 @@ pub(super) async fn reconcile_kept_records(
         deadline,
     )
     .await
-}
-
-/// A running record a start drained: its file, where its socket really is, and its drain's end.
-pub(super) struct DrainedRecord {
-    /// The record's file.
-    pub(super) record_file: LastingServiceRecordFile,
-    /// Where its record says its socket really is.
-    pub(super) physical_socket: Option<PathBuf>,
-    /// The drain's end.
-    pub(super) end: LastingServiceDrainWatch,
 }
 
 /// Joins the one of `running` at `joined`, the chosen index with the socket it dials, and drains

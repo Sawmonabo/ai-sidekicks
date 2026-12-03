@@ -52,25 +52,6 @@ pub(crate) struct ScopeRetry {
     pub(crate) client_secret: Option<SecretString>,
 }
 
-impl ScopeRetry {
-    /// The page asking for no scope, through `manager`, which keeps the new request's code
-    /// verifier beside the first's. Fails as [`open_authorization_page`] fails.
-    pub(crate) async fn open_page(
-        &self,
-        manager: &AuthorizationManager,
-    ) -> Result<AuthorizationPage, AuthorizationPageError> {
-        open_authorization_page(
-            manager,
-            &self.http_client,
-            &self.endpoints,
-            &[],
-            self.oauth_resource.as_deref(),
-            self.client_secret.as_ref(),
-        )
-        .await
-    }
-}
-
 /// The page asking for `scopes` through `manager`, naming `oauth_resource` once beside rmcp's own
 /// resource where it differs, pushed through `http_client` with `client_secret` where `endpoints`
 /// name a pushed-request endpoint. Fails with [`AuthorizationPageError`] when rmcp builds no
@@ -105,4 +86,23 @@ pub(crate) async fn open_authorization_page(
         browser_url,
         expected_state,
     })
+}
+
+impl ScopeRetry {
+    /// The page asking for no scope, through `manager`, which keeps the new request's code
+    /// verifier beside the first's. Fails as [`open_authorization_page`] fails.
+    pub(crate) async fn open_page(
+        &self,
+        manager: &AuthorizationManager,
+    ) -> Result<AuthorizationPage, AuthorizationPageError> {
+        open_authorization_page(
+            manager,
+            &self.http_client,
+            &self.endpoints,
+            &[],
+            self.oauth_resource.as_deref(),
+            self.client_secret.as_ref(),
+        )
+        .await
+    }
 }

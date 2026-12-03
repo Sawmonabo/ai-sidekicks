@@ -13,37 +13,6 @@ use crate::service::test_fixture::SETTLE_WAIT;
 use crate::service::tests::{ApprovalFixture, from_json};
 use crate::store::{InsertedApprovalRequest, insert_request_statement};
 
-impl ApprovalFixture {
-    /// Writes one pending ask on the run, with no event, as a row alone changes the run's open
-    /// asks.
-    async fn open_ask(&self) {
-        let ask = InsertedApprovalRequest {
-            approval_request_id: from_json(json!(mint_uuid_v7())),
-            session_id: self.session_id,
-            holder: ApprovalHolder::Run {
-                run_id: self.run_id,
-            },
-            requested_by: from_json(json!("agent")),
-            category: ApprovalCategory::ToolExecution,
-            scope: from_json(json!("Bash")),
-            resource_descriptor: from_json(json!({
-                "subject": "git push",
-                "standingAllowOffered": true,
-                "projectScopeOffered": false,
-                "editable": true,
-            })),
-            ask_id: None,
-            tool_call_id: None,
-            input_digest: None,
-            created_at: WireInstant::now(),
-        };
-        self.writer
-            .write(vec![insert_request_statement(&ask)])
-            .await
-            .expect("the test writes the ask");
-    }
-}
-
 #[tokio::test]
 async fn a_reconcile_holds_and_releases_a_run_without_interrupting_input() {
     let fixture = ApprovalFixture::new().await;
@@ -95,4 +64,35 @@ async fn a_reconcile_reads_the_asks_open_when_it_holds_the_run() {
         .expect("the reconcile's task ends")
         .expect("the reconcile moves the run");
     assert_eq!(fixture.run_state(fixture.run_id), "waitingForApproval");
+}
+
+impl ApprovalFixture {
+    /// Writes one pending ask on the run, with no event, as a row alone changes the run's open
+    /// asks.
+    async fn open_ask(&self) {
+        let ask = InsertedApprovalRequest {
+            approval_request_id: from_json(json!(mint_uuid_v7())),
+            session_id: self.session_id,
+            holder: ApprovalHolder::Run {
+                run_id: self.run_id,
+            },
+            requested_by: from_json(json!("agent")),
+            category: ApprovalCategory::ToolExecution,
+            scope: from_json(json!("Bash")),
+            resource_descriptor: from_json(json!({
+                "subject": "git push",
+                "standingAllowOffered": true,
+                "projectScopeOffered": false,
+                "editable": true,
+            })),
+            ask_id: None,
+            tool_call_id: None,
+            input_digest: None,
+            created_at: WireInstant::now(),
+        };
+        self.writer
+            .write(vec![insert_request_statement(&ask)])
+            .await
+            .expect("the test writes the ask");
+    }
 }

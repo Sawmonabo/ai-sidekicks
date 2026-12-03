@@ -39,10 +39,9 @@ use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use crate::pricing::export_status::INTERVALS_WAITED;
+use join::CodexJoinTargets;
 
 pub(crate) mod join;
-
-use join::CodexJoinTargets;
 
 /// How many threads one launch remembers the placement of, how many failed walks it marks and
 /// how many lookups of a thread's file it remembers; past any the oldest is forgotten.
@@ -115,6 +114,23 @@ enum CodexUnjoinedThread {
     LookupFailed,
 }
 
+/// The responses of one thread a launch places together, oldest first, never empty.
+pub(crate) struct CodexKeptBucket(Vec<CodexKeptResponse>);
+
+/// A thread no session streams that a bucket was placed on off the stream: the session it went
+/// to, where, and when its newest response was observed, in Unix milliseconds, zero where none
+/// carries a time.
+pub(crate) struct CodexOffStreamThread {
+    /// The session the bucket went to.
+    pub(crate) session_id: SessionId,
+    /// The thread's id.
+    pub(crate) thread_id: String,
+    /// Where it was placed.
+    pub(crate) placed: CodexOffStreamPlacement,
+    /// When its newest response was observed.
+    pub(crate) observed_at_ms: u64,
+}
+
 impl CodexLaunchPlacement {
     /// The placement state of a new launch, whose responses no session will hold are charged
     /// through `charge`.
@@ -130,6 +146,30 @@ impl CodexLaunchPlacement {
             charge,
             is_closed: false,
         }
+    }
+
+    /// Closes the launch as it ends or the daemon stops: charges every response it keeps or
+    /// holds, and from here on charges each one a placement would keep or hold.
+    pub(crate) fn close(&mut self) {
+        self.is_closed = true;
+        let left: Vec<CodexCompletedResponse> = mem::take(&mut self.kept)
+            .into_iter()
+            .chain(mem::take(&mut self.held))
+            .map(|left| left.response)
+            .collect();
+        if !left.is_empty() {
+            self.charge.charge(left);
+        }
+    }
+
+    /// The launch's copies' threads, which the drain looks a response's thread up in first.
+    pub(crate) fn copies(&mut self) -> &mut CodexCopyThreads {
+        &mut self.copies
+    }
+
+    /// The launch's review windows and session turns, which an unlisted thread is joined to.
+    pub(crate) fn joins(&mut self) -> &mut CodexJoinTargets {
+        &mut self.joins
     }
 
     // Where `thread_id` was placed.
@@ -194,16 +234,6 @@ impl CodexLaunchPlacement {
             self.looked_up.pop_front();
         }
         self.looked_up.push_back((thread_id.to_owned(), is_filed));
-    }
-
-    /// The launch's copies' threads, which the drain looks a response's thread up in first.
-    pub(crate) fn copies(&mut self) -> &mut CodexCopyThreads {
-        &mut self.copies
-    }
-
-    /// The launch's review windows and session turns, which an unlisted thread is joined to.
-    pub(crate) fn joins(&mut self) -> &mut CodexJoinTargets {
-        &mut self.joins
     }
 
     // Whether a response on `thread_id` is kept, so a new one waits for the retry beside it.
@@ -279,37 +309,7 @@ impl CodexLaunchPlacement {
         }
         buckets
     }
-
-    /// Closes the launch as it ends or the daemon stops: charges every response it keeps or
-    /// holds, and from here on charges each one a placement would keep or hold.
-    pub(crate) fn close(&mut self) {
-        self.is_closed = true;
-        let left: Vec<CodexCompletedResponse> = mem::take(&mut self.kept)
-            .into_iter()
-            .chain(mem::take(&mut self.held))
-            .map(|left| left.response)
-            .collect();
-        if !left.is_empty() {
-            self.charge.charge(left);
-        }
-    }
 }
-
-impl Drop for CodexLaunchPlacement {
-    // A launch dropped unclosed, which only a register dropped without its stop leaves, refuses
-    // what it kept and held, so each is reported.
-    fn drop(&mut self) {
-        for left in self.kept.iter().chain(&self.held) {
-            refuse_response(
-                &left.response,
-                "its launch ended before its thread could be placed",
-            );
-        }
-    }
-}
-
-/// The responses of one thread a launch places together, oldest first, never empty.
-pub(crate) struct CodexKeptBucket(Vec<CodexKeptResponse>);
 
 impl CodexKeptBucket {
     /// A copy of the bucket's responses, which its placer charges should a stop abandon it.
@@ -321,20 +321,6 @@ impl CodexKeptBucket {
     pub(crate) fn into_responses(self) -> Vec<CodexCompletedResponse> {
         self.0.into_iter().map(|kept| kept.response).collect()
     }
-}
-
-/// A thread no session streams that a bucket was placed on off the stream: the session it went
-/// to, where, and when its newest response was observed, in Unix milliseconds, zero where none
-/// carries a time.
-pub(crate) struct CodexOffStreamThread {
-    /// The session the bucket went to.
-    pub(crate) session_id: SessionId,
-    /// The thread's id.
-    pub(crate) thread_id: String,
-    /// Where it was placed.
-    pub(crate) placed: CodexOffStreamPlacement,
-    /// When its newest response was observed.
-    pub(crate) observed_at_ms: u64,
 }
 
 /// The bucket of `response` of the export numbered `export_number`, on a thread no session
@@ -492,6 +478,64 @@ pub(crate) async fn place_bucket(
     }
 }
 
+/// Reads, once per launch, at its first export, the region `charge`, the launch's, charges at:
+/// the region of `service`'s settings for no folder, since no response names the session whose
+/// settings ran it. A read that fails leaves the unknown host's region in force and is tried again
+/// at the launch's next export.
+pub(crate) async fn read_launch_region(service: &CodexService, charge: &CodexLaunchCharge) {
+    if charge.is_region_read() {
+        return;
+    }
+    match read_region_word(service, None).await {
+        Ok(region) => charge.keep_region(region),
+        Err(error) => tracing::warn!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "a codex service's region could not be read; its spend outside any session is held"
+        ),
+    }
+}
+
+/// Reports `response` refused under the account it ran on, naming its thread and `reason`.
+pub(crate) fn refuse_response(response: &CodexCompletedResponse, reason: &str) {
+    refuse_unplaced(
+        &response.conversation_id,
+        response.provider_account_id.clone(),
+        reason,
+    );
+}
+
+/// Reports one refused response on `thread_id` under `provider_account_id`, naming the thread and
+/// `reason`, which completes "because", never a value its records carry.
+pub(crate) fn refuse_unplaced(
+    thread_id: &str,
+    provider_account_id: Option<ProviderAccountId>,
+    reason: &str,
+) {
+    let mut details = Map::new();
+    details.insert("threadId".to_owned(), json!(thread_id));
+    emit_driver_diagnostic(&DriverDiagnosticRecord {
+        provider: DESCRIPTOR.provider_id(),
+        provider_account_id,
+        kind: DriverDiagnosticKind::TelemetryRecordRefused,
+        raw_wire_type: Some(SSE_EVENT_NAME.to_owned()),
+        disposition_reason: format!("A completed response could not be placed because {reason}."),
+        details,
+    });
+}
+
+impl Drop for CodexLaunchPlacement {
+    // A launch dropped unclosed, which only a register dropped without its stop leaves, refuses
+    // what it kept and held, so each is reported.
+    fn drop(&mut self) {
+        for left in self.kept.iter().chain(&self.held) {
+            refuse_response(
+                &left.response,
+                "its launch ended before its thread could be placed",
+            );
+        }
+    }
+}
+
 // Joins each response of `bucket`, a thread the listing still lacks after a second walk, to the
 // review window or turn live when it was observed, filed on that turn of its session; a response
 // carrying no time takes the bucket's first timed response's join, else `last`, the thread's
@@ -633,23 +677,6 @@ fn charge_sessionless(launch: &Mutex<CodexLaunchPlacement>, bucket: Vec<CodexKep
     lock(launch).charge.charge(responses);
 }
 
-/// Reads, once per launch, at its first export, the region `charge`, the launch's, charges at:
-/// the region of `service`'s settings for no folder, since no response names the session whose
-/// settings ran it. A read that fails leaves the unknown host's region in force and is tried again
-/// at the launch's next export.
-pub(crate) async fn read_launch_region(service: &CodexService, charge: &CodexLaunchCharge) {
-    if charge.is_region_read() {
-        return;
-    }
-    match read_region_word(service, None).await {
-        Ok(region) => charge.keep_region(region),
-        Err(error) => tracing::warn!(
-            error = &error as &(dyn std::error::Error + 'static),
-            "a codex service's region could not be read; its spend outside any session is held"
-        ),
-    }
-}
-
 // Pushes `bucket` onto `session_id`'s queue as one hand-over, each placed at `placed`; answers
 // its thread where it was placed off the stream.
 fn push_bucket(
@@ -683,32 +710,4 @@ fn push_bucket(
     let charge = lock(launch).charge.clone();
     push_exported_responses(service, session_id, exported, &charge);
     off_stream
-}
-
-/// Reports `response` refused under the account it ran on, naming its thread and `reason`.
-pub(crate) fn refuse_response(response: &CodexCompletedResponse, reason: &str) {
-    refuse_unplaced(
-        &response.conversation_id,
-        response.provider_account_id.clone(),
-        reason,
-    );
-}
-
-/// Reports one refused response on `thread_id` under `provider_account_id`, naming the thread and
-/// `reason`, which completes "because", never a value its records carry.
-pub(crate) fn refuse_unplaced(
-    thread_id: &str,
-    provider_account_id: Option<ProviderAccountId>,
-    reason: &str,
-) {
-    let mut details = Map::new();
-    details.insert("threadId".to_owned(), json!(thread_id));
-    emit_driver_diagnostic(&DriverDiagnosticRecord {
-        provider: DESCRIPTOR.provider_id(),
-        provider_account_id,
-        kind: DriverDiagnosticKind::TelemetryRecordRefused,
-        raw_wire_type: Some(SSE_EVENT_NAME.to_owned()),
-        disposition_reason: format!("A completed response could not be placed because {reason}."),
-        details,
-    });
 }

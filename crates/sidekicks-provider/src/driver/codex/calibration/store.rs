@@ -16,19 +16,6 @@ use sidekicks_store::database::writer::DatabaseWriter;
 
 use crate::driver::codex::DESCRIPTOR;
 
-/// What one stored limit is measured for: a Codex build, a model and a window.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct CodexMeasuredWindow {
-    /// Codex's version as it printed it.
-    pub(super) provider_version: String,
-    /// The model.
-    pub(super) model_id: String,
-    /// The model's whole window the limit was measured on, in tokens.
-    pub(super) window_tokens: u64,
-    /// The hex digest of the catalog the limit was measured against.
-    pub(super) catalog_digest: String,
-}
-
 /// The statements the calibration keeps prepared on a read connection: the one select.
 pub(crate) const CODEX_CALIBRATION_STATEMENT_CAPACITY: usize = 1;
 
@@ -49,6 +36,19 @@ const UPSERT_LIMIT_SQL: &str = "
     DO UPDATE SET catalog_digest          = excluded.catalog_digest,
                   compaction_limit_tokens = excluded.compaction_limit_tokens,
                   measured_at             = excluded.measured_at";
+
+/// What one stored limit is measured for: a Codex build, a model and a window.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct CodexMeasuredWindow {
+    /// Codex's version as it printed it.
+    pub(super) provider_version: String,
+    /// The model.
+    pub(super) model_id: String,
+    /// The model's whole window the limit was measured on, in tokens.
+    pub(super) window_tokens: u64,
+    /// The hex digest of the catalog the limit was measured against.
+    pub(super) catalog_digest: String,
+}
 
 /// Why the stored limit could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -76,27 +76,6 @@ pub(super) async fn read_stored_codex_limit(
             query_stored_limit(connection, &measured, window_tokens)
         })
         .await
-}
-
-fn query_stored_limit(
-    connection: &Connection,
-    measured: &CodexMeasuredWindow,
-    window_tokens: i64,
-) -> Result<Option<u64>, StoredLimitReadError> {
-    let mut statement = connection.prepare_cached(SELECT_LIMIT_SQL)?;
-    let limit = statement
-        .query_row(
-            (
-                DESCRIPTOR.id,
-                &measured.provider_version,
-                &measured.model_id,
-                window_tokens,
-                &measured.catalog_digest,
-            ),
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?;
-    Ok(limit.map(u64::try_from).transpose()?)
 }
 
 /// Stores `limit_tokens` as the limit measured now for `measured`, replacing one stored before.
@@ -127,4 +106,25 @@ pub(super) async fn store_codex_limit(
     };
     writer.write(vec![statement]).await?;
     Ok(())
+}
+
+fn query_stored_limit(
+    connection: &Connection,
+    measured: &CodexMeasuredWindow,
+    window_tokens: i64,
+) -> Result<Option<u64>, StoredLimitReadError> {
+    let mut statement = connection.prepare_cached(SELECT_LIMIT_SQL)?;
+    let limit = statement
+        .query_row(
+            (
+                DESCRIPTOR.id,
+                &measured.provider_version,
+                &measured.model_id,
+                window_tokens,
+                &measured.catalog_digest,
+            ),
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    Ok(limit.map(u64::try_from).transpose()?)
 }

@@ -34,6 +34,23 @@ use sidekicks_store::events::session::read::{
     HydratedPage, SessionEventReads, SessionLogReadError,
 };
 
+/// The types of a tool call's closes, the rows a call's result folds from.
+const TOOL_CALL_CLOSE_TYPES: [&str; 2] = [
+    SessionEventType::AgentToolCallCompleted.as_str(),
+    SessionEventType::AgentToolCallFailed.as_str(),
+];
+
+/// The wire names of [`TranscriptEventKind::ALL`], the types the fold's read takes.
+pub(crate) const TRANSCRIPT_EVENT_TYPES: [&str; TranscriptEventKind::ALL.len()] = {
+    let mut names = [""; TranscriptEventKind::ALL.len()];
+    let mut index = 0;
+    while index < names.len() {
+        names[index] = TranscriptEventKind::ALL[index].event_type().as_str();
+        index += 1;
+    }
+    names
+};
+
 /// Who wrote a turn. The transcript has no third author.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanonicalTranscriptRole {
@@ -323,12 +340,6 @@ where
     )
 }
 
-/// The types of a tool call's closes, the rows a call's result folds from.
-const TOOL_CALL_CLOSE_TYPES: [&str; 2] = [
-    SessionEventType::AgentToolCallCompleted.as_str(),
-    SessionEventType::AgentToolCallFailed.as_str(),
-];
-
 /// The event types that add to a transcript. A turn start adds no segment, but it is what keeps
 /// two agent turns in a row apart.
 #[derive(Clone, Copy)]
@@ -376,17 +387,6 @@ impl TranscriptEventKind {
     }
 }
 
-/// The wire names of [`TranscriptEventKind::ALL`], the types the fold's read takes.
-pub(crate) const TRANSCRIPT_EVENT_TYPES: [&str; TranscriptEventKind::ALL.len()] = {
-    let mut names = [""; TranscriptEventKind::ALL.len()];
-    let mut index = 0;
-    while index < names.len() {
-        names[index] = TranscriptEventKind::ALL[index].event_type().as_str();
-        index += 1;
-    }
-    names
-};
-
 /// What the fold hands on as it reads: a turn opening, then each of its segments, in log order. A
 /// turn ends where the next one opens or the run's rows end.
 pub(crate) enum TurnFoldStep {
@@ -423,25 +423,6 @@ enum RowBody {
     Streamed,
 }
 
-impl RowBody {
-    fn of(content: HydratedSessionEventContent) -> Self {
-        match content {
-            HydratedSessionEventContent::Available { body, .. } => Self::Whole(body),
-            HydratedSessionEventContent::Unavailable { .. } => Self::Unavailable,
-        }
-    }
-
-    /// The text a segment starts with: the whole body, empty for one handed on later, `None` for
-    /// one that cannot be read.
-    fn into_head(self) -> Option<String> {
-        match self {
-            Self::Whole(body) => Some(body),
-            Self::Streamed => Some(String::new()),
-            Self::Unavailable => None,
-        }
-    }
-}
-
 /// What one row does to the fold.
 enum RowFold {
     /// A turn start: the open turn ends.
@@ -453,6 +434,14 @@ enum RowFold {
         /// Whether the segment's text is the row's stored body, which a streamed row continues.
         is_body: bool,
     },
+}
+
+/// What a result row says of its call: which call, how it ended and why where it ended with no
+/// result.
+struct ToolResultRow {
+    tool_call_id: Option<ToolCallId>,
+    outcome: CanonicalToolResultOutcome,
+    end_cause: Option<ToolCallEndCause>,
 }
 
 impl TurnFold {
@@ -699,6 +688,25 @@ impl TurnFold {
     }
 }
 
+impl RowBody {
+    fn of(content: HydratedSessionEventContent) -> Self {
+        match content {
+            HydratedSessionEventContent::Available { body, .. } => Self::Whole(body),
+            HydratedSessionEventContent::Unavailable { .. } => Self::Unavailable,
+        }
+    }
+
+    /// The text a segment starts with: the whole body, empty for one handed on later, `None` for
+    /// one that cannot be read.
+    fn into_head(self) -> Option<String> {
+        match self {
+            Self::Whole(body) => Some(body),
+            Self::Streamed => Some(String::new()),
+            Self::Unavailable => None,
+        }
+    }
+}
+
 /// `payload` read as its type's, `sequence` naming the row when it does not read.
 pub(crate) fn read_payload<Payload: DeserializeOwned>(
     sequence: u64,
@@ -765,14 +773,6 @@ fn tool_call_segment(
         is_content_unavailable: arguments_json.is_none(),
         arguments_json: arguments_json.unwrap_or_default(),
     }
-}
-
-/// What a result row says of its call: which call, how it ended and why where it ended with no
-/// result.
-struct ToolResultRow {
-    tool_call_id: Option<ToolCallId>,
-    outcome: CanonicalToolResultOutcome,
-    end_cause: Option<ToolCallEndCause>,
 }
 
 impl ToolResultRow {

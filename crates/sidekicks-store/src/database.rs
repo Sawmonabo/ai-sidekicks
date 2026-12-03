@@ -3,6 +3,9 @@
 //! columns as typed values, the
 //! paths of the files SQLite keeps beside the database file, and the record of damage to the file.
 
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
 pub(crate) mod checkpoint;
 pub mod connection;
 pub mod damage;
@@ -14,9 +17,6 @@ pub mod statement;
 pub mod stored_column;
 pub mod wal_truncation;
 pub mod writer;
-
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
 
 /// `database_path` with `suffix` added to its file name: `daemon.db` becomes `daemon.db-wal`.
 pub fn sibling_path(database_path: &Path, suffix: &str) -> PathBuf {

@@ -1,9 +1,6 @@
 //! Where a driver hands a provider's permission ask once the run engine admitted it, so the
 //! approval pipeline asks the person and answers through the driver's `respond_to_request`.
 
-#[cfg(test)]
-pub(crate) mod test_port;
-
 use std::error::Error;
 use std::path::PathBuf;
 
@@ -15,6 +12,9 @@ use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
+
+#[cfg(test)]
+pub(crate) mod test_port;
 
 /// What the held call would do, read by the driver from its provider's own ask: run a command,
 /// send input to the running command the ask's tool call names, change files, read one file or
@@ -59,50 +59,6 @@ pub enum ProviderAskAction {
         /// The tool's name.
         tool_name: String,
     },
-}
-
-impl From<&ProviderAskAction> for ToolCallActionKind {
-    /// The kind of action `action` would take, as a standing rule names it.
-    fn from(action: &ProviderAskAction) -> Self {
-        match action {
-            ProviderAskAction::Command { .. } => Self::Command,
-            ProviderAskAction::CommandInput { .. } => Self::CommandInput,
-            ProviderAskAction::FileChange { .. } => Self::FileChange,
-            ProviderAskAction::FileRead { .. } => Self::FileRead,
-            ProviderAskAction::Network { .. } => Self::Network,
-            ProviderAskAction::Tool { .. } => Self::Tool,
-        }
-    }
-}
-
-impl ProviderAskAction {
-    /// The line a command action runs, which is read before a rule's subject is derived from it;
-    /// `None` for any other action.
-    pub fn command_line(&self) -> Option<&str> {
-        match self {
-            Self::Command { command } => Some(command),
-            Self::CommandInput { .. }
-            | Self::FileChange { .. }
-            | Self::FileRead { .. }
-            | Self::Network { .. }
-            | Self::Tool { .. } => None,
-        }
-    }
-
-    /// The command or path a person may correct before approving the action, and which an ask
-    /// carrying out a correction must name exactly: a command, a read's path, or a change's one
-    /// path; `None` for any other action, which takes no correction.
-    pub fn corrected_subject(&self) -> Option<&str> {
-        match self {
-            Self::Command { command } => Some(command),
-            Self::FileRead { path } => Some(path),
-            Self::FileChange { paths } => match paths.as_slice() {
-                [only] => Some(only),
-                [] | [_, _, ..] => None,
-            },
-            Self::CommandInput { .. } | Self::Network { .. } | Self::Tool { .. } => None,
-        }
-    }
 }
 
 /// One ask a provider holds a tool call on: the tool, its input as the provider sent it, the
@@ -220,4 +176,48 @@ pub trait PermissionAskPort: Send + Sync {
         &self,
         withdrawal: ProviderPermissionAskWithdrawal,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
+}
+
+impl ProviderAskAction {
+    /// The line a command action runs, which is read before a rule's subject is derived from it;
+    /// `None` for any other action.
+    pub fn command_line(&self) -> Option<&str> {
+        match self {
+            Self::Command { command } => Some(command),
+            Self::CommandInput { .. }
+            | Self::FileChange { .. }
+            | Self::FileRead { .. }
+            | Self::Network { .. }
+            | Self::Tool { .. } => None,
+        }
+    }
+
+    /// The command or path a person may correct before approving the action, and which an ask
+    /// carrying out a correction must name exactly: a command, a read's path, or a change's one
+    /// path; `None` for any other action, which takes no correction.
+    pub fn corrected_subject(&self) -> Option<&str> {
+        match self {
+            Self::Command { command } => Some(command),
+            Self::FileRead { path } => Some(path),
+            Self::FileChange { paths } => match paths.as_slice() {
+                [only] => Some(only),
+                [] | [_, _, ..] => None,
+            },
+            Self::CommandInput { .. } | Self::Network { .. } | Self::Tool { .. } => None,
+        }
+    }
+}
+
+impl From<&ProviderAskAction> for ToolCallActionKind {
+    /// The kind of action `action` would take, as a standing rule names it.
+    fn from(action: &ProviderAskAction) -> Self {
+        match action {
+            ProviderAskAction::Command { .. } => Self::Command,
+            ProviderAskAction::CommandInput { .. } => Self::CommandInput,
+            ProviderAskAction::FileChange { .. } => Self::FileChange,
+            ProviderAskAction::FileRead { .. } => Self::FileRead,
+            ProviderAskAction::Network { .. } => Self::Network,
+            ProviderAskAction::Tool { .. } => Self::Tool,
+        }
+    }
 }

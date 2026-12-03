@@ -54,10 +54,13 @@ use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
-pub(crate) use unfinished::set_aside_cut_short_export;
 use unfinished::{
     UNFINISHED_MARKER_FILE_NAME, forget_running_export, record_running_export, remove_failed_export,
 };
+
+mod unfinished;
+
+pub(crate) use unfinished::set_aside_cut_short_export;
 
 const SESSIONS_FOLDER_NAME: &str = "sessions";
 
@@ -174,27 +177,6 @@ struct RunningExport {
     ended: Option<DataExportProgress>,
 }
 
-impl RunningExport {
-    // Frees the slot and publishes `ended`.
-    fn end(mut self, ended: DataExportProgress) {
-        self.ended = Some(ended);
-    }
-}
-
-impl Drop for RunningExport {
-    fn drop(&mut self) {
-        lock(&self.jobs).running = None;
-        let ended = self
-            .ended
-            .take()
-            .unwrap_or_else(|| DataExportProgress::Failed {
-                message: FreeFormText::new("The export stopped unexpectedly.".to_owned())
-                    .expect("the message is text without NUL"),
-            });
-        self.progress.send_replace(Some(ended));
-    }
-}
-
 // One export this run of the service started: its progress and its stop.
 struct ExportJob {
     progress: watch::Sender<Option<DataExportProgress>>,
@@ -211,6 +193,38 @@ struct ExportJobs {
 pub(crate) struct DataExports {
     deps: Arc<DataExportDeps>,
     jobs: Arc<Mutex<ExportJobs>>,
+}
+
+/// A session's line that is no event: a queued message or an intervention, as stored.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum KeptRecord {
+    QueueItem {
+        id: String,
+        state: String,
+        payload: Value,
+        created_at: String,
+        updated_at: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Intervention {
+        id: String,
+        target_run_id: String,
+        r#type: String,
+        state: String,
+        payload: Value,
+        created_at: String,
+        resolved_at: Option<String>,
+    },
+}
+
+/// One provider account as the export writes it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportedAccount {
+    provider: String,
+    name: Option<String>,
+    plan: Option<String>,
 }
 
 impl DataExports {
@@ -301,6 +315,27 @@ impl DataExports {
 /// Whether `progress` is where an export ends.
 pub(crate) fn is_finished(progress: &DataExportProgress) -> bool {
     !matches!(progress, DataExportProgress::Running { .. })
+}
+
+impl RunningExport {
+    // Frees the slot and publishes `ended`.
+    fn end(mut self, ended: DataExportProgress) {
+        self.ended = Some(ended);
+    }
+}
+
+impl Drop for RunningExport {
+    fn drop(&mut self) {
+        lock(&self.jobs).running = None;
+        let ended = self
+            .ended
+            .take()
+            .unwrap_or_else(|| DataExportProgress::Failed {
+                message: FreeFormText::new("The export stopped unexpectedly.".to_owned())
+                    .expect("the message is text without NUL"),
+            });
+        self.progress.send_replace(Some(ended));
+    }
 }
 
 // The export of `job_id` into `destination`, recorded as running until it ends, answering how it
@@ -534,29 +569,6 @@ fn write_streamed_line(
     Ok(())
 }
 
-/// A session's line that is no event: a queued message or an intervention, as stored.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-enum KeptRecord {
-    QueueItem {
-        id: String,
-        state: String,
-        payload: Value,
-        created_at: String,
-        updated_at: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    Intervention {
-        id: String,
-        target_run_id: String,
-        r#type: String,
-        state: String,
-        payload: Value,
-        created_at: String,
-        resolved_at: Option<String>,
-    },
-}
-
 fn stored_json(text: &str) -> Result<Value, ExportError> {
     serde_json::from_str(text).map_err(|failure| ExportError::Stored(failure.into()))
 }
@@ -667,15 +679,6 @@ fn write_session_files(
     Ok(())
 }
 
-/// One provider account as the export writes it.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExportedAccount {
-    provider: String,
-    name: Option<String>,
-    plan: Option<String>,
-}
-
 fn read_accounts(connection: &Connection) -> Result<Vec<ExportedAccount>, ExportError> {
     Ok(connection
         .prepare_cached(ACCOUNTS_SQL)?
@@ -711,8 +714,6 @@ async fn folder_bytes(folder: PathBuf) -> Result<u64, ExportError> {
     .map_err(|failure| ExportError::Measure(io::Error::other(failure)))?
     .map_err(|failure| ExportError::Measure(failure.into()))
 }
-
-mod unfinished;
 
 #[cfg(test)]
 mod tests;

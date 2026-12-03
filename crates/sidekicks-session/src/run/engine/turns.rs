@@ -4,9 +4,6 @@
 //! its own checkpoint, each end written once, riding the run change it ends with or on its own, and
 //! the steps of a turn counted against its step bound.
 
-pub(crate) mod guards;
-pub(crate) mod steers;
-
 use std::error::Error;
 use std::sync::{Arc, LazyLock};
 
@@ -52,6 +49,9 @@ use crate::run::read::RunRead;
 use crate::run::restart::{TurnCut, limit_turn_cause, read_turn_cuts};
 use crate::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
 use crate::transcript::turn_attribution::RunTurnReads;
+
+pub(crate) mod guards;
+pub(crate) mod steers;
 
 // The position among a run change's companions of the guard that the turn it ends has no end yet:
 // the turn's end rides first, so its guard leads the companions.

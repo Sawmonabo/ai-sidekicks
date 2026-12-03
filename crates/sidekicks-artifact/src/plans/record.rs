@@ -11,6 +11,35 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_provider::port::plan::ProviderPlan;
 
+/// What the daemon reads off a plan's markdown.
+struct PlanMarkdownReading {
+    /// The first top-level heading's text, trimmed; `None` when there is none or it is blank.
+    title: Option<String>,
+    /// The items of the plan's own lists, not those nested in one; numbered lists alone where it
+    /// has any, since bullets beside numbered steps are notes.
+    step_count: usize,
+    /// The distinct paths the plan names in code spans and in inline links and autolinks.
+    file_count: usize,
+}
+
+/// One pass over a plan's `CommonMark` events. Reference links are not counted, and neither is
+/// anything inside an image's description, which is only the image's alternative text.
+#[derive(Default)]
+struct PlanMarkdownReader {
+    /// How many elements enclose the next event; zero at the top level.
+    depth: usize,
+    /// How many images enclose the next event.
+    image_depth: usize,
+    /// The first top-level heading's text so far, once one has started.
+    title_heading: Option<String>,
+    /// Whether the next event is inside that heading.
+    is_reading_title: bool,
+    /// Each top-level list: whether it is numbered, and its item count.
+    lists: Vec<(bool, usize)>,
+    /// The distinct paths named so far.
+    paths: HashSet<String>,
+}
+
 /// The `plan.proposed` payload for `plan`, kept by `artifact_id`, under the plan id its driver
 /// minted. Its title holds no NUL: one is written U+FFFD, as markdown reads it, so the title can
 /// always name a session.
@@ -37,41 +66,12 @@ pub(crate) fn compose_plan_proposed_payload(
     }
 }
 
-/// What the daemon reads off a plan's markdown.
-struct PlanMarkdownReading {
-    /// The first top-level heading's text, trimmed; `None` when there is none or it is blank.
-    title: Option<String>,
-    /// The items of the plan's own lists, not those nested in one; numbered lists alone where it
-    /// has any, since bullets beside numbered steps are notes.
-    step_count: usize,
-    /// The distinct paths the plan names in code spans and in inline links and autolinks.
-    file_count: usize,
-}
-
 fn read_plan_markdown(text: &str) -> PlanMarkdownReading {
     let mut reader = PlanMarkdownReader::default();
     for event in Parser::new_ext(text, Options::empty()) {
         reader.read_event(&event);
     }
     reader.into_reading()
-}
-
-/// One pass over a plan's `CommonMark` events. Reference links are not counted, and neither is
-/// anything inside an image's description, which is only the image's alternative text.
-#[derive(Default)]
-struct PlanMarkdownReader {
-    /// How many elements enclose the next event; zero at the top level.
-    depth: usize,
-    /// How many images enclose the next event.
-    image_depth: usize,
-    /// The first top-level heading's text so far, once one has started.
-    title_heading: Option<String>,
-    /// Whether the next event is inside that heading.
-    is_reading_title: bool,
-    /// Each top-level list: whether it is numbered, and its item count.
-    lists: Vec<(bool, usize)>,
-    /// The distinct paths named so far.
-    paths: HashSet<String>,
 }
 
 impl PlanMarkdownReader {
@@ -255,11 +255,12 @@ mod tests {
 
     #[test]
     fn a_plan_records_a_usable_title_top_level_steps_and_distinct_local_paths() {
-        let payload = compose_payload_of(
-            "Add the\0 export\n\n1. one\n   1. nested\n2. two\n\n- a note\n- another\n\n3) three\n\n\
-             Edit `src/a.rs` twice (`src/a.rs`), [notes](docs/b.md), and [reference][notes].\n\
-             <https://example.com/c.md> `not a path`\n\n[notes]: docs/notes.md\n",
-        );
+        let payload = compose_payload_of(concat!(
+            "Add the\0 export\n\n1. one\n   1. nested\n2. two\n\n",
+            "- a note\n- another\n\n3) three\n\n",
+            "Edit `src/a.rs` twice (`src/a.rs`), [notes](docs/b.md), and [reference][notes].\n",
+            "<https://example.com/c.md> `not a path`\n\n[notes]: docs/notes.md\n",
+        ));
         // The first line supplies the title used to name a fresh session.
         assert_eq!(payload.title, "Add the\u{FFFD} export");
         assert_eq!(payload.step_count.get(), 3);

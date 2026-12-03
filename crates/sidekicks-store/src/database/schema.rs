@@ -68,6 +68,21 @@ pub struct SchemaPart {
     sql: Cow<'static, str>,
 }
 
+/// An ordered list of schema parts in which each part appears once, by name.
+#[derive(Clone, Debug, Default)]
+pub struct SchemaParts {
+    parts: Vec<SchemaPart>,
+}
+
+/// The schema a database is opened with: its whole SQL and its fingerprint, which the open writes
+/// into the file's `user_version` with the schema, so a later open can tell a file another build
+/// or another schema made.
+#[derive(Clone, Debug)]
+pub struct DatabaseSchema {
+    sql: Arc<str>,
+    fingerprint: i32,
+}
+
 impl SchemaPart {
     /// The part `name`, whose `sql` creates its objects.
     pub fn new(name: &'static str, sql: impl Into<Cow<'static, str>>) -> Self {
@@ -76,12 +91,6 @@ impl SchemaPart {
             sql: sql.into(),
         }
     }
-}
-
-/// An ordered list of schema parts in which each part appears once, by name.
-#[derive(Clone, Debug, Default)]
-pub struct SchemaParts {
-    parts: Vec<SchemaPart>,
 }
 
 impl SchemaParts {
@@ -112,15 +121,6 @@ impl SchemaParts {
             fingerprint: i32::try_from(bits).expect("31 bits fit an i32"),
         }
     }
-}
-
-/// The schema a database is opened with: its whole SQL and its fingerprint, which the open writes
-/// into the file's `user_version` with the schema, so a later open can tell a file another build
-/// or another schema made.
-#[derive(Clone, Debug)]
-pub struct DatabaseSchema {
-    sql: Arc<str>,
-    fingerprint: i32,
 }
 
 impl DatabaseSchema {

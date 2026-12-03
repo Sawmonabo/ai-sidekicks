@@ -64,14 +64,14 @@ use crate::mutation::settle::{
 use crate::mutation::write_refusal::mcp_refusal_of_write;
 use crate::status::notices::McpNoticeBoard;
 
+pub(crate) mod command;
+pub mod removal_sign_out;
+mod switch;
+
 /// The distinct statements the mutation service keeps prepared on each read connection: its
 /// receipts' and its receipt key's, beside the inventory's it reads through.
 pub const MCP_MUTATION_SERVICE_STATEMENT_CAPACITY: usize =
     MCP_MUTATION_RECEIPTS_STATEMENT_CAPACITY + MCP_RECEIPT_KEY_STATEMENT_CAPACITY;
-
-/// The rows a binding's removal commits beside its own, in the receipt's write, from the binding
-/// alone, so a removal settled at the daemon's start commits what the live one does.
-pub type McpRemovalRows = Arc<dyn Fn(&McpBindingKey) -> Vec<WriteStatement> + Send + Sync>;
 
 /// The daemon's words when the provider's config could not be read before a write.
 pub(crate) const CONFIG_UNREAD_WORDS: &str =
@@ -91,6 +91,10 @@ const ROW_UNREAD_WORDS: &str =
 
 /// The daemon's words when the server's row could not be read before a change was written.
 const ROW_UNREAD_BEFORE_WRITE_WORDS: &str = "the server could not be read, so nothing was written";
+
+/// The rows a binding's removal commits beside its own, in the receipt's write, from the binding
+/// alone, so a removal settled at the daemon's start commits what the live one does.
+pub type McpRemovalRows = Arc<dyn Fn(&McpBindingKey) -> Vec<WriteStatement> + Send + Sync>;
 
 /// What the mutation service reads and writes through.
 pub struct McpMutationSources {
@@ -153,17 +157,6 @@ enum McpOperation {
     SetEnabled,
 }
 
-impl McpOperation {
-    // The wire method the operation's receipts are spent on.
-    fn method(self) -> &'static str {
-        match self {
-            Self::Upsert => McpServerUpsert::DESCRIPTOR.method,
-            Self::Delete => McpServerDelete::DESCRIPTOR.method,
-            Self::SetEnabled => McpServerEnabledUpdate::DESCRIPTOR.method,
-        }
-    }
-}
-
 /// What a receipt is spent on: a governance mutation, settled against its provider's config, or
 /// a command, whose `pending` receipt is expired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,16 +165,6 @@ enum McpReceiptOperation {
     Mutation(McpOperation),
     /// A sign-in or sign-out command.
     Command(McpCommand),
-}
-
-impl McpReceiptOperation {
-    // The wire method the receipt is spent on.
-    fn method(self) -> &'static str {
-        match self {
-            Self::Mutation(operation) => operation.method(),
-            Self::Command(command) => command.method(),
-        }
-    }
 }
 
 /// How a mutation goes on once its idempotency key is held: answered from its receipt, or run
@@ -198,6 +181,14 @@ enum McpMutationStart<'lock> {
         /// The idempotency key's lock, held until the mutation answers.
         hold: KeyHold<'lock, ClientUuid>,
     },
+}
+
+/// One operation's settler, run by the pass over the `pending` receipts.
+struct McpOperationSettler {
+    /// What the settle reaches.
+    parts: Arc<McpMutationParts>,
+    /// The operation whose receipts it settles.
+    operation: McpOperation,
 }
 
 impl McpMutationService {
@@ -722,12 +713,25 @@ impl McpMutationParts {
     }
 }
 
-/// One operation's settler, run by the pass over the `pending` receipts.
-struct McpOperationSettler {
-    /// What the settle reaches.
-    parts: Arc<McpMutationParts>,
-    /// The operation whose receipts it settles.
-    operation: McpOperation,
+impl McpReceiptOperation {
+    // The wire method the receipt is spent on.
+    fn method(self) -> &'static str {
+        match self {
+            Self::Mutation(operation) => operation.method(),
+            Self::Command(command) => command.method(),
+        }
+    }
+}
+
+impl McpOperation {
+    // The wire method the operation's receipts are spent on.
+    fn method(self) -> &'static str {
+        match self {
+            Self::Upsert => McpServerUpsert::DESCRIPTOR.method,
+            Self::Delete => McpServerDelete::DESCRIPTOR.method,
+            Self::SetEnabled => McpServerEnabledUpdate::DESCRIPTOR.method,
+        }
+    }
 }
 
 impl McpIntentSettler for McpOperationSettler {
@@ -852,8 +856,5 @@ fn stored_answer_unreadable(error: serde_json::Error) -> McpRefusal {
     }
 }
 
-pub(crate) mod command;
-pub mod removal_sign_out;
-mod switch;
 #[cfg(test)]
 pub(crate) mod tests;

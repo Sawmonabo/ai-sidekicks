@@ -53,37 +53,6 @@ macro_rules! grammar_file {
     };
 }
 
-/// The grammar shiki colors `language` with. Together the 15 files are every grammar the
-/// languages' own grammars include, so each language colors as shiki colors it.
-fn grammar_file(language: HighlightLanguage) -> &'static str {
-    match language {
-        HighlightLanguage::Bash => grammar_file!("shellscript"),
-        HighlightLanguage::Css => grammar_file!("css"),
-        HighlightLanguage::Diff => grammar_file!("diff"),
-        HighlightLanguage::Go => grammar_file!("go"),
-        HighlightLanguage::Html => grammar_file!("html"),
-        HighlightLanguage::Javascript => grammar_file!("javascript"),
-        HighlightLanguage::Json => grammar_file!("json"),
-        HighlightLanguage::Jsx => grammar_file!("jsx"),
-        HighlightLanguage::Markdown => grammar_file!("markdown"),
-        HighlightLanguage::Python => grammar_file!("python"),
-        HighlightLanguage::Rust => grammar_file!("rust"),
-        HighlightLanguage::Sql => grammar_file!("sql"),
-        HighlightLanguage::Tsx => grammar_file!("tsx"),
-        HighlightLanguage::Typescript => grammar_file!("typescript"),
-        HighlightLanguage::Yaml => grammar_file!("yaml"),
-    }
-}
-
-/// How each grammar compiles: the regex prefilter off, which keeps a compiled grammar's memory
-/// within the colorer's budget, and the rest as shiki configures it.
-fn grammar_configuration() -> GrammarConfiguration {
-    GrammarConfiguration::default()
-        .with_regex_prefilter(false)
-        .with_initial_language_id(1)
-        .with_balanced_bracket_selectors(Some(vec!["*".to_owned()]))
-}
-
 /// One language's registered grammar.
 struct LanguageGrammar {
     /// The scope name the registry knows the grammar by.
@@ -108,24 +77,6 @@ pub(crate) struct SettledLines {
     pub(crate) span_count: usize,
     /// SHA-256 of the text before the boundary, still open to the lines after it.
     pub(crate) hasher: Sha256,
-}
-
-impl SettledLines {
-    /// The boundary before the first line.
-    pub(crate) fn start() -> Self {
-        Self {
-            state: None,
-            byte_length: 0,
-            utf16_length: 0,
-            span_count: 0,
-            hasher: Sha256::new(),
-        }
-    }
-
-    /// The SHA-256 of the text before the boundary.
-    pub(crate) fn digest(&self) -> [u8; 32] {
-        self.hasher.clone().finalize().into()
-    }
 }
 
 /// A tokenized source, or the part of it a stopped tokenization went through.
@@ -163,6 +114,67 @@ pub(crate) struct Tokenizer {
 /// A test's hook on each line the tokenizer colors, handed the line's text.
 #[cfg(test)]
 pub(crate) type LineHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+impl SettledLines {
+    /// The boundary before the first line.
+    pub(crate) fn start() -> Self {
+        Self {
+            state: None,
+            byte_length: 0,
+            utf16_length: 0,
+            span_count: 0,
+            hasher: Sha256::new(),
+        }
+    }
+
+    /// The SHA-256 of the text before the boundary.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.hasher.clone().finalize().into()
+    }
+}
+
+/// The bundled grammars or theme did not load: a fault in the daemon's build.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TokenizerBuildError {
+    /// The colorer's theme did not resolve.
+    #[error("the colorer's theme did not load")]
+    Theme(#[source] ThemeError),
+    /// A grammar file did not parse.
+    #[error("the {language:?} grammar did not parse")]
+    Grammar {
+        /// The language whose grammar it is.
+        language: HighlightLanguage,
+        /// Why it did not parse.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The list of grammars that name scopes from matched text did not parse.
+    #[error("the list of grammars that name scopes from matched text did not parse")]
+    ScopeList(#[source] serde_json::Error),
+}
+
+/// A grammar or one of its patterns did not compile, which fails the read as shiki's throw did.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TokenizeError {
+    /// The grammar's rules did not compile against the theme.
+    #[error("the {language:?} grammar did not compile")]
+    Compile {
+        /// The language whose grammar it is.
+        language: HighlightLanguage,
+        /// Why it did not compile.
+        #[source]
+        source: ThemeError,
+    },
+    /// One of the grammar's patterns did not compile.
+    #[error("a {language:?} pattern did not compile")]
+    Pattern {
+        /// The language whose grammar it is.
+        language: HighlightLanguage,
+        /// Why it did not compile.
+        #[source]
+        source: RegexError,
+    },
+}
 
 impl Tokenizer {
     /// Registers every grammar and the theme, and bounds every regex search the engine runs by
@@ -338,6 +350,37 @@ impl Tokenizer {
     }
 }
 
+/// The grammar shiki colors `language` with. Together the 15 files are every grammar the
+/// languages' own grammars include, so each language colors as shiki colors it.
+fn grammar_file(language: HighlightLanguage) -> &'static str {
+    match language {
+        HighlightLanguage::Bash => grammar_file!("shellscript"),
+        HighlightLanguage::Css => grammar_file!("css"),
+        HighlightLanguage::Diff => grammar_file!("diff"),
+        HighlightLanguage::Go => grammar_file!("go"),
+        HighlightLanguage::Html => grammar_file!("html"),
+        HighlightLanguage::Javascript => grammar_file!("javascript"),
+        HighlightLanguage::Json => grammar_file!("json"),
+        HighlightLanguage::Jsx => grammar_file!("jsx"),
+        HighlightLanguage::Markdown => grammar_file!("markdown"),
+        HighlightLanguage::Python => grammar_file!("python"),
+        HighlightLanguage::Rust => grammar_file!("rust"),
+        HighlightLanguage::Sql => grammar_file!("sql"),
+        HighlightLanguage::Tsx => grammar_file!("tsx"),
+        HighlightLanguage::Typescript => grammar_file!("typescript"),
+        HighlightLanguage::Yaml => grammar_file!("yaml"),
+    }
+}
+
+/// How each grammar compiles: the regex prefilter off, which keeps a compiled grammar's memory
+/// within the colorer's budget, and the rest as shiki configures it.
+fn grammar_configuration() -> GrammarConfiguration {
+    GrammarConfiguration::default()
+        .with_regex_prefilter(false)
+        .with_initial_language_id(1)
+        .with_balanced_bracket_selectors(Some(vec!["*".to_owned()]))
+}
+
 fn language_grammar(
     grammars: &HashMap<HighlightLanguage, LanguageGrammar>,
     language: HighlightLanguage,
@@ -363,49 +406,6 @@ fn push_span(spans: &mut Vec<u32>, offset: u32, length: u32, class: u32) {
         return;
     }
     spans.extend([offset, length, class]);
-}
-
-/// The bundled grammars or theme did not load: a fault in the daemon's build.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum TokenizerBuildError {
-    /// The colorer's theme did not resolve.
-    #[error("the colorer's theme did not load")]
-    Theme(#[source] ThemeError),
-    /// A grammar file did not parse.
-    #[error("the {language:?} grammar did not parse")]
-    Grammar {
-        /// The language whose grammar it is.
-        language: HighlightLanguage,
-        /// Why it did not parse.
-        #[source]
-        source: serde_json::Error,
-    },
-    /// The list of grammars that name scopes from matched text did not parse.
-    #[error("the list of grammars that name scopes from matched text did not parse")]
-    ScopeList(#[source] serde_json::Error),
-}
-
-/// A grammar or one of its patterns did not compile, which fails the read as shiki's throw did.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum TokenizeError {
-    /// The grammar's rules did not compile against the theme.
-    #[error("the {language:?} grammar did not compile")]
-    Compile {
-        /// The language whose grammar it is.
-        language: HighlightLanguage,
-        /// Why it did not compile.
-        #[source]
-        source: ThemeError,
-    },
-    /// One of the grammar's patterns did not compile.
-    #[error("a {language:?} pattern did not compile")]
-    Pattern {
-        /// The language whose grammar it is.
-        language: HighlightLanguage,
-        /// Why it did not compile.
-        #[source]
-        source: RegexError,
-    },
 }
 
 #[cfg(test)]

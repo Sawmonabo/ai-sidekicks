@@ -19,6 +19,58 @@ use crate::thread_frame_router::{
     ChildThreadAnnouncement, ThreadFrameFamilyClass, ThreadScopedFrameCapability,
 };
 
+/// Claude Code's question tool, by its name on the wire.
+pub(crate) const CLAUDE_QUESTION_TOOL_NAME: &str = "AskUserQuestion";
+
+/// The tool Claude Code asks to leave plan mode through, carrying the plan, by its wire name.
+pub(crate) const CLAUDE_PLAN_EXIT_TOOL_NAME: &str = "ExitPlanMode";
+
+/// Which helper lifecycle signal a frame is read as: a helper's `task_started` frame is its
+/// `SubagentStart`, its `task_notification` frame its `SubagentStop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeSubagentSignal {
+    /// A helper began in the lead's stream.
+    SubagentStart,
+    /// A helper ended.
+    SubagentStop,
+}
+
+/// One Claude helper lifecycle signal, as the driver core read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeSubagentLifecycleSignal {
+    /// Whether the helper started or stopped.
+    pub(crate) signal: ClaudeSubagentSignal,
+    /// The helper's `task_id`, which its own frames and hook callbacks carry as `agent_id`.
+    pub(crate) subagent_id: String,
+    /// The helper-tool call's `tool_use_id` that started the helper, copied verbatim.
+    pub(crate) parent_tool_use_id: Option<String>,
+    /// The `task_id` of the helper whose agent launched this one, when a helper did.
+    pub(crate) parent_task_id: Option<String>,
+    /// The role Claude Code started the helper as, its `subagent_type`; `None` on a stop.
+    pub(crate) subagent_type: Option<String>,
+    /// Whether a start runs in the background, as its `is_backgrounded` says: `Some(false)` in the
+    /// foreground, where Claude Code answers the helper-tool call only once the helper finished,
+    /// and `None` where the frame says neither.
+    pub(crate) is_backgrounded: Option<bool>,
+}
+
+/// A helper lifecycle signal as its event and, for a start, the router's announcement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeSubagentLifecycleNormalization {
+    /// The event's category, its type's own.
+    pub(crate) category: EventCategory,
+    /// `agent.subagent.started` or `agent.subagent.completed`.
+    pub(crate) event_type: SessionEventType,
+    /// The helper's id.
+    pub(crate) subagent_id: String,
+    /// The helper-tool call that started it, if known.
+    pub(crate) parent_tool_use_id: Option<String>,
+    /// For a start, the router announcement: its parent the launching helper while that one is
+    /// registered, else the session's own thread, and none for a start with no helper-tool call,
+    /// which the router refuses; `None` for a stop.
+    pub(crate) announcement: Option<ChildThreadAnnouncement>,
+}
+
 /// The pinned inbound frame-kind census: the frame `type` joined to its subtype by `/`, read from
 /// that text, and a `result` whose subtype the census does not list.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, EnumString)]
@@ -326,58 +378,6 @@ pub(crate) fn compose_claude_wire_frame_kind<'frame>(
         Some(subtype) => Cow::Owned(format!("{frame_type}/{subtype}")),
         None => Cow::Borrowed(frame_type),
     }
-}
-
-/// Claude Code's question tool, by its name on the wire.
-pub(crate) const CLAUDE_QUESTION_TOOL_NAME: &str = "AskUserQuestion";
-
-/// The tool Claude Code asks to leave plan mode through, carrying the plan, by its wire name.
-pub(crate) const CLAUDE_PLAN_EXIT_TOOL_NAME: &str = "ExitPlanMode";
-
-/// Which helper lifecycle signal a frame is read as: a helper's `task_started` frame is its
-/// `SubagentStart`, its `task_notification` frame its `SubagentStop`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeSubagentSignal {
-    /// A helper began in the lead's stream.
-    SubagentStart,
-    /// A helper ended.
-    SubagentStop,
-}
-
-/// One Claude helper lifecycle signal, as the driver core read it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ClaudeSubagentLifecycleSignal {
-    /// Whether the helper started or stopped.
-    pub(crate) signal: ClaudeSubagentSignal,
-    /// The helper's `task_id`, which its own frames and hook callbacks carry as `agent_id`.
-    pub(crate) subagent_id: String,
-    /// The helper-tool call's `tool_use_id` that started the helper, copied verbatim.
-    pub(crate) parent_tool_use_id: Option<String>,
-    /// The `task_id` of the helper whose agent launched this one, when a helper did.
-    pub(crate) parent_task_id: Option<String>,
-    /// The role Claude Code started the helper as, its `subagent_type`; `None` on a stop.
-    pub(crate) subagent_type: Option<String>,
-    /// Whether a start runs in the background, as its `is_backgrounded` says: `Some(false)` in the
-    /// foreground, where Claude Code answers the helper-tool call only once the helper finished,
-    /// and `None` where the frame says neither.
-    pub(crate) is_backgrounded: Option<bool>,
-}
-
-/// A helper lifecycle signal as its event and, for a start, the router's announcement.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ClaudeSubagentLifecycleNormalization {
-    /// The event's category, its type's own.
-    pub(crate) category: EventCategory,
-    /// `agent.subagent.started` or `agent.subagent.completed`.
-    pub(crate) event_type: SessionEventType,
-    /// The helper's id.
-    pub(crate) subagent_id: String,
-    /// The helper-tool call that started it, if known.
-    pub(crate) parent_tool_use_id: Option<String>,
-    /// For a start, the router announcement: its parent the launching helper while that one is
-    /// registered, else the session's own thread, and none for a start with no helper-tool call,
-    /// which the router refuses; `None` for a stop.
-    pub(crate) announcement: Option<ChildThreadAnnouncement>,
 }
 
 /// Normalizes one helper lifecycle signal into `agent.subagent.started` or

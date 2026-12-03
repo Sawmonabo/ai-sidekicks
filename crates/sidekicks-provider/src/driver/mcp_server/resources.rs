@@ -63,15 +63,6 @@ pub enum McpServerReach {
     },
 }
 
-impl fmt::Debug for McpServerReach {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Stdio { .. } => formatter.write_str("McpServerReach::Stdio(..)"),
-            Self::Address { .. } => formatter.write_str("McpServerReach::Address(..)"),
-        }
-    }
-}
-
 // One resource as MCP's `Resource` writes it; members the list does not show are ignored.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,4 +105,13 @@ pub fn read_listed_mcp_resource(resource: Value) -> Option<SessionMcpResource> {
         mime_type: listed.mime_type.and_then(ComposedText::new),
         size: listed.size.and_then(SafeInt::new),
     })
+}
+
+impl fmt::Debug for McpServerReach {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stdio { .. } => formatter.write_str("McpServerReach::Stdio(..)"),
+            Self::Address { .. } => formatter.write_str("McpServerReach::Address(..)"),
+        }
+    }
 }

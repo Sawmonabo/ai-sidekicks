@@ -60,8 +60,6 @@ mod folder;
 mod ignored_paths;
 mod merged;
 mod slow_tick;
-#[cfg(test)]
-mod tests;
 mod tree_state;
 
 /// How often a folder too large to watch is checked, and the mount-health re-probe's own tick:
@@ -84,16 +82,6 @@ pub const FOLDER_CHANGE_CAPACITY: usize = 16;
 /// Reads the machine's ceiling on the watches one person's programs hold together; `None` where
 /// the machine watches a tree whole, so no folder is too large.
 pub(crate) type ReadWatchCeiling = fn() -> io::Result<Option<u64>>;
-
-/// A [`ReadWatchCeiling`] for tests, answering that no folder is too large to watch.
-#[cfg(any(test, feature = "test-support"))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "it stands in for the machine's ceiling read, which can fail"
-)]
-pub(crate) fn no_ceiling() -> io::Result<Option<u64>> {
-    Ok(None)
-}
 
 /// What a subscriber is called with on each change of its session's folder.
 pub(crate) type WorkingTreeChangeListener = Arc<dyn Fn(WorkingTreeChange) + Send + Sync>;
@@ -187,22 +175,6 @@ pub enum WorkingFolderError {
     Stopped,
 }
 
-impl From<WorkingFolderError> for HandlerError {
-    /// An unknown session refuses the call; every other failure is a fault.
-    fn from(error: WorkingFolderError) -> Self {
-        match error {
-            WorkingFolderError::Read(WorkingFolderReadError::Refused(refusal)) => {
-                Self::Refused(refusal)
-            }
-            other @ (WorkingFolderError::Read(WorkingFolderReadError::Database(_))
-            | WorkingFolderError::Pool(_)
-            | WorkingFolderError::Folder(_)
-            | WorkingFolderError::Start(_)
-            | WorkingFolderError::Stopped) => Self::Internal(Box::new(other)),
-        }
-    }
-}
-
 /// Why a folder's watches could not start; every hold and subscriber waiting on it gets it.
 #[derive(Debug, thiserror::Error)]
 pub enum FolderStartError {
@@ -293,26 +265,10 @@ pub struct WatchHold {
     folder: FolderKey,
 }
 
-impl Drop for WatchHold {
-    fn drop(&mut self) {
-        if let Some(shared) = self.shared.upgrade() {
-            shared.release(&self.folder);
-        }
-    }
-}
-
 /// Sends each change of its session's folder to its listener until it drops.
 pub struct WatchSubscription {
     shared: Weak<WatcherShared>,
     subscription_id: u64,
-}
-
-impl Drop for WatchSubscription {
-    fn drop(&mut self) {
-        if let Some(shared) = self.shared.upgrade() {
-            shared.detach(self.subscription_id);
-        }
-    }
 }
 
 impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
@@ -576,6 +532,48 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
     }
 }
 
+/// A [`ReadWatchCeiling`] for tests, answering that no folder is too large to watch.
+#[cfg(any(test, feature = "test-support"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "it stands in for the machine's ceiling read, which can fail"
+)]
+pub(crate) fn no_ceiling() -> io::Result<Option<u64>> {
+    Ok(None)
+}
+
+impl From<WorkingFolderError> for HandlerError {
+    /// An unknown session refuses the call; every other failure is a fault.
+    fn from(error: WorkingFolderError) -> Self {
+        match error {
+            WorkingFolderError::Read(WorkingFolderReadError::Refused(refusal)) => {
+                Self::Refused(refusal)
+            }
+            other @ (WorkingFolderError::Read(WorkingFolderReadError::Database(_))
+            | WorkingFolderError::Pool(_)
+            | WorkingFolderError::Folder(_)
+            | WorkingFolderError::Start(_)
+            | WorkingFolderError::Stopped) => Self::Internal(Box::new(other)),
+        }
+    }
+}
+
+impl Drop for WatchHold {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.release(&self.folder);
+        }
+    }
+}
+
+impl Drop for WatchSubscription {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.detach(self.subscription_id);
+        }
+    }
+}
+
 impl WatcherShared {
     fn lock_state(&self) -> MutexGuard<'_, WatcherState> {
         lock(&self.state)
@@ -672,3 +670,6 @@ async fn wait_for_start(
         None => Err(WorkingFolderError::Stopped),
     }
 }
+
+#[cfg(test)]
+mod tests;

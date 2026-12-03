@@ -4,10 +4,9 @@ use std::time::Duration;
 
 use serde_json::json;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::task::TaskTracker;
-
-use sidekicks_contracts::turn::ProviderTurnId;
 
 use super::{CODEX_NO_TURN_ID, CodexConversationRewind, REWIND_TARGET_UNKNOWN};
 use crate::driver::codex::run::routes::CodexRunBinding;
@@ -25,18 +24,6 @@ use crate::driver::test_registry::new_run_id;
 
 /// How long the test waits before it counts the rewind and the start as deadlocked.
 const DEADLOCK_BOUND: Duration = Duration::from_secs(10);
-
-fn rewind_on(session: &TestCodexSession) -> CodexConversationRewind {
-    CodexConversationRewind::new(
-        Arc::clone(&session.slots),
-        Arc::new(CodexConfigForks::new(
-            Arc::clone(&session.slots),
-            TaskTracker::new(),
-        )),
-        Arc::clone(&session.run_start),
-        TaskTracker::new(),
-    )
-}
 
 // A record started fresh holds no message's turn, as after a restart. The ask pages the turns
 // newest first with no items and stops at the first turn started before the message's send
@@ -575,4 +562,16 @@ async fn a_turn_start_racing_a_rewind_waits_until_the_revert_is_done() {
         ]
     );
     service_side.abort();
+}
+
+fn rewind_on(session: &TestCodexSession) -> CodexConversationRewind {
+    CodexConversationRewind::new(
+        Arc::clone(&session.slots),
+        Arc::new(CodexConfigForks::new(
+            Arc::clone(&session.slots),
+            TaskTracker::new(),
+        )),
+        Arc::clone(&session.run_start),
+        TaskTracker::new(),
+    )
 }

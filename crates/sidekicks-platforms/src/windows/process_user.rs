@@ -30,6 +30,9 @@ pub(crate) struct ProcessUser {
     record: Vec<u64>,
 }
 
+/// A security descriptor granting this user, and no one else, every right; freed on drop.
+pub(crate) struct UserOnlyDescriptor(PSECURITY_DESCRIPTOR);
+
 impl ProcessUser {
     /// The user this process runs as. Fails with the system's error when its token cannot be read.
     pub(crate) fn of_this_process() -> io::Result<Self> {
@@ -151,9 +154,6 @@ pub(crate) fn sid_text(sid: PSID) -> io::Result<String> {
 pub(crate) fn read_user_sid_text() -> io::Result<String> {
     sid_text(ProcessUser::of_this_process()?.sid())
 }
-
-/// A security descriptor granting this user, and no one else, every right; freed on drop.
-pub(crate) struct UserOnlyDescriptor(PSECURITY_DESCRIPTOR);
 
 impl UserOnlyDescriptor {
     /// Reads this user's id from the process token and builds the descriptor from its SDDL. Fails

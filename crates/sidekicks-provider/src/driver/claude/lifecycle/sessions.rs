@@ -48,6 +48,15 @@ use crate::driver::session_control::{
 };
 use crate::runtime_binding::store::RuntimeBinding;
 
+/// A session's close once what it held besides its process is forgotten: its process's slot, the
+/// close's once no transition holds it, and the conversation its settle at rest reads.
+struct ClaudeSessionClose {
+    session_id: SessionId,
+    cause: SessionCloseCause,
+    conversation: Option<ClaudeEndedConversation>,
+    slot: Option<ClaudeSlotClose>,
+}
+
 impl ClaudeDriver {
     /// Opens a session on a new conversation; see the establishment's create.
     pub(crate) async fn create_session(
@@ -610,15 +619,6 @@ impl ClaudeDriver {
             .await
             .map_err(DriverError::Internal)
     }
-}
-
-/// A session's close once what it held besides its process is forgotten: its process's slot, the
-/// close's once no transition holds it, and the conversation its settle at rest reads.
-struct ClaudeSessionClose {
-    session_id: SessionId,
-    cause: SessionCloseCause,
-    conversation: Option<ClaudeEndedConversation>,
-    slot: Option<ClaudeSlotClose>,
 }
 
 impl ClaudeSessionClose {

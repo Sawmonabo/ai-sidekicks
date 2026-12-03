@@ -42,23 +42,6 @@ pub(crate) struct CodexAuthTokens {
     pub(crate) chatgpt_plan_type: Option<String>,
 }
 
-/// Writes a secret's text into an encoded request or answer, the one place a token leaves its
-/// wrapper; serde hands it the secret or a borrow of it.
-pub(crate) fn serialize_secret<S: Serializer>(
-    secret: &impl Borrow<SecretString>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(secret.borrow().expose_secret())
-}
-
-/// Whether two access tokens are the same, compared in constant time.
-pub(crate) fn is_same_token(left: &SecretString, right: &SecretString) -> bool {
-    left.expose_secret()
-        .as_bytes()
-        .ct_eq(right.expose_secret().as_bytes())
-        .into()
-}
-
 /// Why a Codex home's `auth.json` could not be read. No variant carries the file's content.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CodexAuthFileError {
@@ -91,26 +74,6 @@ pub(crate) struct JsonFault {
     category: serde_json::error::Category,
     line: usize,
     column: usize,
-}
-
-impl std::fmt::Display for JsonFault {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "{:?} at line {}, column {}",
-            self.category, self.line, self.column
-        )
-    }
-}
-
-impl From<serde_json::Error> for JsonFault {
-    fn from(error: serde_json::Error) -> Self {
-        Self {
-            category: error.classify(),
-            line: error.line(),
-            column: error.column(),
-        }
-    }
 }
 
 // The members of `auth.json` the reader takes; serde skips the rest unread.
@@ -203,6 +166,43 @@ pub(crate) async fn read_codex_auth_tokens(
         chatgpt_account_id,
         chatgpt_plan_type,
     }))
+}
+
+/// Writes a secret's text into an encoded request or answer, the one place a token leaves its
+/// wrapper; serde hands it the secret or a borrow of it.
+pub(crate) fn serialize_secret<S: Serializer>(
+    secret: &impl Borrow<SecretString>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(secret.borrow().expose_secret())
+}
+
+/// Whether two access tokens are the same, compared in constant time.
+pub(crate) fn is_same_token(left: &SecretString, right: &SecretString) -> bool {
+    left.expose_secret()
+        .as_bytes()
+        .ct_eq(right.expose_secret().as_bytes())
+        .into()
+}
+
+impl std::fmt::Display for JsonFault {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{:?} at line {}, column {}",
+            self.category, self.line, self.column
+        )
+    }
+}
+
+impl From<serde_json::Error> for JsonFault {
+    fn from(error: serde_json::Error) -> Self {
+        Self {
+            category: error.classify(),
+            line: error.line(),
+            column: error.column(),
+        }
+    }
 }
 
 // The members of `home`'s `auth.json`, `None` when the home has none.

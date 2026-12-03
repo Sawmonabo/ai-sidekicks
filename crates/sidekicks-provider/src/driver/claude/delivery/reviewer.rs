@@ -52,6 +52,12 @@ pub(crate) struct ClaudeBlockReport {
     pub(crate) provider_denial: Box<RawValue>,
 }
 
+/// Captures each block once per session and tool call and hands it to the approval pipeline.
+pub(crate) struct ClaudeReviewerCapture {
+    denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
+    captured_by_session: Mutex<HashMap<SessionId, HashSet<String>>>,
+}
+
 /// The block a `PermissionDenied` hook callback's `input` reports: the classifier's own, with the
 /// call's exact input and reason; `None` for a callback that names no call.
 pub(crate) fn read_claude_hook_denial(input: &Map<String, Value>) -> Option<ClaudeBlockReport> {
@@ -142,12 +148,6 @@ fn compose_provider_denial(
         tool_use_id,
     })
     .expect("a denial of strings and JSON always serializes")
-}
-
-/// Captures each block once per session and tool call and hands it to the approval pipeline.
-pub(crate) struct ClaudeReviewerCapture {
-    denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
-    captured_by_session: Mutex<HashMap<SessionId, HashSet<String>>>,
 }
 
 impl ClaudeReviewerCapture {

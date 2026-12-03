@@ -38,9 +38,6 @@ use crate::driver::mcp_server::status::{
 };
 use crate::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 
-#[cfg(test)]
-mod tests;
-
 /// How long Codex gives a server to start where its entry names no `startup_timeout_sec`.
 const CODEX_DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -83,37 +80,6 @@ pub(crate) enum CodexProbedServerStart {
     SwitchedOnByName,
     /// Its entry, as Codex's config takes it, credential values included.
     Sent(Map<String, Value>),
-}
-
-/// The probe target of `declaration`: a plugin's server sent whole, since only the daemon's plugin
-/// home declares it; an entry its own config switches off switched on by name; every other loaded
-/// by Codex's own config. `None` for a connector, which Codex does not declare.
-fn codex_probe_target(declaration: &McpServerDeclaration) -> Option<McpProbeTarget> {
-    let start = match &declaration.binding {
-        McpServerBindingRef::Connector { .. } => return None,
-        McpServerBindingRef::Plugin { .. } => McpProbeStart::DeclarationSent,
-        McpServerBindingRef::User { .. }
-        | McpServerBindingRef::Project { .. }
-        | McpServerBindingRef::Local { .. }
-        | McpServerBindingRef::Managed { .. } => {
-            let enabled = match &declaration.config {
-                McpServerConfigView::Stdio { enabled, .. }
-                | McpServerConfigView::Http { enabled, .. }
-                | McpServerConfigView::Sse { enabled, .. } => *enabled,
-                // Codex has no websocket server form, so the probe never starts one.
-                McpServerConfigView::Ws { .. } => return None,
-            };
-            if enabled == Some(false) {
-                McpProbeStart::SwitchedOnByName
-            } else {
-                McpProbeStart::LoadedByProvider
-            }
-        }
-    };
-    Some(McpProbeTarget {
-        binding: declaration.binding.clone(),
-        start,
-    })
 }
 
 /// The targets the probe of `request` starts among `declarations`: each declaration the scope
@@ -287,6 +253,53 @@ pub(crate) fn plan_codex_mcp_probe(
         .collect()
 }
 
+/// Probes each of `sites` in turn on `service`, a probe's service on the person's own Codex
+/// folder, each in a throwaway conversation on a connection of its own, dropped once its servers
+/// are read. Fails as the service cannot be reached, or as Codex refuses a conversation or a read.
+pub(crate) async fn probe_codex_mcp_servers(
+    service: &CodexService,
+    sites: &[CodexMcpProbeSite],
+) -> Result<Vec<McpProbeReading>, CodexError> {
+    let mut readings = Vec::new();
+    for site in sites {
+        let (events, frames) = CodexDetachedFrames::new();
+        let connection = service.open_detached_connection(events).await?;
+        readings.extend(probe_site(connection, frames, site).await?);
+    }
+    Ok(readings)
+}
+
+/// The probe target of `declaration`: a plugin's server sent whole, since only the daemon's plugin
+/// home declares it; an entry its own config switches off switched on by name; every other loaded
+/// by Codex's own config. `None` for a connector, which Codex does not declare.
+fn codex_probe_target(declaration: &McpServerDeclaration) -> Option<McpProbeTarget> {
+    let start = match &declaration.binding {
+        McpServerBindingRef::Connector { .. } => return None,
+        McpServerBindingRef::Plugin { .. } => McpProbeStart::DeclarationSent,
+        McpServerBindingRef::User { .. }
+        | McpServerBindingRef::Project { .. }
+        | McpServerBindingRef::Local { .. }
+        | McpServerBindingRef::Managed { .. } => {
+            let enabled = match &declaration.config {
+                McpServerConfigView::Stdio { enabled, .. }
+                | McpServerConfigView::Http { enabled, .. }
+                | McpServerConfigView::Sse { enabled, .. } => *enabled,
+                // Codex has no websocket server form, so the probe never starts one.
+                McpServerConfigView::Ws { .. } => return None,
+            };
+            if enabled == Some(false) {
+                McpProbeStart::SwitchedOnByName
+            } else {
+                McpProbeStart::LoadedByProvider
+            }
+        }
+    };
+    Some(McpProbeTarget {
+        binding: declaration.binding.clone(),
+        start,
+    })
+}
+
 // The index in `places` of the place `target` is probed at, the person's home folder added where
 // it is the one place left; `None`, logged, where no place loads it.
 fn find_probe_place(
@@ -336,22 +349,6 @@ fn find_probe_place(
         );
     }
     found
-}
-
-/// Probes each of `sites` in turn on `service`, a probe's service on the person's own Codex
-/// folder, each in a throwaway conversation on a connection of its own, dropped once its servers
-/// are read. Fails as the service cannot be reached, or as Codex refuses a conversation or a read.
-pub(crate) async fn probe_codex_mcp_servers(
-    service: &CodexService,
-    sites: &[CodexMcpProbeSite],
-) -> Result<Vec<McpProbeReading>, CodexError> {
-    let mut readings = Vec::new();
-    for site in sites {
-        let (events, frames) = CodexDetachedFrames::new();
-        let connection = service.open_detached_connection(events).await?;
-        readings.extend(probe_site(connection, frames, site).await?);
-    }
-    Ok(readings)
 }
 
 // Starts `site`'s conversation over `connection`, waits for its servers to start, reads each, and
@@ -592,3 +589,6 @@ fn is_kept_out(
         None => reading.home_kept_out_server_names.contains(name),
     }
 }
+
+#[cfg(test)]
+mod tests;

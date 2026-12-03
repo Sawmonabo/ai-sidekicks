@@ -30,12 +30,6 @@ pub struct WallClockTimer {
 // The timerfd as tokio's reactor watches it, which takes a raw descriptor `TimerFd` does not give.
 struct TimerDescriptor(TimerFd);
 
-impl AsRawFd for TimerDescriptor {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0.as_fd().as_raw_fd()
-    }
-}
-
 // What one read of the timer found.
 enum TimerRead {
     Fired,
@@ -120,6 +114,12 @@ impl WallClock for WallClockTimer {
                 }
             }
         })
+    }
+}
+
+impl AsRawFd for TimerDescriptor {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_fd().as_raw_fd()
     }
 }
 

@@ -45,25 +45,22 @@ const DEBUG_FILE_NAME: &str = "debug.log";
 const BOOTSTRAP_FAILURE_LINE: &str = "[Bootstrap] Fetch failed: ";
 const PROFILE_FAILURE_LINE: &str = "Failed to fetch oauth profile from OAuth token: ";
 
-impl ProviderObserveLegs for ClaudeAccountLegs {
-    fn observe(
-        &self,
-        provider_account_id: ProviderAccountId,
-        folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<ProviderObservation, DriverError>> {
-        observe_claude_limits(self, provider_account_id, folders).boxed()
-    }
-
-    /// Yes: each read starts a Claude Code process of its own.
-    fn reads_one_at_a_time(&self) -> bool {
-        true
-    }
-
-    /// Yes: a Claude Code turn's events name only the windows its answer's headers carried, so a
-    /// turn's end is followed by a whole read.
-    fn reads_at_turn_end(&self) -> bool {
-        true
-    }
+/// What one `get_usage` reply said of the account's limits.
+#[derive(Debug, PartialEq)]
+enum UsageReading {
+    /// The reply carried the account's limits: its windows, its plan as Claude Code names it, and
+    /// the model its weekly window over one model is for.
+    Limits {
+        windows: Vec<ProviderQuotaWindow>,
+        plan: Option<String>,
+        scoped_model: Option<String>,
+    },
+    /// Plan limits apply and the reply carried none: the usage endpoint refused the read.
+    Fieldless,
+    /// Plan limits do not apply and no plan is named: the account's store holds no sign-in.
+    SignedOut,
+    /// Claude Code refused the request, or the reply is one no rule above reads.
+    Unread,
 }
 
 // Reads `provider_account_id`'s limits through `get_usage`, in a folder of the read's own over
@@ -148,6 +145,27 @@ async fn observe_claude_limits(
     .await
 }
 
+impl ProviderObserveLegs for ClaudeAccountLegs {
+    fn observe(
+        &self,
+        provider_account_id: ProviderAccountId,
+        folders: ProviderAccountFolders,
+    ) -> BoxFuture<'_, Result<ProviderObservation, DriverError>> {
+        observe_claude_limits(self, provider_account_id, folders).boxed()
+    }
+
+    /// Yes: each read starts a Claude Code process of its own.
+    fn reads_one_at_a_time(&self) -> bool {
+        true
+    }
+
+    /// Yes: a Claude Code turn's events name only the windows its answer's headers carried, so a
+    /// turn's end is followed by a whole read.
+    fn reads_at_turn_end(&self) -> bool {
+        true
+    }
+}
+
 // Initializes `short` and sends `get_usage`, answering its reply; `None` where Claude Code refused
 // the request, which a build or context that does not serve it does, or answered with no reply.
 async fn read_usage(
@@ -165,24 +183,6 @@ async fn read_usage(
         Err(ClaudeSessionError::ControlRequestRefused { .. }) => Ok(None),
         Err(error) => Err(error),
     }
-}
-
-/// What one `get_usage` reply said of the account's limits.
-#[derive(Debug, PartialEq)]
-enum UsageReading {
-    /// The reply carried the account's limits: its windows, its plan as Claude Code names it, and
-    /// the model its weekly window over one model is for.
-    Limits {
-        windows: Vec<ProviderQuotaWindow>,
-        plan: Option<String>,
-        scoped_model: Option<String>,
-    },
-    /// Plan limits apply and the reply carried none: the usage endpoint refused the read.
-    Fieldless,
-    /// Plan limits do not apply and no plan is named: the account's store holds no sign-in.
-    SignedOut,
-    /// Claude Code refused the request, or the reply is one no rule above reads.
-    Unread,
 }
 
 // Reads a reply in Claude Code's order: `None` (the request refused) first, then

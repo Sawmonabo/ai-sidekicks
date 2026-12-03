@@ -74,44 +74,6 @@ pub enum SessionTranscriptError<SinkError> {
     Sink(#[source] SinkError),
 }
 
-impl<SinkError> From<SessionLogReadError> for SessionTranscriptError<SinkError> {
-    fn from(error: SessionLogReadError) -> Self {
-        Self::Fold(error.into())
-    }
-}
-
-/// Hands session `session_id`'s transcript to `sink`, read on `connection` under one snapshot:
-/// the whole of it, or with `after_sequence` only the runs created after that sequence;
-/// `read_damaged_from_sequence` answers where a damaged session's reads stop. Fails when the log
-/// cannot be read, a row is not its type's, or the sink refuses a piece, having handed on what
-/// came before.
-pub fn stream_session_transcript<DamagedFrom, Sink>(
-    connection: &Connection,
-    read_damaged_from_sequence: DamagedFrom,
-    session_id: &SessionId,
-    after_sequence: Option<i64>,
-    sink: &mut Sink,
-) -> Result<(), SessionTranscriptError<Sink::Error>>
-where
-    DamagedFrom: Fn(&SessionId) -> Option<i64>,
-    Sink: SessionTranscriptSink,
-{
-    let reads = SessionEventReads::new(connection, read_damaged_from_sequence);
-    // One snapshot for the whole walk, so a body a page names is still there when it is read.
-    let snapshot = reads.snapshot().map_err(SessionLogReadError::from)?;
-    walk_session(
-        &SessionLogPages {
-            reads: &reads,
-            connection,
-        },
-        session_id,
-        after_sequence.unwrap_or(START_OF_LOG_POSITION),
-        sink,
-    )?;
-    snapshot.commit().map_err(SessionLogReadError::from)?;
-    Ok(())
-}
-
 /// The reads the walk makes, the seam a test wraps to watch what it holds.
 trait TranscriptPageSource {
     /// The session's next run creation record after `after_position`, `None` past the last.
@@ -157,6 +119,52 @@ trait TranscriptPageSource {
 struct SessionLogPages<'reads, 'reader, DamagedFrom> {
     reads: &'reads SessionEventReads<'reader, DamagedFrom>,
     connection: &'reader Connection,
+}
+
+/// Hands session `session_id`'s transcript to `sink`, read on `connection` under one snapshot:
+/// the whole of it, or with `after_sequence` only the runs created after that sequence;
+/// `read_damaged_from_sequence` answers where a damaged session's reads stop. Fails when the log
+/// cannot be read, a row is not its type's, or the sink refuses a piece, having handed on what
+/// came before.
+pub fn stream_session_transcript<DamagedFrom, Sink>(
+    connection: &Connection,
+    read_damaged_from_sequence: DamagedFrom,
+    session_id: &SessionId,
+    after_sequence: Option<i64>,
+    sink: &mut Sink,
+) -> Result<(), SessionTranscriptError<Sink::Error>>
+where
+    DamagedFrom: Fn(&SessionId) -> Option<i64>,
+    Sink: SessionTranscriptSink,
+{
+    let reads = SessionEventReads::new(connection, read_damaged_from_sequence);
+    // One snapshot for the whole walk, so a body a page names is still there when it is read.
+    let snapshot = reads.snapshot().map_err(SessionLogReadError::from)?;
+    walk_session(
+        &SessionLogPages {
+            reads: &reads,
+            connection,
+        },
+        session_id,
+        after_sequence.unwrap_or(START_OF_LOG_POSITION),
+        sink,
+    )?;
+    snapshot.commit().map_err(SessionLogReadError::from)?;
+    Ok(())
+}
+
+/// A run's pieces as they reach the sink: the run opens at its first turn.
+struct RunPieces<'walk, Sink> {
+    sink: &'walk mut Sink,
+    number: u64,
+    queued: &'walk AgentRunQueuedPayload,
+    is_open: bool,
+}
+
+impl<SinkError> From<SessionLogReadError> for SessionTranscriptError<SinkError> {
+    fn from(error: SessionLogReadError) -> Self {
+        Self::Fold(error.into())
+    }
 }
 
 impl<DamagedFrom> TranscriptPageSource for SessionLogPages<'_, '_, DamagedFrom>
@@ -285,14 +293,6 @@ fn walk_run<Sink: SessionTranscriptSink>(
             None => stream_row(pages, &mut fold, &mut run, &unloaded.event, &unloaded)?,
         }
     }
-}
-
-/// A run's pieces as they reach the sink: the run opens at its first turn.
-struct RunPieces<'walk, Sink> {
-    sink: &'walk mut Sink,
-    number: u64,
-    queued: &'walk AgentRunQueuedPayload,
-    is_open: bool,
 }
 
 impl<Sink: SessionTranscriptSink> RunPieces<'_, Sink> {

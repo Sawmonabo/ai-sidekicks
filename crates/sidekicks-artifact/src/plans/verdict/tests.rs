@@ -23,96 +23,6 @@ use crate::plans::service::test_fixture::Fixture;
 
 const TITLE: &str = "Ship the importer";
 
-/// The verdicts over `fixture`'s store.
-fn verdicts(fixture: &Fixture) -> PlanVerdicts {
-    PlanVerdicts::new(
-        Arc::new(fixture.store.publisher()),
-        Arc::clone(&fixture.store.appender),
-        Arc::clone(&fixture.store.reads),
-    )
-}
-
-/// A fresh session's row, under a minted id.
-fn fresh_session(fixture: &Fixture) -> SessionId {
-    let session_id = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
-    insert_session_row(
-        &fixture.store.database.reader(),
-        session_id.text().as_str(),
-        None,
-        None,
-    );
-    session_id
-}
-
-/// The device every verdict comes from.
-fn device() -> DeviceId {
-    DeviceId::new("device-1".to_owned()).expect("a test device id")
-}
-
-/// The hand-off record of `plan_id` to `fresh`, as the pivot writes it after the settle.
-fn hand_off_row(fixture: &Fixture, plan_id: PlanId, fresh: SessionId) -> WriteStatement {
-    record_hand_off_statement(&SessionHandOff {
-        session_id: fresh,
-        client_idempotency_key: ClientUuid::new(fresh.to_string())
-            .expect("a session id is a client UUID"),
-        plan_id,
-        planning_session_id: fixture.store.session_id,
-        lead: SessionLead {
-            provider_name: ProviderId::new("provider-a".to_owned()).expect("a provider id"),
-            model_id: ProviderToken::new("model-a".to_owned()).expect("the model fits"),
-            effort: None,
-            output_speed: None,
-            options: None,
-            larger_window: None,
-        },
-        permission_level: PermissionLevel::Ask,
-        title: TITLE.to_owned(),
-        device_id: device(),
-    })
-}
-
-/// Settles `plan_id` with `verdict` under its lock, the caller's `statements` in the write.
-async fn settle(
-    fixture: &Fixture,
-    verdicts: &PlanVerdicts,
-    plan_id: PlanId,
-    verdict: PlanSettleVerdict,
-    statements: Vec<WriteStatement>,
-) -> PlanSettleOutcome {
-    let hold = verdicts.plan_lock().acquire(plan_id).await;
-    verdicts
-        .settle(
-            &hold,
-            fixture.store.session_id,
-            verdict,
-            device(),
-            statements,
-        )
-        .await
-        .expect("the settle runs")
-}
-
-/// The payloads of the log's events of `event_type`, oldest first.
-fn payloads(fixture: &Fixture, event_type: &str) -> Vec<Value> {
-    fixture
-        .store
-        .read_rows(
-            "SELECT payload FROM session_events WHERE type = ?1 ORDER BY sequence",
-            event_type,
-        )
-        .iter()
-        .map(|payload| serde_json::from_str(payload).expect("each payload is JSON"))
-        .collect()
-}
-
-/// The `state fresh_session_id` of `plan_id`'s row.
-fn plan_row(fixture: &Fixture, plan_id: PlanId) -> Vec<String> {
-    fixture.store.read_rows(
-        "SELECT state || ' ' || coalesce(fresh_session_id, '-') FROM plans WHERE id = ?1",
-        plan_id.text().as_str(),
-    )
-}
-
 // A verdict settles a waiting plan, its event carrying the device; a second verdict on the settled
 // plan writes nothing, the caller's hand-off row with it, and answers the row as it stands; a
 // waiting plan hands off with its row and event; an unknown plan is gone. Killed by the settle's
@@ -299,4 +209,94 @@ async fn a_seed_plan_survives_removal_of_its_planning_row() {
         )
         .expect("the test deletes the hand-off row");
     assert_eq!(listed().await, Vec::new());
+}
+
+/// The verdicts over `fixture`'s store.
+fn verdicts(fixture: &Fixture) -> PlanVerdicts {
+    PlanVerdicts::new(
+        Arc::new(fixture.store.publisher()),
+        Arc::clone(&fixture.store.appender),
+        Arc::clone(&fixture.store.reads),
+    )
+}
+
+/// A fresh session's row, under a minted id.
+fn fresh_session(fixture: &Fixture) -> SessionId {
+    let session_id = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
+    insert_session_row(
+        &fixture.store.database.reader(),
+        session_id.text().as_str(),
+        None,
+        None,
+    );
+    session_id
+}
+
+/// The device every verdict comes from.
+fn device() -> DeviceId {
+    DeviceId::new("device-1".to_owned()).expect("a test device id")
+}
+
+/// The hand-off record of `plan_id` to `fresh`, as the pivot writes it after the settle.
+fn hand_off_row(fixture: &Fixture, plan_id: PlanId, fresh: SessionId) -> WriteStatement {
+    record_hand_off_statement(&SessionHandOff {
+        session_id: fresh,
+        client_idempotency_key: ClientUuid::new(fresh.to_string())
+            .expect("a session id is a client UUID"),
+        plan_id,
+        planning_session_id: fixture.store.session_id,
+        lead: SessionLead {
+            provider_name: ProviderId::new("provider-a".to_owned()).expect("a provider id"),
+            model_id: ProviderToken::new("model-a".to_owned()).expect("the model fits"),
+            effort: None,
+            output_speed: None,
+            options: None,
+            larger_window: None,
+        },
+        permission_level: PermissionLevel::Ask,
+        title: TITLE.to_owned(),
+        device_id: device(),
+    })
+}
+
+/// Settles `plan_id` with `verdict` under its lock, the caller's `statements` in the write.
+async fn settle(
+    fixture: &Fixture,
+    verdicts: &PlanVerdicts,
+    plan_id: PlanId,
+    verdict: PlanSettleVerdict,
+    statements: Vec<WriteStatement>,
+) -> PlanSettleOutcome {
+    let hold = verdicts.plan_lock().acquire(plan_id).await;
+    verdicts
+        .settle(
+            &hold,
+            fixture.store.session_id,
+            verdict,
+            device(),
+            statements,
+        )
+        .await
+        .expect("the settle runs")
+}
+
+/// The payloads of the log's events of `event_type`, oldest first.
+fn payloads(fixture: &Fixture, event_type: &str) -> Vec<Value> {
+    fixture
+        .store
+        .read_rows(
+            "SELECT payload FROM session_events WHERE type = ?1 ORDER BY sequence",
+            event_type,
+        )
+        .iter()
+        .map(|payload| serde_json::from_str(payload).expect("each payload is JSON"))
+        .collect()
+}
+
+/// The `state fresh_session_id` of `plan_id`'s row.
+fn plan_row(fixture: &Fixture, plan_id: PlanId) -> Vec<String> {
+    fixture.store.read_rows(
+        "SELECT state || ' ' || coalesce(fresh_session_id, '-') FROM plans WHERE id = ?1",
+        plan_id.text().as_str(),
+    )
 }

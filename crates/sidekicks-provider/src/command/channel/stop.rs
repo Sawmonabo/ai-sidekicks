@@ -25,29 +25,6 @@ pub struct StoppedCommandParties {
     processes: Vec<PinnedProcess>,
 }
 
-impl StoppedCommandParties {
-    /// The parties whose processes are `processes`, as a test's stop answers them.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn of_processes(processes: Vec<PinnedProcess>) -> Self {
-        Self { processes }
-    }
-
-    /// The ids of the parties' processes, sorted, for a test to read which parties a stop reached.
-    #[cfg(test)]
-    pub(crate) fn process_ids(&self) -> Vec<u32> {
-        let mut ids: Vec<_> = self.processes.iter().map(PinnedProcess::id).collect();
-        ids.sort_unstable();
-        ids
-    }
-
-    /// Waits for every party's process to end, together and with no bound of its own; an end
-    /// before the wait counts. Fails with the system's error when an end cannot be watched.
-    pub async fn wait_for_end(&self) -> io::Result<()> {
-        try_join_all(self.processes.iter().map(PinnedProcess::wait_for_end)).await?;
-        Ok(())
-    }
-}
-
 /// A command's wrapper and the parties under it, read with their processes pinned, so a party let
 /// go before its stop is still waited on.
 pub(crate) struct CommandParties {
@@ -141,6 +118,29 @@ impl CommandChannel {
             .await?;
         processes.push(parties.wrapper_process);
         Ok(StoppedCommandParties { processes })
+    }
+}
+
+impl StoppedCommandParties {
+    /// The parties whose processes are `processes`, as a test's stop answers them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn of_processes(processes: Vec<PinnedProcess>) -> Self {
+        Self { processes }
+    }
+
+    /// The ids of the parties' processes, sorted, for a test to read which parties a stop reached.
+    #[cfg(test)]
+    pub(crate) fn process_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<_> = self.processes.iter().map(PinnedProcess::id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Waits for every party's process to end, together and with no bound of its own; an end
+    /// before the wait counts. Fails with the system's error when an end cannot be watched.
+    pub async fn wait_for_end(&self) -> io::Result<()> {
+        try_join_all(self.processes.iter().map(PinnedProcess::wait_for_end)).await?;
+        Ok(())
     }
 }
 

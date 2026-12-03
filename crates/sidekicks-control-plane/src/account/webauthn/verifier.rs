@@ -13,23 +13,6 @@ use sidekicks_contracts::webauthn::ceremony::{
 };
 use strum::VariantArray as _;
 
-/// Runs the `WebAuthn` checks of a verify leg. Each call takes `SimpleWebAuthn`'s options as JSON
-/// and answers its result as JSON; a call that cannot run at all fails, which the route answers as
-/// a logged 500.
-pub trait PasskeyVerifier: Clone + Send + Sync + 'static {
-    /// Checks a new passkey's attestation against `check`, `verifyRegistrationResponse`'s options.
-    fn verify_registration(
-        &self,
-        check: String,
-    ) -> impl Future<Output = Result<String, VerifierError>> + Send;
-
-    /// Checks a sign-in's assertion against `check`, `verifyAuthenticationResponse`'s options.
-    fn verify_authentication(
-        &self,
-        check: String,
-    ) -> impl Future<Output = Result<String, VerifierError>> + Send;
-}
-
 /// Why the verifier gave no verdict: it could not run, or its answer did not read.
 #[derive(Debug, thiserror::Error)]
 pub enum VerifierError {
@@ -116,6 +99,22 @@ struct CredentialCheck<'a> {
     counter: u32,
 }
 
+/// Runs the `WebAuthn` checks of a verify leg. Each call takes `SimpleWebAuthn`'s options as JSON
+/// and answers its result as JSON; a call that cannot run at all fails, which the route answers as
+/// a logged 500.
+pub trait PasskeyVerifier: Clone + Send + Sync + 'static {
+    /// Checks a new passkey's attestation against `check`, `verifyRegistrationResponse`'s options.
+    fn verify_registration(
+        &self,
+        check: String,
+    ) -> impl Future<Output = Result<String, VerifierError>> + Send;
+
+    /// Checks a sign-in's assertion against `check`, `verifyAuthenticationResponse`'s options.
+    fn verify_authentication(
+        &self,
+        check: String,
+    ) -> impl Future<Output = Result<String, VerifierError>> + Send;
+}
 /// Checks `response` as a new passkey for `relying_party` under `challenge`, requiring user
 /// verification and one of the three algorithms the options offer; `None` for any refusal.
 pub(crate) async fn check_registration<V: PasskeyVerifier>(
@@ -179,9 +178,6 @@ fn read_verdict<T: DeserializeOwned>(verdict: &str) -> Result<Option<T>, Verifie
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) use worker_verifier::WorkerPasskeyVerifier;
-
-#[cfg(target_arch = "wasm32")]
 mod worker_verifier {
     //! The Worker's verifier: `SimpleWebAuthn` in `js/passkey.mjs`, called through wasm-bindgen.
 
@@ -236,3 +232,6 @@ mod worker_verifier {
             .ok_or_else(|| VerifierError::Run("the module answered no text".to_owned()))
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use worker_verifier::WorkerPasskeyVerifier;

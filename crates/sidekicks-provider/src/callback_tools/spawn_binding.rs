@@ -45,15 +45,6 @@ impl CallbackToolSpawnBinding {
     }
 }
 
-impl Drop for CallbackToolSpawnBinding {
-    fn drop(&mut self) {
-        if !self.is_rolled_back {
-            self.host
-                .end_installation(self.session_id, &self.token, false);
-        }
-    }
-}
-
 /// Installs the registry `request` asks for and binds its dispatcher to that installation, so a
 /// later spawn's registry never answers this spawn's calls.
 pub fn bind_callback_tools_for_spawn(
@@ -76,6 +67,15 @@ pub fn bind_callback_tools_for_spawn(
         session_id,
         token,
         is_rolled_back: false,
+    }
+}
+
+impl Drop for CallbackToolSpawnBinding {
+    fn drop(&mut self) {
+        if !self.is_rolled_back {
+            self.host
+                .end_installation(self.session_id, &self.token, false);
+        }
     }
 }
 

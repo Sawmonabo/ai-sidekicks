@@ -72,50 +72,6 @@ pub(crate) enum ClaudeHookCallback {
     PeerSend,
 }
 
-impl ClaudeHookCallback {
-    /// Every hook, so a callback id is read back against each.
-    const ALL: [Self; 13] = [
-        Self::PauseBeforeTool,
-        Self::PauseAfterBatch,
-        Self::HelperLimit,
-        Self::QuestionBridge,
-        Self::PermissionDenied,
-        Self::BackgroundWork,
-        Self::HelperSteerAfterTool,
-        Self::HelperSteerAtStop,
-        Self::CaptureAfterTool,
-        Self::CaptureAfterFailedTool,
-        Self::HelperCallFailed,
-        Self::SettingsChanged,
-        Self::PeerSend,
-    ];
-
-    /// The callback id the hook is registered under.
-    pub(crate) const fn id(self) -> &'static str {
-        match self {
-            Self::PauseBeforeTool => "sidekicks-pause-before-tool",
-            Self::PauseAfterBatch => "sidekicks-pause-after-batch",
-            Self::HelperLimit => "sidekicks-helper-limit",
-            Self::QuestionBridge => "sidekicks-question-bridge",
-            Self::PermissionDenied => "sidekicks-permission-denied",
-            Self::BackgroundWork => "sidekicks-background-claude",
-            Self::HelperSteerAfterTool => "sidekicks-helper-steer-after-tool",
-            Self::HelperSteerAtStop => "sidekicks-helper-steer-at-stop",
-            Self::CaptureAfterTool => "sidekicks-capture-after-tool",
-            Self::CaptureAfterFailedTool => "sidekicks-capture-after-failed-tool",
-            Self::HelperCallFailed => "sidekicks-helper-call-failed",
-            Self::SettingsChanged => "sidekicks-settings-changed",
-            Self::PeerSend => "sidekicks-peer-send",
-        }
-    }
-
-    /// The hook a `hook_callback`'s `callback_id` names, or `None` for an id the daemon never
-    /// registered.
-    pub(crate) fn of(callback_id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|hook| hook.id() == callback_id)
-    }
-}
-
 /// A dialog the daemon declares it draws, by the choice it asks the person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeDialogKind {
@@ -123,19 +79,6 @@ pub(crate) enum ClaudeDialogKind {
     Refusal,
     /// Spend usage credits past the plan's limit, or not.
     UsageCredits,
-}
-
-impl ClaudeDialogKind {
-    /// Every dialog the daemon declares.
-    pub(crate) const ALL: [Self; 2] = [Self::Refusal, Self::UsageCredits];
-
-    /// The dialog kind as Claude Code's wire names it.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Refusal => "refusal_fallback_prompt",
-            Self::UsageCredits => "fable_overage_consent_prompt",
-        }
-    }
 }
 
 /// The `initialize` request a session's process is brought up with: the daemon's hooks (a failed
@@ -245,6 +188,63 @@ pub(crate) fn compose_claude_initialize_request(
                 )])
             }),
         sdk_mcp_servers: (!in_process_servers.is_empty()).then_some(in_process_servers),
+    }
+}
+
+impl ClaudeHookCallback {
+    /// Every hook, so a callback id is read back against each.
+    const ALL: [Self; 13] = [
+        Self::PauseBeforeTool,
+        Self::PauseAfterBatch,
+        Self::HelperLimit,
+        Self::QuestionBridge,
+        Self::PermissionDenied,
+        Self::BackgroundWork,
+        Self::HelperSteerAfterTool,
+        Self::HelperSteerAtStop,
+        Self::CaptureAfterTool,
+        Self::CaptureAfterFailedTool,
+        Self::HelperCallFailed,
+        Self::SettingsChanged,
+        Self::PeerSend,
+    ];
+
+    /// The callback id the hook is registered under.
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::PauseBeforeTool => "sidekicks-pause-before-tool",
+            Self::PauseAfterBatch => "sidekicks-pause-after-batch",
+            Self::HelperLimit => "sidekicks-helper-limit",
+            Self::QuestionBridge => "sidekicks-question-bridge",
+            Self::PermissionDenied => "sidekicks-permission-denied",
+            Self::BackgroundWork => "sidekicks-background-claude",
+            Self::HelperSteerAfterTool => "sidekicks-helper-steer-after-tool",
+            Self::HelperSteerAtStop => "sidekicks-helper-steer-at-stop",
+            Self::CaptureAfterTool => "sidekicks-capture-after-tool",
+            Self::CaptureAfterFailedTool => "sidekicks-capture-after-failed-tool",
+            Self::HelperCallFailed => "sidekicks-helper-call-failed",
+            Self::SettingsChanged => "sidekicks-settings-changed",
+            Self::PeerSend => "sidekicks-peer-send",
+        }
+    }
+
+    /// The hook a `hook_callback`'s `callback_id` names, or `None` for an id the daemon never
+    /// registered.
+    pub(crate) fn of(callback_id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|hook| hook.id() == callback_id)
+    }
+}
+
+impl ClaudeDialogKind {
+    /// Every dialog the daemon declares.
+    pub(crate) const ALL: [Self; 2] = [Self::Refusal, Self::UsageCredits];
+
+    /// The dialog kind as Claude Code's wire names it.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Refusal => "refusal_fallback_prompt",
+            Self::UsageCredits => "fable_overage_consent_prompt",
+        }
     }
 }
 

@@ -18,11 +18,6 @@
 //! provider process the run's own start brought up, since one already running holds memory the run
 //! did not grow.
 
-mod continues;
-mod opening;
-mod queued_run_end;
-mod skill_picks;
-
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -69,7 +64,6 @@ use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 
-pub(crate) use self::opening::RunOpenings;
 use crate::delivery::QueueDelivery;
 use crate::delivery::run_end::FAILED_DELIVERY_REASON;
 use crate::error::QueueError;
@@ -80,6 +74,13 @@ use crate::provider_session::ProviderSessions;
 use crate::recorder::QueueRecorder;
 use crate::run_token_limit::RunTokenLimitReader;
 use crate::session_lock::QueueSessionLock;
+
+mod continues;
+mod opening;
+mod queued_run_end;
+mod skill_picks;
+
+pub(crate) use self::opening::RunOpenings;
 
 /// How long a queued run waits for the memory gate before its messages are not delivered, and
 /// then for its session's process to settle: past five minutes a run is not starting soon, and the

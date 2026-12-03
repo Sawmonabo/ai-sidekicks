@@ -20,6 +20,24 @@ use crate::driver::codex::transport::connection::{
     CodexAppServerConnection, read_codex_given_text, read_codex_object,
 };
 
+/// The request that starts a thread.
+pub(crate) const THREAD_START_METHOD: &str = "thread/start";
+
+/// The request that resumes a thread.
+pub(crate) const THREAD_RESUME_METHOD: &str = "thread/resume";
+
+/// The request that starts a turn on a thread.
+pub(crate) const TURN_START_METHOD: &str = "turn/start";
+
+// The request that reads a thread.
+const THREAD_READ_METHOD: &str = "thread/read";
+
+// The source of a thread a person started with the `codex` command in a terminal.
+const THREAD_TERMINAL_SOURCE: &str = "cli";
+
+// Where a helper's source names the path of its task, which only a multi-agent v2 spawn gives.
+const THREAD_SPAWN_PATH_POINTER: &str = "/subAgent/thread_spawn/agent_path";
+
 /// A thread as a thread reply names it.
 #[derive(Debug)]
 pub(crate) struct CodexThreadView {
@@ -71,9 +89,14 @@ pub(crate) struct ActivePermissionProfile {
     pub(crate) id: Option<String>,
 }
 
-/// The id of the active profile `profile` holds, `None` where it is unreadable or names none.
-pub(crate) fn read_active_permission_profile(profile: &RawValue) -> Option<String> {
-    read_codex_object::<ActivePermissionProfile>(profile.get()).and_then(|profile| profile.id)
+/// Where a thread keeps its rollout file, as `thread/read` names it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CodexThreadFile {
+    /// At this path, which Codex may name before it writes the file.
+    At(PathBuf),
+    /// Nowhere, and never: an ephemeral thread, or one Codex holds neither loaded nor stored, which
+    /// no listing or file will ever name.
+    Never,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +147,25 @@ pub(crate) struct CodexThreadReading {
     /// Whether Codex takes direct input to the thread, an approval of a reviewer's block among it:
     /// its `canAcceptDirectInput`, else `false` only for a multi-agent v2 helper.
     pub(crate) can_accept_direct_input: bool,
+}
+
+// A turn, read by its id.
+#[derive(Deserialize)]
+struct IdentifiedMember {
+    id: Option<String>,
+}
+
+// `turn/start`'s reply, `{turn: {id}}`.
+#[derive(Deserialize)]
+struct TurnReply {
+    turn: Option<Box<RawValue>>,
+}
+
+// `turn/steer`'s flat acknowledgement, `{turnId}`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SteerReply {
+    turn_id: Option<String>,
 }
 
 /// The thread the `thread/read` reply `reply` names, or `None` when it carries no readable thread.
@@ -188,16 +230,6 @@ pub(crate) async fn request_thread_reading(
     Ok(read_thread_reading(&reply))
 }
 
-/// Where a thread keeps its rollout file, as `thread/read` names it.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CodexThreadFile {
-    /// At this path, which Codex may name before it writes the file.
-    At(PathBuf),
-    /// Nowhere, and never: an ephemeral thread, or one Codex holds neither loaded nor stored, which
-    /// no listing or file will ever name.
-    Never,
-}
-
 /// Where `thread_id` keeps its rollout file, read through `thread/read` without its turns. Codex's
 /// refusal for a thread it holds neither loaded nor stored answers [`CodexThreadFile::Never`];
 /// fails as the request fails otherwise, and with `CodexError::Transport` for a reply whose thread
@@ -229,25 +261,6 @@ pub(crate) async fn request_thread_file(
             cause: None,
         }),
     }
-}
-
-// A turn, read by its id.
-#[derive(Deserialize)]
-struct IdentifiedMember {
-    id: Option<String>,
-}
-
-// `turn/start`'s reply, `{turn: {id}}`.
-#[derive(Deserialize)]
-struct TurnReply {
-    turn: Option<Box<RawValue>>,
-}
-
-// `turn/steer`'s flat acknowledgement, `{turnId}`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SteerReply {
-    turn_id: Option<String>,
 }
 
 /// Reads the thread from the `method` reply `reply`. Fails with `CodexError::Transport` naming
@@ -335,23 +348,10 @@ pub(crate) fn read_steered_turn_id(reply: &RawValue) -> Option<String> {
         .filter(|turn_id| !turn_id.is_empty())
 }
 
-/// The request that starts a thread.
-pub(crate) const THREAD_START_METHOD: &str = "thread/start";
-
-/// The request that resumes a thread.
-pub(crate) const THREAD_RESUME_METHOD: &str = "thread/resume";
-
-/// The request that starts a turn on a thread.
-pub(crate) const TURN_START_METHOD: &str = "turn/start";
-
-// The request that reads a thread.
-const THREAD_READ_METHOD: &str = "thread/read";
-
-// The source of a thread a person started with the `codex` command in a terminal.
-const THREAD_TERMINAL_SOURCE: &str = "cli";
-
-// Where a helper's source names the path of its task, which only a multi-agent v2 spawn gives.
-const THREAD_SPAWN_PATH_POINTER: &str = "/subAgent/thread_spawn/agent_path";
+/// The id of the active profile `profile` holds, `None` where it is unreadable or names none.
+pub(crate) fn read_active_permission_profile(profile: &RawValue) -> Option<String> {
+    read_codex_object::<ActivePermissionProfile>(profile.get()).and_then(|profile| profile.id)
+}
 
 /// Reads the id of the turn the `method` reply `reply` names. Fails with `CodexError::Transport`
 /// naming `method` when it carries none.

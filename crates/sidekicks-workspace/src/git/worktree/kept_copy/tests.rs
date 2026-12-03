@@ -61,33 +61,6 @@ impl KeptCopyRowWrites for CommitAfterHeadRead<'_> {
     }
 }
 
-// Waits until git's event trace at `trace` shows the end of a call with `argument` among its
-// arguments.
-async fn wait_for_ended_call(trace: &Path, argument: &str) {
-    loop {
-        let events: Vec<serde_json::Value> = std::fs::read_to_string(trace)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-        let started = events.iter().find_map(|event| {
-            let is_call = event["event"] == "start"
-                && event["argv"]
-                    .as_array()
-                    .is_some_and(|arguments| arguments.iter().any(|named| named == argument));
-            is_call.then(|| event["sid"].clone())
-        });
-        if let Some(sid) = started
-            && events
-                .iter()
-                .any(|event| event["event"] == "exit" && event["sid"] == sid)
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 // A commit lands on the tree's branch after HEAD was read and before the record is copied. Kills
 // the kept commit taken from that first read, which pins and records a commit the kept index was
 // not made on.
@@ -169,4 +142,31 @@ async fn a_branch_that_moves_while_the_record_is_copied_refuses_the_keep() {
         Err(SavedStateError::HeadMoved { before: moved_from, .. }) if *moved_from == before
     );
     assert!(is_refused, "the keep is refused: {kept:?}");
+}
+
+// Waits until git's event trace at `trace` shows the end of a call with `argument` among its
+// arguments.
+async fn wait_for_ended_call(trace: &Path, argument: &str) {
+    loop {
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(trace)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let started = events.iter().find_map(|event| {
+            let is_call = event["event"] == "start"
+                && event["argv"]
+                    .as_array()
+                    .is_some_and(|arguments| arguments.iter().any(|named| named == argument));
+            is_call.then(|| event["sid"].clone())
+        });
+        if let Some(sid) = started
+            && events
+                .iter()
+                .any(|event| event["event"] == "exit" && event["sid"] == sid)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

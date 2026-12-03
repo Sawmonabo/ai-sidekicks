@@ -30,6 +30,206 @@ const TOKEN: Option<&str> = Some("the-session-token");
 /// A token that is not this start's.
 const WRONG_TOKEN: Option<&str> = Some("a-wrong-token");
 
+#[rstest]
+#[case::floor(true, CallerAdmission::TokenRequired, &[
+    (Call::Handshake(TOKEN, "2000-01-01"),
+        Answer::Ack(false, Some(NegotiationIncompatibleReason::FloorExceeded))),
+    (Call::Write, Answer::Refused(RefusalCode::ConnectionVersionMismatch)),
+    (Call::Read, Answer::Served),
+])]
+#[case::ceiling(true, CallerAdmission::TokenRequired, &[
+    (Call::Handshake(TOKEN, "2999-12-31"),
+        Answer::Ack(false, Some(NegotiationIncompatibleReason::CeilingExceeded))),
+    (Call::Write, Answer::Refused(RefusalCode::ConnectionVersionMismatch)),
+    (Call::Read, Answer::Served),
+])]
+#[case::before_the_handshake(true, CallerAdmission::TokenRequired, &[
+    (Call::Read, Answer::Refused(RefusalCode::ConnectionHandshakeRequired)),
+    (Call::Write, Answer::Refused(RefusalCode::ConnectionHandshakeRequired)),
+])]
+#[case::agent_process_with_the_token(true, CallerAdmission::Refused, &[
+    (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION),
+        Answer::Refused(RefusalCode::AuthCallerRefused)),
+    (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
+])]
+#[case::unnamed_caller(false, CallerAdmission::TokenRequired, &[
+    (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION),
+        Answer::Refused(RefusalCode::AuthCallerRefused)),
+    (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
+])]
+#[case::signed_client_without_a_token(true, CallerAdmission::Signature, &[
+    (Call::Handshake(None, CURRENT_PROTOCOL_VERSION), Answer::Ack(true, None)),
+    (Call::Write, Answer::Served),
+])]
+#[case::signed_client_with_a_wrong_token(true, CallerAdmission::Signature, &[
+    (Call::Handshake(WRONG_TOKEN, CURRENT_PROTOCOL_VERSION),
+        Answer::Refused(RefusalCode::AuthTokenInvalid)),
+    (Call::Read, Answer::Refused(RefusalCode::AuthTokenInvalid)),
+])]
+#[case::unsigned_caller_without_a_token(true, CallerAdmission::TokenRequired, &[
+    (Call::Handshake(None, CURRENT_PROTOCOL_VERSION),
+        Answer::Refused(RefusalCode::AuthTokenInvalid)),
+    (Call::Read, Answer::Refused(RefusalCode::AuthTokenInvalid)),
+])]
+// A provider's hook is admitted whatever token its client reads, and served its hook method and
+// the ping alone: killed by a gate that lets another call through, or that refuses the hook method
+// or the ping.
+#[case::provider_hook_with_the_token(true, CallerAdmission::ProviderHook, &[
+    (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION), Answer::Ack(true, None)),
+    (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
+    (Call::Write, Answer::Refused(RefusalCode::AuthCallerRefused)),
+    (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION),
+        Answer::Refused(RefusalCode::AuthCallerRefused)),
+    (Call::Hook, Answer::Served),
+    (Call::Ping, Answer::Served),
+])]
+#[case::provider_hook_without_a_token(true, CallerAdmission::ProviderHook, &[
+    (Call::Handshake(None, CURRENT_PROTOCOL_VERSION), Answer::Ack(true, None)),
+    (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
+    (Call::Hook, Answer::Served),
+])]
+#[tokio::test]
+async fn the_gate_and_the_handshake_answer_each_connection_state(
+    #[case] is_caller_named: bool,
+    #[case] admission: CallerAdmission,
+    #[case] calls: &[(Call, Answer)],
+) {
+    let gate = gate_over(admitting(admission), false);
+    expect_answers(&gate, is_caller_named, calls).await;
+}
+
+#[rstest]
+#[case::signed_client(false, CallerAdmission::Signature, None)]
+#[case::token_holder(false, CallerAdmission::TokenRequired, TOKEN)]
+#[case::token_holder_while_repairing(true, CallerAdmission::TokenRequired, TOKEN)]
+#[tokio::test]
+async fn a_repeat_is_answered_only_with_the_token_or_none_as_its_connection_was_admitted(
+    #[case] is_repairing: bool,
+    #[case] admission: CallerAdmission,
+    #[case] token: Option<&'static str>,
+) {
+    let gate = gate_over(admitting(admission), is_repairing);
+    let (first, repeat) = if is_repairing {
+        let repairing = Answer::Refused(RefusalCode::DaemonRepairing);
+        (repairing, repairing)
+    } else {
+        (
+            Answer::Ack(true, None),
+            Answer::Ack(
+                false,
+                Some(NegotiationIncompatibleReason::HandshakeAlreadyCompleted),
+            ),
+        )
+    };
+    let refused = Answer::Refused(RefusalCode::AuthTokenInvalid);
+    // The token is answered on every connection, no token only on one its signature admitted.
+    let (other_token, other_answer) = if token.is_none() {
+        (TOKEN, repeat)
+    } else {
+        (None, refused)
+    };
+    expect_answers(
+        &gate,
+        true,
+        &[
+            (Call::Handshake(token, CURRENT_PROTOCOL_VERSION), first),
+            (Call::Handshake(token, CURRENT_PROTOCOL_VERSION), repeat),
+            (
+                Call::Handshake(WRONG_TOKEN, CURRENT_PROTOCOL_VERSION),
+                refused,
+            ),
+            (
+                Call::Handshake(other_token, CURRENT_PROTOCOL_VERSION),
+                other_answer,
+            ),
+            // A refused repeat leaves the connection as it was latched.
+            (Call::Read, Answer::Served),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_handshake_during_the_first_ones_caller_read_gets_the_first_ones_outcome() {
+    let (check, release, mut has_read_started) = held_caller_read();
+    let gate = gate_over(check, false);
+
+    // A wrong guess starts the caller read and waits on it.
+    let mut wrong = gate.dispatch(
+        request_of(Call::Handshake(WRONG_TOKEN, CURRENT_PROTOCOL_VERSION)),
+        caller_context(true),
+    );
+    assert!(
+        futures::poll!(&mut wrong).is_pending(),
+        "the guess waits for its caller read"
+    );
+    has_read_started
+        .try_recv()
+        .expect("the guess started the caller read");
+
+    // The right token's handshake joins the read and, once it ends, wakes first.
+    release.notify_one();
+    let right = gate
+        .dispatch(
+            request_of(Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION)),
+            caller_context(true),
+        )
+        .await;
+    let wrong = wrong.await;
+    let read = gate
+        .dispatch(request_of(Call::Read), caller_context(true))
+        .await;
+
+    // The first handshake decides the connection: its wrong token refuses it, the token's
+    // handshake included.
+    for (answer, what) in [
+        (wrong, "the guess"),
+        (right, "the token's handshake"),
+        (read, "a later call"),
+    ] {
+        expect_refused(answer, RefusalCode::AuthTokenInvalid, what);
+    }
+}
+
+#[tokio::test]
+async fn a_repairing_service_refuses_a_wrong_token_repeat_sent_during_the_caller_read() {
+    let (check, release, mut has_read_started) = held_caller_read();
+    let gate = gate_over(check, true);
+
+    // The token's handshake starts the caller read; a repeat with a wrong token joins it.
+    let mut first = gate.dispatch(
+        request_of(Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION)),
+        caller_context(true),
+    );
+    assert!(
+        futures::poll!(&mut first).is_pending(),
+        "the handshake waits for its caller read"
+    );
+    has_read_started
+        .try_recv()
+        .expect("the handshake started the caller read");
+    let mut repeat = gate.dispatch(
+        request_of(Call::Handshake(WRONG_TOKEN, CURRENT_PROTOCOL_VERSION)),
+        caller_context(true),
+    );
+    assert!(
+        futures::poll!(&mut repeat).is_pending(),
+        "the repeat waits for the same read"
+    );
+
+    release.notify_one();
+    expect_refused(
+        first.await,
+        RefusalCode::DaemonRepairing,
+        "the token's handshake",
+    );
+    expect_refused(
+        repeat.await,
+        RefusalCode::AuthTokenInvalid,
+        "the wrong-token repeat",
+    );
+}
+
 /// A method that reads (`false`) or mutates (`true`).
 struct Probe<const IS_MUTATING: bool>;
 
@@ -202,125 +402,6 @@ async fn expect_answers(gate: &NegotiationGate, is_caller_named: bool, calls: &[
     }
 }
 
-#[rstest]
-#[case::floor(true, CallerAdmission::TokenRequired, &[
-    (Call::Handshake(TOKEN, "2000-01-01"),
-        Answer::Ack(false, Some(NegotiationIncompatibleReason::FloorExceeded))),
-    (Call::Write, Answer::Refused(RefusalCode::ConnectionVersionMismatch)),
-    (Call::Read, Answer::Served),
-])]
-#[case::ceiling(true, CallerAdmission::TokenRequired, &[
-    (Call::Handshake(TOKEN, "2999-12-31"),
-        Answer::Ack(false, Some(NegotiationIncompatibleReason::CeilingExceeded))),
-    (Call::Write, Answer::Refused(RefusalCode::ConnectionVersionMismatch)),
-    (Call::Read, Answer::Served),
-])]
-#[case::before_the_handshake(true, CallerAdmission::TokenRequired, &[
-    (Call::Read, Answer::Refused(RefusalCode::ConnectionHandshakeRequired)),
-    (Call::Write, Answer::Refused(RefusalCode::ConnectionHandshakeRequired)),
-])]
-#[case::agent_process_with_the_token(true, CallerAdmission::Refused, &[
-    (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION),
-        Answer::Refused(RefusalCode::AuthCallerRefused)),
-    (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
-])]
-#[case::unnamed_caller(false, CallerAdmission::TokenRequired, &[
-    (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION),
-        Answer::Refused(RefusalCode::AuthCallerRefused)),
-    (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
-])]
-#[case::signed_client_without_a_token(true, CallerAdmission::Signature, &[
-    (Call::Handshake(None, CURRENT_PROTOCOL_VERSION), Answer::Ack(true, None)),
-    (Call::Write, Answer::Served),
-])]
-#[case::signed_client_with_a_wrong_token(true, CallerAdmission::Signature, &[
-    (Call::Handshake(WRONG_TOKEN, CURRENT_PROTOCOL_VERSION),
-        Answer::Refused(RefusalCode::AuthTokenInvalid)),
-    (Call::Read, Answer::Refused(RefusalCode::AuthTokenInvalid)),
-])]
-#[case::unsigned_caller_without_a_token(true, CallerAdmission::TokenRequired, &[
-    (Call::Handshake(None, CURRENT_PROTOCOL_VERSION),
-        Answer::Refused(RefusalCode::AuthTokenInvalid)),
-    (Call::Read, Answer::Refused(RefusalCode::AuthTokenInvalid)),
-])]
-// A provider's hook is admitted whatever token its client reads, and served its hook method and
-// the ping alone: killed by a gate that lets another call through, or that refuses the hook method
-// or the ping.
-#[case::provider_hook_with_the_token(true, CallerAdmission::ProviderHook, &[
-    (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION), Answer::Ack(true, None)),
-    (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
-    (Call::Write, Answer::Refused(RefusalCode::AuthCallerRefused)),
-    (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION),
-        Answer::Refused(RefusalCode::AuthCallerRefused)),
-    (Call::Hook, Answer::Served),
-    (Call::Ping, Answer::Served),
-])]
-#[case::provider_hook_without_a_token(true, CallerAdmission::ProviderHook, &[
-    (Call::Handshake(None, CURRENT_PROTOCOL_VERSION), Answer::Ack(true, None)),
-    (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
-    (Call::Hook, Answer::Served),
-])]
-#[tokio::test]
-async fn the_gate_and_the_handshake_answer_each_connection_state(
-    #[case] is_caller_named: bool,
-    #[case] admission: CallerAdmission,
-    #[case] calls: &[(Call, Answer)],
-) {
-    let gate = gate_over(admitting(admission), false);
-    expect_answers(&gate, is_caller_named, calls).await;
-}
-
-#[rstest]
-#[case::signed_client(false, CallerAdmission::Signature, None)]
-#[case::token_holder(false, CallerAdmission::TokenRequired, TOKEN)]
-#[case::token_holder_while_repairing(true, CallerAdmission::TokenRequired, TOKEN)]
-#[tokio::test]
-async fn a_repeat_is_answered_only_with_the_token_or_none_as_its_connection_was_admitted(
-    #[case] is_repairing: bool,
-    #[case] admission: CallerAdmission,
-    #[case] token: Option<&'static str>,
-) {
-    let gate = gate_over(admitting(admission), is_repairing);
-    let (first, repeat) = if is_repairing {
-        let repairing = Answer::Refused(RefusalCode::DaemonRepairing);
-        (repairing, repairing)
-    } else {
-        (
-            Answer::Ack(true, None),
-            Answer::Ack(
-                false,
-                Some(NegotiationIncompatibleReason::HandshakeAlreadyCompleted),
-            ),
-        )
-    };
-    let refused = Answer::Refused(RefusalCode::AuthTokenInvalid);
-    // The token is answered on every connection, no token only on one its signature admitted.
-    let (other_token, other_answer) = if token.is_none() {
-        (TOKEN, repeat)
-    } else {
-        (None, refused)
-    };
-    expect_answers(
-        &gate,
-        true,
-        &[
-            (Call::Handshake(token, CURRENT_PROTOCOL_VERSION), first),
-            (Call::Handshake(token, CURRENT_PROTOCOL_VERSION), repeat),
-            (
-                Call::Handshake(WRONG_TOKEN, CURRENT_PROTOCOL_VERSION),
-                refused,
-            ),
-            (
-                Call::Handshake(other_token, CURRENT_PROTOCOL_VERSION),
-                other_answer,
-            ),
-            // A refused repeat leaves the connection as it was latched.
-            (Call::Read, Answer::Served),
-        ],
-    )
-    .await;
-}
-
 /// A caller check whose read reports its start on the receiver and answers `TokenRequired` once
 /// the notifier is told to release it.
 fn held_caller_read() -> (
@@ -351,85 +432,4 @@ fn expect_refused(answer: Result<Reply, DispatchError>, code: RefusalCode, what:
         Err(error) => panic!("{what}: expected a refusal, got {error:?}"),
         Ok(_) => panic!("{what}: expected a refusal, got a reply"),
     }
-}
-
-#[tokio::test]
-async fn a_handshake_during_the_first_ones_caller_read_gets_the_first_ones_outcome() {
-    let (check, release, mut has_read_started) = held_caller_read();
-    let gate = gate_over(check, false);
-
-    // A wrong guess starts the caller read and waits on it.
-    let mut wrong = gate.dispatch(
-        request_of(Call::Handshake(WRONG_TOKEN, CURRENT_PROTOCOL_VERSION)),
-        caller_context(true),
-    );
-    assert!(
-        futures::poll!(&mut wrong).is_pending(),
-        "the guess waits for its caller read"
-    );
-    has_read_started
-        .try_recv()
-        .expect("the guess started the caller read");
-
-    // The right token's handshake joins the read and, once it ends, wakes first.
-    release.notify_one();
-    let right = gate
-        .dispatch(
-            request_of(Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION)),
-            caller_context(true),
-        )
-        .await;
-    let wrong = wrong.await;
-    let read = gate
-        .dispatch(request_of(Call::Read), caller_context(true))
-        .await;
-
-    // The first handshake decides the connection: its wrong token refuses it, the token's
-    // handshake included.
-    for (answer, what) in [
-        (wrong, "the guess"),
-        (right, "the token's handshake"),
-        (read, "a later call"),
-    ] {
-        expect_refused(answer, RefusalCode::AuthTokenInvalid, what);
-    }
-}
-
-#[tokio::test]
-async fn a_repairing_service_refuses_a_wrong_token_repeat_sent_during_the_caller_read() {
-    let (check, release, mut has_read_started) = held_caller_read();
-    let gate = gate_over(check, true);
-
-    // The token's handshake starts the caller read; a repeat with a wrong token joins it.
-    let mut first = gate.dispatch(
-        request_of(Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION)),
-        caller_context(true),
-    );
-    assert!(
-        futures::poll!(&mut first).is_pending(),
-        "the handshake waits for its caller read"
-    );
-    has_read_started
-        .try_recv()
-        .expect("the handshake started the caller read");
-    let mut repeat = gate.dispatch(
-        request_of(Call::Handshake(WRONG_TOKEN, CURRENT_PROTOCOL_VERSION)),
-        caller_context(true),
-    );
-    assert!(
-        futures::poll!(&mut repeat).is_pending(),
-        "the repeat waits for the same read"
-    );
-
-    release.notify_one();
-    expect_refused(
-        first.await,
-        RefusalCode::DaemonRepairing,
-        "the token's handshake",
-    );
-    expect_refused(
-        repeat.await,
-        RefusalCode::AuthTokenInvalid,
-        "the wrong-token repeat",
-    );
 }

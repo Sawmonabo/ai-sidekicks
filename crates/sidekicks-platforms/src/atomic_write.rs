@@ -17,6 +17,10 @@ use crate::{
     create_held_file, create_new_file, flush_open_file, remove_unless_held, rename_replacing,
 };
 
+/// The suffix of the temporary file a write makes before its rename, which a watch for renamed
+/// records leaves out.
+pub(crate) const TEMPORARY_SUFFIX: &str = ".tmp";
+
 /// Why a crash-safe write failed; the target keeps its old contents, or stays absent.
 #[derive(Debug, thiserror::Error)]
 #[error("{failure}{}", removal_note(.removal_failure.as_ref()))]
@@ -180,10 +184,6 @@ pub fn atomic_write_target_of(file_name: &str) -> Option<&str> {
     let (target, random) = file_name.strip_suffix(TEMPORARY_SUFFIX)?.rsplit_once('.')?;
     (!target.is_empty() && !random.is_empty()).then_some(target)
 }
-
-/// The suffix of the temporary file a write makes before its rename, which a watch for renamed
-/// records leaves out.
-pub(crate) const TEMPORARY_SUFFIX: &str = ".tmp";
 
 // `create_file_atomically`, its temporary file filled by `write`.
 fn create_file_atomically_through(

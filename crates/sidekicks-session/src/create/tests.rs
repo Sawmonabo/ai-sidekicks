@@ -56,6 +56,8 @@ use super::{SessionCreateError, SessionCreation, SessionCreationDeps};
 use crate::directory::row::{DirectoryEvent, directory_statements_for};
 use crate::questions::schema::schema_parts;
 
+mod unfinished;
+
 /// The project the fixture stores, its id its attached mount's too.
 pub(super) const PROJECT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e81";
 const OTHER_PROJECT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e91";
@@ -329,19 +331,6 @@ pub(super) fn chat_request(key: ClientUuid) -> SessionCreateRequest {
     })
 }
 
-fn refusal_of(error: SessionCreateError) -> DomainError {
-    match HandlerError::from(error) {
-        HandlerError::Refused(refusal) => refusal,
-        other @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
-            panic!("the create is refused, not failed: {other:?}")
-        }
-    }
-}
-
-fn refusal_code(error: SessionCreateError) -> RefusalCode {
-    refusal_of(error).code
-}
-
 // Dies to the key lock removed: the second create, run while the first is held before its append,
 // mints a session of its own and the first's record of the key is refused.
 #[tokio::test]
@@ -568,4 +557,15 @@ async fn a_create_whose_caller_stops_waiting_still_activates_its_session() {
     );
 }
 
-mod unfinished;
+fn refusal_of(error: SessionCreateError) -> DomainError {
+    match HandlerError::from(error) {
+        HandlerError::Refused(refusal) => refusal,
+        other @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
+            panic!("the create is refused, not failed: {other:?}")
+        }
+    }
+}
+
+fn refusal_code(error: SessionCreateError) -> RefusalCode {
+    refusal_of(error).code
+}

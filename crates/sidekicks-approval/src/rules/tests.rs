@@ -35,24 +35,6 @@ use crate::request_create::{ApprovalRequestCreateRequest, ApprovalRequestOrigin}
 use crate::schema::schema_parts;
 use crate::service::tests::{ApprovalFixture, from_json, held_by_a_live_call};
 
-// Appends the event `event` describes to the session's log and answers its sequence.
-async fn append(writer: &DatabaseWriter, session_id: SessionId, event: serde_json::Value) -> i64 {
-    let event: SessionEvent =
-        serde_json::from_value(event).expect("the test writes a valid session event");
-    let envelope = test_envelope(session_id, &event);
-    let row = SessionEventRow {
-        payload: serde_json::to_string(envelope.payload()).expect("a JSON object serializes"),
-        envelope: Arc::new(envelope),
-        monotonic_ns: monotonic_ns_now(),
-        content_payload: None,
-    };
-    let sequences = writer
-        .append_events(vec![row], Vec::new())
-        .await
-        .expect("the event is kept");
-    i64::from(sequences[0])
-}
-
 // A rule whose event lies in a range the session continued past as damaged is neither in force
 // nor listed, while one outside it still is; a read of the rule events that keeps the skipped
 // range applies the skipped rule and fails.
@@ -257,4 +239,22 @@ async fn a_revoke_answers_not_kept_only_while_the_rule_file_keeps_it(
             panic!("the revoke answered {other:?}")
         }
     }
+}
+
+// Appends the event `event` describes to the session's log and answers its sequence.
+async fn append(writer: &DatabaseWriter, session_id: SessionId, event: serde_json::Value) -> i64 {
+    let event: SessionEvent =
+        serde_json::from_value(event).expect("the test writes a valid session event");
+    let envelope = test_envelope(session_id, &event);
+    let row = SessionEventRow {
+        payload: serde_json::to_string(envelope.payload()).expect("a JSON object serializes"),
+        envelope: Arc::new(envelope),
+        monotonic_ns: monotonic_ns_now(),
+        content_payload: None,
+    };
+    let sequences = writer
+        .append_events(vec![row], Vec::new())
+        .await
+        .expect("the event is kept");
+    i64::from(sequences[0])
 }

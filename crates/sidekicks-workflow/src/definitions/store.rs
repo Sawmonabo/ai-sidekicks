@@ -3,12 +3,6 @@
 //! level, background browser, provider), which mint none. Each change is one write, so a refused
 //! write leaves nothing behind.
 
-mod deletion;
-mod params;
-mod settings;
-#[cfg(test)]
-mod tests;
-
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::iter;
@@ -63,6 +57,10 @@ use crate::engine::ports::StepPayloadArtifacts;
 use crate::expressions::save_check::check_expressions;
 use crate::kinds::NodeKindTable;
 use crate::not_found::{WorkflowNotFound, WorkflowVersionAddress};
+
+mod deletion;
+mod params;
+mod settings;
 
 /// The statements the store's reads run on a read connection beyond the library's: the latest
 /// version a refused save is told about.
@@ -198,26 +196,6 @@ pub(crate) enum WorkflowDefinitionStoreError {
     },
 }
 
-impl From<WorkflowDefinitionStoreError> for HandlerError {
-    /// A refused document, a stale save and a workflow or version not in the library answer their
-    /// refusals; any other failure is a fault in the daemon.
-    fn from(error: WorkflowDefinitionStoreError) -> Self {
-        match error {
-            WorkflowDefinitionStoreError::Refused(refusal) => Self::Refused(refusal.into()),
-            WorkflowDefinitionStoreError::NotFound(not_found) => Self::Refused(not_found.into()),
-            fault @ (WorkflowDefinitionStoreError::Canonicalization(_)
-            | WorkflowDefinitionStoreError::Write(_)
-            | WorkflowDefinitionStoreError::Database(_)
-            | WorkflowDefinitionStoreError::Pool(_)
-            | WorkflowDefinitionStoreError::ShellLineReading(_)
-            | WorkflowDefinitionStoreError::BindingCheck(_)
-            | WorkflowDefinitionStoreError::KeptArtifactsLeftBehind { .. }) => {
-                Self::Internal(Box::new(fault))
-            }
-        }
-    }
-}
-
 /// Writes the workflow library, reading through the daemon's read pool and writing through its
 /// writer. A save is checked in the daemon before anything is written: every graph finding, every
 /// expression finding (a template that does not parse, a label no node is named, a pattern the
@@ -238,6 +216,22 @@ pub(crate) struct WorkflowDefinitionStore {
     shell_line_bound: Arc<ShellLineReadingBound>,
     /// The store a deleted workflow's kept artifacts are deleted through.
     payloads: Arc<dyn StepPayloadArtifacts>,
+}
+
+/// What a create's first version is written under: the workflow's name, the hash of the hashed
+/// body under that name, and the hash of the document as sent, which a Duplicate's lock carry
+/// compares with the copied version's.
+struct FirstVersion<'a> {
+    name: &'a WorkflowName,
+    hash: &'a WorkflowDocumentHash,
+    sent_content_hash: &'a WorkflowContentHash,
+}
+
+/// The latest version a save just read back in its own write.
+struct SavedVersion {
+    workflow_version_id: WorkflowVersionId,
+    version_number: SafeInt<1>,
+    created_at: WireInstant,
 }
 
 impl WorkflowDefinitionStore {
@@ -708,20 +702,24 @@ impl WorkflowDefinitionStore {
     }
 }
 
-/// What a create's first version is written under: the workflow's name, the hash of the hashed
-/// body under that name, and the hash of the document as sent, which a Duplicate's lock carry
-/// compares with the copied version's.
-struct FirstVersion<'a> {
-    name: &'a WorkflowName,
-    hash: &'a WorkflowDocumentHash,
-    sent_content_hash: &'a WorkflowContentHash,
-}
-
-/// The latest version a save just read back in its own write.
-struct SavedVersion {
-    workflow_version_id: WorkflowVersionId,
-    version_number: SafeInt<1>,
-    created_at: WireInstant,
+impl From<WorkflowDefinitionStoreError> for HandlerError {
+    /// A refused document, a stale save and a workflow or version not in the library answer their
+    /// refusals; any other failure is a fault in the daemon.
+    fn from(error: WorkflowDefinitionStoreError) -> Self {
+        match error {
+            WorkflowDefinitionStoreError::Refused(refusal) => Self::Refused(refusal.into()),
+            WorkflowDefinitionStoreError::NotFound(not_found) => Self::Refused(not_found.into()),
+            fault @ (WorkflowDefinitionStoreError::Canonicalization(_)
+            | WorkflowDefinitionStoreError::Write(_)
+            | WorkflowDefinitionStoreError::Database(_)
+            | WorkflowDefinitionStoreError::Pool(_)
+            | WorkflowDefinitionStoreError::ShellLineReading(_)
+            | WorkflowDefinitionStoreError::BindingCheck(_)
+            | WorkflowDefinitionStoreError::KeptArtifactsLeftBehind { .. }) => {
+                Self::Internal(Box::new(fault))
+            }
+        }
+    }
 }
 
 // The row the save's own read returned, which the writer refuses the write without. The table
@@ -828,3 +826,6 @@ fn stored_pin_data_json(
         .filter(|pin_data| !pin_data.as_map().is_empty())
         .map(json_text)
 }
+
+#[cfg(test)]
+mod tests;

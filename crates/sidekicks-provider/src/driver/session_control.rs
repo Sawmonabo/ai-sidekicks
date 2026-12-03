@@ -59,6 +59,10 @@ mod subagent_policy;
 pub use self::held_calls::{HeldCallsSettle, SettleHeldToolCallsParams};
 pub use self::subagent_policy::{SubagentDefinition, SubagentPolicy};
 
+/// The most of the first reply a naming pass reads, in UTF-8 bytes, as much as a short title
+/// needs.
+pub const NAME_SESSION_REPLY_MAX_BYTES: usize = 960;
+
 /// What the daemon hands a driver to open a session: its config, its spawn-bound legs and the
 /// daemon's callbacks. A spawn-bound leg that gets nothing here launches without it; per-run
 /// carriers are on [`StartRunParams`](super::contract::params_and_results::StartRunParams).
@@ -212,62 +216,6 @@ pub struct LiveRunResume {
     pub run_state: RunState,
 }
 
-impl LiveRunResume {
-    /// Whether the run is a lead: started on its own, and no provider's helper.
-    pub fn is_lead(&self) -> bool {
-        self.subagent_id.is_none() && self.parent_run_id.is_none()
-    }
-
-    /// Whether the run is held on the person, its own ask or question or a helper's beneath it
-    /// in `live_runs`, so a resume leaves it waiting; a run with a stop that wins is never held.
-    pub fn is_held(&self, live_runs: &[LiveRunResume]) -> bool {
-        if self.is_stopping {
-            return false;
-        }
-        match self.run_state {
-            RunState::WaitingForApproval | RunState::WaitingForInput => true,
-            // A lead's own pause wins over the resume; only a provider's helper waits paused.
-            RunState::Pausing | RunState::Paused => self.subagent_id.is_some(),
-            RunState::Starting | RunState::Running => live_runs.iter().any(|run| {
-                run.subagent_id.is_some()
-                    && !run.is_stopping
-                    && matches!(
-                        run.run_state,
-                        RunState::WaitingForApproval
-                            | RunState::WaitingForInput
-                            | RunState::Pausing
-                            | RunState::Paused
-                    )
-                    && self.is_above(run, live_runs)
-            }),
-            RunState::Queued
-            | RunState::Completed
-            | RunState::Interrupted
-            | RunState::Stopped
-            | RunState::Failed => false,
-        }
-    }
-
-    /// Whether `run`'s chain of parents through `live_runs` reaches this run, walking at most
-    /// once per run so a parent cycle ends the walk.
-    pub fn is_above(&self, run: &LiveRunResume, live_runs: &[LiveRunResume]) -> bool {
-        let mut parent_run_id = run.parent_run_id;
-        for _ in 0..live_runs.len() {
-            let Some(parent) = parent_run_id else {
-                return false;
-            };
-            if parent == self.run_id {
-                return true;
-            }
-            parent_run_id = live_runs
-                .iter()
-                .find(|live_run| live_run.run_id == parent)
-                .and_then(|live_run| live_run.parent_run_id);
-        }
-        false
-    }
-}
-
 /// A turn of a live run started with no end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenTurnResume {
@@ -319,30 +267,6 @@ pub struct EndKeptTurnsParams {
 #[derive(Debug)]
 pub struct KeptTurnsEnding(oneshot::Receiver<()>);
 
-impl KeptTurnsEnding {
-    /// An ending whose work goes on, with the sender the driver sends on once the work has ended;
-    /// a sender dropped unsent reads as the work cut short.
-    pub fn waiting() -> (Self, oneshot::Sender<()>) {
-        let (sender, receiver) = oneshot::channel();
-        (Self(receiver), sender)
-    }
-
-    /// An ending with nothing to wait on: the turns ended with the process that ran them.
-    pub fn ended_now() -> Self {
-        let (ending, sender) = Self::waiting();
-        sender
-            .send(())
-            .expect("the ending holds the receiver it was made with");
-        ending
-    }
-
-    /// Waits for the work to end: `true` once each interrupt has answered, failed or passed its
-    /// deadline, `false` when the stop cut the work first.
-    pub async fn ended(self) -> bool {
-        self.0.await.is_ok()
-    }
-}
-
 /// What the provider holds of one run's turn after a resume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderTurnAnswer {
@@ -364,17 +288,6 @@ pub struct ResumedRunAnswer {
     pub run_id: RunId,
     /// What the provider holds of its turn.
     pub turn: ProviderTurnAnswer,
-}
-
-/// The answer of a resume whose provider runs no turn of any of `live_runs`: every one gone.
-pub fn answer_every_run_gone(live_runs: &[LiveRunResume]) -> Vec<ResumedRunAnswer> {
-    live_runs
-        .iter()
-        .map(|run| ResumedRunAnswer {
-            run_id: run.run_id,
-            turn: ProviderTurnAnswer::Gone,
-        })
-        .collect()
 }
 
 /// Who or what began a session's close, which decides what the close does besides ending the
@@ -410,15 +323,6 @@ pub enum NamingFirstMessage {
     FilesAlone(String),
 }
 
-impl NamingFirstMessage {
-    /// The text the session's row previews it as.
-    pub fn text(&self) -> &str {
-        match self {
-            Self::Words(text) | Self::FilesAlone(text) => text,
-        }
-    }
-}
-
 /// Params of `name_session`: the session, where it runs, and its first exchange, the reply cut
 /// to [`NAME_SESSION_REPLY_MAX_BYTES`] at a character boundary.
 #[derive(Clone, Debug)]
@@ -438,32 +342,6 @@ pub struct NameSessionParams {
     /// Fires when the pass is no longer wanted: the session was renamed, or the daemon stops.
     pub cancel: CancellationToken,
 }
-
-/// Runs a naming pass, `pass`, under a stop that fires with `cancel` or at `deadline`, and awaits
-/// the pass to its end either way, so what it started is stopped as a cancel stops it.
-pub(crate) async fn run_naming_pass_until<Pass, Named>(
-    cancel: &CancellationToken,
-    deadline: Instant,
-    pass: impl FnOnce(CancellationToken) -> Pass,
-) -> Named
-where
-    Pass: Future<Output = Named>,
-{
-    let stop = cancel.child_token();
-    let pass = pass(stop.clone());
-    tokio::pin!(pass);
-    tokio::select! {
-        named = &mut pass => named,
-        () = tokio::time::sleep_until(deadline) => {
-            stop.cancel();
-            pass.await
-        }
-    }
-}
-
-/// The most of the first reply a naming pass reads, in UTF-8 bytes, as much as a short title
-/// needs.
-pub const NAME_SESSION_REPLY_MAX_BYTES: usize = 960;
 
 /// Params of `update_permission_level`: the posture the session moves to, composed by the daemon,
 /// whose level and writable roots the provider applies from its next request without a relaunch.
@@ -503,22 +381,6 @@ pub struct StartingLevelParams {
     pub(crate) provider_account_id: ProviderAccountId,
 }
 
-impl StartingLevelParams {
-    /// The params of a session starting in `working_folder` on `model`, run on
-    /// `provider_account_id`.
-    pub fn new(
-        working_folder: PathBuf,
-        model: ProviderToken,
-        provider_account_id: ProviderAccountId,
-    ) -> Self {
-        Self {
-            working_folder,
-            model,
-            provider_account_id,
-        }
-    }
-}
-
 /// The level and mode a new session starts at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartingLevel {
@@ -526,27 +388,6 @@ pub struct StartingLevel {
     pub(crate) level: PermissionLevel,
     /// Plan where the provider itself would start planning, else Build.
     pub(crate) session_mode: SessionMode,
-}
-
-impl StartingLevel {
-    /// A session starting at `level` in `session_mode`, as a test's driver answers it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new(level: PermissionLevel, session_mode: SessionMode) -> Self {
-        Self {
-            level,
-            session_mode,
-        }
-    }
-
-    /// The level.
-    pub fn level(&self) -> PermissionLevel {
-        self.level
-    }
-
-    /// The mode: Plan where the provider itself would start planning, else Build.
-    pub fn session_mode(&self) -> SessionMode {
-        self.session_mode
-    }
 }
 
 /// What a goal operation did: the provider took it for the target agent, or it did not and the
@@ -576,39 +417,12 @@ pub struct SetSessionGoalParams {
     pub(crate) goal_text: String,
 }
 
-impl SetSessionGoalParams {
-    /// The params of setting `goal_text` on `session_id`'s lead conversation.
-    pub fn new(session_id: SessionId, goal_text: String) -> Self {
-        Self {
-            session_id,
-            goal_text,
-        }
-    }
-}
-
 /// Params of `clear_session_goal` (gated on `sessionGoals`): the session whose lead conversation
 /// drops its goal, whether or not its process is live.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClearSessionGoalParams {
     /// The session.
     pub(crate) session_id: SessionId,
-}
-
-impl ClearSessionGoalParams {
-    /// The params of clearing the goal on `session_id`'s lead conversation.
-    pub fn new(session_id: SessionId) -> Self {
-        Self { session_id }
-    }
-}
-
-/// `session.permissionLevel.notOffered`: the session's provider, its account or its model cannot
-/// run at `level`, so nothing was changed. The level goes out as the refusal's detail.
-pub(crate) fn permission_level_not_offered(level: PermissionLevel) -> DomainError {
-    DomainError::new(
-        "The session's provider cannot run at that permission level.",
-        RefusalCode::SessionPermissionLevelNotOffered,
-    )
-    .with_detail(json!({ "level": level }))
 }
 
 /// The provider build a driver's sessions move from and to, as each build printed its version.
@@ -718,21 +532,6 @@ pub struct DriverHandoverBriefResult {
     pub kind: HandoverSummaryKind,
     /// What the summary could not carry, never empty.
     pub declared_losses: Vec<DeclaredLossKind>,
-}
-
-impl DriverHandoverBriefResult {
-    /// `summary` as a brief's summary of `kind`, declaring the conversation summarized and the
-    /// provider's private reasoning left behind, which no summary carries.
-    pub(crate) fn summarized(summary: String, kind: HandoverSummaryKind) -> Self {
-        Self {
-            summary,
-            kind,
-            declared_losses: vec![
-                DeclaredLossKind::ProviderPrivateReasoning,
-                DeclaredLossKind::ConversationHistorySummarized,
-            ],
-        }
-    }
 }
 
 /// Params of `answer_session_command`: the text the person sent, before any run is made for it.
@@ -855,4 +654,205 @@ pub struct SessionToolServer {
     pub binding: McpServerBindingRef,
     /// Whether the person switched it on.
     pub is_enabled: bool,
+}
+
+impl LiveRunResume {
+    /// Whether the run is a lead: started on its own, and no provider's helper.
+    pub fn is_lead(&self) -> bool {
+        self.subagent_id.is_none() && self.parent_run_id.is_none()
+    }
+
+    /// Whether the run is held on the person, its own ask or question or a helper's beneath it
+    /// in `live_runs`, so a resume leaves it waiting; a run with a stop that wins is never held.
+    pub fn is_held(&self, live_runs: &[LiveRunResume]) -> bool {
+        if self.is_stopping {
+            return false;
+        }
+        match self.run_state {
+            RunState::WaitingForApproval | RunState::WaitingForInput => true,
+            // A lead's own pause wins over the resume; only a provider's helper waits paused.
+            RunState::Pausing | RunState::Paused => self.subagent_id.is_some(),
+            RunState::Starting | RunState::Running => live_runs.iter().any(|run| {
+                run.subagent_id.is_some()
+                    && !run.is_stopping
+                    && matches!(
+                        run.run_state,
+                        RunState::WaitingForApproval
+                            | RunState::WaitingForInput
+                            | RunState::Pausing
+                            | RunState::Paused
+                    )
+                    && self.is_above(run, live_runs)
+            }),
+            RunState::Queued
+            | RunState::Completed
+            | RunState::Interrupted
+            | RunState::Stopped
+            | RunState::Failed => false,
+        }
+    }
+
+    /// Whether `run`'s chain of parents through `live_runs` reaches this run, walking at most
+    /// once per run so a parent cycle ends the walk.
+    pub fn is_above(&self, run: &LiveRunResume, live_runs: &[LiveRunResume]) -> bool {
+        let mut parent_run_id = run.parent_run_id;
+        for _ in 0..live_runs.len() {
+            let Some(parent) = parent_run_id else {
+                return false;
+            };
+            if parent == self.run_id {
+                return true;
+            }
+            parent_run_id = live_runs
+                .iter()
+                .find(|live_run| live_run.run_id == parent)
+                .and_then(|live_run| live_run.parent_run_id);
+        }
+        false
+    }
+}
+
+impl KeptTurnsEnding {
+    /// An ending whose work goes on, with the sender the driver sends on once the work has ended;
+    /// a sender dropped unsent reads as the work cut short.
+    pub fn waiting() -> (Self, oneshot::Sender<()>) {
+        let (sender, receiver) = oneshot::channel();
+        (Self(receiver), sender)
+    }
+
+    /// An ending with nothing to wait on: the turns ended with the process that ran them.
+    pub fn ended_now() -> Self {
+        let (ending, sender) = Self::waiting();
+        sender
+            .send(())
+            .expect("the ending holds the receiver it was made with");
+        ending
+    }
+
+    /// Waits for the work to end: `true` once each interrupt has answered, failed or passed its
+    /// deadline, `false` when the stop cut the work first.
+    pub async fn ended(self) -> bool {
+        self.0.await.is_ok()
+    }
+}
+
+/// The answer of a resume whose provider runs no turn of any of `live_runs`: every one gone.
+pub fn answer_every_run_gone(live_runs: &[LiveRunResume]) -> Vec<ResumedRunAnswer> {
+    live_runs
+        .iter()
+        .map(|run| ResumedRunAnswer {
+            run_id: run.run_id,
+            turn: ProviderTurnAnswer::Gone,
+        })
+        .collect()
+}
+
+impl NamingFirstMessage {
+    /// The text the session's row previews it as.
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Words(text) | Self::FilesAlone(text) => text,
+        }
+    }
+}
+
+/// Runs a naming pass, `pass`, under a stop that fires with `cancel` or at `deadline`, and awaits
+/// the pass to its end either way, so what it started is stopped as a cancel stops it.
+pub(crate) async fn run_naming_pass_until<Pass, Named>(
+    cancel: &CancellationToken,
+    deadline: Instant,
+    pass: impl FnOnce(CancellationToken) -> Pass,
+) -> Named
+where
+    Pass: Future<Output = Named>,
+{
+    let stop = cancel.child_token();
+    let pass = pass(stop.clone());
+    tokio::pin!(pass);
+    tokio::select! {
+        named = &mut pass => named,
+        () = tokio::time::sleep_until(deadline) => {
+            stop.cancel();
+            pass.await
+        }
+    }
+}
+
+impl StartingLevelParams {
+    /// The params of a session starting in `working_folder` on `model`, run on
+    /// `provider_account_id`.
+    pub fn new(
+        working_folder: PathBuf,
+        model: ProviderToken,
+        provider_account_id: ProviderAccountId,
+    ) -> Self {
+        Self {
+            working_folder,
+            model,
+            provider_account_id,
+        }
+    }
+}
+
+impl StartingLevel {
+    /// A session starting at `level` in `session_mode`, as a test's driver answers it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(level: PermissionLevel, session_mode: SessionMode) -> Self {
+        Self {
+            level,
+            session_mode,
+        }
+    }
+
+    /// The level.
+    pub fn level(&self) -> PermissionLevel {
+        self.level
+    }
+
+    /// The mode: Plan where the provider itself would start planning, else Build.
+    pub fn session_mode(&self) -> SessionMode {
+        self.session_mode
+    }
+}
+
+impl SetSessionGoalParams {
+    /// The params of setting `goal_text` on `session_id`'s lead conversation.
+    pub fn new(session_id: SessionId, goal_text: String) -> Self {
+        Self {
+            session_id,
+            goal_text,
+        }
+    }
+}
+
+impl ClearSessionGoalParams {
+    /// The params of clearing the goal on `session_id`'s lead conversation.
+    pub fn new(session_id: SessionId) -> Self {
+        Self { session_id }
+    }
+}
+
+/// `session.permissionLevel.notOffered`: the session's provider, its account or its model cannot
+/// run at `level`, so nothing was changed. The level goes out as the refusal's detail.
+pub(crate) fn permission_level_not_offered(level: PermissionLevel) -> DomainError {
+    DomainError::new(
+        "The session's provider cannot run at that permission level.",
+        RefusalCode::SessionPermissionLevelNotOffered,
+    )
+    .with_detail(json!({ "level": level }))
+}
+
+impl DriverHandoverBriefResult {
+    /// `summary` as a brief's summary of `kind`, declaring the conversation summarized and the
+    /// provider's private reasoning left behind, which no summary carries.
+    pub(crate) fn summarized(summary: String, kind: HandoverSummaryKind) -> Self {
+        Self {
+            summary,
+            kind,
+            declared_losses: vec![
+                DeclaredLossKind::ProviderPrivateReasoning,
+                DeclaredLossKind::ConversationHistorySummarized,
+            ],
+        }
+    }
 }

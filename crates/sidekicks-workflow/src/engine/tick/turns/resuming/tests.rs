@@ -21,6 +21,71 @@ use crate::test_rows::{insert_later_workflow_version, insert_workflow_version_bo
 /// The version a re-pin moves the scope's run to.
 const TARGET_VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e70";
 
+/// A Resume moving a run parked on F's failure, after `A` and `B` succeeded, to a version that
+/// changes B's params keeps A's step as it stands, writing it no new row, and runs B and F again
+/// on the target, B fresh on A's kept step and F as its next attempt. Kills: B's step kept though
+/// B changed; A run or written again though it did not change; B fed by anything but A's kept
+/// step; F, after B, never run.
+#[tokio::test]
+async fn a_repin_reuses_the_unchanged_steps_and_runs_a_changed_node_and_what_follows() {
+    let mut harness = Harness::new(None).await;
+    let nodes = vec![
+        node("trigger", "test.trigger", 0, None),
+        node("A", "test.step", 1, None),
+        node("B", "test.step", 2, None),
+        node("F", "test.gatedFailure", 3, None),
+    ];
+    let edges = [
+        edge("trigger", "A", 0),
+        edge("A", "B", 0),
+        edge("B", "F", 0),
+    ];
+    let mut changed_b = node("B", "test.step", 2, None);
+    changed_b.params =
+        serde_json::from_value(json!({ "changed": true })).expect("the test's params read");
+    let target_nodes = [
+        node("trigger", "test.trigger", 0, None),
+        node("A", "test.step", 1, None),
+        changed_b,
+        node("F", "test.step", 3, None),
+    ];
+    store_versions(&harness, (&nodes, &edges), (&target_nodes, &edges));
+    park_on_f(&mut harness, nodes, &edges).await;
+
+    resume(&harness, Some(target_version()))
+        .await
+        .expect("the re-pin is taken");
+    harness
+        .wait_until(|rows| run_status(rows) == "succeeded")
+        .await;
+
+    let a_steps = node_steps(&harness.rows, "A");
+    assert_eq!(a_steps.len(), 1, "A's step is kept, not written again");
+    let b_steps = node_steps(&harness.rows, "B");
+    let b_tries: Vec<(i64, &str)> = b_steps
+        .iter()
+        .map(|(_, attempt, status, _)| (*attempt, status.as_str()))
+        .collect();
+    assert_eq!(
+        b_tries,
+        [(1, "succeeded"), (1, "succeeded")],
+        "B runs again on the target"
+    );
+    assert_eq!(
+        b_steps[1].3[0]["executionIndex"],
+        json!(a_steps[0].0),
+        "B runs again on A's kept step"
+    );
+    let f_tries: Vec<(i64, String)> = node_steps(&harness.rows, "F")
+        .into_iter()
+        .map(|(_, attempt, status, _)| (attempt, status))
+        .collect();
+    assert_eq!(
+        f_tries,
+        [(1, "failed".to_owned()), (2, "succeeded".to_owned())]
+    );
+}
+
 /// A person's Resume of the scope's run, moving it to `version_repin` where one is given,
 /// answered with the loop's reply.
 pub(in crate::engine::tick::turns) async fn resume(
@@ -113,69 +178,4 @@ async fn park_on_f(harness: &mut Harness, nodes: Vec<WorkflowNode>, edges: &[Wor
         .wait_until(|rows| attempt_column(rows, "F", 1, "status").as_deref() == Some("failed"))
         .await;
     harness.wait_for_earlier_turns().await;
-}
-
-/// A Resume moving a run parked on F's failure, after `A` and `B` succeeded, to a version that
-/// changes B's params keeps A's step as it stands, writing it no new row, and runs B and F again
-/// on the target, B fresh on A's kept step and F as its next attempt. Kills: B's step kept though
-/// B changed; A run or written again though it did not change; B fed by anything but A's kept
-/// step; F, after B, never run.
-#[tokio::test]
-async fn a_repin_reuses_the_unchanged_steps_and_runs_a_changed_node_and_what_follows() {
-    let mut harness = Harness::new(None).await;
-    let nodes = vec![
-        node("trigger", "test.trigger", 0, None),
-        node("A", "test.step", 1, None),
-        node("B", "test.step", 2, None),
-        node("F", "test.gatedFailure", 3, None),
-    ];
-    let edges = [
-        edge("trigger", "A", 0),
-        edge("A", "B", 0),
-        edge("B", "F", 0),
-    ];
-    let mut changed_b = node("B", "test.step", 2, None);
-    changed_b.params =
-        serde_json::from_value(json!({ "changed": true })).expect("the test's params read");
-    let target_nodes = [
-        node("trigger", "test.trigger", 0, None),
-        node("A", "test.step", 1, None),
-        changed_b,
-        node("F", "test.step", 3, None),
-    ];
-    store_versions(&harness, (&nodes, &edges), (&target_nodes, &edges));
-    park_on_f(&mut harness, nodes, &edges).await;
-
-    resume(&harness, Some(target_version()))
-        .await
-        .expect("the re-pin is taken");
-    harness
-        .wait_until(|rows| run_status(rows) == "succeeded")
-        .await;
-
-    let a_steps = node_steps(&harness.rows, "A");
-    assert_eq!(a_steps.len(), 1, "A's step is kept, not written again");
-    let b_steps = node_steps(&harness.rows, "B");
-    let b_tries: Vec<(i64, &str)> = b_steps
-        .iter()
-        .map(|(_, attempt, status, _)| (*attempt, status.as_str()))
-        .collect();
-    assert_eq!(
-        b_tries,
-        [(1, "succeeded"), (1, "succeeded")],
-        "B runs again on the target"
-    );
-    assert_eq!(
-        b_steps[1].3[0]["executionIndex"],
-        json!(a_steps[0].0),
-        "B runs again on A's kept step"
-    );
-    let f_tries: Vec<(i64, String)> = node_steps(&harness.rows, "F")
-        .into_iter()
-        .map(|(_, attempt, status, _)| (attempt, status))
-        .collect();
-    assert_eq!(
-        f_tries,
-        [(1, "failed".to_owned()), (2, "succeeded".to_owned())]
-    );
 }

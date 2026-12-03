@@ -4,9 +4,6 @@
 //! failed or stopped is kept settled until the process ends, so a later ending of its task still
 //! closes it again. Such a task is no running command.
 
-pub(crate) mod restore;
-pub(crate) mod restored_calls;
-
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 
@@ -19,6 +16,9 @@ use crate::driver::claude::delivery::commands::{CLAUDE_TOOL_SERVER_TASK_TYPE, Cl
 use crate::driver::claude::delivery::mcp_tasks::restored_calls::ClaudeRestoredCalls;
 use crate::driver::claude::delivery::messages::{ClaudeOpenToolCall, ClaudeToolCallOutcome};
 use crate::lenient_json::{LenientElement, lenient_object, read_lenient};
+
+pub(crate) mod restore;
+pub(crate) mod restored_calls;
 
 /// The most files a finished call names, as Claude Code caps them.
 const CLAUDE_RESOURCE_LINKS_MAX: usize = 50;
@@ -74,25 +74,6 @@ pub(crate) struct ClaudeHeldCall {
     newest_run_id: Option<String>,
 }
 
-impl ClaudeHeldCall {
-    // Takes a frame of the call's task naming `run_id`: false when the frame is late, its run
-    // sorting in plain string order before the newest one seen, which it otherwise becomes. A
-    // frame naming no run is never late.
-    fn take_run(&mut self, run_id: Option<&str>) -> bool {
-        let Some(run_id) = run_id else {
-            return true;
-        };
-        match self.newest_run_id.as_deref() {
-            Some(newest) if run_id < newest => false,
-            Some(newest) if run_id == newest => true,
-            Some(_) | None => {
-                self.newest_run_id = Some(run_id.to_owned());
-                true
-            }
-        }
-    }
-}
-
 // A call whose task an undo is stopping, until the stop answers: still running, from the held or
 // the settled calls, or ended meanwhile as its task's notification ended it.
 enum ClaudeStoppingCall {
@@ -123,16 +104,6 @@ pub(crate) struct ClaudeToolServerTasks {
     held: HashMap<String, ClaudeHeldCall>,
     settled: LruCache<String, ClaudeHeldCall>,
     stopping: HashMap<String, ClaudeStoppingCall>,
-}
-
-impl Default for ClaudeToolServerTasks {
-    fn default() -> Self {
-        Self {
-            held: HashMap::new(),
-            settled: LruCache::new(CLAUDE_SETTLED_CALLS_MAX),
-            stopping: HashMap::new(),
-        }
-    }
 }
 
 impl ClaudeToolServerTasks {
@@ -412,6 +383,35 @@ impl ClaudeToolServerTasks {
             outcome,
             text,
             notification: None,
+        }
+    }
+}
+
+impl ClaudeHeldCall {
+    // Takes a frame of the call's task naming `run_id`: false when the frame is late, its run
+    // sorting in plain string order before the newest one seen, which it otherwise becomes. A
+    // frame naming no run is never late.
+    fn take_run(&mut self, run_id: Option<&str>) -> bool {
+        let Some(run_id) = run_id else {
+            return true;
+        };
+        match self.newest_run_id.as_deref() {
+            Some(newest) if run_id < newest => false,
+            Some(newest) if run_id == newest => true,
+            Some(_) | None => {
+                self.newest_run_id = Some(run_id.to_owned());
+                true
+            }
+        }
+    }
+}
+
+impl Default for ClaudeToolServerTasks {
+    fn default() -> Self {
+        Self {
+            held: HashMap::new(),
+            settled: LruCache::new(CLAUDE_SETTLED_CALLS_MAX),
+            stopping: HashMap::new(),
         }
     }
 }

@@ -38,9 +38,6 @@ use crate::plans::service::{PLAN_MEDIA_TYPE, PlanError};
 use crate::plans::store::settle_verdict_statement;
 use crate::publish::{ArtifactPublishService, DaemonPayload};
 
-#[cfg(test)]
-mod tests;
-
 /// The index of a settle's write at which the caller's own statements begin, after the settle's
 /// guarded update; a refusal at or past it is the caller's statement's.
 pub const FIRST_CALLER_STATEMENT_INDEX: usize = 1;
@@ -299,3 +296,6 @@ fn one_seed_per_session_statement(fresh_session_id: SessionId, plan_id: PlanId) 
         expected_row_count: Some(1),
     }
 }
+
+#[cfg(test)]
+mod tests;

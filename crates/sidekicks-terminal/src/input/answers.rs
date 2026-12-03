@@ -56,66 +56,6 @@ struct ConsoleInputWatch {
     last_reading_began: Mutex<Option<Instant>>,
 }
 
-impl ConsoleInputWatch {
-    /// Starts a reading unless one is running; its answer sets whether the input has stalled, and
-    /// a failed reading leaves the answers flowing, logged.
-    fn ask_for_reading(self: &Arc<Self>) {
-        if self.is_reading.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        *lock(&self.last_reading_began) = Some(Instant::now());
-        let watch = Arc::clone(self);
-        let reading = (self.read)();
-        self.runtime.spawn(async move {
-            match reading.await {
-                Ok(count) => {
-                    let mut last_count = lock(&watch.last_count);
-                    // A program that reads promptly leaves nothing waiting, which is no stall.
-                    let is_stalled =
-                        count > 0 && last_count.is_some_and(|previous| count >= previous);
-                    *last_count = Some(count);
-                    watch.is_input_stalled.store(is_stalled, Ordering::SeqCst);
-                }
-                Err(error) => {
-                    watch.is_input_stalled.store(false, Ordering::SeqCst);
-                    tracing::warn!(
-                        error = &error as &(dyn Error + 'static),
-                        "a shell's console could not be read, so its answers are not held back"
-                    );
-                }
-            }
-            watch.is_reading.store(false, Ordering::SeqCst);
-        });
-    }
-
-    /// Asks for a reading as a stalled console's answer is dropped, unless the last one began
-    /// less than [`STALLED_READING_INTERVAL`] before.
-    fn ask_for_stalled_reading(self: &Arc<Self>) {
-        let last_reading_began = *lock(&self.last_reading_began);
-        if last_reading_began.is_none_or(|began| began.elapsed() >= STALLED_READING_INTERVAL) {
-            self.ask_for_reading();
-        }
-    }
-
-    /// Counts `length` answer bytes written or dropped, asking for a reading after each
-    /// [`ANSWER_BYTES_LIMIT`].
-    fn count_answered(self: &Arc<Self>, length: usize) {
-        let before =
-            self.answered_since_reading
-                .update(Ordering::SeqCst, Ordering::SeqCst, |answered| {
-                    let answered = answered + length;
-                    if answered >= ANSWER_BYTES_LIMIT {
-                        0
-                    } else {
-                        answered
-                    }
-                });
-        if before + length >= ANSWER_BYTES_LIMIT {
-            self.ask_for_reading();
-        }
-    }
-}
-
 /// The count of one terminal's answer bytes not yet written, whether a dropped answer was logged
 /// since the count was last zero, and the console watched where the system counts its input.
 struct AnswerCount {
@@ -129,25 +69,6 @@ struct AnswerCount {
 pub(crate) struct AnswerBytes {
     count: Arc<AnswerCount>,
     length: usize,
-}
-
-impl AnswerBytes {
-    /// Counts the answer as written toward the console's next reading; an answer refused with a
-    /// failed write or the terminal's stop counts toward none.
-    pub(crate) fn count_written(&self) {
-        if let Some(console) = &self.count.console {
-            console.count_answered(self.length);
-        }
-    }
-}
-
-impl Drop for AnswerBytes {
-    fn drop(&mut self) {
-        let before = self.count.bytes.fetch_sub(self.length, Ordering::SeqCst);
-        if before == self.length {
-            self.count.has_logged_drop.store(false, Ordering::SeqCst);
-        }
-    }
 }
 
 /// Where a shell's screen copy hands its answers to the program's questions: into the terminal's
@@ -235,6 +156,85 @@ impl TerminalAnswers {
         );
         if self.intake.send(write).is_err() {
             tracing::debug!("an answer came after the terminal's read loop ended");
+        }
+    }
+}
+
+impl AnswerBytes {
+    /// Counts the answer as written toward the console's next reading; an answer refused with a
+    /// failed write or the terminal's stop counts toward none.
+    pub(crate) fn count_written(&self) {
+        if let Some(console) = &self.count.console {
+            console.count_answered(self.length);
+        }
+    }
+}
+
+impl Drop for AnswerBytes {
+    fn drop(&mut self) {
+        let before = self.count.bytes.fetch_sub(self.length, Ordering::SeqCst);
+        if before == self.length {
+            self.count.has_logged_drop.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl ConsoleInputWatch {
+    /// Starts a reading unless one is running; its answer sets whether the input has stalled, and
+    /// a failed reading leaves the answers flowing, logged.
+    fn ask_for_reading(self: &Arc<Self>) {
+        if self.is_reading.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        *lock(&self.last_reading_began) = Some(Instant::now());
+        let watch = Arc::clone(self);
+        let reading = (self.read)();
+        self.runtime.spawn(async move {
+            match reading.await {
+                Ok(count) => {
+                    let mut last_count = lock(&watch.last_count);
+                    // A program that reads promptly leaves nothing waiting, which is no stall.
+                    let is_stalled =
+                        count > 0 && last_count.is_some_and(|previous| count >= previous);
+                    *last_count = Some(count);
+                    watch.is_input_stalled.store(is_stalled, Ordering::SeqCst);
+                }
+                Err(error) => {
+                    watch.is_input_stalled.store(false, Ordering::SeqCst);
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "a shell's console could not be read, so its answers are not held back"
+                    );
+                }
+            }
+            watch.is_reading.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Asks for a reading as a stalled console's answer is dropped, unless the last one began
+    /// less than [`STALLED_READING_INTERVAL`] before.
+    fn ask_for_stalled_reading(self: &Arc<Self>) {
+        let last_reading_began = *lock(&self.last_reading_began);
+        if last_reading_began.is_none_or(|began| began.elapsed() >= STALLED_READING_INTERVAL) {
+            self.ask_for_reading();
+        }
+    }
+
+    /// Counts `length` answer bytes written or dropped, asking for a reading after each
+    /// [`ANSWER_BYTES_LIMIT`].
+    fn count_answered(self: &Arc<Self>, length: usize) {
+        let before =
+            self.answered_since_reading
+                .update(Ordering::SeqCst, Ordering::SeqCst, |answered| {
+                    let answered = answered + length;
+                    if answered >= ANSWER_BYTES_LIMIT {
+                        0
+                    } else {
+                        answered
+                    }
+                });
+        if before + length >= ANSWER_BYTES_LIMIT {
+            self.ask_for_reading();
         }
     }
 }

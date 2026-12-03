@@ -76,30 +76,6 @@ pub(crate) struct DaemonCredentialMaterial {
     headers: HeaderMap,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the daemon's signed control-plane calls (a push notice, the account services, \
-                  the machine's registration and its certificate challenge) \
-                  build and read it"
-    )
-)]
-impl DaemonCredentialMaterial {
-    /// The material of `headers`, each value marked sensitive here, so no provider can forget to.
-    pub(crate) fn new(mut headers: HeaderMap) -> Self {
-        for value in headers.values_mut() {
-            value.set_sensitive(true);
-        }
-        Self { headers }
-    }
-
-    /// The headers to merge into the outbound request.
-    pub(crate) fn headers(&self) -> &HeaderMap {
-        &self.headers
-    }
-}
-
 /// Mints the outbound credential headers for one control-plane call. It is called once per
 /// attempt, inside the retry loop: a proof is bound to one request, so a retry needs a new one.
 #[expect(
@@ -171,6 +147,29 @@ pub(crate) enum DpopCredentialRefusal {
     MissingProof,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the daemon's signed control-plane calls (a push notice, the account services, \
+                  the machine's registration and its certificate challenge) \
+                  build and read it"
+    )
+)]
+impl DaemonCredentialMaterial {
+    /// The material of `headers`, each value marked sensitive here, so no provider can forget to.
+    pub(crate) fn new(mut headers: HeaderMap) -> Self {
+        for value in headers.values_mut() {
+            value.set_sensitive(true);
+        }
+        Self { headers }
+    }
+
+    /// The headers to merge into the outbound request.
+    pub(crate) fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+}
 /// Refuses material that would not carry a DPoP-bound token: a missing, bare or non-`DPoP`
 /// `Authorization` header, or a missing proof. It cannot check the token's form, nor that the
 /// proof binds the request's method, URI and token.

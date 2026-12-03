@@ -61,219 +61,15 @@ pub(super) struct TurnHarness {
     /// A kind with one main input and one main output.
     pub(super) spec: WorkflowNodeKindSpec,
 }
-
-impl TurnHarness {
-    pub(super) async fn new() -> Self {
-        let database = TestDatabase::new(crate::schema::schema_parts());
-        let TestLog {
-            service, writer, ..
-        } = open_log(&database, None).await;
-        let appender = SessionEventAppender::new(service, SESSION_EVENT_VERSION.clone());
-        let records = Arc::new(KeptEngineRecords::default());
-        let record = EngineRecorder::new(records as Arc<dyn EngineRecordSink>)
-            .for_run(run_id(), Arc::new(RunRedaction::new(&[])));
-        let rows = database.reader();
-        insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Review");
-        insert_run(
-            &rows,
-            RUN_ID,
-            VERSION_ID,
-            WorkflowRunStatus::Running,
-            RUN_STARTED_AT,
-            None,
-        );
-        Self {
-            database,
-            appender,
-            writer,
-            record,
-            rows,
-            payloads: Arc::new(KeptPayloads::default()),
-            node: test_node(),
-            spec: test_spec(),
-        }
-    }
-
-    /// An empty turn of the harness's run with two steps running, so a turn that settles one
-    /// leaves the run running, writing through its payload store.
-    pub(super) fn commit(&self) -> RunTurnCommit {
-        self.commit_with(
-            RunStepCounts {
-                has_admitted_step: true,
-                running: 2,
-                ..RunStepCounts::default()
-            },
-            RunPersonWait::default(),
-        )
-    }
-
-    /// An empty turn of the harness's run with `counts` and `person_wait`, writing through its
-    /// payload store.
-    pub(super) fn commit_with(
-        &self,
-        counts: RunStepCounts,
-        person_wait: RunPersonWait,
-    ) -> RunTurnCommit {
-        RunTurnCommit::new(
-            RunEventKeys {
-                session_id: SessionId::new(TEST_SESSION_ID).expect("the test's session id"),
-                definition_id: WorkflowDefinitionId::new(DEFINITION_ID)
-                    .expect("the test's definition id"),
-                workflow_version_id: WorkflowVersionId::new(VERSION_ID)
-                    .expect("the test's version id"),
-            },
-            run_id(),
-            WorkflowRunEpoch(SafeInt::ZERO),
-            counts,
-            person_wait,
-            Arc::clone(&self.payloads) as Arc<dyn StepPayloadArtifacts>,
-            Arc::clone(&self.writer),
-        )
-    }
-
-    /// The harness's node as the tick knows a running step of it, readied by
-    /// `readying_sequence`, its hold last reported at `last_hold_report_at`, with no input.
-    pub(super) fn reported<'tick>(
-        &'tick self,
-        readying_sequence: SafeInt<0>,
-        last_hold_report_at: Option<&'tick WireInstant>,
-    ) -> ReportedStep<'tick> {
-        ReportedStep {
-            readying_sequence,
-            last_hold_report_at,
-            node: &self.node,
-            spec: &self.spec,
-            inputs: &[],
-            status: WorkflowStepStatus::Running,
-            wait_cause: None,
-        }
-    }
-
-    /// Commits `commit` with no step left live beside what it readied.
-    pub(super) async fn append(&self, commit: RunTurnCommit) -> RunTurnCommitted {
-        commit
-            .append(&self.appender, &self.record, [])
-            .await
-            .expect("the turn's write commits")
-    }
-
-    /// The test node's step at `execution_index`, stored at `status`.
-    pub(super) fn store_step(
-        &self,
-        execution_index: u32,
-        status: WorkflowStepStatus,
-    ) -> WorkflowStepKey {
-        insert_step(
-            &self.rows,
-            RUN_ID,
-            &TestStep {
-                execution_index,
-                status,
-                wait_cause: None,
-                wait_account_id: None,
-                resume_at: None,
-            },
-        );
-        step_key(TEST_NODE_ID, execution_index)
-    }
-
-    /// The status and memory wait of the step at `execution_index`.
-    pub(super) fn step_row(&self, execution_index: u32) -> (String, i64) {
-        self.rows
-            .query_row(
-                "SELECT status, total_memory_wait_ms FROM workflow_steps \
-                 WHERE execution_index = ?1",
-                params![execution_index],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("the step's row reads")
-    }
-
-    /// Every stored event's sequence, type, instant and payload, in sequence order.
-    pub(super) fn events(&self) -> Vec<(i64, String, String, Value)> {
-        let reader = self.database.reader();
-        let mut statement = reader
-            .prepare(
-                "SELECT sequence, type, occurred_at, payload FROM session_events \
-                 ORDER BY sequence",
-            )
-            .expect("the test reads the events");
-        statement
-            .query_map([], |row| {
-                let payload: String = row.get(3)?;
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    serde_json::from_str(&payload).expect("a stored payload is JSON"),
-                ))
-            })
-            .expect("the test reads the events")
-            .collect::<Result<_, _>>()
-            .expect("each event reads")
-    }
-}
-
-/// The test node, of the test kind, with no retry or `onError`.
-pub(super) fn test_node() -> WorkflowNode {
-    serde_json::from_value(json!({
-        "id": TEST_NODE_ID, "kind": "test.step", "kindVersion": 1, "name": "Step", "order": 0,
-        "params": {},
-    }))
-    .expect("the test's node reads")
-}
-
-/// A kind with one main input and one main output.
-pub(super) fn test_spec() -> WorkflowNodeKindSpec {
-    serde_json::from_value(json!({
-        "kind": "test.step", "version": 1, "category": "developer",
-        "displayName": "Test", "description": "A test kind.", "icon": "test",
-        "params": [], "outputsDeriveFromParams": false,
-        "inputs": [{ "type": "main", "id": "inputs/main/0", "label": "In" }],
-        "outputs": [{ "type": "main", "id": "outputs/main/0", "label": "Out" }],
-    }))
-    .expect("the test's spec reads")
-}
-
-pub(super) fn run_id() -> WorkflowRunId {
-    WorkflowRunId::new(RUN_ID).expect("the test's run id")
-}
-
-pub(super) fn step_key(node_id: &str, execution_index: u32) -> WorkflowStepKey {
-    WorkflowStepKey {
-        workflow_run_id: run_id(),
-        node_id: WorkflowNodeId::new(node_id.to_owned()).expect("the test's node id"),
-        attempt: SafeInt::new(1).expect("a first attempt"),
-        execution_index: SafeInt::new(u64::from(execution_index)).expect("an execution index"),
-    }
-}
-
-pub(super) fn sequence(value: u64) -> SafeInt<0> {
-    SafeInt::new(value).expect("a sequence")
-}
-
-pub(super) fn report(step: &WorkflowStepKey, at: &str, kind: StepReportKind) -> StepReport {
-    StepReport {
-        step: step.clone(),
-        at: instant(at),
-        kind,
-    }
-}
-
-pub(super) fn empty_payload() -> WorkflowPayloadRef {
-    WorkflowPayloadRef::Inline { items: Vec::new() }
-}
-
-fn artifact_id() -> ArtifactId {
-    ArtifactId::try_from(mint_uuid_v7()).expect("a minted UUID is an artifact id")
-}
-
-fn artifact_payload(artifact_id: ArtifactId) -> WorkflowPayloadRef {
-    WorkflowPayloadRef::Artifact {
-        artifact_id,
-        size_bytes: SafeInt::new(70_000).expect("a size"),
-        item_count: SafeInt::new(3).expect("a count"),
-    }
+/// How a turn that replaces a kept value is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeptWrite {
+    /// Alone, and committed.
+    Alone,
+    /// Alone, and refused.
+    Refused,
+    /// Committed beside an earlier turn of the session whose statements come first.
+    Joined,
 }
 
 // Killed by one append per report, a pending row written outside its readying event's write,
@@ -488,17 +284,6 @@ async fn a_reused_skip_names_its_source_and_never_drops_its_payloads() {
     assert_eq!(failure.artifact_ids, Vec::<ArtifactId>::new());
 }
 
-/// How a turn that replaces a kept value is written.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeptWrite {
-    /// Alone, and committed.
-    Alone,
-    /// Alone, and refused.
-    Refused,
-    /// Committed beside an earlier turn of the session whose statements come first.
-    Joined,
-}
-
 /// A step that keeps a value above the cap under a name holding an artifact answers that artifact
 /// once its write commits, alone or beside another turn; a refused write answers it nowhere, not
 /// even among the failure's artifacts, which the tick deletes, and neither deletes it. Mutations:
@@ -604,4 +389,218 @@ async fn a_replaced_kept_artifact_is_answered_once_its_write_commits(#[case] wri
         }
     }
     assert_eq!(harness.payloads.deletes(), []);
+}
+
+impl TurnHarness {
+    pub(super) async fn new() -> Self {
+        let database = TestDatabase::new(crate::schema::schema_parts());
+        let TestLog {
+            service, writer, ..
+        } = open_log(&database, None).await;
+        let appender = SessionEventAppender::new(service, SESSION_EVENT_VERSION.clone());
+        let records = Arc::new(KeptEngineRecords::default());
+        let record = EngineRecorder::new(records as Arc<dyn EngineRecordSink>)
+            .for_run(run_id(), Arc::new(RunRedaction::new(&[])));
+        let rows = database.reader();
+        insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Review");
+        insert_run(
+            &rows,
+            RUN_ID,
+            VERSION_ID,
+            WorkflowRunStatus::Running,
+            RUN_STARTED_AT,
+            None,
+        );
+        Self {
+            database,
+            appender,
+            writer,
+            record,
+            rows,
+            payloads: Arc::new(KeptPayloads::default()),
+            node: test_node(),
+            spec: test_spec(),
+        }
+    }
+
+    /// An empty turn of the harness's run with two steps running, so a turn that settles one
+    /// leaves the run running, writing through its payload store.
+    pub(super) fn commit(&self) -> RunTurnCommit {
+        self.commit_with(
+            RunStepCounts {
+                has_admitted_step: true,
+                running: 2,
+                ..RunStepCounts::default()
+            },
+            RunPersonWait::default(),
+        )
+    }
+
+    /// An empty turn of the harness's run with `counts` and `person_wait`, writing through its
+    /// payload store.
+    pub(super) fn commit_with(
+        &self,
+        counts: RunStepCounts,
+        person_wait: RunPersonWait,
+    ) -> RunTurnCommit {
+        RunTurnCommit::new(
+            RunEventKeys {
+                session_id: SessionId::new(TEST_SESSION_ID).expect("the test's session id"),
+                definition_id: WorkflowDefinitionId::new(DEFINITION_ID)
+                    .expect("the test's definition id"),
+                workflow_version_id: WorkflowVersionId::new(VERSION_ID)
+                    .expect("the test's version id"),
+            },
+            run_id(),
+            WorkflowRunEpoch(SafeInt::ZERO),
+            counts,
+            person_wait,
+            Arc::clone(&self.payloads) as Arc<dyn StepPayloadArtifacts>,
+            Arc::clone(&self.writer),
+        )
+    }
+
+    /// The harness's node as the tick knows a running step of it, readied by
+    /// `readying_sequence`, its hold last reported at `last_hold_report_at`, with no input.
+    pub(super) fn reported<'tick>(
+        &'tick self,
+        readying_sequence: SafeInt<0>,
+        last_hold_report_at: Option<&'tick WireInstant>,
+    ) -> ReportedStep<'tick> {
+        ReportedStep {
+            readying_sequence,
+            last_hold_report_at,
+            node: &self.node,
+            spec: &self.spec,
+            inputs: &[],
+            status: WorkflowStepStatus::Running,
+            wait_cause: None,
+        }
+    }
+
+    /// Commits `commit` with no step left live beside what it readied.
+    pub(super) async fn append(&self, commit: RunTurnCommit) -> RunTurnCommitted {
+        commit
+            .append(&self.appender, &self.record, [])
+            .await
+            .expect("the turn's write commits")
+    }
+
+    /// The test node's step at `execution_index`, stored at `status`.
+    pub(super) fn store_step(
+        &self,
+        execution_index: u32,
+        status: WorkflowStepStatus,
+    ) -> WorkflowStepKey {
+        insert_step(
+            &self.rows,
+            RUN_ID,
+            &TestStep {
+                execution_index,
+                status,
+                wait_cause: None,
+                wait_account_id: None,
+                resume_at: None,
+            },
+        );
+        step_key(TEST_NODE_ID, execution_index)
+    }
+
+    /// The status and memory wait of the step at `execution_index`.
+    pub(super) fn step_row(&self, execution_index: u32) -> (String, i64) {
+        self.rows
+            .query_row(
+                "SELECT status, total_memory_wait_ms FROM workflow_steps \
+                 WHERE execution_index = ?1",
+                params![execution_index],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the step's row reads")
+    }
+
+    /// Every stored event's sequence, type, instant and payload, in sequence order.
+    pub(super) fn events(&self) -> Vec<(i64, String, String, Value)> {
+        let reader = self.database.reader();
+        let mut statement = reader
+            .prepare(
+                "SELECT sequence, type, occurred_at, payload FROM session_events \
+                 ORDER BY sequence",
+            )
+            .expect("the test reads the events");
+        statement
+            .query_map([], |row| {
+                let payload: String = row.get(3)?;
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    serde_json::from_str(&payload).expect("a stored payload is JSON"),
+                ))
+            })
+            .expect("the test reads the events")
+            .collect::<Result<_, _>>()
+            .expect("each event reads")
+    }
+}
+
+/// The test node, of the test kind, with no retry or `onError`.
+pub(super) fn test_node() -> WorkflowNode {
+    serde_json::from_value(json!({
+        "id": TEST_NODE_ID, "kind": "test.step", "kindVersion": 1, "name": "Step", "order": 0,
+        "params": {},
+    }))
+    .expect("the test's node reads")
+}
+
+/// A kind with one main input and one main output.
+pub(super) fn test_spec() -> WorkflowNodeKindSpec {
+    serde_json::from_value(json!({
+        "kind": "test.step", "version": 1, "category": "developer",
+        "displayName": "Test", "description": "A test kind.", "icon": "test",
+        "params": [], "outputsDeriveFromParams": false,
+        "inputs": [{ "type": "main", "id": "inputs/main/0", "label": "In" }],
+        "outputs": [{ "type": "main", "id": "outputs/main/0", "label": "Out" }],
+    }))
+    .expect("the test's spec reads")
+}
+
+pub(super) fn run_id() -> WorkflowRunId {
+    WorkflowRunId::new(RUN_ID).expect("the test's run id")
+}
+
+pub(super) fn step_key(node_id: &str, execution_index: u32) -> WorkflowStepKey {
+    WorkflowStepKey {
+        workflow_run_id: run_id(),
+        node_id: WorkflowNodeId::new(node_id.to_owned()).expect("the test's node id"),
+        attempt: SafeInt::new(1).expect("a first attempt"),
+        execution_index: SafeInt::new(u64::from(execution_index)).expect("an execution index"),
+    }
+}
+
+pub(super) fn sequence(value: u64) -> SafeInt<0> {
+    SafeInt::new(value).expect("a sequence")
+}
+
+pub(super) fn report(step: &WorkflowStepKey, at: &str, kind: StepReportKind) -> StepReport {
+    StepReport {
+        step: step.clone(),
+        at: instant(at),
+        kind,
+    }
+}
+
+pub(super) fn empty_payload() -> WorkflowPayloadRef {
+    WorkflowPayloadRef::Inline { items: Vec::new() }
+}
+
+fn artifact_id() -> ArtifactId {
+    ArtifactId::try_from(mint_uuid_v7()).expect("a minted UUID is an artifact id")
+}
+
+fn artifact_payload(artifact_id: ArtifactId) -> WorkflowPayloadRef {
+    WorkflowPayloadRef::Artifact {
+        artifact_id,
+        size_bytes: SafeInt::new(70_000).expect("a size"),
+        item_count: SafeInt::new(3).expect("a count"),
+    }
 }

@@ -30,24 +30,6 @@ pub struct DistributionPath {
     pub linux_path: String,
 }
 
-impl DistributionPath {
-    /// The folder's Windows form, `\\wsl.localhost\<distro>\` and each name of the Linux path, a
-    /// character WSL escapes moved to U+F000 plus that character; `distribution_of` reads it back.
-    pub fn windows_path(&self) -> PathBuf {
-        let names: Vec<String> = self
-            .linux_path
-            .split('/')
-            .filter(|name| !name.is_empty())
-            .map(escape_name)
-            .collect();
-        PathBuf::from(format!(
-            r"\\wsl.localhost\{}\{}",
-            self.distro,
-            names.join(r"\")
-        ))
-    }
-}
-
 /// The distribution and Linux path a `\\wsl$\<distro>\…` or `\\wsl.localhost\<distro>\…` path
 /// names, either slash, the host in any ASCII case, or its verbatim `\\?\UNC\…` form; `None` for
 /// any other path. Names that are not UTF-8 read lossily.
@@ -119,6 +101,24 @@ pub fn drive_path_of(path: &str) -> Option<String> {
         drive_path.extend(name.chars().map(escape_for_windows));
     }
     Some(drive_path)
+}
+
+impl DistributionPath {
+    /// The folder's Windows form, `\\wsl.localhost\<distro>\` and each name of the Linux path, a
+    /// character WSL escapes moved to U+F000 plus that character; `distribution_of` reads it back.
+    pub fn windows_path(&self) -> PathBuf {
+        let names: Vec<String> = self
+            .linux_path
+            .split('/')
+            .filter(|name| !name.is_empty())
+            .map(escape_name)
+            .collect();
+        PathBuf::from(format!(
+            r"\\wsl.localhost\{}\{}",
+            self.distro,
+            names.join(r"\")
+        ))
+    }
 }
 
 // `character` as WSL writes it into a Windows name: moved to U+F000 plus itself where WSL escapes

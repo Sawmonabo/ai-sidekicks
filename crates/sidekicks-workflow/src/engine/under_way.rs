@@ -23,6 +23,12 @@ pub(crate) struct RunsUnderWay {
     runs: Mutex<HashMap<WorkflowRunId, usize>>,
 }
 
+/// A hold on a run's id as under way, let go when dropped.
+pub(crate) struct RunUnderWay {
+    runs: Arc<RunsUnderWay>,
+    run_id: WorkflowRunId,
+}
+
 impl RunsUnderWay {
     /// Holds `run_id` as under way until the hold is dropped.
     pub(crate) fn hold(self: &Arc<Self>, run_id: WorkflowRunId) -> RunUnderWay {
@@ -37,12 +43,6 @@ impl RunsUnderWay {
     pub(crate) fn is_under_way(&self, run_id: WorkflowRunId) -> bool {
         lock(&self.runs).contains_key(&run_id)
     }
-}
-
-/// A hold on a run's id as under way, let go when dropped.
-pub(crate) struct RunUnderWay {
-    runs: Arc<RunsUnderWay>,
-    run_id: WorkflowRunId,
 }
 
 impl Drop for RunUnderWay {

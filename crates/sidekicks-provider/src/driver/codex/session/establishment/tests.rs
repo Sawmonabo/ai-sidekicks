@@ -28,6 +28,9 @@ mod joined_service;
 mod runs_left_standing;
 mod unanswered_start;
 
+/// A route that opens every entry it is asked for at a fixed address under a fixed secret.
+struct EveryEntryRoute;
+
 // Killed by dropping the profile's read-back, and by dropping the let-go of the conversation a
 // refused read-back leaves.
 #[tokio::test(start_paused = true)]
@@ -65,42 +68,6 @@ async fn a_start_whose_profile_reads_back_wrong_lets_its_conversation_go_and_ins
         session.scripted.service.threads_of(&session_id),
         Vec::<String>::new()
     );
-}
-
-/// A route that opens every entry it is asked for at a fixed address under a fixed secret.
-struct EveryEntryRoute;
-
-impl EveryEntryRoute {
-    fn entries(server_names: &[&str]) -> OpenedToolServerRoute {
-        let entries = server_names
-            .iter()
-            .map(|server_name| ToolServerRouteEntry {
-                server_name: (*server_name).to_owned(),
-                url: format!("http://127.0.0.1:1/tools/{server_name}"),
-                http_headers: vec![("Authorization".to_owned(), "Bearer spawn-secret".to_owned())],
-                tool_input_schema_max_bytes: 4_096,
-            })
-            .collect();
-        OpenedToolServerRoute::new(entries, Box::new(()))
-    }
-}
-
-impl ToolServerRoute for EveryEntryRoute {
-    fn open(
-        &self,
-        _spawn: ToolServerSpawn,
-        server_names: &[&'static str],
-    ) -> OpenedToolServerRoute {
-        Self::entries(server_names)
-    }
-
-    fn adopt(
-        &self,
-        _spawn: ToolServerSpawn,
-        server_names: &[&'static str],
-    ) -> OpenedToolServerRoute {
-        Self::entries(server_names)
-    }
 }
 
 // A start that sends the daemon's hook rows reads them back on the new conversation, and one
@@ -174,6 +141,67 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
     );
 }
 
+// Killed by dropping the release of the registration the resume made, and by moving the record
+// onto the new service before the mode's update answers.
+#[tokio::test(start_paused = true)]
+async fn a_resume_whose_mode_update_fails_leaves_the_record_and_the_new_service_as_they_were() {
+    let mut session = TestCodexSession::start().await;
+    let session_id = session.task.record.session_id;
+
+    let (second, result, _) = resume_on_second_service(
+        &mut session,
+        4242,
+        json!({"error": {"code": -32600, "message": "the mode is refused"}}),
+        ResumeFunctionLegs::default(),
+        json!({}),
+    )
+    .await;
+
+    assert!(matches!(result, DriverResumeResult::Failed { .. }));
+    let record = &session.task.record;
+    assert!(Arc::ptr_eq(&record.service, &session.scripted.service));
+    assert_eq!(record.binding_id, None);
+    assert_eq!(second.service.threads_of(&session_id), Vec::<String>::new());
+    assert_eq!(
+        session.scripted.service.threads_of(&session_id),
+        [TEST_THREAD.to_owned()]
+    );
+    assert_eq!(session.processes.process_identity(&session_id), None);
+}
+
+impl EveryEntryRoute {
+    fn entries(server_names: &[&str]) -> OpenedToolServerRoute {
+        let entries = server_names
+            .iter()
+            .map(|server_name| ToolServerRouteEntry {
+                server_name: (*server_name).to_owned(),
+                url: format!("http://127.0.0.1:1/tools/{server_name}"),
+                http_headers: vec![("Authorization".to_owned(), "Bearer spawn-secret".to_owned())],
+                tool_input_schema_max_bytes: 4_096,
+            })
+            .collect();
+        OpenedToolServerRoute::new(entries, Box::new(()))
+    }
+}
+
+impl ToolServerRoute for EveryEntryRoute {
+    fn open(
+        &self,
+        _spawn: ToolServerSpawn,
+        server_names: &[&'static str],
+    ) -> OpenedToolServerRoute {
+        Self::entries(server_names)
+    }
+
+    fn adopt(
+        &self,
+        _spawn: ToolServerSpawn,
+        server_names: &[&'static str],
+    ) -> OpenedToolServerRoute {
+        Self::entries(server_names)
+    }
+}
+
 // Resumes the test session's conversation in place on a second service whose process is
 // `process_id` and which the session is attached to, reporting on `function_legs`, its script
 // answering the config read with `loaded_servers`, the resume and its history, the mode's update
@@ -245,32 +273,4 @@ async fn resume_on_second_service(
         resumed.outcome.result,
         resume_table.unwrap_or_default(),
     )
-}
-
-// Killed by dropping the release of the registration the resume made, and by moving the record
-// onto the new service before the mode's update answers.
-#[tokio::test(start_paused = true)]
-async fn a_resume_whose_mode_update_fails_leaves_the_record_and_the_new_service_as_they_were() {
-    let mut session = TestCodexSession::start().await;
-    let session_id = session.task.record.session_id;
-
-    let (second, result, _) = resume_on_second_service(
-        &mut session,
-        4242,
-        json!({"error": {"code": -32600, "message": "the mode is refused"}}),
-        ResumeFunctionLegs::default(),
-        json!({}),
-    )
-    .await;
-
-    assert!(matches!(result, DriverResumeResult::Failed { .. }));
-    let record = &session.task.record;
-    assert!(Arc::ptr_eq(&record.service, &session.scripted.service));
-    assert_eq!(record.binding_id, None);
-    assert_eq!(second.service.threads_of(&session_id), Vec::<String>::new());
-    assert_eq!(
-        session.scripted.service.threads_of(&session_id),
-        [TEST_THREAD.to_owned()]
-    );
-    assert_eq!(session.processes.process_identity(&session_id), None);
 }

@@ -122,6 +122,25 @@ impl CodexExports {
     }
 }
 
+impl TelemetryExportReader for CodexExports {
+    fn read_telemetry_export(
+        &self,
+        holder: TelemetryHolderId,
+        export: TelemetryExport,
+    ) -> BoxFuture<'_, ()> {
+        match export {
+            TelemetryExport::Logs(request) => {
+                for resource_logs in &request.resource_logs {
+                    self.read_resource_logs(holder, resource_logs);
+                }
+            }
+            // Every launch sets Codex's trace exporter off.
+            TelemetryExport::Traces(_) => {}
+        }
+        Box::pin(ready(()))
+    }
+}
+
 // The newest stamp Codex put on any record `resource_logs` carries, completed response or not, in
 // Unix milliseconds; `None` where none is stamped.
 fn read_newest_record_ms(resource_logs: &ResourceLogs) -> Option<u64> {
@@ -212,24 +231,5 @@ fn charge_ended(resource_logs: &ResourceLogs, charge: &CodexLaunchCharge) {
 fn refuse_each(resource_logs: &ResourceLogs, reason: &str) {
     for response in read_codex_completed_responses(resource_logs, None) {
         refuse_unplaced(&response.conversation_id, None, reason);
-    }
-}
-
-impl TelemetryExportReader for CodexExports {
-    fn read_telemetry_export(
-        &self,
-        holder: TelemetryHolderId,
-        export: TelemetryExport,
-    ) -> BoxFuture<'_, ()> {
-        match export {
-            TelemetryExport::Logs(request) => {
-                for resource_logs in &request.resource_logs {
-                    self.read_resource_logs(holder, resource_logs);
-                }
-            }
-            // Every launch sets Codex's trace exporter off.
-            TelemetryExport::Traces(_) => {}
-        }
-        Box::pin(ready(()))
     }
 }

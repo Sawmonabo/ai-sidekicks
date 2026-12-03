@@ -46,60 +46,6 @@ pub struct AuthorizationRequestEndpoints {
     pushed_request_authentication: ClientSecretMethod,
 }
 
-impl AuthorizationRequestEndpoints {
-    /// The endpoints from the metadata's `authorization_endpoint` and its extra fields, where the
-    /// pushed-request endpoint and its requirement live. Fails when an endpoint is not a URL, or
-    /// when the server requires pushed requests and names no endpoint for them.
-    pub fn from_metadata(
-        authorization_endpoint: &str,
-        additional_fields: &HashMap<String, Value>,
-    ) -> Result<Self, PushedAuthorizationError> {
-        let authorization = parse_endpoint("authorization_endpoint", Some(authorization_endpoint))?;
-        let pushed_authorization_request = additional_fields
-            .get(PUSHED_AUTHORIZATION_REQUEST_ENDPOINT)
-            .map(|endpoint| {
-                parse_endpoint(PUSHED_AUTHORIZATION_REQUEST_ENDPOINT, endpoint.as_str())
-            })
-            .transpose()?;
-        let are_pushed_requests_required = additional_fields
-            .get(REQUIRE_PUSHED_AUTHORIZATION_REQUESTS)
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if are_pushed_requests_required && pushed_authorization_request.is_none() {
-            return Err(PushedAuthorizationError::RequiredWithoutEndpoint);
-        }
-        Ok(Self {
-            authorization,
-            pushed_authorization_request,
-            are_pushed_requests_required,
-            pushed_request_authentication: ClientSecretMethod::from_metadata(
-                additional_fields,
-                TOKEN_ENDPOINT_AUTH_METHODS,
-            ),
-        })
-    }
-
-    /// The pushed-request endpoint the post goes to, when the server names one: what a caller
-    /// with an address filter judges before the post is sent.
-    pub fn pushed_authorization_request(&self) -> Option<&Url> {
-        self.pushed_authorization_request.as_ref()
-    }
-}
-
-// The metadata's `field`, which must be a URL.
-fn parse_endpoint(
-    field: &'static str,
-    endpoint: Option<&str>,
-) -> Result<Url, PushedAuthorizationError> {
-    let Some(endpoint) = endpoint else {
-        return Err(PushedAuthorizationError::NotAnEndpoint { field, cause: None });
-    };
-    Url::parse(endpoint).map_err(|cause| PushedAuthorizationError::NotAnEndpoint {
-        field,
-        cause: Some(cause),
-    })
-}
-
 /// The key and the authorization server's nonce slot a `DPoP` sign-in signs its post with; the
 /// slot is the caller's, so the token request after it sends the nonce this post learned.
 pub struct DpopSigning<'a> {
@@ -156,6 +102,46 @@ pub enum PushedAuthorizationError {
         /// The answer's status.
         status: StatusCode,
     },
+}
+
+impl AuthorizationRequestEndpoints {
+    /// The endpoints from the metadata's `authorization_endpoint` and its extra fields, where the
+    /// pushed-request endpoint and its requirement live. Fails when an endpoint is not a URL, or
+    /// when the server requires pushed requests and names no endpoint for them.
+    pub fn from_metadata(
+        authorization_endpoint: &str,
+        additional_fields: &HashMap<String, Value>,
+    ) -> Result<Self, PushedAuthorizationError> {
+        let authorization = parse_endpoint("authorization_endpoint", Some(authorization_endpoint))?;
+        let pushed_authorization_request = additional_fields
+            .get(PUSHED_AUTHORIZATION_REQUEST_ENDPOINT)
+            .map(|endpoint| {
+                parse_endpoint(PUSHED_AUTHORIZATION_REQUEST_ENDPOINT, endpoint.as_str())
+            })
+            .transpose()?;
+        let are_pushed_requests_required = additional_fields
+            .get(REQUIRE_PUSHED_AUTHORIZATION_REQUESTS)
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if are_pushed_requests_required && pushed_authorization_request.is_none() {
+            return Err(PushedAuthorizationError::RequiredWithoutEndpoint);
+        }
+        Ok(Self {
+            authorization,
+            pushed_authorization_request,
+            are_pushed_requests_required,
+            pushed_request_authentication: ClientSecretMethod::from_metadata(
+                additional_fields,
+                TOKEN_ENDPOINT_AUTH_METHODS,
+            ),
+        })
+    }
+
+    /// The pushed-request endpoint the post goes to, when the server names one: what a caller
+    /// with an address filter judges before the post is sent.
+    pub fn pushed_authorization_request(&self) -> Option<&Url> {
+        self.pushed_authorization_request.as_ref()
+    }
 }
 
 /// The address the browser opens for the authorization request `authorization_url` (built for
@@ -286,6 +272,20 @@ fn read_answer(response: &AuthorizationServerResponse) -> Result<String, PushedA
         None => return Err(unreadable),
     };
     Err(PushedAuthorizationError::Refused(refusal))
+}
+
+// The metadata's `field`, which must be a URL.
+fn parse_endpoint(
+    field: &'static str,
+    endpoint: Option<&str>,
+) -> Result<Url, PushedAuthorizationError> {
+    let Some(endpoint) = endpoint else {
+        return Err(PushedAuthorizationError::NotAnEndpoint { field, cause: None });
+    };
+    Url::parse(endpoint).map_err(|cause| PushedAuthorizationError::NotAnEndpoint {
+        field,
+        cause: Some(cause),
+    })
 }
 
 #[cfg(test)]

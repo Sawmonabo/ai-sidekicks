@@ -55,6 +55,376 @@ use crate::run::engine::{RunEngine, SubagentRunStart};
 use crate::run::read::RunStateReader;
 use crate::run::start_request::RunStartRequest;
 
+// A helper is gated beside its own parent run in that run's workspace, never left for the
+// execution-root gate to place in the session's newest, and a continue on its provider's turn in
+// the session's current one. Killed by the helper's start handing its gates no parent or no
+// workspace, and by the continue handing a parent of its own.
+#[tokio::test]
+async fn a_helper_is_gated_in_its_parents_workspace_and_a_continue_in_the_sessions() {
+    let database = TestDatabase::new(subagent_schema_parts());
+    let log = open_log(&database, None).await;
+    let home = tempfile::tempdir().expect("the test makes a home folder");
+    let git_folder = home.path().join("repo.git");
+    std::fs::create_dir(&git_folder).expect("the git folder is made");
+    let gate = Arc::new(ParentRunGate::default());
+    let engine = test_engine_with(
+        &database,
+        log.service,
+        home.path(),
+        Arc::new(NoPlanHolds),
+        vec![Arc::clone(&gate) as _],
+    );
+    let session_postures = Arc::new(TestSessionPostures::default());
+    engine
+        .set_session_postures(Arc::downgrade(&session_postures) as Weak<_>)
+        .expect("a new engine holds no posture source yet");
+    let parent = start_ask_parent(&database, &engine, &session_postures, &git_folder).await;
+    let parent_workspace = bind_run_in_new_workspace(&database, parent);
+    let interrupted = insert_interrupted_run(&database);
+    bind_run_in_new_workspace(&database, interrupted);
+
+    running(
+        engine
+            .start_provider_subagent_run(parent, helper("helper-1", None, "call-1"))
+            .await
+            .expect("the subagent's start is answered"),
+    );
+    engine
+        .continue_run_with_kept_messages(interrupted)
+        .await
+        .expect("the continue is written");
+
+    assert_eq!(
+        *lock(&gate.parents),
+        [None, Some((parent, Some(parent_workspace))), None],
+        "the parent's send has no parent, the helper its own with its workspace, a continue none"
+    );
+}
+
+// Killed by a posture stamped on a refused subagent's run, by the gate's refusal returned as an
+// error in place of the refused answer the driver stops the subagent on, and by a refused answer
+// whose cause is not the one the run's failure records.
+#[tokio::test]
+async fn a_subagent_whose_sandboxed_root_is_gone_is_refused_and_ended() {
+    let database = TestDatabase::new(subagent_schema_parts());
+    let log = open_log(&database, None).await;
+    let home = tempfile::tempdir().expect("the test makes a home folder");
+    let git_folder = home.path().join("repo.git");
+    std::fs::create_dir(&git_folder).expect("the git folder is made");
+    let engine = test_engine(&database, log.service, home.path());
+    let session_postures = Arc::new(TestSessionPostures::default());
+    engine
+        .set_session_postures(Arc::downgrade(&session_postures) as Weak<_>)
+        .expect("a new engine holds no posture source yet");
+    let parent = start_ask_parent(&database, &engine, &session_postures, &git_folder).await;
+
+    session_postures.move_to(posture_at(PermissionLevel::Sandboxed, &git_folder));
+    std::fs::remove_dir(&git_folder).expect("the git folder is removed");
+    let started = engine
+        .start_provider_subagent_run(parent, helper("helper-1", None, "call-1"))
+        .await
+        .expect("a refused subagent is answered, not failed");
+
+    let Some(SubagentRunStart::Refused(child, refusal)) = started else {
+        panic!("the subagent is refused: {started:?}");
+    };
+    assert_eq!(stored_run_state(&database, &child).0, "failed");
+    let failed = run_event_payload(&database, &child, "agent.run.failed")
+        .expect("the subagent's end is written");
+    assert_eq!(failed["failureCategory"], "setupFailure");
+    assert_eq!(failed["failureCause"]["cause"], "setupFailed");
+    assert_eq!(failed["failureCause"]["message"], refusal.cause.as_str());
+    assert!(refusal.cause.contains("repo.git"), "{}", refusal.cause);
+    assert_eq!(
+        run_event_payload(&database, &child, "agent.run.running"),
+        None
+    );
+    assert_eq!(engine.execution_postures.resolved_posture_for(&child), None);
+}
+
+// Killed by the provider's turn left running on a refused continue, and by the posture the
+// posture gate resolved before the refusal kept past it.
+#[tokio::test]
+async fn a_refused_continue_on_its_providers_turn_interrupts_the_turn_and_lets_its_posture_go() {
+    let database = TestDatabase::new(schema_parts());
+    let log = open_log(&database, None).await;
+    let home = tempfile::tempdir().expect("the test makes a home folder");
+    let git_folder = home.path().join("repo.git");
+    std::fs::create_dir(&git_folder).expect("the git folder is made");
+    let run_id = insert_interrupted_run(&database);
+    bind_run_to_first_provider(&database, run_id);
+    let interrupts = Arc::new(AtomicUsize::new(0));
+    let mut driver = MockProviderDriver::new();
+    let counted = Arc::clone(&interrupts);
+    driver
+        .expect_interrupt_run()
+        .withf(move |request| request.run_id == run_id && request.reason.is_none())
+        .times(1)
+        .returning(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }.boxed()
+        });
+    let engine = test_engine_on(
+        &database,
+        log.service,
+        home.path(),
+        registry_of_first_provider(Arc::new(driver)),
+        vec![Arc::new(RefusingGate)],
+    );
+    let session_postures = Arc::new(TestSessionPostures::default());
+    engine
+        .set_session_postures(Arc::downgrade(&session_postures) as Weak<_>)
+        .expect("a new engine holds no posture source yet");
+    session_postures.move_to(posture_at(PermissionLevel::Sandboxed, &git_folder));
+
+    let refused = engine
+        .continue_run_with_kept_messages(run_id)
+        .await
+        .expect_err("a refused continue fails");
+
+    assert!(
+        matches!(refused, RunEngineError::Gate { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(stored_run_state(&database, &run_id).0, "interrupted");
+    assert_eq!(
+        engine.execution_postures.resolved_posture_for(&run_id),
+        None
+    );
+    assert_eq!(interrupts.load(Ordering::SeqCst), 1);
+}
+
+// A subagent's run that ends some other way while its gates run is answered as ended, never as
+// refused, so its helper is not stopped, and lets go of the posture the posture gate resolved,
+// whether the later gate passes or refuses it. Killed by skipping the release after the refused
+// `running` write, and by skipping the re-read before the refusal.
+#[rstest]
+#[case::gate_passes(false)]
+#[case::gate_refuses(true)]
+#[tokio::test]
+async fn a_subagent_whose_run_ends_during_its_gates_lets_its_posture_go_unrefused(
+    #[case] refuses: bool,
+) {
+    let database = TestDatabase::new(subagent_schema_parts());
+    let log = open_log(&database, None).await;
+    let home = tempfile::tempdir().expect("the test makes a home folder");
+    let git_folder = home.path().join("repo.git");
+    std::fs::create_dir(&git_folder).expect("the git folder is made");
+    let gate = Arc::new(EndingGate {
+        database: database.path(),
+        is_armed: AtomicBool::new(false),
+        refuses,
+    });
+    let engine = test_engine_with(
+        &database,
+        log.service,
+        home.path(),
+        Arc::new(NoPlanHolds),
+        vec![Arc::clone(&gate) as _],
+    );
+    let session_postures = Arc::new(TestSessionPostures::default());
+    engine
+        .set_session_postures(Arc::downgrade(&session_postures) as Weak<_>)
+        .expect("a new engine holds no posture source yet");
+    let parent = start_ask_parent(&database, &engine, &session_postures, &git_folder).await;
+    gate.is_armed.store(true, Ordering::SeqCst);
+
+    let started = engine
+        .start_provider_subagent_run(parent, helper("helper-1", None, "call-1"))
+        .await
+        .expect("the subagent's start is answered");
+
+    assert_eq!(started, None);
+    let child: String = database
+        .reader()
+        .query_row(
+            "SELECT run_id FROM runs WHERE run_id != ?1",
+            params![parent.text().as_str()],
+            |row| row.get(0),
+        )
+        .expect("the subagent's run is queued");
+    let child = RunId::new(&child).expect("a stored run id");
+    assert_eq!(stored_run_state(&database, &child).0, "stopped");
+    assert_eq!(engine.execution_postures.resolved_posture_for(&child), None);
+}
+
+// A helper's later start binds its node to the newer run, keeping its handle and its first start,
+// the ask, model and effort that start named included; a helper started beneath it hangs under its
+// node; and the fold rebuilds every row as the live writes left it. Killed by an insert per start,
+// which the unique key refuses, a new handle per start, `started_at` rewritten on a bind, the
+// parent link left unresolved, the payload or the node dropping the ask, model or effort, a bind
+// that rewrites them, a live resume that names the newer run's own start's model, which is none,
+// and by a fold that mints a handle, inserts a handle it already wrote, drops the ask, model or
+// effort, or times a row by the clock.
+#[tokio::test]
+async fn a_helpers_later_start_binds_its_node_and_a_rebuild_writes_the_same_rows() {
+    let database = TestDatabase::new(subagent_schema_parts());
+    let log = open_log(&database, None).await;
+    let home = tempfile::tempdir().expect("the test makes a home folder");
+    let git_folder = home.path().join("repo.git");
+    std::fs::create_dir(&git_folder).expect("the git folder is made");
+    let engine = test_engine(&database, Arc::clone(&log.service), home.path());
+    let session_postures = Arc::new(TestSessionPostures::default());
+    engine
+        .set_session_postures(Arc::downgrade(&session_postures) as Weak<_>)
+        .expect("a new engine holds no posture source yet");
+    let parent = start_ask_parent(&database, &engine, &session_postures, &git_folder).await;
+
+    let first = running(
+        engine
+            .start_provider_subagent_run(
+                parent,
+                ChildRunSubagent {
+                    ask: Some(
+                        MessageContent::new("Map the auth module.".to_owned()).expect("an ask"),
+                    ),
+                    model_id: Some(test_token("gpt-5.4-mini")),
+                    effort: Some(test_token("low")),
+                    ..helper("helper-1", None, "call-1")
+                },
+            )
+            .await
+            .expect("the first start is answered"),
+    );
+    let second = running(
+        engine
+            .start_provider_subagent_run(parent, helper("helper-1", None, "call-2"))
+            .await
+            .expect("the later start is answered"),
+    );
+    running(
+        engine
+            .start_provider_subagent_run(second, helper("helper-2", Some("helper-1"), "call-3"))
+            .await
+            .expect("the nested start is answered"),
+    );
+
+    let (first_queued, first_at) = queued_event(&database, &first);
+    let (second_queued, second_at) = queued_event(&database, &second);
+    let session_id = SessionId::new(first_queued["sessionId"].as_str().expect("a session id"))
+        .expect("the queued run names its session");
+    assert_eq!(first_queued["providerChild"]["modelId"], "gpt-5.4-mini");
+    assert_eq!(first_queued["providerChild"]["effort"], "low");
+    assert_eq!(first_queued["providerChild"]["ask"], "Map the auth module.");
+    let helper_one = stored_node(&database, session_id, "helper-1");
+    assert_eq!(
+        helper_one.ask.as_ref().map(MessageContent::as_str),
+        Some("Map the auth module.")
+    );
+    assert_eq!(helper_one.model_id, Some(test_token("gpt-5.4-mini")));
+    assert_eq!(helper_one.effort, Some(test_token("low")));
+    assert_eq!(helper_one.child_handle, queued_child_handle(&first_queued));
+    assert_eq!(helper_one.child_handle, queued_child_handle(&second_queued));
+    assert_eq!(helper_one.own_run_id, second);
+    assert_eq!(
+        helper_one.start_call_id.as_ref().map(ToolCallId::as_str),
+        Some("call-2")
+    );
+    assert_eq!(helper_one.started_at.as_str(), first_at);
+    let live_runs = RunStateReader::new(&database.reader())
+        .list_live_run_resumes(&session_id)
+        .expect("the live runs read");
+    let resumed = live_runs.iter().find(|run| run.run_id == second);
+    assert_eq!(
+        resumed.and_then(|run| run.model_id.clone()),
+        Some(test_token("gpt-5.4-mini")),
+        "a resume of the node's newer run names the model its first start named"
+    );
+    assert_eq!(helper_one.updated_at.as_str(), second_at);
+    let helper_two = stored_node(&database, session_id, "helper-2");
+    assert_eq!(
+        helper_two
+            .parent_subagent_id
+            .as_ref()
+            .map(SubagentId::as_str),
+        Some("helper-1")
+    );
+    assert_eq!(
+        helper_two.parent_child_handle,
+        Some(helper_one.child_handle.clone())
+    );
+
+    let page = log
+        .service
+        .read_after_cursor(EventReadAfterCursorRequest {
+            session_id,
+            after_cursor: None,
+            limit: None,
+        })
+        .await
+        .expect("the log reads");
+    assert!(!page.has_more, "one page holds the test's log");
+    let mut statements = AgentTreeProjection.clear_statements(&session_id);
+    let mut fold = AgentTreeProjection.fold(&session_id);
+    for envelope in &page.events {
+        let event = SessionEvent::from_envelope(envelope).expect("each event reads");
+        fold.apply(envelope, &event, &mut statements)
+            .expect("each event folds");
+    }
+    log.writer
+        .write(statements)
+        .await
+        .expect("the rebuilt rows are written");
+
+    assert_eq!(stored_node(&database, session_id, "helper-1"), helper_one);
+    assert_eq!(stored_node(&database, session_id, "helper-2"), helper_two);
+}
+
+// A gate after the posture gate that, once armed, ends each run it checks while the posture gate
+// holds that run's posture, then passes or refuses it.
+struct EndingGate {
+    database: PathBuf,
+    is_armed: AtomicBool,
+    refuses: bool,
+}
+
+impl RunSetupGate for EndingGate {
+    fn assert_run_ready<'a>(
+        &'a self,
+        context: &'a RunSetupContext,
+    ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
+        if !self.is_armed.load(Ordering::SeqCst) {
+            return Box::pin(std::future::ready(Ok(())));
+        }
+        end_run_aside(&self.database, &context.run_id);
+        Box::pin(std::future::ready(if self.refuses {
+            Err(RunSetupGateError::Failed(
+                "the test's gate refuses the run".into(),
+            ))
+        } else {
+            Ok(())
+        }))
+    }
+}
+
+// Writes an interrupted run of the test session at version 1, and answers its id.
+fn insert_interrupted_run(database: &TestDatabase) -> RunId {
+    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+    database
+        .reader()
+        .execute(
+            "INSERT INTO runs (run_id, session_id, state, run_version)
+             VALUES (?1, ?2, 'interrupted', 1)",
+            params![run_id.text().as_str(), test_session_id().text().as_str()],
+        )
+        .expect("the test writes the interrupted run");
+    run_id
+}
+
+// A gate after the posture gate that refuses every run, once the posture gate holds its posture.
+struct RefusingGate;
+
+impl RunSetupGate for RefusingGate {
+    fn assert_run_ready<'a>(
+        &'a self,
+        _context: &'a RunSetupContext,
+    ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
+        Box::pin(std::future::ready(Err(RunSetupGateError::Failed(
+            "the test's gate refuses the run".into(),
+        ))))
+    }
+}
+
 // The posture at `level` over `git_folder`.
 fn posture_at(level: PermissionLevel, git_folder: &Path) -> ExecutionPosture {
     compose_execution_posture(
@@ -272,374 +642,4 @@ fn bind_run_in_new_workspace(database: &TestDatabase, run_id: RunId) -> Workspac
         )
         .expect("the run's context is written");
     workspace_id
-}
-
-// A helper is gated beside its own parent run in that run's workspace, never left for the
-// execution-root gate to place in the session's newest, and a continue on its provider's turn in
-// the session's current one. Killed by the helper's start handing its gates no parent or no
-// workspace, and by the continue handing a parent of its own.
-#[tokio::test]
-async fn a_helper_is_gated_in_its_parents_workspace_and_a_continue_in_the_sessions() {
-    let database = TestDatabase::new(subagent_schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let git_folder = home.path().join("repo.git");
-    std::fs::create_dir(&git_folder).expect("the git folder is made");
-    let gate = Arc::new(ParentRunGate::default());
-    let engine = test_engine_with(
-        &database,
-        log.service,
-        home.path(),
-        Arc::new(NoPlanHolds),
-        vec![Arc::clone(&gate) as _],
-    );
-    let session_postures = Arc::new(TestSessionPostures::default());
-    engine
-        .set_session_postures(Arc::downgrade(&session_postures) as Weak<_>)
-        .expect("a new engine holds no posture source yet");
-    let parent = start_ask_parent(&database, &engine, &session_postures, &git_folder).await;
-    let parent_workspace = bind_run_in_new_workspace(&database, parent);
-    let interrupted = insert_interrupted_run(&database);
-    bind_run_in_new_workspace(&database, interrupted);
-
-    running(
-        engine
-            .start_provider_subagent_run(parent, helper("helper-1", None, "call-1"))
-            .await
-            .expect("the subagent's start is answered"),
-    );
-    engine
-        .continue_run_with_kept_messages(interrupted)
-        .await
-        .expect("the continue is written");
-
-    assert_eq!(
-        *lock(&gate.parents),
-        [None, Some((parent, Some(parent_workspace))), None],
-        "the parent's send has no parent, the helper its own with its workspace, a continue none"
-    );
-}
-
-// Killed by a posture stamped on a refused subagent's run, by the gate's refusal returned as an
-// error in place of the refused answer the driver stops the subagent on, and by a refused answer
-// whose cause is not the one the run's failure records.
-#[tokio::test]
-async fn a_subagent_whose_sandboxed_root_is_gone_is_refused_and_ended() {
-    let database = TestDatabase::new(subagent_schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let git_folder = home.path().join("repo.git");
-    std::fs::create_dir(&git_folder).expect("the git folder is made");
-    let engine = test_engine(&database, log.service, home.path());
-    let session_postures = Arc::new(TestSessionPostures::default());
-    engine
-        .set_session_postures(Arc::downgrade(&session_postures) as Weak<_>)
-        .expect("a new engine holds no posture source yet");
-    let parent = start_ask_parent(&database, &engine, &session_postures, &git_folder).await;
-
-    session_postures.move_to(posture_at(PermissionLevel::Sandboxed, &git_folder));
-    std::fs::remove_dir(&git_folder).expect("the git folder is removed");
-    let started = engine
-        .start_provider_subagent_run(parent, helper("helper-1", None, "call-1"))
-        .await
-        .expect("a refused subagent is answered, not failed");
-
-    let Some(SubagentRunStart::Refused(child, refusal)) = started else {
-        panic!("the subagent is refused: {started:?}");
-    };
-    assert_eq!(stored_run_state(&database, &child).0, "failed");
-    let failed = run_event_payload(&database, &child, "agent.run.failed")
-        .expect("the subagent's end is written");
-    assert_eq!(failed["failureCategory"], "setupFailure");
-    assert_eq!(failed["failureCause"]["cause"], "setupFailed");
-    assert_eq!(failed["failureCause"]["message"], refusal.cause.as_str());
-    assert!(refusal.cause.contains("repo.git"), "{}", refusal.cause);
-    assert_eq!(
-        run_event_payload(&database, &child, "agent.run.running"),
-        None
-    );
-    assert_eq!(engine.execution_postures.resolved_posture_for(&child), None);
-}
-
-// Writes an interrupted run of the test session at version 1, and answers its id.
-fn insert_interrupted_run(database: &TestDatabase) -> RunId {
-    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    database
-        .reader()
-        .execute(
-            "INSERT INTO runs (run_id, session_id, state, run_version)
-             VALUES (?1, ?2, 'interrupted', 1)",
-            params![run_id.text().as_str(), test_session_id().text().as_str()],
-        )
-        .expect("the test writes the interrupted run");
-    run_id
-}
-
-// A gate after the posture gate that refuses every run, once the posture gate holds its posture.
-struct RefusingGate;
-
-impl RunSetupGate for RefusingGate {
-    fn assert_run_ready<'a>(
-        &'a self,
-        _context: &'a RunSetupContext,
-    ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
-        Box::pin(std::future::ready(Err(RunSetupGateError::Failed(
-            "the test's gate refuses the run".into(),
-        ))))
-    }
-}
-
-// Killed by the provider's turn left running on a refused continue, and by the posture the
-// posture gate resolved before the refusal kept past it.
-#[tokio::test]
-async fn a_refused_continue_on_its_providers_turn_interrupts_the_turn_and_lets_its_posture_go() {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let git_folder = home.path().join("repo.git");
-    std::fs::create_dir(&git_folder).expect("the git folder is made");
-    let run_id = insert_interrupted_run(&database);
-    bind_run_to_first_provider(&database, run_id);
-    let interrupts = Arc::new(AtomicUsize::new(0));
-    let mut driver = MockProviderDriver::new();
-    let counted = Arc::clone(&interrupts);
-    driver
-        .expect_interrupt_run()
-        .withf(move |request| request.run_id == run_id && request.reason.is_none())
-        .times(1)
-        .returning(move |_| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            async { Ok(()) }.boxed()
-        });
-    let engine = test_engine_on(
-        &database,
-        log.service,
-        home.path(),
-        registry_of_first_provider(Arc::new(driver)),
-        vec![Arc::new(RefusingGate)],
-    );
-    let session_postures = Arc::new(TestSessionPostures::default());
-    engine
-        .set_session_postures(Arc::downgrade(&session_postures) as Weak<_>)
-        .expect("a new engine holds no posture source yet");
-    session_postures.move_to(posture_at(PermissionLevel::Sandboxed, &git_folder));
-
-    let refused = engine
-        .continue_run_with_kept_messages(run_id)
-        .await
-        .expect_err("a refused continue fails");
-
-    assert!(
-        matches!(refused, RunEngineError::Gate { .. }),
-        "{refused:?}"
-    );
-    assert_eq!(stored_run_state(&database, &run_id).0, "interrupted");
-    assert_eq!(
-        engine.execution_postures.resolved_posture_for(&run_id),
-        None
-    );
-    assert_eq!(interrupts.load(Ordering::SeqCst), 1);
-}
-
-// A gate after the posture gate that, once armed, ends each run it checks while the posture gate
-// holds that run's posture, then passes or refuses it.
-struct EndingGate {
-    database: PathBuf,
-    is_armed: AtomicBool,
-    refuses: bool,
-}
-
-impl RunSetupGate for EndingGate {
-    fn assert_run_ready<'a>(
-        &'a self,
-        context: &'a RunSetupContext,
-    ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
-        if !self.is_armed.load(Ordering::SeqCst) {
-            return Box::pin(std::future::ready(Ok(())));
-        }
-        end_run_aside(&self.database, &context.run_id);
-        Box::pin(std::future::ready(if self.refuses {
-            Err(RunSetupGateError::Failed(
-                "the test's gate refuses the run".into(),
-            ))
-        } else {
-            Ok(())
-        }))
-    }
-}
-
-// A subagent's run that ends some other way while its gates run is answered as ended, never as
-// refused, so its helper is not stopped, and lets go of the posture the posture gate resolved,
-// whether the later gate passes or refuses it. Killed by skipping the release after the refused
-// `running` write, and by skipping the re-read before the refusal.
-#[rstest]
-#[case::gate_passes(false)]
-#[case::gate_refuses(true)]
-#[tokio::test]
-async fn a_subagent_whose_run_ends_during_its_gates_lets_its_posture_go_unrefused(
-    #[case] refuses: bool,
-) {
-    let database = TestDatabase::new(subagent_schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let git_folder = home.path().join("repo.git");
-    std::fs::create_dir(&git_folder).expect("the git folder is made");
-    let gate = Arc::new(EndingGate {
-        database: database.path(),
-        is_armed: AtomicBool::new(false),
-        refuses,
-    });
-    let engine = test_engine_with(
-        &database,
-        log.service,
-        home.path(),
-        Arc::new(NoPlanHolds),
-        vec![Arc::clone(&gate) as _],
-    );
-    let session_postures = Arc::new(TestSessionPostures::default());
-    engine
-        .set_session_postures(Arc::downgrade(&session_postures) as Weak<_>)
-        .expect("a new engine holds no posture source yet");
-    let parent = start_ask_parent(&database, &engine, &session_postures, &git_folder).await;
-    gate.is_armed.store(true, Ordering::SeqCst);
-
-    let started = engine
-        .start_provider_subagent_run(parent, helper("helper-1", None, "call-1"))
-        .await
-        .expect("the subagent's start is answered");
-
-    assert_eq!(started, None);
-    let child: String = database
-        .reader()
-        .query_row(
-            "SELECT run_id FROM runs WHERE run_id != ?1",
-            params![parent.text().as_str()],
-            |row| row.get(0),
-        )
-        .expect("the subagent's run is queued");
-    let child = RunId::new(&child).expect("a stored run id");
-    assert_eq!(stored_run_state(&database, &child).0, "stopped");
-    assert_eq!(engine.execution_postures.resolved_posture_for(&child), None);
-}
-
-// A helper's later start binds its node to the newer run, keeping its handle and its first start,
-// the ask, model and effort that start named included; a helper started beneath it hangs under its
-// node; and the fold rebuilds every row as the live writes left it. Killed by an insert per start,
-// which the unique key refuses, a new handle per start, `started_at` rewritten on a bind, the
-// parent link left unresolved, the payload or the node dropping the ask, model or effort, a bind
-// that rewrites them, a live resume that names the newer run's own start's model, which is none,
-// and by a fold that mints a handle, inserts a handle it already wrote, drops the ask, model or
-// effort, or times a row by the clock.
-#[tokio::test]
-async fn a_helpers_later_start_binds_its_node_and_a_rebuild_writes_the_same_rows() {
-    let database = TestDatabase::new(subagent_schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let git_folder = home.path().join("repo.git");
-    std::fs::create_dir(&git_folder).expect("the git folder is made");
-    let engine = test_engine(&database, Arc::clone(&log.service), home.path());
-    let session_postures = Arc::new(TestSessionPostures::default());
-    engine
-        .set_session_postures(Arc::downgrade(&session_postures) as Weak<_>)
-        .expect("a new engine holds no posture source yet");
-    let parent = start_ask_parent(&database, &engine, &session_postures, &git_folder).await;
-
-    let first = running(
-        engine
-            .start_provider_subagent_run(
-                parent,
-                ChildRunSubagent {
-                    ask: Some(
-                        MessageContent::new("Map the auth module.".to_owned()).expect("an ask"),
-                    ),
-                    model_id: Some(test_token("gpt-5.4-mini")),
-                    effort: Some(test_token("low")),
-                    ..helper("helper-1", None, "call-1")
-                },
-            )
-            .await
-            .expect("the first start is answered"),
-    );
-    let second = running(
-        engine
-            .start_provider_subagent_run(parent, helper("helper-1", None, "call-2"))
-            .await
-            .expect("the later start is answered"),
-    );
-    running(
-        engine
-            .start_provider_subagent_run(second, helper("helper-2", Some("helper-1"), "call-3"))
-            .await
-            .expect("the nested start is answered"),
-    );
-
-    let (first_queued, first_at) = queued_event(&database, &first);
-    let (second_queued, second_at) = queued_event(&database, &second);
-    let session_id = SessionId::new(first_queued["sessionId"].as_str().expect("a session id"))
-        .expect("the queued run names its session");
-    assert_eq!(first_queued["providerChild"]["modelId"], "gpt-5.4-mini");
-    assert_eq!(first_queued["providerChild"]["effort"], "low");
-    assert_eq!(first_queued["providerChild"]["ask"], "Map the auth module.");
-    let helper_one = stored_node(&database, session_id, "helper-1");
-    assert_eq!(
-        helper_one.ask.as_ref().map(MessageContent::as_str),
-        Some("Map the auth module.")
-    );
-    assert_eq!(helper_one.model_id, Some(test_token("gpt-5.4-mini")));
-    assert_eq!(helper_one.effort, Some(test_token("low")));
-    assert_eq!(helper_one.child_handle, queued_child_handle(&first_queued));
-    assert_eq!(helper_one.child_handle, queued_child_handle(&second_queued));
-    assert_eq!(helper_one.own_run_id, second);
-    assert_eq!(
-        helper_one.start_call_id.as_ref().map(ToolCallId::as_str),
-        Some("call-2")
-    );
-    assert_eq!(helper_one.started_at.as_str(), first_at);
-    let live_runs = RunStateReader::new(&database.reader())
-        .list_live_run_resumes(&session_id)
-        .expect("the live runs read");
-    let resumed = live_runs.iter().find(|run| run.run_id == second);
-    assert_eq!(
-        resumed.and_then(|run| run.model_id.clone()),
-        Some(test_token("gpt-5.4-mini")),
-        "a resume of the node's newer run names the model its first start named"
-    );
-    assert_eq!(helper_one.updated_at.as_str(), second_at);
-    let helper_two = stored_node(&database, session_id, "helper-2");
-    assert_eq!(
-        helper_two
-            .parent_subagent_id
-            .as_ref()
-            .map(SubagentId::as_str),
-        Some("helper-1")
-    );
-    assert_eq!(
-        helper_two.parent_child_handle,
-        Some(helper_one.child_handle.clone())
-    );
-
-    let page = log
-        .service
-        .read_after_cursor(EventReadAfterCursorRequest {
-            session_id,
-            after_cursor: None,
-            limit: None,
-        })
-        .await
-        .expect("the log reads");
-    assert!(!page.has_more, "one page holds the test's log");
-    let mut statements = AgentTreeProjection.clear_statements(&session_id);
-    let mut fold = AgentTreeProjection.fold(&session_id);
-    for envelope in &page.events {
-        let event = SessionEvent::from_envelope(envelope).expect("each event reads");
-        fold.apply(envelope, &event, &mut statements)
-            .expect("each event folds");
-    }
-    log.writer
-        .write(statements)
-        .await
-        .expect("the rebuilt rows are written");
-
-    assert_eq!(stored_node(&database, session_id, "helper-1"), helper_one);
-    assert_eq!(stored_node(&database, session_id, "helper-2"), helper_two);
 }

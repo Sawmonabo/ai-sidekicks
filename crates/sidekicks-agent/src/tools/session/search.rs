@@ -37,10 +37,11 @@ pub const DESCRIPTION: ToolDescription = ToolDescription {
 /// The members of which a search names at least one.
 const SEARCH_SUBJECTS: &[&str] = &["query", "related_to", "group", "tag"];
 
-/// States in the schema that a search names at least one of its subjects.
-fn require_a_subject(schema: &mut schemars::Schema) {
-    require_one_of(schema, SEARCH_SUBJECTS);
-}
+/// The result when no session matches the search.
+pub const NO_MATCHES: &str = "No sessions match.";
+
+/// Where the results place a session that belongs to no project.
+pub const NO_PROJECT: &str = "No project";
 
 /// `session_search`'s arguments. A search names words, a related session, a group or a tag.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -180,46 +181,6 @@ impl Relevance {
         }
     }
 }
-
-/// Why a session is related to the one a search names, from their strongest link: its `kind`,
-/// whether the named session is the link's source, and on a `messaged` link how many messages
-/// the two traded.
-pub fn relation_words(
-    kind: SessionLinkKind,
-    is_named_source: bool,
-    messages: Option<u64>,
-) -> String {
-    let words = match (kind, is_named_source) {
-        (SessionLinkKind::Started, true) => "started by it",
-        (SessionLinkKind::Started, false) => "started it",
-        (SessionLinkKind::CopiedFrom, true) => "it was copied from this one",
-        (SessionLinkKind::CopiedFrom, false) => "copied from it",
-        (SessionLinkKind::Asked, true) => "asked by it",
-        (SessionLinkKind::Asked, false) => "asked it",
-        (SessionLinkKind::Mentioned, true) => "mentioned by it",
-        (SessionLinkKind::Mentioned, false) => "mentioned it",
-        (SessionLinkKind::Related, _) => "linked on purpose",
-        (SessionLinkKind::Messaged, _) => {
-            return match messages {
-                Some(count) => format!("messaged, {count} messages"),
-                None => "messaged".to_owned(),
-            };
-        }
-    };
-    words.to_owned()
-}
-
-/// The result when no session matches the search.
-pub const NO_MATCHES: &str = "No sessions match.";
-
-/// Where the results place a session that belongs to no project.
-pub const NO_PROJECT: &str = "No project";
-
-/// The refusal for a cursor that continues no search the daemon still holds.
-pub fn cursor_unknown(cursor: &str) -> String {
-    format!("\"{cursor}\" continues no search. Search again without cursor.")
-}
-
 /// One page of search results, grouped project, then session group, then session, each group and
 /// project placed by its best session's score.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -278,6 +239,39 @@ pub struct HitPreview {
     pub preview: String,
 }
 
+/// Why a session is related to the one a search names, from their strongest link: its `kind`,
+/// whether the named session is the link's source, and on a `messaged` link how many messages
+/// the two traded.
+pub fn relation_words(
+    kind: SessionLinkKind,
+    is_named_source: bool,
+    messages: Option<u64>,
+) -> String {
+    let words = match (kind, is_named_source) {
+        (SessionLinkKind::Started, true) => "started by it",
+        (SessionLinkKind::Started, false) => "started it",
+        (SessionLinkKind::CopiedFrom, true) => "it was copied from this one",
+        (SessionLinkKind::CopiedFrom, false) => "copied from it",
+        (SessionLinkKind::Asked, true) => "asked by it",
+        (SessionLinkKind::Asked, false) => "asked it",
+        (SessionLinkKind::Mentioned, true) => "mentioned by it",
+        (SessionLinkKind::Mentioned, false) => "mentioned it",
+        (SessionLinkKind::Related, _) => "linked on purpose",
+        (SessionLinkKind::Messaged, _) => {
+            return match messages {
+                Some(count) => format!("messaged, {count} messages"),
+                None => "messaged".to_owned(),
+            };
+        }
+    };
+    words.to_owned()
+}
+
+/// The refusal for a cursor that continues no search the daemon still holds.
+pub fn cursor_unknown(cursor: &str) -> String {
+    format!("\"{cursor}\" continues no search. Search again without cursor.")
+}
+
 impl SessionHit {
     /// Adds the hit's lines at `indent` spaces, its details two more in.
     fn push_lines(&self, lines: &mut Vec<String>, indent: usize) {
@@ -314,4 +308,8 @@ impl fmt::Display for SessionSearchResults {
         }
         formatter.write_str(&lines.join("\n"))
     }
+}
+/// States in the schema that a search names at least one of its subjects.
+fn require_a_subject(schema: &mut schemars::Schema) {
+    require_one_of(schema, SEARCH_SUBJECTS);
 }

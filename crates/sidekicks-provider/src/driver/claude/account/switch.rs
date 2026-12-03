@@ -35,6 +35,32 @@ use crate::driver::error_causes::session_process_unavailable;
 use crate::runtime_binding::store::{RuntimeBindingStoreError, read_binding};
 use crate::runtime_binding::writer::RuntimeBindingWriter;
 
+// A session's move once asked: landed already, or waiting in the restarts for its relaunch.
+enum ClaudeMoveAsked {
+    Landed(SessionAccountMove),
+    Waiting(ClaudeMoveWaiting),
+}
+
+// A move waiting for its relaunch: where its landing is told, and what a login refusal on its
+// first request hands back.
+struct ClaudeMoveWaiting {
+    establishment: Arc<ClaudeSessionEstablishment>,
+    bindings: Arc<dyn RuntimeBindingWriter>,
+    session: SessionToMove,
+    from: ProviderAccountId,
+    landing: oneshot::Receiver<Result<ClaudeAccountLanding, DriverError>>,
+}
+
+// What a moved session hands back on a login refusal: the binding its lead runs on after the
+// move and the account it left.
+struct ClaudeHandBack {
+    establishment: Arc<ClaudeSessionEstablishment>,
+    bindings: Arc<dyn RuntimeBindingWriter>,
+    session_id: SessionId,
+    binding_id: RuntimeBindingId,
+    previous: ProviderAccountId,
+}
+
 /// Moves each of `sessions` from `from` onto `to` through `legs`, every move at once, telling
 /// `accepted` once each has landed or waits, as
 /// [`crate::driver::contract::account::ProviderSwitchLegs::move_sessions`] says.
@@ -68,32 +94,6 @@ pub(super) async fn move_claude_sessions(
         }
     }))
     .await
-}
-
-// A session's move once asked: landed already, or waiting in the restarts for its relaunch.
-enum ClaudeMoveAsked {
-    Landed(SessionAccountMove),
-    Waiting(ClaudeMoveWaiting),
-}
-
-// A move waiting for its relaunch: where its landing is told, and what a login refusal on its
-// first request hands back.
-struct ClaudeMoveWaiting {
-    establishment: Arc<ClaudeSessionEstablishment>,
-    bindings: Arc<dyn RuntimeBindingWriter>,
-    session: SessionToMove,
-    from: ProviderAccountId,
-    landing: oneshot::Receiver<Result<ClaudeAccountLanding, DriverError>>,
-}
-
-// What a moved session hands back on a login refusal: the binding its lead runs on after the
-// move and the account it left.
-struct ClaudeHandBack {
-    establishment: Arc<ClaudeSessionEstablishment>,
-    bindings: Arc<dyn RuntimeBindingWriter>,
-    session_id: SessionId,
-    binding_id: RuntimeBindingId,
-    previous: ProviderAccountId,
 }
 
 // Asks one session's move: a session with no live process moves at once, a live one's relaunch

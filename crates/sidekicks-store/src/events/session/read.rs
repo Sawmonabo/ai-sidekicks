@@ -36,73 +36,7 @@ use crate::events::content::read::{
 use crate::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use crate::transcript::rejoin::{row_condition_sql, stored_patch_part_sql};
 
-/// A stored event row that is not a well-formed event envelope, which only a write outside the
-/// append path can leave; it names the row by its stored event id, session id and sequence.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "the stored event {event_id} of session {session_id} at sequence {sequence} is not a \
-     well-formed event, so the row was written outside the append path"
-)]
-pub struct MalformedStoredEventError {
-    /// The row's event id, as stored.
-    pub event_id: String,
-    /// The row's session id, as stored.
-    pub session_id: String,
-    /// The row's sequence.
-    pub sequence: i64,
-    /// What is wrong with it.
-    #[source]
-    pub fault: MalformedStoredEventFault,
-}
-
-/// What makes a stored row not a well-formed event envelope.
-#[derive(Debug, thiserror::Error)]
-pub enum MalformedStoredEventFault {
-    /// `session_events.payload` is not a JSON object.
-    #[error("its payload column is not a JSON object")]
-    PayloadNotObject(#[source] serde_json::Error),
-    /// The payload holds the member `__proto__`, which no reader may meet.
-    #[error("its payload holds the member __proto__")]
-    PrototypeMember,
-    /// A column does not hold its envelope member's form.
-    #[error("its {column} column does not hold an envelope's {column}")]
-    Column {
-        /// The column's name.
-        column: &'static str,
-        /// Why the value was refused, where its check says.
-        #[source]
-        cause: Option<Box<dyn std::error::Error + Send + Sync>>,
-    },
-    /// The envelope breaks one of its checks.
-    #[error("its envelope breaks one of the envelope's checks")]
-    Check(#[source] garde::Report),
-}
-
-/// Why a read of a session's log failed.
-#[derive(Debug, thiserror::Error)]
-pub enum SessionLogReadError {
-    /// SQLite refused the read, or a column holds a type its schema forbids.
-    #[error("a session_events read failed")]
-    Database(#[from] rusqlite::Error),
-    /// A row is not a well-formed event envelope.
-    #[error(transparent)]
-    Malformed(#[from] MalformedStoredEventError),
-}
-
-/// Which of the events after a position a read takes, every one when a member is `None`, and how a
-/// read of given types finds them.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SessionEventFilter<'types> {
-    /// Only events of these types.
-    pub event_types: Option<&'types [&'types str]>,
-    /// Only events before this sequence.
-    pub before_sequence: Option<i64>,
-    /// Whether the read is sparse, stopping at a limit far short of the log's end, so a read of
-    /// `event_types` seeks each type's events through the type index; a full pass in log order,
-    /// such as a projection rebuild, leaves it false and walks the sequence index. It does nothing
-    /// when `event_types` is `None`.
-    pub is_sparse: bool,
-}
+pub mod tool_call_closes;
 
 /// The envelope's columns, in the order [`SessionEventReads::read_envelopes`] reads them; a
 /// statement naming them reads its rows' table as `event`.
@@ -143,20 +77,6 @@ static AFTER_OF_TYPES_SQL: LazyLock<String> = LazyLock::new(|| after_of_types_sq
 static SPARSE_AFTER_OF_TYPES_SQL: LazyLock<String> =
     LazyLock::new(|| after_of_types_sql(&TYPE_INDEX));
 
-fn after_of_types_sql(index: &str) -> String {
-    format!(
-        "SELECT {SELECTED_COLUMNS}
-       FROM session_events AS event {index}
-      WHERE session_id = ? AND sequence > ? AND sequence < ?
-        AND type IN (SELECT value FROM json_each(?))
-        AND {} AND NOT {}
-      ORDER BY sequence ASC
-      LIMIT ?",
-        outside_skipped_ranges_sql("event"),
-        stored_patch_part_sql("event"),
-    )
-}
-
 // The events after a position, counted over at most the given number of them with their stored
 // bytes: the payload's and the body's, which counts a body of 1 KiB or more as compressed.
 static DISTANCE_SQL: LazyLock<String> = LazyLock::new(|| distance_sql("", ""));
@@ -164,21 +84,6 @@ static DISTANCE_SQL: LazyLock<String> = LazyLock::new(|| distance_sql("", ""));
 // The same, only of the given types.
 static DISTANCE_OF_TYPES_SQL: LazyLock<String> =
     LazyLock::new(|| distance_sql(&TYPE_INDEX, "AND type IN (SELECT value FROM json_each(?5))"));
-
-fn distance_sql(index: &str, type_filter: &str) -> String {
-    format!(
-        "SELECT COUNT(*), COALESCE(SUM(bytes), 0)
-       FROM (SELECT LENGTH(CAST(event.payload AS BLOB))
-                    + COALESCE(LENGTH(CAST(event.content_payload AS BLOB)), 0) AS bytes
-               FROM session_events AS event {index}
-              WHERE session_id = ?1 AND sequence > ?2 AND sequence < ?3 {type_filter}
-                AND {} AND NOT {}
-              ORDER BY sequence ASC
-              LIMIT ?4)",
-        outside_skipped_ranges_sql("event"),
-        stored_patch_part_sql("event"),
-    )
-}
 
 static WINDOW_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -272,39 +177,6 @@ const HYDRATED_PAGE_ROWS: i64 = 64;
 /// one page at a time, stays within its 64 MiB budget.
 pub const HYDRATED_PAGE_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 
-/// One page of hydrated rows: the rows whose bodies together stay within
-/// [`HYDRATED_PAGE_TEXT_BYTES`], loaded, and, when the next row's body alone passes it, that row
-/// unloaded, for its reader to take a frame at a time or load by itself.
-#[derive(Debug, Default)]
-pub struct HydratedPage {
-    /// The rows loaded, in log order.
-    pub events: Vec<HydratedSessionEvent>,
-    /// The row after them whose body alone passes the page's text, unloaded.
-    pub oversized: Option<UnloadedBodyEvent>,
-}
-
-impl HydratedPage {
-    /// The sequence of the page's last row, loaded or not; `None` for an empty page, which ends
-    /// the read.
-    pub fn last_sequence(&self) -> Option<i64> {
-        self.oversized
-            .as_ref()
-            .map(|unloaded| &unloaded.event)
-            .or_else(|| self.events.last().map(|event| &event.event))
-            .map(|event| i64::from(event.sequence))
-    }
-}
-
-/// A row whose body is too long to load with others: the event and where each stored piece of its
-/// body sits, in order.
-#[derive(Debug)]
-pub struct UnloadedBodyEvent {
-    /// The event, checked as an envelope.
-    pub event: EventEnvelope,
-    /// Its own body's place, then those of the pieces that join it.
-    pub pieces: Vec<StoredBodyPlace>,
-}
-
 static EVENT_BY_ID_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {SELECTED_COLUMNS}
@@ -321,6 +193,123 @@ static EVENT_BY_ID_SQL: LazyLock<String> = LazyLock::new(|| {
 const UNREADABLE_PAYLOAD_SQL: &str = "SELECT id, sequence, payload FROM session_events
   WHERE session_id = ?1 AND json_error_position(payload) <> 0
   ORDER BY sequence LIMIT 1";
+
+/// A stored event row that is not a well-formed event envelope, which only a write outside the
+/// append path can leave; it names the row by its stored event id, session id and sequence.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the stored event {event_id} of session {session_id} at sequence {sequence} is not a \
+     well-formed event, so the row was written outside the append path"
+)]
+pub struct MalformedStoredEventError {
+    /// The row's event id, as stored.
+    pub event_id: String,
+    /// The row's session id, as stored.
+    pub session_id: String,
+    /// The row's sequence.
+    pub sequence: i64,
+    /// What is wrong with it.
+    #[source]
+    pub fault: MalformedStoredEventFault,
+}
+
+/// What makes a stored row not a well-formed event envelope.
+#[derive(Debug, thiserror::Error)]
+pub enum MalformedStoredEventFault {
+    /// `session_events.payload` is not a JSON object.
+    #[error("its payload column is not a JSON object")]
+    PayloadNotObject(#[source] serde_json::Error),
+    /// The payload holds the member `__proto__`, which no reader may meet.
+    #[error("its payload holds the member __proto__")]
+    PrototypeMember,
+    /// A column does not hold its envelope member's form.
+    #[error("its {column} column does not hold an envelope's {column}")]
+    Column {
+        /// The column's name.
+        column: &'static str,
+        /// Why the value was refused, where its check says.
+        #[source]
+        cause: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+    /// The envelope breaks one of its checks.
+    #[error("its envelope breaks one of the envelope's checks")]
+    Check(#[source] garde::Report),
+}
+
+/// Why a read of a session's log failed.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionLogReadError {
+    /// SQLite refused the read, or a column holds a type its schema forbids.
+    #[error("a session_events read failed")]
+    Database(#[from] rusqlite::Error),
+    /// A row is not a well-formed event envelope.
+    #[error(transparent)]
+    Malformed(#[from] MalformedStoredEventError),
+}
+
+/// Which of the events after a position a read takes, every one when a member is `None`, and how a
+/// read of given types finds them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SessionEventFilter<'types> {
+    /// Only events of these types.
+    pub event_types: Option<&'types [&'types str]>,
+    /// Only events before this sequence.
+    pub before_sequence: Option<i64>,
+    /// Whether the read is sparse, stopping at a limit far short of the log's end, so a read of
+    /// `event_types` seeks each type's events through the type index; a full pass in log order,
+    /// such as a projection rebuild, leaves it false and walks the sequence index. It does nothing
+    /// when `event_types` is `None`.
+    pub is_sparse: bool,
+}
+
+/// One page of hydrated rows: the rows whose bodies together stay within
+/// [`HYDRATED_PAGE_TEXT_BYTES`], loaded, and, when the next row's body alone passes it, that row
+/// unloaded, for its reader to take a frame at a time or load by itself.
+#[derive(Debug, Default)]
+pub struct HydratedPage {
+    /// The rows loaded, in log order.
+    pub events: Vec<HydratedSessionEvent>,
+    /// The row after them whose body alone passes the page's text, unloaded.
+    pub oversized: Option<UnloadedBodyEvent>,
+}
+
+/// A row whose body is too long to load with others: the event and where each stored piece of its
+/// body sits, in order.
+#[derive(Debug)]
+pub struct UnloadedBodyEvent {
+    /// The event, checked as an envelope.
+    pub event: EventEnvelope,
+    /// Its own body's place, then those of the pieces that join it.
+    pub pieces: Vec<StoredBodyPlace>,
+}
+
+/// A `session_events` row as the reads select it, before it is checked; its payload is parsed
+/// straight from the column's text.
+struct StoredEventRow {
+    id: String,
+    session_id: String,
+    sequence: i64,
+    occurred_at: String,
+    category: String,
+    event_type: String,
+    actor: Option<String>,
+    payload: Result<Map<String, Value>, serde_json::Error>,
+    correlation_id: Option<String>,
+    causation_id: Option<String>,
+    version: String,
+}
+
+/// Answers the sequence a damaged session's reads stop before, `None` for a session that reads
+/// whole.
+pub type DamagedFromSequenceReader = dyn Fn(&SessionId) -> Option<i64> + Send + Sync;
+
+/// The synchronous reads of one session's log on a read-only connection; every list is in
+/// ascending sequence order. Each read fails with [`SessionLogReadError::Malformed`] when a row is
+/// not a valid event envelope, and with [`SessionLogReadError::Database`] when SQLite refuses it.
+pub struct SessionEventReads<'reader, DamagedFrom> {
+    reader: &'reader Connection,
+    read_damaged_from_sequence: DamagedFrom,
+}
 
 /// `error`, the failure of a read of `session_id` on `reader` whose statement runs a JSON function
 /// over stored payloads, as the damaged row it met: the session's first row whose payload is no
@@ -372,10 +361,6 @@ pub fn payload_damage_of(
     )
 }
 
-/// Answers the sequence a damaged session's reads stop before, `None` for a session that reads
-/// whole.
-pub type DamagedFromSequenceReader = dyn Fn(&SessionId) -> Option<i64> + Send + Sync;
-
 /// Whether the event aliased `event_alias` is one the log can read: before `@read_bound`, which
 /// [`session_read_bound`] gives, and outside every range its session skipped as damaged.
 pub fn readable_event_sql(event_alias: &str) -> String {
@@ -396,14 +381,6 @@ pub fn session_read_bound(
     before_sequence
         .unwrap_or(NO_SEQUENCE_BOUND)
         .min(read_damaged_from_sequence(session_id).unwrap_or(NO_SEQUENCE_BOUND))
-}
-
-/// The synchronous reads of one session's log on a read-only connection; every list is in
-/// ascending sequence order. Each read fails with [`SessionLogReadError::Malformed`] when a row is
-/// not a valid event envelope, and with [`SessionLogReadError::Database`] when SQLite refuses it.
-pub struct SessionEventReads<'reader, DamagedFrom> {
-    reader: &'reader Connection,
-    read_damaged_from_sequence: DamagedFrom,
 }
 
 impl<'reader, DamagedFrom> SessionEventReads<'reader, DamagedFrom>
@@ -747,22 +724,6 @@ const STORED_EVENT_COLUMN_COUNT: usize = 11;
 // The payload's place among `SELECTED_COLUMNS`.
 const PAYLOAD_COLUMN: usize = 7;
 
-/// A `session_events` row as the reads select it, before it is checked; its payload is parsed
-/// straight from the column's text.
-struct StoredEventRow {
-    id: String,
-    session_id: String,
-    sequence: i64,
-    occurred_at: String,
-    category: String,
-    event_type: String,
-    actor: Option<String>,
-    payload: Result<Map<String, Value>, serde_json::Error>,
-    correlation_id: Option<String>,
-    causation_id: Option<String>,
-    version: String,
-}
-
 impl StoredEventRow {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -883,7 +844,46 @@ fn event_text(
     FreeFormText::new(text).map_err(|error| column_fault(column, Some(error)))
 }
 
-pub mod tool_call_closes;
+fn after_of_types_sql(index: &str) -> String {
+    format!(
+        "SELECT {SELECTED_COLUMNS}
+       FROM session_events AS event {index}
+      WHERE session_id = ? AND sequence > ? AND sequence < ?
+        AND type IN (SELECT value FROM json_each(?))
+        AND {} AND NOT {}
+      ORDER BY sequence ASC
+      LIMIT ?",
+        outside_skipped_ranges_sql("event"),
+        stored_patch_part_sql("event"),
+    )
+}
+
+fn distance_sql(index: &str, type_filter: &str) -> String {
+    format!(
+        "SELECT COUNT(*), COALESCE(SUM(bytes), 0)
+       FROM (SELECT LENGTH(CAST(event.payload AS BLOB))
+                    + COALESCE(LENGTH(CAST(event.content_payload AS BLOB)), 0) AS bytes
+               FROM session_events AS event {index}
+              WHERE session_id = ?1 AND sequence > ?2 AND sequence < ?3 {type_filter}
+                AND {} AND NOT {}
+              ORDER BY sequence ASC
+              LIMIT ?4)",
+        outside_skipped_ranges_sql("event"),
+        stored_patch_part_sql("event"),
+    )
+}
+
+impl HydratedPage {
+    /// The sequence of the page's last row, loaded or not; `None` for an empty page, which ends
+    /// the read.
+    pub fn last_sequence(&self) -> Option<i64> {
+        self.oversized
+            .as_ref()
+            .map(|unloaded| &unloaded.event)
+            .or_else(|| self.events.last().map(|event| &event.event))
+            .map(|event| i64::from(event.sequence))
+    }
+}
 
 #[cfg(test)]
 mod tests;

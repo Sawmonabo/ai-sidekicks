@@ -62,16 +62,18 @@ pub(crate) enum ClaudeLevelMoveError {
     Permissions(#[from] ClaudePermissionsError),
 }
 
-impl From<ClaudeLevelMoveError> for DriverError {
-    /// A level the session cannot run keeps its refusal, and a failed composition or send its own
-    /// answer.
-    fn from(error: ClaudeLevelMoveError) -> Self {
-        match error {
-            ClaudeLevelMoveError::NotOffered(refusal) => Self::from(refusal),
-            ClaudeLevelMoveError::Permissions(error) => error.into(),
-        }
-    }
+/// What a live level move left to tell the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeLevelMoved {
+    /// Claude Code reported running Sandboxed where the sandbox cannot start, so its commands
+    /// fail rather than run unsandboxed.
+    pub(crate) sandbox_unavailable: bool,
 }
+
+/// How the driver checks whether Claude Code's command sandbox runs where a process environment
+/// and a working folder name; production's is [`check_claude_command_sandbox`].
+pub(crate) type ClaudeCommandSandboxCheck =
+    fn(&[(String, String)], &Path) -> io::Result<CommandSandboxAvailability>;
 
 /// The permission mode Claude Code runs a level in, `--permission-mode` at a start and
 /// `set_permission_mode` on a move; a session with no level runs in Read-only's.
@@ -118,11 +120,6 @@ pub(crate) fn list_claude_modes(offers: impl Fn(PermissionLevel) -> bool) -> Vec
         })
         .collect()
 }
-
-/// How the driver checks whether Claude Code's command sandbox runs where a process environment
-/// and a working folder name; production's is [`check_claude_command_sandbox`].
-pub(crate) type ClaudeCommandSandboxCheck =
-    fn(&[(String, String)], &Path) -> io::Result<CommandSandboxAvailability>;
 
 /// The descriptor's check of Claude Code's command sandbox, which the driver runs in production.
 pub(crate) fn check_claude_command_sandbox(
@@ -179,14 +176,6 @@ pub(crate) fn can_run_claude_level(
 ) -> bool {
     is_offered_on_system(level, can_run_sandbox)
         && (level != PermissionLevel::Reviewed || auto_mode_models.contains(running_model))
-}
-
-/// What a live level move left to tell the person.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ClaudeLevelMoved {
-    /// Claude Code reported running Sandboxed where the sandbox cannot start, so its commands
-    /// fail rather than run unsandboxed.
-    pub(crate) sandbox_unavailable: bool,
 }
 
 /// Moves a live session to the posture `params` names, at its level and writable roots: its
@@ -268,6 +257,17 @@ pub(crate) async fn move_claude_permission_level(
     Ok(ClaudeLevelMoved {
         sandbox_unavailable: level == PermissionLevel::Sandboxed && !can_run_sandbox,
     })
+}
+
+impl From<ClaudeLevelMoveError> for DriverError {
+    /// A level the session cannot run keeps its refusal, and a failed composition or send its own
+    /// answer.
+    fn from(error: ClaudeLevelMoveError) -> Self {
+        match error {
+            ClaudeLevelMoveError::NotOffered(refusal) => Self::from(refusal),
+            ClaudeLevelMoveError::Permissions(error) => error.into(),
+        }
+    }
 }
 
 // Claude Code's own refusal of a level's request refuses the level as not offered, in its words;

@@ -26,6 +26,9 @@ use crate::driver::codex::service::supervisor::routing::CODEX_THREAD_CLOSED_METH
 use crate::driver::codex::thread::view::CodexThreadStatus;
 use crate::driver::codex::transport::connection::read_codex_object;
 
+// How many status changes a listening wait may fall behind by before it reads them as one.
+const STATUS_CHANGES_HELD: usize = 16;
+
 /// The terminal conversations one service listed last and the ones a seat holds, bounded by the
 /// conversations the service holds loaded.
 pub(crate) struct CodexTerminalConversations {
@@ -34,19 +37,6 @@ pub(crate) struct CodexTerminalConversations {
     writing: KeyedLock<String>,
     // The conversation of each status change or close, told only while a wait listens.
     status_changes: broadcast::Sender<Arc<str>>,
-}
-
-// How many status changes a listening wait may fall behind by before it reads them as one.
-const STATUS_CHANGES_HELD: usize = 16;
-
-impl Default for CodexTerminalConversations {
-    fn default() -> Self {
-        Self {
-            seen: Mutex::default(),
-            writing: KeyedLock::default(),
-            status_changes: broadcast::Sender::new(STATUS_CHANGES_HELD),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -62,6 +52,27 @@ struct SeenConversations {
 #[derive(Deserialize)]
 struct StatusChange {
     status: CodexThreadStatus,
+}
+
+/// One wait's listening on its service's conversation status changes.
+pub(crate) struct CodexStatusChanges {
+    changes: broadcast::Receiver<Arc<str>>,
+}
+
+/// A seat's claim on one terminal conversation, let go as it drops.
+pub(crate) struct TerminalSeatClaim {
+    conversations: Arc<CodexTerminalConversations>,
+    thread_id: String,
+}
+
+impl Default for CodexTerminalConversations {
+    fn default() -> Self {
+        Self {
+            seen: Mutex::default(),
+            writing: KeyedLock::default(),
+            status_changes: broadcast::Sender::new(STATUS_CHANGES_HELD),
+        }
+    }
 }
 
 impl CodexTerminalConversations {
@@ -175,11 +186,6 @@ impl CodexTerminalConversations {
     }
 }
 
-/// One wait's listening on its service's conversation status changes.
-pub(crate) struct CodexStatusChanges {
-    changes: broadcast::Receiver<Arc<str>>,
-}
-
 impl CodexStatusChanges {
     /// Waits for the next status change or close of `thread_id` since the listening began, a run
     /// of changes missed for falling behind read as one of it. Waits for good once the service's
@@ -196,10 +202,18 @@ impl CodexStatusChanges {
     }
 }
 
-/// A seat's claim on one terminal conversation, let go as it drops.
-pub(crate) struct TerminalSeatClaim {
-    conversations: Arc<CodexTerminalConversations>,
-    thread_id: String,
+/// Where a terminal conversation stands for a thread `status`: working while a turn runs, idle
+/// otherwise; `None` for one no longer loaded, which no terminal holds.
+pub(crate) fn read_terminal_session_state(
+    status: CodexThreadStatus,
+) -> Option<TerminalProviderSessionState> {
+    match status {
+        CodexThreadStatus::NotLoaded => None,
+        CodexThreadStatus::Active => Some(TerminalProviderSessionState::Working),
+        CodexThreadStatus::Idle | CodexThreadStatus::SystemError => {
+            Some(TerminalProviderSessionState::Idle)
+        }
+    }
 }
 
 impl Drop for TerminalSeatClaim {
@@ -215,19 +229,5 @@ fn mark_held_working(held: &HashSet<String>, sessions: &mut [TerminalProviderSes
         .filter(|session| held.contains(session.thread_id.as_str()))
     {
         session.state = TerminalProviderSessionState::Working;
-    }
-}
-
-/// Where a terminal conversation stands for a thread `status`: working while a turn runs, idle
-/// otherwise; `None` for one no longer loaded, which no terminal holds.
-pub(crate) fn read_terminal_session_state(
-    status: CodexThreadStatus,
-) -> Option<TerminalProviderSessionState> {
-    match status {
-        CodexThreadStatus::NotLoaded => None,
-        CodexThreadStatus::Active => Some(TerminalProviderSessionState::Working),
-        CodexThreadStatus::Idle | CodexThreadStatus::SystemError => {
-            Some(TerminalProviderSessionState::Idle)
-        }
     }
 }

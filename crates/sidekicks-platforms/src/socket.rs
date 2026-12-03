@@ -3,6 +3,9 @@
 
 use interprocess::local_socket::tokio::{Listener, Stream};
 
+pub(crate) mod connection;
+pub(crate) mod path;
+
 /// The native local listener, bound to a Unix socket or a Windows named pipe.
 pub type LocalSocketListener = Listener;
 
@@ -11,9 +14,6 @@ pub type LocalSocketStream = Stream;
 
 /// Operations on the native local listener, including its asynchronous accept.
 pub use interprocess::local_socket::traits::tokio::Listener as LocalSocketListenerExt;
-
-pub(crate) mod connection;
-pub(crate) mod path;
 
 #[cfg(test)]
 mod tests {

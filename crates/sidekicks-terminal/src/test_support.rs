@@ -7,6 +7,10 @@ use crate::{OutputFilter, ScreenListener};
 /// Keeps every byte of the output.
 pub struct KeepAllOutput;
 
+/// A screen-copy listener that hears nothing and answers nothing.
+#[derive(Clone)]
+pub struct NoListener;
+
 impl OutputFilter for KeepAllOutput {
     fn filter(&mut self, chunk: &[u8], kept: &mut Vec<u8>) {
         kept.extend_from_slice(chunk);
@@ -14,10 +18,6 @@ impl OutputFilter for KeepAllOutput {
 
     fn finish(&mut self, _kept: &mut Vec<u8>) {}
 }
-
-/// A screen-copy listener that hears nothing and answers nothing.
-#[derive(Clone)]
-pub struct NoListener;
 
 impl EventListener for NoListener {}
 

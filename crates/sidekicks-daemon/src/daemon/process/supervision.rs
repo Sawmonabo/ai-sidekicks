@@ -18,6 +18,14 @@ pub(crate) struct ProcessStateTracker {
     state: Mutex<DaemonProcessState>,
 }
 
+/// The serving socket's hooks.
+pub(crate) struct ServingSocketHooks {
+    /// The daemon's place in its life, degraded on a listener failure.
+    pub(super) process_state: Arc<ProcessStateTracker>,
+    /// Every session's shells, whose holds bound to a connection its end releases.
+    pub(super) shells: Arc<ShellTable>,
+}
+
 impl ProcessStateTracker {
     /// A tracker of a daemon that is starting.
     pub(crate) fn new() -> Arc<Self> {
@@ -52,14 +60,6 @@ impl ProcessStateTracker {
     pub(crate) fn mark_stopping(&self) {
         *lock(&self.state) = DaemonProcessState::Stopping;
     }
-}
-
-/// The serving socket's hooks.
-pub(crate) struct ServingSocketHooks {
-    /// The daemon's place in its life, degraded on a listener failure.
-    pub(super) process_state: Arc<ProcessStateTracker>,
-    /// Every session's shells, whose holds bound to a connection its end releases.
-    pub(super) shells: Arc<ShellTable>,
 }
 
 impl SupervisionHooks for ServingSocketHooks {

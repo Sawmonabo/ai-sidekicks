@@ -44,24 +44,6 @@ pub(super) const OTHER_ROOT_TURN: &str = "turn-other-root";
 /// The cut turn's number within its run.
 pub(super) const CUT_TURN_NUMBER: u64 = 2;
 
-// A lead run standing at `run_state` with the cut turn open.
-pub(super) fn lead_run(run_id: RunId, run_state: RunState) -> LiveRunResume {
-    LiveRunResume {
-        run_id,
-        parent_run_id: None,
-        open_turns: vec![OpenTurnResume {
-            turn_number: SafeInt::<1>::new(CUT_TURN_NUMBER).expect("two is a turn number"),
-            provider_turn_id: Some(ProviderTurnId::new(CUT_TURN.to_owned()).expect("a turn id")),
-            started_event_id: FreeFormText::new(mint_uuid_v7().to_string())
-                .expect("a minted UUID is an event id"),
-        }],
-        subagent_id: None,
-        model_id: None,
-        is_stopping: false,
-        run_state,
-    }
-}
-
 // What a resume by handle did: its result, the session it established, and each `thread/resume`
 // and `turn/start` it sent.
 pub(super) struct Adoption {
@@ -132,6 +114,24 @@ impl AdoptionScript {
             turn_start_answer: None,
             helpers: Vec::new(),
         }
+    }
+}
+
+// A lead run standing at `run_state` with the cut turn open.
+pub(super) fn lead_run(run_id: RunId, run_state: RunState) -> LiveRunResume {
+    LiveRunResume {
+        run_id,
+        parent_run_id: None,
+        open_turns: vec![OpenTurnResume {
+            turn_number: SafeInt::<1>::new(CUT_TURN_NUMBER).expect("two is a turn number"),
+            provider_turn_id: Some(ProviderTurnId::new(CUT_TURN.to_owned()).expect("a turn id")),
+            started_event_id: FreeFormText::new(mint_uuid_v7().to_string())
+                .expect("a minted UUID is an event id"),
+        }],
+        subagent_id: None,
+        model_id: None,
+        is_stopping: false,
+        run_state,
     }
 }
 

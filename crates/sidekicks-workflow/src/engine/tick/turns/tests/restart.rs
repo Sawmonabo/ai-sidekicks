@@ -23,25 +23,6 @@ use crate::engine::waits::PersonWaitAnswer;
 use crate::runs::gate_resolution::tests::gate_answer;
 use crate::test_rows::assert_rebuild_rewrites_session_rows;
 
-/// Every payload of the stored events of `event_type` on the step of `node_id`, in log order.
-fn step_events(harness: &Harness, event_type: &str, node_id: &str) -> Vec<Value> {
-    harness
-        .events()
-        .into_iter()
-        .filter(|(_, stored_type, _, payload)| {
-            stored_type == event_type && payload["nodeId"] == json!(node_id)
-        })
-        .map(|(.., payload)| payload)
-        .collect()
-}
-
-/// Waits for every turn the test has seen, then checks that a rebuild from the log writes the
-/// session's rows as the loops wrote them.
-async fn assert_rebuilds(harness: &Harness) {
-    harness.wait_for_earlier_turns().await;
-    assert_rebuild_rewrites_session_rows(&harness.rows, harness.scope.session_id.text().as_str());
-}
-
 /// A state the daemon's stop cuts a run in, each a row of the restart's table.
 #[derive(Clone, Copy, Debug)]
 enum Cut {
@@ -287,6 +268,159 @@ async fn a_restart_finishes_what_the_stop_cut(#[case] cut: Cut) {
     assert_rebuilds(&harness).await;
 }
 
+/// A run stopped twice inside its loop's body, once per batch, parks each time, and each Resume
+/// runs the cut step again so the loop goes on to its next batch and its done branch; the second
+/// Resume opens the run's third execution, restored from the log. Mutations: the replay skipping
+/// a Resume's retries (the walk holds no live step and the run ends crashed); the loader leaving
+/// the epoch at 0 (the second Resume writes epoch 1).
+#[tokio::test]
+async fn a_run_stopped_inside_its_loop_body_goes_on_with_its_batches() {
+    let mut harness = Harness::new(None).await;
+    let loop_body: WorkflowEdge = serde_json::from_value(json!({
+        "id": "L-X", "source": "L", "sourceHandle": "outputs/main/1",
+        "target": "X", "targetHandle": "inputs/main/0",
+    }))
+    .expect("the loop's body edge reads");
+    harness
+        .start(
+            vec![
+                node("T", "test.trigger", 0, None),
+                node("L", "test.batches", 1, None),
+                node("X", "test.hangsFirst", 2, None),
+                node("Y", "test.step", 3, None),
+                node("D", "test.step", 4, None),
+            ],
+            &[
+                edge("T", "L", 0),
+                loop_body,
+                edge("X", "Y", 0),
+                edge("Y", "L", 0),
+                edge("L", "D", 0),
+            ],
+            vec![item(json!({
+                "batches": [{ "hang": true, "batch": 1 }, { "hang": true, "batch": 2 }],
+            }))],
+            |_| {},
+        )
+        .await;
+    for pass in 1..=2 {
+        let running = move |rows: &Connection| {
+            rows.query_row(
+                "SELECT COUNT(*) FROM workflow_steps \
+                 WHERE node_id = 'X' AND status = 'running' AND attempt = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("X's rows read")
+                == 1
+        };
+        harness.wait_until(running).await;
+        harness.restart(Vec::new()).await;
+        harness
+            .wait_until(|rows| run_status(rows) == "failed")
+            .await;
+        resume(&harness, None)
+            .await
+            .expect("the parked run resumes");
+        let resumed = harness
+            .events()
+            .into_iter()
+            .filter(|(_, event_type, ..)| event_type == "workflow.run.resumed")
+            .map(|(.., payload)| payload["epoch"].clone())
+            .next_back();
+        assert_eq!(
+            resumed,
+            Some(json!(pass)),
+            "the Resume opens execution {pass}"
+        );
+    }
+    harness
+        .wait_until(|rows| run_status(rows) == "succeeded")
+        .await;
+    assert_eq!(
+        step_column(&harness.rows, "D", "status").as_deref(),
+        Some("succeeded")
+    );
+    let passed: i64 = harness
+        .rows
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_steps WHERE node_id = 'Y' AND status = 'succeeded'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("Y's rows read");
+    assert_eq!(passed, 2, "each batch passes through the body once");
+    assert_rebuilds(&harness).await;
+}
+
+/// A step waiting on a person's reply keeps its wait across the restart without asking again,
+/// and the reply lands on the new loop and ends the run. Mutations: the reattach's open question
+/// read as gone (the restart records the wait not taken back); the waiting step crashed by the
+/// sweep (`A` fails).
+#[tokio::test]
+async fn a_waiting_step_keeps_its_wait_across_the_restart() {
+    let mut harness = Harness::new(None).await;
+    harness
+        .start(
+            vec![
+                node("T", "test.trigger", 0, None),
+                node("A", "test.ask", 1, None),
+            ],
+            &[edge("T", "A", 0)],
+            vec![item(json!({}))],
+            |_| {},
+        )
+        .await;
+    harness
+        .wait_until(|rows| step_column(rows, "A", "status").as_deref() == Some("waiting"))
+        .await;
+
+    harness.restart(Vec::new()).await;
+    let reply = PersonWaitAnswer::Reply(NonEmptyText::new("Yes".to_owned()).expect("a reply"));
+    let answered = harness.answer(harness.wait_id("A"), reply, None).await;
+    assert_eq!(answered.expect("the loop replies"), Ok(()));
+    harness
+        .wait_until(|rows| run_status(rows) == "succeeded")
+        .await;
+    assert_eq!(harness.asks.calls().len(), 1, "the reply is asked once");
+    assert!(
+        harness.record_lines("waitNotReattached").is_empty(),
+        "the wait is taken back"
+    );
+    assert_rebuilds(&harness).await;
+}
+
+/// The payloads of the stored events of `event_type`, read on `rows`.
+fn step_events_in(rows: &Connection, event_type: &str) -> Vec<String> {
+    let mut statement = rows
+        .prepare("SELECT payload FROM session_events WHERE type = ?1 ORDER BY sequence")
+        .expect("the test reads the events");
+    statement
+        .query_map([event_type], |row| row.get(0))
+        .expect("the events read")
+        .collect::<rusqlite::Result<_>>()
+        .expect("each event reads")
+}
+
+/// Every payload of the stored events of `event_type` on the step of `node_id`, in log order.
+fn step_events(harness: &Harness, event_type: &str, node_id: &str) -> Vec<Value> {
+    harness
+        .events()
+        .into_iter()
+        .filter(|(_, stored_type, _, payload)| {
+            stored_type == event_type && payload["nodeId"] == json!(node_id)
+        })
+        .map(|(.., payload)| payload)
+        .collect()
+}
+
+/// Waits for every turn the test has seen, then checks that a rebuild from the log writes the
+/// session's rows as the loops wrote them.
+async fn assert_rebuilds(harness: &Harness) {
+    harness.wait_for_earlier_turns().await;
+    assert_rebuild_rewrites_session_rows(&harness.rows, harness.scope.session_id.text().as_str());
+}
+
 /// Starts a run of `harness` and leaves it as `cut` says, for the restart to cut off.
 async fn cut_run(harness: &mut Harness, cut: Cut) {
     let only = |kind: &str| vec![node("T", "test.trigger", 0, None), node("A", kind, 1, None)];
@@ -442,138 +576,4 @@ async fn cut_run(harness: &mut Harness, cut: Cut) {
             harness.wait_for_earlier_turns().await;
         }
     }
-}
-
-/// A run stopped twice inside its loop's body, once per batch, parks each time, and each Resume
-/// runs the cut step again so the loop goes on to its next batch and its done branch; the second
-/// Resume opens the run's third execution, restored from the log. Mutations: the replay skipping
-/// a Resume's retries (the walk holds no live step and the run ends crashed); the loader leaving
-/// the epoch at 0 (the second Resume writes epoch 1).
-#[tokio::test]
-async fn a_run_stopped_inside_its_loop_body_goes_on_with_its_batches() {
-    let mut harness = Harness::new(None).await;
-    let loop_body: WorkflowEdge = serde_json::from_value(json!({
-        "id": "L-X", "source": "L", "sourceHandle": "outputs/main/1",
-        "target": "X", "targetHandle": "inputs/main/0",
-    }))
-    .expect("the loop's body edge reads");
-    harness
-        .start(
-            vec![
-                node("T", "test.trigger", 0, None),
-                node("L", "test.batches", 1, None),
-                node("X", "test.hangsFirst", 2, None),
-                node("Y", "test.step", 3, None),
-                node("D", "test.step", 4, None),
-            ],
-            &[
-                edge("T", "L", 0),
-                loop_body,
-                edge("X", "Y", 0),
-                edge("Y", "L", 0),
-                edge("L", "D", 0),
-            ],
-            vec![item(json!({
-                "batches": [{ "hang": true, "batch": 1 }, { "hang": true, "batch": 2 }],
-            }))],
-            |_| {},
-        )
-        .await;
-    for pass in 1..=2 {
-        let running = move |rows: &Connection| {
-            rows.query_row(
-                "SELECT COUNT(*) FROM workflow_steps \
-                 WHERE node_id = 'X' AND status = 'running' AND attempt = 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .expect("X's rows read")
-                == 1
-        };
-        harness.wait_until(running).await;
-        harness.restart(Vec::new()).await;
-        harness
-            .wait_until(|rows| run_status(rows) == "failed")
-            .await;
-        resume(&harness, None)
-            .await
-            .expect("the parked run resumes");
-        let resumed = harness
-            .events()
-            .into_iter()
-            .filter(|(_, event_type, ..)| event_type == "workflow.run.resumed")
-            .map(|(.., payload)| payload["epoch"].clone())
-            .next_back();
-        assert_eq!(
-            resumed,
-            Some(json!(pass)),
-            "the Resume opens execution {pass}"
-        );
-    }
-    harness
-        .wait_until(|rows| run_status(rows) == "succeeded")
-        .await;
-    assert_eq!(
-        step_column(&harness.rows, "D", "status").as_deref(),
-        Some("succeeded")
-    );
-    let passed: i64 = harness
-        .rows
-        .query_row(
-            "SELECT COUNT(*) FROM workflow_steps WHERE node_id = 'Y' AND status = 'succeeded'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("Y's rows read");
-    assert_eq!(passed, 2, "each batch passes through the body once");
-    assert_rebuilds(&harness).await;
-}
-
-/// A step waiting on a person's reply keeps its wait across the restart without asking again,
-/// and the reply lands on the new loop and ends the run. Mutations: the reattach's open question
-/// read as gone (the restart records the wait not taken back); the waiting step crashed by the
-/// sweep (`A` fails).
-#[tokio::test]
-async fn a_waiting_step_keeps_its_wait_across_the_restart() {
-    let mut harness = Harness::new(None).await;
-    harness
-        .start(
-            vec![
-                node("T", "test.trigger", 0, None),
-                node("A", "test.ask", 1, None),
-            ],
-            &[edge("T", "A", 0)],
-            vec![item(json!({}))],
-            |_| {},
-        )
-        .await;
-    harness
-        .wait_until(|rows| step_column(rows, "A", "status").as_deref() == Some("waiting"))
-        .await;
-
-    harness.restart(Vec::new()).await;
-    let reply = PersonWaitAnswer::Reply(NonEmptyText::new("Yes".to_owned()).expect("a reply"));
-    let answered = harness.answer(harness.wait_id("A"), reply, None).await;
-    assert_eq!(answered.expect("the loop replies"), Ok(()));
-    harness
-        .wait_until(|rows| run_status(rows) == "succeeded")
-        .await;
-    assert_eq!(harness.asks.calls().len(), 1, "the reply is asked once");
-    assert!(
-        harness.record_lines("waitNotReattached").is_empty(),
-        "the wait is taken back"
-    );
-    assert_rebuilds(&harness).await;
-}
-
-/// The payloads of the stored events of `event_type`, read on `rows`.
-fn step_events_in(rows: &Connection, event_type: &str) -> Vec<String> {
-    let mut statement = rows
-        .prepare("SELECT payload FROM session_events WHERE type = ?1 ORDER BY sequence")
-        .expect("the test reads the events");
-    statement
-        .query_map([event_type], |row| row.get(0))
-        .expect("the events read")
-        .collect::<rusqlite::Result<_>>()
-        .expect("each event reads")
 }

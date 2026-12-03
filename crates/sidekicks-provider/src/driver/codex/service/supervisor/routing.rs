@@ -74,68 +74,6 @@ pub(super) struct CodexServiceRouting {
     pub(super) running_turns: CodexRunningTurns,
 }
 
-impl CodexServiceRouting {
-    /// Starts a connection to `process`: a redial of the process the reading is of keeps its
-    /// reports and config warnings, and any other begins them again. Answers the attached
-    /// sessions owed the new reading's start, none for the redial.
-    pub(super) fn start_connection(&mut self, process: Option<ProcessRecord>) -> Vec<SessionId> {
-        let attached: Vec<SessionId> = self.sessions.keys().copied().collect();
-        let Some(owed) = self.config_warnings.start_connection(process, &attached) else {
-            return Vec::new();
-        };
-        self.reports = OnceReportedDiagnostics::default();
-        owed
-    }
-
-    /// Sends a session's frames to `sender` from now on.
-    pub(super) fn attach(&mut self, sender: CodexSessionInboundSender) {
-        self.sessions.insert(sender.session_id(), sender);
-    }
-
-    /// Stops sending a session its frames, keeping the warnings it was told for its next attach;
-    /// answers whether it was attached.
-    pub(super) fn detach(&mut self, session_id: &SessionId) -> bool {
-        self.sessions.remove(session_id).is_some()
-    }
-
-    /// The queue of one session, when it is attached.
-    pub(super) fn session(&self, session_id: &SessionId) -> Option<&CodexSessionInboundSender> {
-        self.sessions.get(session_id)
-    }
-
-    /// The queue of every session attached.
-    pub(super) fn attached(&self) -> Vec<CodexSessionInboundSender> {
-        self.sessions.values().cloned().collect()
-    }
-
-    /// Waits on `thread_id`'s unload.
-    pub(super) fn wait_for_closed(&mut self, thread_id: String) -> oneshot::Receiver<()> {
-        let (closed, receiver) = oneshot::channel();
-        let waiters = self.closed_waiters.entry(thread_id).or_default();
-        waiters.retain(|waiter| !waiter.is_closed());
-        waiters.push(closed);
-        receiver
-    }
-
-    /// Settles the waits on one conversation, or on every one when `thread_id` is `None`, and ends
-    /// its running turn: the end of a connection unloads every conversation on it.
-    pub(super) fn settle_closed(&mut self, thread_id: Option<&str>) {
-        self.running_turns.end(thread_id);
-        let waiters: Vec<oneshot::Sender<()>> = match thread_id {
-            Some(thread_id) => self.closed_waiters.remove(thread_id).unwrap_or_default(),
-            None => self
-                .closed_waiters
-                .drain()
-                .flat_map(|(_, waiters)| waiters)
-                .collect(),
-        };
-        for waiter in waiters {
-            // A wait no one holds any more needs no answer.
-            let _unheard = waiter.send(());
-        }
-    }
-}
-
 // The members of a frame's params the routing reads: those naming its conversation, `threadId`,
 // and `thread.id` on `thread/started`, and an item frame's `item`, each kept raw so one of another
 // type reads as none.
@@ -198,23 +136,12 @@ pub(crate) struct CodexFrameThreads {
     pub(crate) spawned_helpers: Vec<CodexSpawnedHelper>,
 }
 
-fn read_frame_conversation(params: &RawValue) -> Option<FrameConversation> {
-    crate::driver::codex::transport::connection::read_codex_object(params.get())
-}
-
-// The conversation a read frame names.
-fn frame_thread_id(method: &str, conversation: FrameConversation) -> Option<String> {
-    if method == CODEX_THREAD_STARTED_METHOD {
-        return conversation
-            .thread?
-            .id
-            .as_deref()
-            .and_then(read_codex_given_text);
-    }
-    conversation
-        .thread_id
-        .as_deref()
-        .and_then(read_codex_given_text)
+/// Whether a frame belongs to one session or every session on the service.
+enum FrameAudience {
+    /// The sessions the routing found.
+    Sessions(Vec<SessionId>),
+    /// No session.
+    Nobody,
 }
 
 /// The conversation a frame names: `thread.id` on `thread/started`, `threadId` otherwise; `None`
@@ -255,99 +182,66 @@ pub(crate) fn read_codex_frame_threads(method: &str, params: &RawValue) -> Codex
     }
 }
 
-// The helpers a spawn item names; `is_completed` when it rides `item/completed`, the only frame
-// v1's names its receivers on. Any other item names none.
-fn read_spawned_helpers(is_completed: bool, item: &RawValue) -> Vec<CodexSpawnedHelper> {
-    let Some(item) =
-        crate::driver::codex::transport::connection::read_codex_object::<SpawnItem>(item.get())
-    else {
-        return Vec::new();
-    };
-    let call_id = item.id.as_deref().and_then(read_codex_given_text);
-    let model = item.model.as_deref().and_then(read_codex_given_text);
-    let reasoning_effort = item
-        .reasoning_effort
-        .as_deref()
-        .and_then(read_codex_given_text);
-    match item
-        .item_type
-        .as_deref()
-        .and_then(read_codex_given_text)
-        .as_deref()
-    {
-        Some(CODEX_SUB_AGENT_ACTIVITY_ITEM_TYPE)
-            if item
-                .kind
-                .as_deref()
-                .and_then(read_codex_given_text)
-                .as_deref()
-                == Some(CODEX_SPAWNED_ACTIVITY_KIND) =>
-        {
-            item.agent_thread_id
-                .as_deref()
-                .and_then(read_codex_given_text)
-                .map(|thread_id| {
-                    let provider_path = item.agent_path.as_deref().and_then(read_codex_given_text);
-                    // The item carries no ask, so the head reads the task name instead.
-                    let ask = provider_path.as_deref().map(word_task_name);
-                    CodexSpawnedHelper {
-                        thread_id,
-                        call_id,
-                        provider_path,
-                        ask,
-                        model,
-                        reasoning_effort,
-                    }
-                })
-                .into_iter()
-                .collect()
-        }
-        Some(CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE)
-            if is_completed
-                && item
-                    .tool
-                    .as_deref()
-                    .and_then(read_codex_given_text)
-                    .as_deref()
-                    == Some(CODEX_SPAWN_AGENT_TOOL) =>
-        {
-            let receivers = item
-                .receiver_thread_ids
-                .and_then(|ids| serde_json::from_str::<Vec<Box<RawValue>>>(ids.get()).ok())
-                .unwrap_or_default();
-            let ask = item.prompt.as_deref().and_then(read_codex_given_text);
-            receivers
-                .iter()
-                .filter_map(|receiver| read_codex_given_text(receiver))
-                .map(|thread_id| CodexSpawnedHelper {
-                    thread_id,
-                    call_id: call_id.clone(),
-                    provider_path: None,
-                    ask: ask.clone(),
-                    model: model.clone(),
-                    reasoning_effort: reasoning_effort.clone(),
-                })
-                .collect()
-        }
-        Some(_) | None => Vec::new(),
+impl CodexServiceRouting {
+    /// Starts a connection to `process`: a redial of the process the reading is of keeps its
+    /// reports and config warnings, and any other begins them again. Answers the attached
+    /// sessions owed the new reading's start, none for the redial.
+    pub(super) fn start_connection(&mut self, process: Option<ProcessRecord>) -> Vec<SessionId> {
+        let attached: Vec<SessionId> = self.sessions.keys().copied().collect();
+        let Some(owed) = self.config_warnings.start_connection(process, &attached) else {
+            return Vec::new();
+        };
+        self.reports = OnceReportedDiagnostics::default();
+        owed
     }
-}
 
-// The task name a helper's path ends in, as words: `/root/fix_parser` reads `Fix parser`.
-fn word_task_name(provider_path: &str) -> String {
-    let task_name = provider_path
-        .rsplit('/')
-        .find(|segment| !segment.trim().is_empty())
-        .unwrap_or(provider_path);
-    compose_sentence_case_words(task_name)
-}
+    /// Sends a session's frames to `sender` from now on.
+    pub(super) fn attach(&mut self, sender: CodexSessionInboundSender) {
+        self.sessions.insert(sender.session_id(), sender);
+    }
 
-/// Whether a frame belongs to one session or every session on the service.
-enum FrameAudience {
-    /// The sessions the routing found.
-    Sessions(Vec<SessionId>),
-    /// No session.
-    Nobody,
+    /// Stops sending a session its frames, keeping the warnings it was told for its next attach;
+    /// answers whether it was attached.
+    pub(super) fn detach(&mut self, session_id: &SessionId) -> bool {
+        self.sessions.remove(session_id).is_some()
+    }
+
+    /// The queue of one session, when it is attached.
+    pub(super) fn session(&self, session_id: &SessionId) -> Option<&CodexSessionInboundSender> {
+        self.sessions.get(session_id)
+    }
+
+    /// The queue of every session attached.
+    pub(super) fn attached(&self) -> Vec<CodexSessionInboundSender> {
+        self.sessions.values().cloned().collect()
+    }
+
+    /// Waits on `thread_id`'s unload.
+    pub(super) fn wait_for_closed(&mut self, thread_id: String) -> oneshot::Receiver<()> {
+        let (closed, receiver) = oneshot::channel();
+        let waiters = self.closed_waiters.entry(thread_id).or_default();
+        waiters.retain(|waiter| !waiter.is_closed());
+        waiters.push(closed);
+        receiver
+    }
+
+    /// Settles the waits on one conversation, or on every one when `thread_id` is `None`, and ends
+    /// its running turn: the end of a connection unloads every conversation on it.
+    pub(super) fn settle_closed(&mut self, thread_id: Option<&str>) {
+        self.running_turns.end(thread_id);
+        let waiters: Vec<oneshot::Sender<()>> = match thread_id {
+            Some(thread_id) => self.closed_waiters.remove(thread_id).unwrap_or_default(),
+            None => self
+                .closed_waiters
+                .drain()
+                .flat_map(|(_, waiters)| waiters)
+                .collect(),
+        };
+        for waiter in waiters {
+            // A wait no one holds any more needs no answer.
+            let _unheard = waiter.send(());
+        }
+    }
 }
 
 impl CodexService {
@@ -620,6 +514,112 @@ impl CodexService {
             params.to_owned(),
         );
     }
+}
+
+fn read_frame_conversation(params: &RawValue) -> Option<FrameConversation> {
+    crate::driver::codex::transport::connection::read_codex_object(params.get())
+}
+
+// The conversation a read frame names.
+fn frame_thread_id(method: &str, conversation: FrameConversation) -> Option<String> {
+    if method == CODEX_THREAD_STARTED_METHOD {
+        return conversation
+            .thread?
+            .id
+            .as_deref()
+            .and_then(read_codex_given_text);
+    }
+    conversation
+        .thread_id
+        .as_deref()
+        .and_then(read_codex_given_text)
+}
+
+// The helpers a spawn item names; `is_completed` when it rides `item/completed`, the only frame
+// v1's names its receivers on. Any other item names none.
+fn read_spawned_helpers(is_completed: bool, item: &RawValue) -> Vec<CodexSpawnedHelper> {
+    let Some(item) =
+        crate::driver::codex::transport::connection::read_codex_object::<SpawnItem>(item.get())
+    else {
+        return Vec::new();
+    };
+    let call_id = item.id.as_deref().and_then(read_codex_given_text);
+    let model = item.model.as_deref().and_then(read_codex_given_text);
+    let reasoning_effort = item
+        .reasoning_effort
+        .as_deref()
+        .and_then(read_codex_given_text);
+    match item
+        .item_type
+        .as_deref()
+        .and_then(read_codex_given_text)
+        .as_deref()
+    {
+        Some(CODEX_SUB_AGENT_ACTIVITY_ITEM_TYPE)
+            if item
+                .kind
+                .as_deref()
+                .and_then(read_codex_given_text)
+                .as_deref()
+                == Some(CODEX_SPAWNED_ACTIVITY_KIND) =>
+        {
+            item.agent_thread_id
+                .as_deref()
+                .and_then(read_codex_given_text)
+                .map(|thread_id| {
+                    let provider_path = item.agent_path.as_deref().and_then(read_codex_given_text);
+                    // The item carries no ask, so the head reads the task name instead.
+                    let ask = provider_path.as_deref().map(word_task_name);
+                    CodexSpawnedHelper {
+                        thread_id,
+                        call_id,
+                        provider_path,
+                        ask,
+                        model,
+                        reasoning_effort,
+                    }
+                })
+                .into_iter()
+                .collect()
+        }
+        Some(CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE)
+            if is_completed
+                && item
+                    .tool
+                    .as_deref()
+                    .and_then(read_codex_given_text)
+                    .as_deref()
+                    == Some(CODEX_SPAWN_AGENT_TOOL) =>
+        {
+            let receivers = item
+                .receiver_thread_ids
+                .and_then(|ids| serde_json::from_str::<Vec<Box<RawValue>>>(ids.get()).ok())
+                .unwrap_or_default();
+            let ask = item.prompt.as_deref().and_then(read_codex_given_text);
+            receivers
+                .iter()
+                .filter_map(|receiver| read_codex_given_text(receiver))
+                .map(|thread_id| CodexSpawnedHelper {
+                    thread_id,
+                    call_id: call_id.clone(),
+                    provider_path: None,
+                    ask: ask.clone(),
+                    model: model.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
+                })
+                .collect()
+        }
+        Some(_) | None => Vec::new(),
+    }
+}
+
+// The task name a helper's path ends in, as words: `/root/fix_parser` reads `Fix parser`.
+fn word_task_name(provider_path: &str) -> String {
+    let task_name = provider_path
+        .rsplit('/')
+        .find(|segment| !segment.trim().is_empty())
+        .unwrap_or(provider_path);
+    compose_sentence_case_words(task_name)
 }
 
 // Queues a frame for one session under `routing`, the frame dropped when the session is not

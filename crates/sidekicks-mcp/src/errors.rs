@@ -198,23 +198,6 @@ pub enum McpRefusal {
 
 const _: () = assert!(size_of::<McpRefusal>() <= 64);
 
-// The binding store refusal's message: a lost receipt key left the change unconfirmed, and any
-// other cause leaves the store unusable.
-fn binding_store_words(cause: Option<&McpBindingStoreUnavailableCause>) -> &'static str {
-    match cause {
-        Some(McpBindingStoreUnavailableCause::ReceiptKey(McpReceiptKeyCause::ReceiptKeyLost)) => {
-            "The change was not confirmed."
-        }
-        Some(
-            McpBindingStoreUnavailableCause::AddressKey(_)
-            | McpBindingStoreUnavailableCause::Keychain(_),
-        )
-        | None => {
-            "the MCP binding store cannot be reached, so no MCP change can be made until it can"
-        }
-    }
-}
-
 /// Why an `mcp.server.signIn` launch opened no browser: an `mcp.*` refusal, or a provider's own
 /// flow that failed before the browser opened for a cause its driver names, answered as the
 /// driver's error is.
@@ -377,4 +360,21 @@ fn config_file_invalid_fields(details: McpConfigFileInvalid) -> Map<String, Valu
         server_name: key.server_name,
         config_files: details.config_files,
     })
+}
+
+// The binding store refusal's message: a lost receipt key left the change unconfirmed, and any
+// other cause leaves the store unusable.
+fn binding_store_words(cause: Option<&McpBindingStoreUnavailableCause>) -> &'static str {
+    match cause {
+        Some(McpBindingStoreUnavailableCause::ReceiptKey(McpReceiptKeyCause::ReceiptKeyLost)) => {
+            "The change was not confirmed."
+        }
+        Some(
+            McpBindingStoreUnavailableCause::AddressKey(_)
+            | McpBindingStoreUnavailableCause::Keychain(_),
+        )
+        | None => {
+            "the MCP binding store cannot be reached, so no MCP change can be made until it can"
+        }
+    }
 }

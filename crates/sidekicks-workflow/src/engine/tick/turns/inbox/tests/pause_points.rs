@@ -12,20 +12,6 @@ use super::{approval, stored_deadline, wall_instant};
 use crate::engine::ports::WorkflowRunSnapshotPointRequest;
 use crate::engine::tick::turns::tests::harness::ports::OrderedCall;
 use crate::engine::tick::turns::tests::harness::{Harness, QUIET, edge, item, node, step_column};
-/// The order log's line for pause `pause_number` of the first execution of the run of `harness`.
-fn pause_point(harness: &Harness, pause_number: u64) -> OrderedCall {
-    OrderedCall::Point(WorkflowRunSnapshotPointRequest {
-        session_id: harness.scope.session_id,
-        workflow_run_id: harness.scope.run_id,
-        point: WorkflowRunSnapshotPoint::Pause {
-            epoch: WorkflowRunEpoch(SafeInt::ZERO),
-            pause_number: WorkflowRunPauseNumber(
-                SafeInt::new(pause_number).expect("the test's pause number"),
-            ),
-        },
-    })
-}
-
 /// A pausing run's answer and its deadline both wait for its point, and the turn the point's end
 /// opens takes the answer first: an answer that came before its wait's deadline still wins.
 /// Kills: the deadline's report not held (`P` reads `failed` in the window); held reports
@@ -73,4 +59,17 @@ async fn a_held_answer_wins_over_its_held_deadline() {
 
     assert_eq!(answered, Ok(Ok(())));
     assert_eq!(harness.status("P").as_deref(), Some("succeeded"));
+}
+/// The order log's line for pause `pause_number` of the first execution of the run of `harness`.
+fn pause_point(harness: &Harness, pause_number: u64) -> OrderedCall {
+    OrderedCall::Point(WorkflowRunSnapshotPointRequest {
+        session_id: harness.scope.session_id,
+        workflow_run_id: harness.scope.run_id,
+        point: WorkflowRunSnapshotPoint::Pause {
+            epoch: WorkflowRunEpoch(SafeInt::ZERO),
+            pause_number: WorkflowRunPauseNumber(
+                SafeInt::new(pause_number).expect("the test's pause number"),
+            ),
+        },
+    })
 }

@@ -79,17 +79,6 @@ enum CodexLaunchWork {
     ReadRollouts(CodexLaunchRollouts),
 }
 
-impl CodexLaunchWork {
-    // The response the work carries, which a work no task runs is charged by; a retry carries
-    // none, since its launch keeps what it retries and charges it as it closes.
-    fn into_responses(self) -> Vec<CodexCompletedResponse> {
-        match self {
-            Self::Place { response, .. } | Self::FileCopy { response, .. } => vec![*response],
-            Self::Retry { .. } | Self::ReadRollouts(_) => Vec::new(),
-        }
-    }
-}
-
 // A launch's work queue, its placement state, whose drop ends the queue, and its charge.
 struct CodexLaunchWorker {
     launch: Weak<Mutex<CodexLaunchPlacement>>,
@@ -103,6 +92,12 @@ pub(crate) struct CodexExportDrain {
     pub(super) register: Weak<CodexExports>,
     pub(super) items: mpsc::Receiver<CodexExportItem>,
     pub(super) stop: CancellationToken,
+}
+
+// What wakes a launch's task: its next work, or its rollout fallback falling due.
+enum CodexLaunchEvent {
+    Work(Option<CodexLaunchWork>),
+    FallbackDue(CodexFallbackDue),
 }
 
 impl CodexExportDrain {
@@ -279,10 +274,40 @@ impl CodexExportDrain {
     }
 }
 
-// What wakes a launch's task: its next work, or its rollout fallback falling due.
-enum CodexLaunchEvent {
-    Work(Option<CodexLaunchWork>),
-    FallbackDue(CodexFallbackDue),
+/// Pushes `exported`, one hand-over, onto `session_id`'s queue on `service` as one item, which the
+/// session prices together and charges what it cannot file of at its own region. A hand-over no
+/// session takes is handed back and charged through `charge`, the launch's that read it, at once,
+/// each response with its own sighting, an export's, its rollout line's or its search's. An empty
+/// one pushes nothing.
+pub(crate) fn push_exported_responses(
+    service: &CodexService,
+    session_id: SessionId,
+    exported: Vec<CodexExportedResponse>,
+    charge: &CodexLaunchCharge,
+) {
+    if exported.is_empty() {
+        return;
+    }
+    let pushed = service.push_session_item(
+        &session_id,
+        CodexSessionInbound::ExportedResponses(exported),
+    );
+    if let Err(untaken) = pushed
+        && let CodexSessionInbound::ExportedResponses(untaken) = *untaken
+    {
+        charge.charge_exported(untaken);
+    }
+}
+
+impl CodexLaunchWork {
+    // The response the work carries, which a work no task runs is charged by; a retry carries
+    // none, since its launch keeps what it retries and charges it as it closes.
+    fn into_responses(self) -> Vec<CodexCompletedResponse> {
+        match self {
+            Self::Place { response, .. } | Self::FileCopy { response, .. } => vec![*response],
+            Self::Retry { .. } | Self::ReadRollouts(_) => Vec::new(),
+        }
+    }
 }
 
 // Runs one launch's work in order until its queue ends or the daemon stops; each placement is
@@ -522,29 +547,4 @@ fn deliver_moved(
         rollout: None,
     };
     push_exported_responses(attached, session_id, vec![exported], charge);
-}
-
-/// Pushes `exported`, one hand-over, onto `session_id`'s queue on `service` as one item, which the
-/// session prices together and charges what it cannot file of at its own region. A hand-over no
-/// session takes is handed back and charged through `charge`, the launch's that read it, at once,
-/// each response with its own sighting, an export's, its rollout line's or its search's. An empty
-/// one pushes nothing.
-pub(crate) fn push_exported_responses(
-    service: &CodexService,
-    session_id: SessionId,
-    exported: Vec<CodexExportedResponse>,
-    charge: &CodexLaunchCharge,
-) {
-    if exported.is_empty() {
-        return;
-    }
-    let pushed = service.push_session_item(
-        &session_id,
-        CodexSessionInbound::ExportedResponses(exported),
-    );
-    if let Err(untaken) = pushed
-        && let CodexSessionInbound::ExportedResponses(untaken) = *untaken
-    {
-        charge.charge_exported(untaken);
-    }
 }

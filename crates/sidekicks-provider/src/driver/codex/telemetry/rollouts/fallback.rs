@@ -50,6 +50,10 @@ use crate::pricing::usage_files::read_usage_file_lines;
 use named_threads::CodexNamedThreads;
 use sessions_folder::{SESSIONS_FOLDER, find_rollouts, find_thread_rollout, is_rollout_of};
 
+mod named_threads;
+mod placed_threads;
+mod sessions_folder;
+
 /// How many rollout files one launch's fallback follows, and how many it keeps the offset of once
 /// let go; past the first a new file is passed over, logged, and past the second the oldest let go
 /// is forgotten, so a later stop reads it from its start, its records passed over by the usage
@@ -72,6 +76,108 @@ pub(crate) struct CodexLaunchRollouts {
     status: watch::Receiver<PublishedExportStatus>,
     times: Arc<Mutex<CodexExportTimes>>,
     wake: Arc<Notify>,
+}
+
+// The stamps of a launch's exports and how many were read, the stops they ended with where each
+// stop's reading starts, and whether the wake a waiting session asked for fired since the last
+// pass.
+struct CodexExportTimes {
+    registered_at_ms: u64,
+    newest_export_stamp_ms: Option<u64>,
+    exports_read: u64,
+    // The last stop an export ended.
+    last_ended_stop: u64,
+    // The stops an export ended that the fallback has not let go, oldest first.
+    ended_stops: VecDeque<CodexEndedStop>,
+    // The threads named since the last pass.
+    named: CodexNamedThreads,
+    is_woken: bool,
+}
+
+// A stop an export ended: where its reading starts, and the newest record of that export, the
+// last stamp a response it lost can have been logged at.
+struct CodexEndedStop {
+    stop: u64,
+    since_ms: u64,
+    newest_record_ms: u64,
+}
+
+// Where a followed file's requests are filed.
+enum CodexRolloutPlacement {
+    // Its thread is not yet known, or the walk has not reached a held thread yet; `walks` counts
+    // the walks the listing lacked it for.
+    Unplaced {
+        walks: u8,
+    },
+    // A thread `session_id` streams, each record checked against the stream's own.
+    Streamed {
+        session_id: SessionId,
+    },
+    // Below `session_thread`, which `session_id` holds, filed as `child_thread`.
+    Below {
+        session_id: SessionId,
+        session_thread: String,
+        child_thread: String,
+    },
+    // A thread reaching no held thread: never read for price.
+    Passed,
+}
+
+// One followed rollout file: what its lines told, where its next read starts, its size when last
+// seen, where its requests go, and whether its last read failed.
+struct CodexFollowedRollout {
+    file: CodexRolloutFile,
+    offset: u64,
+    size: u64,
+    placement: CodexRolloutPlacement,
+    is_read_failed: bool,
+}
+
+// Where a file's requests are filed: the session, and the placement off its stream, `None` on the
+// thread the session streams.
+#[derive(Clone)]
+struct CodexRolloutTarget {
+    session_id: SessionId,
+    placed: Option<CodexOffStreamPlacement>,
+}
+
+// What the fallback reads: from `since_ms` on, begun at a stop and kept until the newest stop it
+// began, `stop`, has ended and each file it follows is let go; `is_scanned` says a pass has looked
+// for its files.
+struct CodexReading {
+    stop: u64,
+    since_ms: u64,
+    is_scanned: bool,
+}
+
+/// Why a launch's fallback woke.
+pub(crate) enum CodexFallbackDue {
+    /// A pass is due, [`CodexRolloutFallback::next_pass`] saying which.
+    Pass,
+    /// The launch's export status is gone, after its last export was read.
+    LaunchEnded,
+}
+
+/// One launch's rollout fallback, run by the launch's own work task, which owns it: what it reads,
+/// begun at each stop the export status counts, the files it follows meanwhile, and the files it
+/// let go, oldest first, each kept as its last read left it.
+pub(crate) struct CodexRolloutFallback {
+    rollouts: CodexLaunchRollouts,
+    last_begun_stop: u64,
+    // The exports read as the last pass began.
+    exports_seen: u64,
+    reading: Option<CodexReading>,
+    // The threads named for the pass due, taken as it was found due.
+    named: CodexNamedThreads,
+    // The sessions whose settled turn the files placed on them do not show ended yet, named again
+    // at the next pass, since Codex may write a turn's end after its settle.
+    unended_settled: HashSet<SessionId>,
+    // The sessions a turn settled on while the stop was read, judged at the pass at its end.
+    unjudged_settled: HashSet<SessionId>,
+    files: HashMap<PathBuf, CodexFollowedRollout>,
+    let_go: VecDeque<(PathBuf, CodexFollowedRollout)>,
+    // The placed off-stream threads found with no rollout file, oldest first.
+    fileless: VecDeque<String>,
 }
 
 impl CodexLaunchRollouts {
@@ -135,138 +241,6 @@ impl CodexLaunchRollouts {
     }
 }
 
-// The stamps of a launch's exports and how many were read, the stops they ended with where each
-// stop's reading starts, and whether the wake a waiting session asked for fired since the last
-// pass.
-struct CodexExportTimes {
-    registered_at_ms: u64,
-    newest_export_stamp_ms: Option<u64>,
-    exports_read: u64,
-    // The last stop an export ended.
-    last_ended_stop: u64,
-    // The stops an export ended that the fallback has not let go, oldest first.
-    ended_stops: VecDeque<CodexEndedStop>,
-    // The threads named since the last pass.
-    named: CodexNamedThreads,
-    is_woken: bool,
-}
-
-// A stop an export ended: where its reading starts, and the newest record of that export, the
-// last stamp a response it lost can have been logged at.
-struct CodexEndedStop {
-    stop: u64,
-    since_ms: u64,
-    newest_record_ms: u64,
-}
-
-impl CodexExportTimes {
-    // Where a stop that begins now starts pricing: just past the newest record exported, since a
-    // record stamped as it was in its export, else at the launch's registration.
-    fn since_ms(&self) -> u64 {
-        self.newest_export_stamp_ms
-            .map_or(self.registered_at_ms, |newest_ms| newest_ms + 1)
-    }
-
-    // The stop `stop` an export ended, if one has.
-    fn ended(&self, stop: u64) -> Option<&CodexEndedStop> {
-        self.ended_stops.iter().find(|ended| ended.stop == stop)
-    }
-}
-
-// Where a followed file's requests are filed.
-enum CodexRolloutPlacement {
-    // Its thread is not yet known, or the walk has not reached a held thread yet; `walks` counts
-    // the walks the listing lacked it for.
-    Unplaced {
-        walks: u8,
-    },
-    // A thread `session_id` streams, each record checked against the stream's own.
-    Streamed {
-        session_id: SessionId,
-    },
-    // Below `session_thread`, which `session_id` holds, filed as `child_thread`.
-    Below {
-        session_id: SessionId,
-        session_thread: String,
-        child_thread: String,
-    },
-    // A thread reaching no held thread: never read for price.
-    Passed,
-}
-
-// One followed rollout file: what its lines told, where its next read starts, its size when last
-// seen, where its requests go, and whether its last read failed.
-struct CodexFollowedRollout {
-    file: CodexRolloutFile,
-    offset: u64,
-    size: u64,
-    placement: CodexRolloutPlacement,
-    is_read_failed: bool,
-}
-
-impl CodexFollowedRollout {
-    // Whether the file is still to be read past a stop's end at `ended_ms`: its thread known and
-    // not yet placed, its walks not used up, or a turn it showed live then not yet ended, whose
-    // records Codex writes before its end; a turn the file never ends is let go at the next turn
-    // the file shows begun, or with the launch.
-    fn is_followed_past(&self, ended_ms: u64) -> bool {
-        match &self.placement {
-            CodexRolloutPlacement::Unplaced { .. } => self.file.thread().is_some(),
-            CodexRolloutPlacement::Streamed { .. } | CodexRolloutPlacement::Below { .. } => {
-                self.file.has_turn_live_from(ended_ms)
-            }
-            CodexRolloutPlacement::Passed => false,
-        }
-    }
-}
-
-// Where a file's requests are filed: the session, and the placement off its stream, `None` on the
-// thread the session streams.
-#[derive(Clone)]
-struct CodexRolloutTarget {
-    session_id: SessionId,
-    placed: Option<CodexOffStreamPlacement>,
-}
-
-// What the fallback reads: from `since_ms` on, begun at a stop and kept until the newest stop it
-// began, `stop`, has ended and each file it follows is let go; `is_scanned` says a pass has looked
-// for its files.
-struct CodexReading {
-    stop: u64,
-    since_ms: u64,
-    is_scanned: bool,
-}
-
-/// Why a launch's fallback woke.
-pub(crate) enum CodexFallbackDue {
-    /// A pass is due, [`CodexRolloutFallback::next_pass`] saying which.
-    Pass,
-    /// The launch's export status is gone, after its last export was read.
-    LaunchEnded,
-}
-
-/// One launch's rollout fallback, run by the launch's own work task, which owns it: what it reads,
-/// begun at each stop the export status counts, the files it follows meanwhile, and the files it
-/// let go, oldest first, each kept as its last read left it.
-pub(crate) struct CodexRolloutFallback {
-    rollouts: CodexLaunchRollouts,
-    last_begun_stop: u64,
-    // The exports read as the last pass began.
-    exports_seen: u64,
-    reading: Option<CodexReading>,
-    // The threads named for the pass due, taken as it was found due.
-    named: CodexNamedThreads,
-    // The sessions whose settled turn the files placed on them do not show ended yet, named again
-    // at the next pass, since Codex may write a turn's end after its settle.
-    unended_settled: HashSet<SessionId>,
-    // The sessions a turn settled on while the stop was read, judged at the pass at its end.
-    unjudged_settled: HashSet<SessionId>,
-    files: HashMap<PathBuf, CodexFollowedRollout>,
-    let_go: VecDeque<(PathBuf, CodexFollowedRollout)>,
-    // The placed off-stream threads found with no rollout file, oldest first.
-    fileless: VecDeque<String>,
-}
-
 impl CodexRolloutFallback {
     /// A fallback over `rollouts`, which begins at the first stop [`Self::next_pass`] finds.
     pub(crate) fn new(rollouts: CodexLaunchRollouts) -> Self {
@@ -306,20 +280,6 @@ impl CodexRolloutFallback {
                 () = wake.notified() => {}
             }
         }
-    }
-
-    // Whether a stop the fallback has not begun is counted, or an export was read or a thread
-    // named since the last pass while it reads.
-    fn is_pass_due(&mut self) -> bool {
-        let stops = self.rollouts.status.borrow_and_update().stops;
-        let is_read_due = self.reading.is_some() && self.is_named_since();
-        stops > self.last_begun_stop || is_read_due
-    }
-
-    // Whether an export was read, a thread named or the wake fired since the last pass.
-    fn is_named_since(&self) -> bool {
-        let times = lock(&self.rollouts.times);
-        times.exports_read > self.exports_seen || !times.named.is_empty() || times.is_woken
     }
 
     /// Moves on to the next pass due, answering whether one is: the stops counted since the last
@@ -363,16 +323,6 @@ impl CodexRolloutFallback {
             return true;
         }
         false
-    }
-
-    // Stops reading once every file it followed was let go: the stops ended up to the one read go.
-    fn stop_reading(&mut self) {
-        let Some(reading) = self.reading.take() else {
-            return;
-        };
-        lock(&self.rollouts.times)
-            .ended_stops
-            .retain(|ended| ended.stop > reading.stop);
     }
 
     /// One pass over `service`'s rollout files. Until the stop read has ended, and once as it is
@@ -499,6 +449,30 @@ impl CodexRolloutFallback {
         self.publish_unreadable();
     }
 
+    // Whether a stop the fallback has not begun is counted, or an export was read or a thread
+    // named since the last pass while it reads.
+    fn is_pass_due(&mut self) -> bool {
+        let stops = self.rollouts.status.borrow_and_update().stops;
+        let is_read_due = self.reading.is_some() && self.is_named_since();
+        stops > self.last_begun_stop || is_read_due
+    }
+
+    // Whether an export was read, a thread named or the wake fired since the last pass.
+    fn is_named_since(&self) -> bool {
+        let times = lock(&self.rollouts.times);
+        times.exports_read > self.exports_seen || !times.named.is_empty() || times.is_woken
+    }
+
+    // Stops reading once every file it followed was let go: the stops ended up to the one read go.
+    fn stop_reading(&mut self) {
+        let Some(reading) = self.reading.take() else {
+            return;
+        };
+        lock(&self.rollouts.times)
+            .ended_stops
+            .retain(|ended| ended.stop > reading.stop);
+    }
+
     // The sessions a turn settled on that this pass judges against the stop's end, named on `named`
     // with those still waiting on their turn's end: the ones settled since the last pass and, once
     // `is_ended`, the ones settled while the stop was read, which wait unjudged until then.
@@ -612,6 +586,36 @@ impl CodexRolloutFallback {
             .collect();
         names.sort();
         tracker.publish_unreadable_files(names);
+    }
+}
+
+impl CodexFollowedRollout {
+    // Whether the file is still to be read past a stop's end at `ended_ms`: its thread known and
+    // not yet placed, its walks not used up, or a turn it showed live then not yet ended, whose
+    // records Codex writes before its end; a turn the file never ends is let go at the next turn
+    // the file shows begun, or with the launch.
+    fn is_followed_past(&self, ended_ms: u64) -> bool {
+        match &self.placement {
+            CodexRolloutPlacement::Unplaced { .. } => self.file.thread().is_some(),
+            CodexRolloutPlacement::Streamed { .. } | CodexRolloutPlacement::Below { .. } => {
+                self.file.has_turn_live_from(ended_ms)
+            }
+            CodexRolloutPlacement::Passed => false,
+        }
+    }
+}
+
+impl CodexExportTimes {
+    // Where a stop that begins now starts pricing: just past the newest record exported, since a
+    // record stamped as it was in its export, else at the launch's registration.
+    fn since_ms(&self) -> u64 {
+        self.newest_export_stamp_ms
+            .map_or(self.registered_at_ms, |newest_ms| newest_ms + 1)
+    }
+
+    // The stop `stop` an export ended, if one has.
+    fn ended(&self, stop: u64) -> Option<&CodexEndedStop> {
+        self.ended_stops.iter().find(|ended| ended.stop == stop)
     }
 }
 
@@ -865,8 +869,5 @@ async fn place(
     }
 }
 
-mod named_threads;
-mod placed_threads;
-mod sessions_folder;
 #[cfg(test)]
 mod tests;

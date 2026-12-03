@@ -56,23 +56,6 @@ struct ExecUsage {
     reasoning_output_tokens: Option<u64>,
 }
 
-impl From<ExecUsage> for UsageAxisCounts {
-    // Codex totals a turn as its input and output, the cache inside the input.
-    fn from(usage: ExecUsage) -> Self {
-        Self {
-            input: usage.input_tokens,
-            cached_input: usage.cached_input_tokens,
-            cache_write_input: usage.cache_write_input_tokens,
-            output: usage.output_tokens,
-            reasoning_output: usage.reasoning_output_tokens,
-            total: usage
-                .input_tokens
-                .zip(usage.output_tokens)
-                .and_then(|(input, output)| input.checked_add(output)),
-        }
-    }
-}
-
 /// The turn's end in what `codex exec --json` printed: `turn.completed` on the thread the
 /// `thread.started` before it named, or `turn.failed`; `None` where it printed no end, a
 /// `turn.completed` before any thread's start among them. A line that is no event is passed over.
@@ -96,4 +79,21 @@ pub(crate) fn read_exec_turn(printed: &str) -> Option<ExecTurnEnd> {
         }
     }
     None
+}
+
+impl From<ExecUsage> for UsageAxisCounts {
+    // Codex totals a turn as its input and output, the cache inside the input.
+    fn from(usage: ExecUsage) -> Self {
+        Self {
+            input: usage.input_tokens,
+            cached_input: usage.cached_input_tokens,
+            cache_write_input: usage.cache_write_input_tokens,
+            output: usage.output_tokens,
+            reasoning_output: usage.reasoning_output_tokens,
+            total: usage
+                .input_tokens
+                .zip(usage.output_tokens)
+                .and_then(|(input, output)| input.checked_add(output)),
+        }
+    }
 }

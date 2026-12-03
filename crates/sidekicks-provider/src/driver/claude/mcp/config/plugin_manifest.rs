@@ -26,13 +26,13 @@ static DEPENDENCY_PART: LazyLock<Regex> = LazyLock::new(|| {
 /// The suffixes an MCP bundle's path or address ends with.
 const BUNDLE_SUFFIXES: [&str; 2] = [".mcpb", ".dxt"];
 
-/// A member of the manifest and the check its value passes.
-type MemberCheck = (&'static str, fn(&Value) -> bool);
-
 /// A `userConfig` key, which becomes a variable name.
 static USER_CONFIG_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("the option key pattern compiles")
 });
+
+/// A member of the manifest and the check its value passes.
+type MemberCheck = (&'static str, fn(&Value) -> bool);
 
 /// The plugin name `manifest`, the object a plugin's `plugin.json` holds, gives where Claude Code
 /// would load the plugin; else the first member it refuses, by its name.

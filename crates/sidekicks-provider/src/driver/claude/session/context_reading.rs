@@ -154,17 +154,6 @@ struct ClaudeSessionReads {
     mid_turn_message: Option<(String, UsageAxisCounts)>,
 }
 
-impl ClaudeSessionReads {
-    // Keeps `run` for the next read, once.
-    fn wait_for_read(&mut self, run: Option<ClaudeBoundRun>) {
-        if let Some(run) = run
-            && !self.waiting_runs.contains(&run)
-        {
-            self.waiting_runs.push(run);
-        }
-    }
-}
-
 /// Every live session's context reads, the latest of each, and where they go.
 pub(crate) struct ClaudeContextReadings {
     publisher: Arc<PortRegistration<Arc<dyn ContextReadingPublisher>>>,
@@ -395,6 +384,17 @@ impl ClaudeContextReadings {
             let _filed =
                 deliver_in_session_order(&*self.dispatch, &self.streams, live.session_id, delivery)
                     .await;
+        }
+    }
+}
+
+impl ClaudeSessionReads {
+    // Keeps `run` for the next read, once.
+    fn wait_for_read(&mut self, run: Option<ClaudeBoundRun>) {
+        if let Some(run) = run
+            && !self.waiting_runs.contains(&run)
+        {
+            self.waiting_runs.push(run);
         }
     }
 }

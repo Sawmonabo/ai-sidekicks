@@ -30,17 +30,6 @@ pub(super) struct RoutedMessage<'line> {
     pub(super) error: Option<RefusedRequest>,
 }
 
-impl<'line> RoutedMessage<'line> {
-    /// `line` read as one message; `None` for a line that is no JSON object.
-    pub(super) fn read(line: &'line str) -> Option<Self> {
-        // A struct also reads from a JSON array, which no message is.
-        if !line.trim_start().starts_with('{') {
-            return None;
-        }
-        serde_json::from_str(line).ok()
-    }
-}
-
 /// A message's id and method alone, read where the members the relay routes by do not read.
 #[derive(Deserialize)]
 pub(super) struct MessageHead<'line> {
@@ -50,16 +39,6 @@ pub(super) struct MessageHead<'line> {
     /// The request's method.
     #[serde(borrow, default)]
     pub(super) method: Option<Cow<'line, str>>,
-}
-
-impl<'line> MessageHead<'line> {
-    /// `line`'s id and method; `None` for a line that is no JSON object or whose two do not read.
-    pub(super) fn read(line: &'line str) -> Option<Self> {
-        if !line.trim_start().starts_with('{') {
-            return None;
-        }
-        serde_json::from_str(line).ok()
-    }
 }
 
 /// The members of a message's params, or of an answer's result, the relay reads.
@@ -101,6 +80,34 @@ pub(super) struct RoutedParams<'line> {
     pub(super) resume_session_id: Option<Cow<'line, str>>,
 }
 
+/// An answer's refusal, as far as the relay reads it.
+#[derive(Deserialize)]
+pub(super) struct RefusedRequest {
+    /// The refusal in words.
+    pub(super) message: Option<String>,
+}
+
+impl<'line> RoutedMessage<'line> {
+    /// `line` read as one message; `None` for a line that is no JSON object.
+    pub(super) fn read(line: &'line str) -> Option<Self> {
+        // A struct also reads from a JSON array, which no message is.
+        if !line.trim_start().starts_with('{') {
+            return None;
+        }
+        serde_json::from_str(line).ok()
+    }
+}
+
+impl<'line> MessageHead<'line> {
+    /// `line`'s id and method; `None` for a line that is no JSON object or whose two do not read.
+    pub(super) fn read(line: &'line str) -> Option<Self> {
+        if !line.trim_start().starts_with('{') {
+            return None;
+        }
+        serde_json::from_str(line).ok()
+    }
+}
+
 impl<'line> RoutedParams<'line> {
     /// The member that names an id of `kind`, as raw JSON.
     pub(super) fn id_of(&self, kind: RelayIdKind) -> Option<&'line RawValue> {
@@ -110,13 +117,6 @@ impl<'line> RoutedParams<'line> {
             RelayIdKind::HttpRequest => self.request_id,
         }
     }
-}
-
-/// An answer's refusal, as far as the relay reads it.
-#[derive(Deserialize)]
-pub(super) struct RefusedRequest {
-    /// The refusal in words.
-    pub(super) message: Option<String>,
 }
 
 /// The text of `field`, a raw JSON value; `None` for one that is no string.

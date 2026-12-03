@@ -4,14 +4,14 @@
 use std::sync::Arc;
 
 use rstest::rstest;
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 
 use crate::driver::claude::session::permission_level::ClaudeCommandSandboxCheck;
 use crate::driver::claude::session::scripted::channel::ScriptedChannel;
 use crate::driver::claude::session::scripted::driver::{ScriptedDriver, sandbox_cannot_run};
 use crate::driver::session_control::UpdatePermissionLevelParams;
 use crate::run::posture::compose_execution_posture;
-use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 
 // A reported Sandboxed level moved through the driver sends no mode, fails the sandbox closed and
 // takes the report as the mode the process runs; where the sandbox cannot start it also tells the

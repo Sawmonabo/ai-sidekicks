@@ -28,6 +28,9 @@ use crate::caller_process::provider_hook::is_provider_hook_caller;
 use crate::caller_process::provider_services::ProviderServiceProcesses;
 use crate::protocol_negotiation::{CallerAdmission, CallerAdmissionCheck};
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_reader;
+
 /// How many signature checks run at once; each holds a blocking thread for a few milliseconds, so
 /// a burst of connections waits here instead of filling the blocking pool.
 const CONCURRENT_SIGNATURE_CHECKS: usize = 4;
@@ -189,9 +192,6 @@ impl CallerCheck {
         }
     }
 }
-
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_reader;
 
 #[cfg(test)]
 pub(crate) mod tests {

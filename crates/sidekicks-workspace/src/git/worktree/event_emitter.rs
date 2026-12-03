@@ -53,6 +53,18 @@ pub struct WorktreeEventEmitter {
     appender: SessionEventAppender,
 }
 
+/// The worktree events, each naming the one state its tree is in after it.
+#[derive(Clone, Copy, Debug)]
+enum WorktreeTransition {
+    Created,
+    Bound,
+    Dirtied,
+    Cleaned,
+    Merged,
+    Reopened,
+    Retired,
+}
+
 impl WorktreeEventEmitter {
     /// An emitter appending to `event_log` at the session events' envelope version.
     pub fn new(event_log: Arc<EventLogService>) -> Self {
@@ -216,18 +228,6 @@ impl WorktreeEventEmitter {
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
         Ok(self.appender.append(draft, linkage).await?)
     }
-}
-
-/// The worktree events, each naming the one state its tree is in after it.
-#[derive(Clone, Copy, Debug)]
-enum WorktreeTransition {
-    Created,
-    Bound,
-    Dirtied,
-    Cleaned,
-    Merged,
-    Reopened,
-    Retired,
 }
 
 impl WorktreeTransition {

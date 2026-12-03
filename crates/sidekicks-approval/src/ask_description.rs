@@ -164,6 +164,50 @@ pub(crate) async fn read_command_line<T: Send + 'static>(
         .await
 }
 
+/// Whether a standing allow may stand on an action of `category` whose rule names `subject`,
+/// whoever raised its card: never on destructive git, and never without a subject to name.
+pub(crate) fn may_allow_stand_over(category: ApprovalCategory, subject: Option<&str>) -> bool {
+    category != ApprovalCategory::DestructiveGit && subject.is_some()
+}
+
+/// What a card over `action` is about: a command whose line runs destructive git anywhere is
+/// `destructiveGit`. `reading` is as [`describe_provider_ask`] takes it.
+pub(crate) fn category_of(
+    reader: &mut ShellLineReader,
+    reading: Option<&ShellLineReading>,
+    action: &ProviderAskAction,
+) -> ApprovalCategory {
+    match action {
+        // What a line not read whole still shows of a destructive git command counts.
+        ProviderAskAction::Command { .. } => {
+            if reading.is_some_and(|reading| runs_destructive_git(reader, reading)) {
+                ApprovalCategory::DestructiveGit
+            } else {
+                ApprovalCategory::ToolExecution
+            }
+        }
+        ProviderAskAction::FileChange { .. } => ApprovalCategory::FileWrite,
+        ProviderAskAction::Network { .. } => ApprovalCategory::NetworkAccess,
+        ProviderAskAction::CommandInput { .. }
+        | ProviderAskAction::FileRead { .. }
+        | ProviderAskAction::Tool { .. } => ApprovalCategory::ToolExecution,
+    }
+}
+
+/// `text` as the wire carries a scope or a subject: no NUL, cut to the bound on a whole character,
+/// and `None` where nothing but white space is left.
+pub(crate) fn bounded_wire_text(text: &str) -> Option<ApprovalScope> {
+    let without_nul = text.replace('\0', "");
+    let bounded = cut_to_code_points(&without_nul, FILE_PATH_MAX_LEN);
+    if bounded.chars().all(is_ecmascript_whitespace) {
+        return None;
+    }
+    Some(
+        ApprovalScope::new(bounded.to_owned())
+            .expect("text with no NUL, cut to the cap and not blank is a scope"),
+    )
+}
+
 fn may_allow_stand_on(
     ask: &ProviderPermissionAsk,
     category: ApprovalCategory,
@@ -172,12 +216,6 @@ fn may_allow_stand_on(
     !ask.rule_scopes.is_empty()
         && !ask.is_provider_flagged
         && may_allow_stand_over(category, subject)
-}
-
-/// Whether a standing allow may stand on an action of `category` whose rule names `subject`,
-/// whoever raised its card: never on destructive git, and never without a subject to name.
-pub(crate) fn may_allow_stand_over(category: ApprovalCategory, subject: Option<&str>) -> bool {
-    category != ApprovalCategory::DestructiveGit && subject.is_some()
 }
 
 fn command_subject_of(command: ShellCommand<'_>) -> Option<String> {
@@ -347,30 +385,6 @@ fn is_package_name_word(word: impl WordText) -> bool {
         })
 }
 
-/// What a card over `action` is about: a command whose line runs destructive git anywhere is
-/// `destructiveGit`. `reading` is as [`describe_provider_ask`] takes it.
-pub(crate) fn category_of(
-    reader: &mut ShellLineReader,
-    reading: Option<&ShellLineReading>,
-    action: &ProviderAskAction,
-) -> ApprovalCategory {
-    match action {
-        // What a line not read whole still shows of a destructive git command counts.
-        ProviderAskAction::Command { .. } => {
-            if reading.is_some_and(|reading| runs_destructive_git(reader, reading)) {
-                ApprovalCategory::DestructiveGit
-            } else {
-                ApprovalCategory::ToolExecution
-            }
-        }
-        ProviderAskAction::FileChange { .. } => ApprovalCategory::FileWrite,
-        ProviderAskAction::Network { .. } => ApprovalCategory::NetworkAccess,
-        ProviderAskAction::CommandInput { .. }
-        | ProviderAskAction::FileRead { .. }
-        | ProviderAskAction::Tool { .. } => ApprovalCategory::ToolExecution,
-    }
-}
-
 // The target the card names in a line: the command or input whole, the files one per line, the
 // host or the tool.
 fn target_text_of(action: &ProviderAskAction) -> Cow<'_, str> {
@@ -382,20 +396,6 @@ fn target_text_of(action: &ProviderAskAction) -> Cow<'_, str> {
         ProviderAskAction::Network { host } => Cow::Borrowed(host),
         ProviderAskAction::Tool { tool_name } => Cow::Borrowed(tool_name),
     }
-}
-
-/// `text` as the wire carries a scope or a subject: no NUL, cut to the bound on a whole character,
-/// and `None` where nothing but white space is left.
-pub(crate) fn bounded_wire_text(text: &str) -> Option<ApprovalScope> {
-    let without_nul = text.replace('\0', "");
-    let bounded = cut_to_code_points(&without_nul, FILE_PATH_MAX_LEN);
-    if bounded.chars().all(is_ecmascript_whitespace) {
-        return None;
-    }
-    Some(
-        ApprovalScope::new(bounded.to_owned())
-            .expect("text with no NUL, cut to the cap and not blank is a scope"),
-    )
 }
 
 #[cfg(test)]

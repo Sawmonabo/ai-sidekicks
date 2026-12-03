@@ -31,6 +31,25 @@ use crate::session_write_refusal::refuse_call_naming_session;
 use crate::stop_intent::{StopIntent, StopIntentFile};
 use crate::test_pass::PassFixture;
 
+// How a recovery action ends.
+#[derive(Debug, PartialEq, Eq)]
+enum ActionEnd {
+    Done,
+    NotFound,
+    Refused(SessionRecoveryRefusedReason),
+}
+
+// Which session an action names.
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Healthy,
+    Unknown,
+    Unreadable,
+    UnfinishedCreate(SessionState),
+    // A session whose create never finished, whose purge then finds it left the states it takes.
+    FinishedDuringDelete,
+}
+
 // A pass leaves a session damaged mid-log beside a healthy one, a row of its run in the range
 // stored at a run version above the run's own; `Continue from here` then skips the damaged events
 // through the head under the hold it took, settles the session's run past that version, its
@@ -235,25 +254,6 @@ async fn continue_from_here_under_the_stop_intent_ends_runs_by_the_stop() {
         stop_intent.read().await,
         Some(StopIntent::Sessions(BTreeSet::from([healthy])))
     );
-}
-
-// How a recovery action ends.
-#[derive(Debug, PartialEq, Eq)]
-enum ActionEnd {
-    Done,
-    NotFound,
-    Refused(SessionRecoveryRefusedReason),
-}
-
-// Which session an action names.
-#[derive(Clone, Copy, Debug)]
-enum Target {
-    Healthy,
-    Unknown,
-    Unreadable,
-    UnfinishedCreate(SessionState),
-    // A session whose create never finished, whose purge then finds it left the states it takes.
-    FinishedDuringDelete,
 }
 
 // Killed by the two refusal reasons swapped, by a delete that purges a session before refusing

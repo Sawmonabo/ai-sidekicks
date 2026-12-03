@@ -71,22 +71,6 @@ pub(crate) struct AuditToken {
     pub(crate) val: [u32; 8],
 }
 
-impl AuditToken {
-    /// The token's bytes, as the system lays them out.
-    pub(crate) fn to_bytes(self) -> [u8; size_of::<Self>()] {
-        let mut bytes = [0; size_of::<Self>()];
-        for (chunk, word) in bytes
-            .as_chunks_mut::<{ size_of::<u32>() }>()
-            .0
-            .iter_mut()
-            .zip(self.val)
-        {
-            *chunk = word.to_ne_bytes();
-        }
-        bytes
-    }
-}
-
 /// A process's unique ids, the system's `proc_uniqidentifierinfo`.
 #[repr(C)]
 pub(crate) struct UniqueIdentifiers {
@@ -108,23 +92,6 @@ const _: () = assert!(size_of::<UniqueIdentifiers>() == 56);
 type CheckedProcessRead =
     unsafe extern "C" fn(i32, i32, u32, u32, u64, u64, u64, i32) -> libc::c_int;
 
-/// A private `libsystem_kernel` call no SDK header declares; used because it is the one process
-/// read the kernel refuses atomically when the id names any process but the pinned one, where a
-/// public `sysctl` start-time read is a read-then-compare race. Looked up once at run time, so a
-/// macOS without it refuses callers instead of failing to load the daemon; `None` there.
-fn checked_process_read() -> Option<CheckedProcessRead> {
-    static READ: OnceLock<Option<CheckedProcessRead>> = OnceLock::new();
-    *READ.get_or_init(|| {
-        // SAFETY: `RTLD_DEFAULT` searches every loaded image, and the name is a C string.
-        let symbol =
-            unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"__proc_info_extended_id".as_ptr()) };
-        (!symbol.is_null()).then(|| {
-            // SAFETY: the symbol is libsystem_kernel's function of exactly this signature.
-            unsafe { std::mem::transmute::<*mut libc::c_void, CheckedProcessRead>(symbol) }
-        })
-    })
-}
-
 /// A process held by its unique id, so a read made through it names that process or finds it
 /// ended, never another process given its id.
 #[derive(Clone, Debug)]
@@ -136,6 +103,28 @@ pub struct PinnedProcess {
     /// The connection's audit token for a peer, which also names the program the process runs at
     /// the connect; `None` for a process pinned by its id alone.
     pub(crate) audit_token: Option<AuditToken>,
+}
+
+/// A `kqueue` exit filter on one process, or nothing to watch when the process was already
+/// exiting as the filter was attached.
+struct ExitWatch {
+    poller: Option<Poller>,
+}
+
+impl AuditToken {
+    /// The token's bytes, as the system lays them out.
+    pub(crate) fn to_bytes(self) -> [u8; size_of::<Self>()] {
+        let mut bytes = [0; size_of::<Self>()];
+        for (chunk, word) in bytes
+            .as_chunks_mut::<{ size_of::<u32>() }>()
+            .0
+            .iter_mut()
+            .zip(self.val)
+        {
+            *chunk = word.to_ne_bytes();
+        }
+        bytes
+    }
 }
 
 impl PinnedProcess {
@@ -324,62 +313,6 @@ impl PinnedProcess {
     }
 }
 
-// Kills each of `processes` with `SIGKILL`, naming it by its id version; every one is signaled, and
-// the first refusal is kept.
-fn kill_each<'a>(processes: impl IntoIterator<Item = &'a PinnedProcess>) -> io::Result<()> {
-    let mut end = Ok(());
-    for process in processes {
-        let signaled = process.send_checked_signal(Signal::SIGKILL).map(drop);
-        end = end.and(signaled);
-    }
-    end
-}
-
-// Every running descendant of `process` the system lets this user read that `is_listed` takes,
-// each pinned by its unique id, children before their own; a child `is_listed` leaves out is not
-// walked, and a process whose children, identity or `is_listed` answer cannot be read is skipped,
-// so the kill still reaches every descendant it can.
-fn list_descendants(
-    process: &PinnedProcess,
-    mut is_listed: impl FnMut(&PinnedProcess) -> io::Result<bool>,
-) -> Vec<PinnedProcess> {
-    let mut descendants = Vec::new();
-    let mut next = 0;
-    let mut parent = process.clone();
-    loop {
-        let child_ids = list_child_process_ids(parent.id).unwrap_or_else(|error| {
-            skip_unreadable_process(parent.id, &error);
-            Vec::new()
-        });
-        for child_id in child_ids {
-            // A child read once its parent's id passed to another process is no descendant.
-            let read = pin_running_process(child_id).and_then(|child| match child {
-                Some(child) if is_running(&parent)? => Ok(is_listed(&child)?.then_some(child)),
-                _ => Ok(None),
-            });
-            match read {
-                Ok(Some(child)) => descendants.push(child),
-                Ok(None) => {}
-                Err(error) => skip_unreadable_process(child_id, &error),
-            }
-        }
-        let Some(descendant) = descendants.get(next) else {
-            return descendants;
-        };
-        parent = descendant.clone();
-        next += 1;
-    }
-}
-
-// Notes a process the descendant list skips because the system would not read it.
-fn skip_unreadable_process(id: u32, error: &io::Error) {
-    tracing::warn!(
-        error = error as &(dyn std::error::Error + 'static),
-        process_id = id,
-        "a process the stop lists could not be read, so it is not killed"
-    );
-}
-
 /// The process `record` names, pinned: the same boot, then the same unique id and start time;
 /// `None` when the machine has started again, the process has ended or its id names another
 /// process. Fails with the system's error, and with `Unsupported` on a macOS without the checked
@@ -539,42 +472,6 @@ pub fn pin_child_process(id: u32) -> io::Result<PinnedProcess> {
     pin_running_process(id)?.ok_or_else(|| io::Error::from(Errno::ESRCH))
 }
 
-/// A `kqueue` exit filter on one process, or nothing to watch when the process was already
-/// exiting as the filter was attached.
-struct ExitWatch {
-    poller: Option<Poller>,
-}
-
-impl ExitWatch {
-    /// Attaches the exit filter to process `id`. Fails with `InvalidInput` for an id of 0 or past
-    /// `i32::MAX`, else with the system's error.
-    fn attach(id: u32) -> io::Result<Self> {
-        let raw_pid = system_process_id(id)?;
-        let poller = Poller::new()?;
-        // SAFETY: the kernel's exit filter watches any process this user runs, not only a child;
-        // a process given the id after the pinned one ended is never signaled, since each signal
-        // names the pinned process by its id version, so the stop ends at once.
-        let process = unsafe { Process::from_pid(raw_pid, ProcessOps::Exit) };
-        match poller.add_filter(process, EXIT_KEY, PollMode::Oneshot) {
-            Ok(()) => Ok(Self {
-                poller: Some(poller),
-            }),
-            // The kernel refuses the filter for a process already exiting.
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(Self { poller: None }),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Waits up to `bound` for the process's exit; answers whether it came. The one-shot filter
-    /// posts once, so a wait follows only waits that answered `false`.
-    fn wait(&self, bound: Duration) -> io::Result<bool> {
-        let Some(poller) = &self.poller else {
-            return Ok(true);
-        };
-        wait_for_event(poller, bound)
-    }
-}
-
 /// Whether `process` still runs under its id. Fails with the system's error.
 pub(crate) fn is_running(process: &PinnedProcess) -> io::Result<bool> {
     Ok(read_unique_identifiers(process.id, COMPARE_UNIQUE_ID, process.unique_id)?.is_some())
@@ -663,6 +560,109 @@ pub(crate) fn read_checked<Record>(
         return Ok(false);
     }
     Err(error)
+}
+
+/// A private `libsystem_kernel` call no SDK header declares; used because it is the one process
+/// read the kernel refuses atomically when the id names any process but the pinned one, where a
+/// public `sysctl` start-time read is a read-then-compare race. Looked up once at run time, so a
+/// macOS without it refuses callers instead of failing to load the daemon; `None` there.
+fn checked_process_read() -> Option<CheckedProcessRead> {
+    static READ: OnceLock<Option<CheckedProcessRead>> = OnceLock::new();
+    *READ.get_or_init(|| {
+        // SAFETY: `RTLD_DEFAULT` searches every loaded image, and the name is a C string.
+        let symbol =
+            unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"__proc_info_extended_id".as_ptr()) };
+        (!symbol.is_null()).then(|| {
+            // SAFETY: the symbol is libsystem_kernel's function of exactly this signature.
+            unsafe { std::mem::transmute::<*mut libc::c_void, CheckedProcessRead>(symbol) }
+        })
+    })
+}
+
+// Kills each of `processes` with `SIGKILL`, naming it by its id version; every one is signaled, and
+// the first refusal is kept.
+fn kill_each<'a>(processes: impl IntoIterator<Item = &'a PinnedProcess>) -> io::Result<()> {
+    let mut end = Ok(());
+    for process in processes {
+        let signaled = process.send_checked_signal(Signal::SIGKILL).map(drop);
+        end = end.and(signaled);
+    }
+    end
+}
+
+// Every running descendant of `process` the system lets this user read that `is_listed` takes,
+// each pinned by its unique id, children before their own; a child `is_listed` leaves out is not
+// walked, and a process whose children, identity or `is_listed` answer cannot be read is skipped,
+// so the kill still reaches every descendant it can.
+fn list_descendants(
+    process: &PinnedProcess,
+    mut is_listed: impl FnMut(&PinnedProcess) -> io::Result<bool>,
+) -> Vec<PinnedProcess> {
+    let mut descendants = Vec::new();
+    let mut next = 0;
+    let mut parent = process.clone();
+    loop {
+        let child_ids = list_child_process_ids(parent.id).unwrap_or_else(|error| {
+            skip_unreadable_process(parent.id, &error);
+            Vec::new()
+        });
+        for child_id in child_ids {
+            // A child read once its parent's id passed to another process is no descendant.
+            let read = pin_running_process(child_id).and_then(|child| match child {
+                Some(child) if is_running(&parent)? => Ok(is_listed(&child)?.then_some(child)),
+                _ => Ok(None),
+            });
+            match read {
+                Ok(Some(child)) => descendants.push(child),
+                Ok(None) => {}
+                Err(error) => skip_unreadable_process(child_id, &error),
+            }
+        }
+        let Some(descendant) = descendants.get(next) else {
+            return descendants;
+        };
+        parent = descendant.clone();
+        next += 1;
+    }
+}
+
+// Notes a process the descendant list skips because the system would not read it.
+fn skip_unreadable_process(id: u32, error: &io::Error) {
+    tracing::warn!(
+        error = error as &(dyn std::error::Error + 'static),
+        process_id = id,
+        "a process the stop lists could not be read, so it is not killed"
+    );
+}
+
+impl ExitWatch {
+    /// Attaches the exit filter to process `id`. Fails with `InvalidInput` for an id of 0 or past
+    /// `i32::MAX`, else with the system's error.
+    fn attach(id: u32) -> io::Result<Self> {
+        let raw_pid = system_process_id(id)?;
+        let poller = Poller::new()?;
+        // SAFETY: the kernel's exit filter watches any process this user runs, not only a child;
+        // a process given the id after the pinned one ended is never signaled, since each signal
+        // names the pinned process by its id version, so the stop ends at once.
+        let process = unsafe { Process::from_pid(raw_pid, ProcessOps::Exit) };
+        match poller.add_filter(process, EXIT_KEY, PollMode::Oneshot) {
+            Ok(()) => Ok(Self {
+                poller: Some(poller),
+            }),
+            // The kernel refuses the filter for a process already exiting.
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(Self { poller: None }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Waits up to `bound` for the process's exit; answers whether it came. The one-shot filter
+    /// posts once, so a wait follows only waits that answered `false`.
+    fn wait(&self, bound: Duration) -> io::Result<bool> {
+        let Some(poller) = &self.poller else {
+            return Ok(true);
+        };
+        wait_for_event(poller, bound)
+    }
 }
 
 #[cfg(test)]

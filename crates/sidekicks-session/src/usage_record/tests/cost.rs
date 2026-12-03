@@ -18,67 +18,7 @@ use super::{ACCOUNT, Harness, MODEL, RECORDED, account};
 use crate::run::inbound::InboundDispatchError;
 use crate::usage_record::UsageRecordError;
 
-impl Harness {
-    // `rows` priced at the test's model from the price list's exact rates.
-    fn priced_request(&self, rows: Vec<PricedUsageRow>) -> PricedRequest {
-        PricedRequest {
-            session_id: self.session_id,
-            model_id: FreeFormText::new(MODEL.to_owned()).expect("the test's model is an id"),
-            cost_source: UsageCostSource::DerivedExact,
-            rows,
-        }
-    }
-
-    // The `usage.cost.updated` payload of a request at `total` micro-dollars charged to `run_id`
-    // and `helper` where each is named, naming each of `priced_events`' ids at its figure.
-    fn cost_payload(
-        &self,
-        run_id: Option<RunId>,
-        helper: Option<&str>,
-        total: u64,
-        priced_events: &[(&str, u64)],
-    ) -> Value {
-        let mut payload = json!({
-            "sessionId": self.session_id.text().as_str(),
-            "costUsdMicros": total,
-            "modelId": MODEL,
-            "costSource": "derivedExact",
-            "pricedEvents": priced_events
-                .iter()
-                .map(|(event_id, figure)| json!({"eventId": event_id, "costUsdMicros": figure}))
-                .collect::<Vec<_>>(),
-        });
-        if let Some(run_id) = run_id {
-            payload["runId"] = json!(run_id.text().as_str());
-        }
-        if let Some(helper) = helper {
-            payload["subagentId"] = json!(helper);
-        }
-        payload
-    }
-}
-
 const COST: &str = "usage.cost.updated";
-
-// A token row on `account_id`'s account charged to `run_id`, which the record never wrote.
-fn hand_built_row(run_id: RunId, account_id: &str) -> RecordedUsage {
-    RecordedUsage {
-        event_id: FreeFormText::new(mint_uuid_v7().to_string())
-            .expect("a minted UUID is an event id"),
-        run_id: Some(run_id),
-        provider_account_id: ProviderAccountId::new(account_id.to_owned())
-            .expect("the test's account id is one"),
-        subagent_id: None,
-    }
-}
-
-// `row`'s share of a priced request: `figure` micro-dollars.
-fn priced(row: RecordedUsage, figure: u64) -> PricedUsageRow {
-    PricedUsageRow {
-        row,
-        cost_usd_micros: UsdMicros(SafeInt::new(figure).expect("a test figure is a safe integer")),
-    }
-}
 
 // Each answer names the event its reading became, and a request whose rows sit on two accounts
 // writes one cost per account, each naming its own rows and their sum, and the run and the helper
@@ -204,4 +144,64 @@ async fn a_request_whose_second_cost_is_refused_writes_no_cost() {
         Some(UsageRecordError::Dispatch(InboundDispatchError::Append(_)))
     ));
     assert_eq!(harness.stored_events(COST), []);
+}
+
+// A token row on `account_id`'s account charged to `run_id`, which the record never wrote.
+fn hand_built_row(run_id: RunId, account_id: &str) -> RecordedUsage {
+    RecordedUsage {
+        event_id: FreeFormText::new(mint_uuid_v7().to_string())
+            .expect("a minted UUID is an event id"),
+        run_id: Some(run_id),
+        provider_account_id: ProviderAccountId::new(account_id.to_owned())
+            .expect("the test's account id is one"),
+        subagent_id: None,
+    }
+}
+
+// `row`'s share of a priced request: `figure` micro-dollars.
+fn priced(row: RecordedUsage, figure: u64) -> PricedUsageRow {
+    PricedUsageRow {
+        row,
+        cost_usd_micros: UsdMicros(SafeInt::new(figure).expect("a test figure is a safe integer")),
+    }
+}
+
+impl Harness {
+    // `rows` priced at the test's model from the price list's exact rates.
+    fn priced_request(&self, rows: Vec<PricedUsageRow>) -> PricedRequest {
+        PricedRequest {
+            session_id: self.session_id,
+            model_id: FreeFormText::new(MODEL.to_owned()).expect("the test's model is an id"),
+            cost_source: UsageCostSource::DerivedExact,
+            rows,
+        }
+    }
+
+    // The `usage.cost.updated` payload of a request at `total` micro-dollars charged to `run_id`
+    // and `helper` where each is named, naming each of `priced_events`' ids at its figure.
+    fn cost_payload(
+        &self,
+        run_id: Option<RunId>,
+        helper: Option<&str>,
+        total: u64,
+        priced_events: &[(&str, u64)],
+    ) -> Value {
+        let mut payload = json!({
+            "sessionId": self.session_id.text().as_str(),
+            "costUsdMicros": total,
+            "modelId": MODEL,
+            "costSource": "derivedExact",
+            "pricedEvents": priced_events
+                .iter()
+                .map(|(event_id, figure)| json!({"eventId": event_id, "costUsdMicros": figure}))
+                .collect::<Vec<_>>(),
+        });
+        if let Some(run_id) = run_id {
+            payload["runId"] = json!(run_id.text().as_str());
+        }
+        if let Some(helper) = helper {
+            payload["subagentId"] = json!(helper);
+        }
+        payload
+    }
 }

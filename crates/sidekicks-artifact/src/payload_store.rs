@@ -65,51 +65,6 @@ pub struct ContentHash(String);
 #[error("the stored text is not a sha256 content hash")]
 pub struct NotAContentHash;
 
-impl ContentHash {
-    /// The content hash of a payload whose SHA-256 digest is `digest`.
-    pub fn of_sha256(digest: &[u8]) -> Self {
-        Self(format!(
-            "{CONTENT_HASH_ALGORITHM}:{}",
-            base16ct::lower::encode_string(digest)
-        ))
-    }
-
-    /// Takes stored text back as a content hash, refusing anything but `sha256:` and 64 lowercase
-    /// hex digits, so a damaged row can never name a path outside the store.
-    pub fn from_stored(text: String) -> Result<Self, NotAContentHash> {
-        let is_content_hash = text
-            .strip_prefix(CONTENT_HASH_ALGORITHM)
-            .and_then(|rest| rest.strip_prefix(':'))
-            .is_some_and(|hex| {
-                hex.len() == SHA256_HEX_LEN
-                    && hex
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            });
-        if is_content_hash {
-            Ok(Self(text))
-        } else {
-            Err(NotAContentHash)
-        }
-    }
-
-    /// The hash's text, `sha256:<hex>`.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    // The hex digits after the algorithm's prefix.
-    fn hex(&self) -> &str {
-        &self.0[CONTENT_HASH_ALGORITHM.len() + 1..]
-    }
-}
-
-impl fmt::Display for ContentHash {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
 /// The content-addressed payload store under one folder.
 pub struct PayloadStore {
     objects_folder: PathBuf,
@@ -258,6 +213,51 @@ impl PayloadStore {
             .join(CONTENT_HASH_ALGORITHM)
             .join(&hex[..2])
             .join(hex)
+    }
+}
+
+impl ContentHash {
+    /// The content hash of a payload whose SHA-256 digest is `digest`.
+    pub fn of_sha256(digest: &[u8]) -> Self {
+        Self(format!(
+            "{CONTENT_HASH_ALGORITHM}:{}",
+            base16ct::lower::encode_string(digest)
+        ))
+    }
+
+    /// Takes stored text back as a content hash, refusing anything but `sha256:` and 64 lowercase
+    /// hex digits, so a damaged row can never name a path outside the store.
+    pub fn from_stored(text: String) -> Result<Self, NotAContentHash> {
+        let is_content_hash = text
+            .strip_prefix(CONTENT_HASH_ALGORITHM)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|hex| {
+                hex.len() == SHA256_HEX_LEN
+                    && hex
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            });
+        if is_content_hash {
+            Ok(Self(text))
+        } else {
+            Err(NotAContentHash)
+        }
+    }
+
+    /// The hash's text, `sha256:<hex>`.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    // The hex digits after the algorithm's prefix.
+    fn hex(&self) -> &str {
+        &self.0[CONTENT_HASH_ALGORITHM.len() + 1..]
+    }
+}
+
+impl fmt::Display for ContentHash {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
     }
 }
 

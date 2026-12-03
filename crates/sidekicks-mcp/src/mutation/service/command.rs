@@ -34,16 +34,6 @@ pub(crate) enum McpCommand {
     SignOut,
 }
 
-impl McpCommand {
-    /// The wire method the command's receipts are spent on.
-    pub(crate) fn method(self) -> &'static str {
-        match self {
-            Self::SignIn => McpServerSignIn::DESCRIPTOR.method,
-            Self::SignOut => McpServerSignOut::DESCRIPTOR.method,
-        }
-    }
-}
-
 /// What a command answers: the response it serves now, and the one its receipt saves for a retry
 /// under the same key, which leaves out what must never be stored.
 pub(crate) struct McpCommandAnswer {
@@ -51,6 +41,13 @@ pub(crate) struct McpCommandAnswer {
     pub(crate) served: Value,
     /// The response a retry under the key is answered with.
     pub(crate) saved: Value,
+}
+
+/// A command's settler, run by the pass over the `pending` receipts: the command's receipt is
+/// expired, since nothing it did outlives the daemon's stop or would be harmed by running again.
+pub(super) struct McpCommandSettler {
+    /// The receipts the `pending` one is expired in.
+    pub(super) receipts: McpMutationReceipts,
 }
 
 impl McpMutationService {
@@ -133,11 +130,14 @@ impl McpMutationService {
     }
 }
 
-/// A command's settler, run by the pass over the `pending` receipts: the command's receipt is
-/// expired, since nothing it did outlives the daemon's stop or would be harmed by running again.
-pub(super) struct McpCommandSettler {
-    /// The receipts the `pending` one is expired in.
-    pub(super) receipts: McpMutationReceipts,
+impl McpCommand {
+    /// The wire method the command's receipts are spent on.
+    pub(crate) fn method(self) -> &'static str {
+        match self {
+            Self::SignIn => McpServerSignIn::DESCRIPTOR.method,
+            Self::SignOut => McpServerSignOut::DESCRIPTOR.method,
+        }
+    }
 }
 
 impl McpIntentSettler for McpCommandSettler {

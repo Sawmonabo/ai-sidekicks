@@ -17,6 +17,10 @@ use tokio::sync::oneshot;
 
 use super::{ShellConnection, ShellControlLease, ShellLeaseCaller, ShellLeaseRun, ShellWriter};
 
+const SUBSCRIPTION_1: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0001";
+const SUBSCRIPTION_2: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0002";
+const RUN_A: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0a01";
+
 /// A lease whose broadcasts are recorded as sent, and whose next broadcasts a case can hold back
 /// and then land or fail.
 pub(crate) struct LeaseUnderTest {
@@ -153,10 +157,6 @@ fn change(
 fn refusal_code<T>(result: Result<T, DomainError>) -> RefusalCode {
     result.err().expect("the act was refused").code
 }
-
-const SUBSCRIPTION_1: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0001";
-const SUBSCRIPTION_2: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0002";
-const RUN_A: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0a01";
 
 #[tokio::test]
 async fn one_of_two_racing_takes_wins_and_the_loser_neither_takes_nor_writes() {

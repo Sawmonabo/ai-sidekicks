@@ -41,81 +41,20 @@ use crate::provider_session::held_run_continue::{
 };
 use crate::provider_session::test_opening::read_notices;
 
-// The fixture with its later run ended, so the earlier one is the session's only lead, one card
-// answered on that lead owed to its continue, and every continue a resume or restart carried.
-async fn held_lead() -> (
-    Opening,
-    Arc<Mutex<Vec<Option<HeldRunContinue>>>>,
-    ContinueEntry,
-) {
-    let carried = Arc::new(Mutex::new(Vec::new()));
-    let opening = Opening::new(
-        Box::new({
-            let carried = Arc::clone(&carried);
-            move |params| lock(&carried).push(params.held_run_continue.clone())
-        }),
-        Box::new(|| {}),
-        |_, _| {},
-    )
-    .await;
-    set_run_state(&opening, opening.run_id, "completed");
-    let approval_request_id =
-        ApprovalRequestId::try_from(mint_uuid_v7()).expect("a minted UUID is an ask's id");
-    let answer = ContinueAnswer::Approval {
-        approval_request_id,
-        subject: "rm -rf build".to_owned(),
-        tool_name: Some("Bash".to_owned()),
-        decision: ApprovalDecision::Approved,
-        decline_reason: None,
-        edited_action: None,
-    };
-    opening.orphaned_approvals.owe(OwedAnswer {
-        id: approval_request_id,
-        run_id: opening.earlier_run_id,
-        answer: answer.clone(),
-    });
-    let entry = ContinueEntry {
-        run_id: opening.earlier_run_id,
-        subagent_id: None,
-        answer,
-    };
-    (opening, carried, entry)
+// Where a resume the provider accepted fails on the daemon's side.
+#[derive(Clone, Copy, Debug)]
+enum AcceptedResumeFailure {
+    // Settling the runs the resume named fails.
+    RunsUnsettled,
+    // Recording the binding the resume ran under fails.
+    BindingUnrecorded,
+    // Settling the runs fails where the process was already up and answered on its own binding.
+    RunsUnsettledOnProcessUp,
 }
 
-fn set_run_state(opening: &Opening, run_id: RunId, state: &str) {
-    opening
-        .database
-        .reader()
-        .execute(
-            "UPDATE runs SET state = ?1 WHERE run_id = ?2",
-            params![state, run_id.text().as_str()],
-        )
-        .expect("the test moves the run");
-}
-
-async fn resume_after_answer(opening: &Opening) -> Result<(), ProviderSessionError> {
-    let no_messages = DeliveredMessages::default();
-    let continued_words = ContinuedWords {
-        kept: HashMap::new(),
-        messages: &no_messages,
-    };
-    resume_with_words(opening, &continued_words).await
-}
-
-// The person's answer's continue of the fixture's session, carrying `continued_words`.
-async fn resume_with_words(
-    opening: &Opening,
-    continued_words: &ContinuedWords<'_>,
-) -> Result<(), ProviderSessionError> {
-    timeout(
-        WAIT,
-        opening
-            .sessions
-            .resume_after_answer(opening.session_id, continued_words),
-    )
-    .await
-    .expect("the continue takes its own lock once")
-}
+// The kept messages a carried continue delivered, by helper run.
+#[derive(Default)]
+struct DeliveredMessages(Mutex<Vec<(RunId, Vec<QueueItemId>)>>);
 
 // While the lead still waits on an ask of its own the answer resumes nothing; once its every ask
 // is answered, one resume carries the answer and moves the lead on from its wait, and neither a
@@ -198,17 +137,6 @@ async fn a_refused_continue_owes_its_answer_to_the_next() {
     assert_eq!(entries, [Some(vec![entry.clone()]), Some(vec![entry])]);
 }
 
-// Where a resume the provider accepted fails on the daemon's side.
-#[derive(Clone, Copy, Debug)]
-enum AcceptedResumeFailure {
-    // Settling the runs the resume named fails.
-    RunsUnsettled,
-    // Recording the binding the resume ran under fails.
-    BindingUnrecorded,
-    // Settling the runs fails where the process was already up and answered on its own binding.
-    RunsUnsettledOnProcessUp,
-}
-
 // A continue the provider carried, whose runs could not be settled or whose binding could not be
 // recorded after, keeps its answer claimed, so no later continue sends it again, a process already
 // up included. Killed by a give-back on that path (the second continue carries the answer again).
@@ -246,61 +174,6 @@ async fn a_carried_continue_that_fails_after_keeps_its_answer_claimed(
         .map(|carried| carried.as_ref().map(|carried| carried.entries.clone()))
         .collect();
     assert_eq!(entries, [Some(vec![entry])]);
-}
-
-// The kept messages a carried continue delivered, by helper run.
-#[derive(Default)]
-struct DeliveredMessages(Mutex<Vec<(RunId, Vec<QueueItemId>)>>);
-
-impl KeptMessages for DeliveredMessages {
-    fn deliver_carried(
-        &self,
-        run_id: RunId,
-        message_ids: Vec<QueueItemId>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.0).push((run_id, message_ids));
-        async { Ok(()) }.boxed()
-    }
-}
-
-// Makes `run_id` a helper of `lead` named `subagent_id` in `state`, its newest turn end the
-// restart's cut, its log rows at `sequence` and the one after.
-fn make_cut_helper(
-    opening: &Opening,
-    (lead, run_id): (RunId, RunId),
-    subagent_id: &str,
-    state: &str,
-    sequence: i64,
-) {
-    opening
-        .database
-        .reader()
-        .execute(
-            "UPDATE runs SET parent_run_id = ?1, reached_by = 'providerSubagent', state = ?2
-             WHERE run_id = ?3",
-            params![lead.text().as_str(), state, run_id.text().as_str()],
-        )
-        .expect("the test makes the run the lead's helper");
-    insert_run_event(
-        &opening.database,
-        opening.session_id,
-        sequence,
-        (SessionEventType::AgentSubagentStarted, lead, None),
-        &json!({
-            "sessionId": opening.session_id.text().as_str(),
-            "runId": lead.text().as_str(),
-            "provider": PROVIDERS[0].id,
-            "subagentId": subagent_id,
-            "childRunId": run_id.text().as_str(),
-        }),
-    );
-    insert_run_event(
-        &opening.database,
-        opening.session_id,
-        sequence + 1,
-        (SessionEventType::AgentTurnInterrupted, run_id, Some(1)),
-        &json!({ "cause": "daemonRestart" }),
-    );
 }
 
 // Two paused helpers the person continues one after the other: the first continue resumes
@@ -490,4 +363,130 @@ async fn a_continue_of_a_lead_held_behind_a_waiting_helper_goes_once_the_helper_
         ]
     );
     assert_eq!(*lock(&delivered.0), [(lead, vec![message_id])]);
+}
+// The fixture with its later run ended, so the earlier one is the session's only lead, one card
+// answered on that lead owed to its continue, and every continue a resume or restart carried.
+async fn held_lead() -> (
+    Opening,
+    Arc<Mutex<Vec<Option<HeldRunContinue>>>>,
+    ContinueEntry,
+) {
+    let carried = Arc::new(Mutex::new(Vec::new()));
+    let opening = Opening::new(
+        Box::new({
+            let carried = Arc::clone(&carried);
+            move |params| lock(&carried).push(params.held_run_continue.clone())
+        }),
+        Box::new(|| {}),
+        |_, _| {},
+    )
+    .await;
+    set_run_state(&opening, opening.run_id, "completed");
+    let approval_request_id =
+        ApprovalRequestId::try_from(mint_uuid_v7()).expect("a minted UUID is an ask's id");
+    let answer = ContinueAnswer::Approval {
+        approval_request_id,
+        subject: "rm -rf build".to_owned(),
+        tool_name: Some("Bash".to_owned()),
+        decision: ApprovalDecision::Approved,
+        decline_reason: None,
+        edited_action: None,
+    };
+    opening.orphaned_approvals.owe(OwedAnswer {
+        id: approval_request_id,
+        run_id: opening.earlier_run_id,
+        answer: answer.clone(),
+    });
+    let entry = ContinueEntry {
+        run_id: opening.earlier_run_id,
+        subagent_id: None,
+        answer,
+    };
+    (opening, carried, entry)
+}
+
+fn set_run_state(opening: &Opening, run_id: RunId, state: &str) {
+    opening
+        .database
+        .reader()
+        .execute(
+            "UPDATE runs SET state = ?1 WHERE run_id = ?2",
+            params![state, run_id.text().as_str()],
+        )
+        .expect("the test moves the run");
+}
+
+async fn resume_after_answer(opening: &Opening) -> Result<(), ProviderSessionError> {
+    let no_messages = DeliveredMessages::default();
+    let continued_words = ContinuedWords {
+        kept: HashMap::new(),
+        messages: &no_messages,
+    };
+    resume_with_words(opening, &continued_words).await
+}
+
+// The person's answer's continue of the fixture's session, carrying `continued_words`.
+async fn resume_with_words(
+    opening: &Opening,
+    continued_words: &ContinuedWords<'_>,
+) -> Result<(), ProviderSessionError> {
+    timeout(
+        WAIT,
+        opening
+            .sessions
+            .resume_after_answer(opening.session_id, continued_words),
+    )
+    .await
+    .expect("the continue takes its own lock once")
+}
+
+impl KeptMessages for DeliveredMessages {
+    fn deliver_carried(
+        &self,
+        run_id: RunId,
+        message_ids: Vec<QueueItemId>,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        lock(&self.0).push((run_id, message_ids));
+        async { Ok(()) }.boxed()
+    }
+}
+
+// Makes `run_id` a helper of `lead` named `subagent_id` in `state`, its newest turn end the
+// restart's cut, its log rows at `sequence` and the one after.
+fn make_cut_helper(
+    opening: &Opening,
+    (lead, run_id): (RunId, RunId),
+    subagent_id: &str,
+    state: &str,
+    sequence: i64,
+) {
+    opening
+        .database
+        .reader()
+        .execute(
+            "UPDATE runs SET parent_run_id = ?1, reached_by = 'providerSubagent', state = ?2
+             WHERE run_id = ?3",
+            params![lead.text().as_str(), state, run_id.text().as_str()],
+        )
+        .expect("the test makes the run the lead's helper");
+    insert_run_event(
+        &opening.database,
+        opening.session_id,
+        sequence,
+        (SessionEventType::AgentSubagentStarted, lead, None),
+        &json!({
+            "sessionId": opening.session_id.text().as_str(),
+            "runId": lead.text().as_str(),
+            "provider": PROVIDERS[0].id,
+            "subagentId": subagent_id,
+            "childRunId": run_id.text().as_str(),
+        }),
+    );
+    insert_run_event(
+        &opening.database,
+        opening.session_id,
+        sequence + 1,
+        (SessionEventType::AgentTurnInterrupted, run_id, Some(1)),
+        &json!({ "cause": "daemonRestart" }),
+    );
 }

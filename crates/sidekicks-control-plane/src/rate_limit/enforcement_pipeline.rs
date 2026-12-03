@@ -8,17 +8,6 @@ use std::future::Future;
 use crate::rate_limit::limiter::{RateLimitCheckRequest, RateLimitCheckResponse, RateLimiterError};
 use crate::server::router::RequestId;
 
-/// Counts one request against its endpoint group's limit and answers with the window's state; a
-/// counter that fails answers an error, and the route fails that one request.
-pub trait AdmissionCheck: Clone + Send + Sync + 'static {
-    /// Counts `request`, which `request_id` names in the logs of every host it reaches.
-    fn check_admission(
-        &self,
-        request: RateLimitCheckRequest,
-        request_id: Option<RequestId>,
-    ) -> impl Future<Output = Result<RateLimitCheckResponse, AdmissionError>> + Send;
-}
-
 /// Why a request could not be counted; the cause is kept.
 #[derive(Debug, thiserror::Error)]
 pub enum AdmissionError {
@@ -31,10 +20,16 @@ pub enum AdmissionError {
     Task(#[from] tokio::task::JoinError),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub use file::AccountFileAdmission;
-#[cfg(target_arch = "wasm32")]
-pub(crate) use object::{AccountObjectAdmission, CleanupError, clean_up};
+/// Counts one request against its endpoint group's limit and answers with the window's state; a
+/// counter that fails answers an error, and the route fails that one request.
+pub trait AdmissionCheck: Clone + Send + Sync + 'static {
+    /// Counts `request`, which `request_id` names in the logs of every host it reaches.
+    fn check_admission(
+        &self,
+        request: RateLimitCheckRequest,
+        request_id: Option<RequestId>,
+    ) -> impl Future<Output = Result<RateLimitCheckResponse, AdmissionError>> + Send;
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 mod file {
@@ -75,18 +70,6 @@ mod file {
         // prune never both miss each other.
         is_cleanup_running: Arc<AtomicBool>,
         cleanup: Mutex<Option<JoinHandle<()>>>,
-    }
-
-    impl Drop for AccountFileCounter {
-        fn drop(&mut self) {
-            if let Some(cleanup) = self
-                .cleanup
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-            {
-                cleanup.abort();
-            }
-        }
     }
 
     impl AccountFileAdmission {
@@ -136,6 +119,18 @@ mod file {
                 })
                 .await??;
                 Ok(response)
+            }
+        }
+    }
+
+    impl Drop for AccountFileCounter {
+        fn drop(&mut self) {
+            if let Some(cleanup) = self
+                .cleanup
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+            {
+                cleanup.abort();
             }
         }
     }
@@ -267,6 +262,20 @@ mod object {
         }
     }
 
+    /// The alarm's work: drops the counted requests whose window has passed and re-arms for the
+    /// next address whose window empties.
+    pub(crate) async fn clean_up(
+        storage: &Storage,
+        store: &AccountObjectStore,
+        clock: Clock,
+    ) -> Result<(), CleanupError> {
+        let now = clock().map_err(RateLimiterError::from)?;
+        if let Some(at) = store.write_step(|step| prune(step, now))? {
+            storage.set_alarm(build_scheduled_time(at)).await?;
+        }
+        Ok(())
+    }
+
     impl AdmissionCheck for AccountObjectAdmission {
         fn check_admission(
             &self,
@@ -304,20 +313,6 @@ mod object {
         Ok(())
     }
 
-    /// The alarm's work: drops the counted requests whose window has passed and re-arms for the
-    /// next address whose window empties.
-    pub(crate) async fn clean_up(
-        storage: &Storage,
-        store: &AccountObjectStore,
-        clock: Clock,
-    ) -> Result<(), CleanupError> {
-        let now = clock().map_err(RateLimiterError::from)?;
-        if let Some(at) = store.write_step(|step| prune(step, now))? {
-            storage.set_alarm(build_scheduled_time(at)).await?;
-        }
-        Ok(())
-    }
-
     // An alarm takes an absolute instant as a `Date`; a bare number would read as an offset from
     // now.
     fn build_scheduled_time(at: Timestamp) -> ScheduledTime {
@@ -329,3 +324,8 @@ mod object {
         ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(millisecond)))
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use file::AccountFileAdmission;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use object::{AccountObjectAdmission, CleanupError, clean_up};

@@ -4,8 +4,6 @@
 //! compaction stops from its own models. The standing rules are read from and revoked in the
 //! provider's own files, and the daemon keeps no copy.
 
-pub mod rules;
-
 use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -40,6 +38,8 @@ use crate::wire::instant::WireInstant;
 use crate::wire::integer::{BoundedInt, SafeInt};
 use crate::wire::list::{ListKey, UniqueList};
 use crate::wire::text::FreeFormText;
+
+pub mod rules;
 
 ts_constants! {
     /// The longest provider command version, as the command prints it, in code points; the

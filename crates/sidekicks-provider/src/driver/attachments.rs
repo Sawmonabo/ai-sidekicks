@@ -31,15 +31,6 @@ pub enum UnresolvedAttachmentCause {
     Deleted,
 }
 
-impl UnresolvedAttachmentCause {
-    /// What the agent reads in the place of a file that could not be delivered for this cause.
-    const fn reason(self) -> &'static str {
-        match self {
-            Self::Deleted => "it was deleted",
-        }
-    }
-}
-
 /// The marker in the place of an attachment the daemon could not bind to its manifest at delivery,
 /// so the list keeps its length and order and the recipient reads why the file is missing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,4 +109,13 @@ pub fn compose_message_text(content: &str, attachments: &[ProviderAttachment]) -
         text.push_str(&compose_attachment_text(attachment));
     }
     text
+}
+
+impl UnresolvedAttachmentCause {
+    /// What the agent reads in the place of a file that could not be delivered for this cause.
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Deleted => "it was deleted",
+        }
+    }
 }

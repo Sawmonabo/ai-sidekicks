@@ -65,76 +65,6 @@ pub(super) const UPPER_BOUND_GUARD_INDEX: usize = 1;
 /// the order the files stage read them.
 pub(super) const FOLDER_GUARDS_START_INDEX: usize = 2;
 
-/// The states a purge marks a session from, by the deletion that asks for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PurgeCaller {
-    /// `Delete old data`: an archived or closed session, or one a failed purge left marked.
-    Retention,
-    /// `Delete session` on a session whose history is damaged: any state but `provisioning`,
-    /// which only [`PurgeCaller::UnfinishedCreate`] takes.
-    DamagedHistory,
-    /// `Delete session` on a session whose create never finished: `provisioning`, `archived`,
-    /// `closed`, or one a failed purge left marked, never activated, so a finish that activated it
-    /// meanwhile refuses the mark.
-    UnfinishedCreate,
-}
-
-impl PurgeCaller {
-    fn markable_states(self) -> &'static [SessionState] {
-        match self {
-            Self::UnfinishedCreate => &[
-                SessionState::Provisioning,
-                SessionState::Archived,
-                SessionState::Closed,
-                SessionState::PurgeRequested,
-            ],
-            Self::Retention => &[
-                SessionState::Archived,
-                SessionState::Closed,
-                SessionState::PurgeRequested,
-            ],
-            Self::DamagedHistory => &[
-                SessionState::Active,
-                SessionState::Archived,
-                SessionState::Closed,
-                SessionState::PurgeRequested,
-            ],
-        }
-    }
-
-    // What the mark holds to beside the session's state.
-    fn mark_condition(self) -> Option<String> {
-        match self {
-            Self::UnfinishedCreate => Some(never_activated_sql("@sessionId")),
-            Self::Retention | Self::DamagedHistory => None,
-        }
-    }
-}
-
-/// The session's row as the purge found it, which its delete's write holds to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PurgedRow {
-    /// Marked `purgeRequested`.
-    Marked,
-    /// No row: a damaged session whose row was never written or is gone.
-    Absent,
-}
-
-/// What the purge reads before it deletes a file: the session's workflow runs, the payloads its
-/// manifests name, the managed folders it holds and its own folders on other volumes.
-pub(super) struct PurgeTargets {
-    /// The session's workflow runs.
-    pub(super) workflow_run_ids: Vec<WorkflowRunId>,
-    /// The payloads the session's manifests name, and those of every version of each chat folder
-    /// it is the last holder of.
-    pub(super) payload_hashes: Vec<ContentHash>,
-    /// The managed folders the session holds, each with whether another chat holds it too.
-    pub(super) held_folders: Vec<HeldManagedFolder>,
-    /// The session's own folders on other volumes, read before their rows go so each is removed
-    /// or owed.
-    pub(super) volume_folders: Vec<VolumeFolder>,
-}
-
 // No hand-off names the session as its planning session while the fresh session's seed has no
 // queue item, so the planning session stands until the seed's transcript and manifest are written.
 static HAND_OFF_GUARD_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -348,6 +278,66 @@ static GONE_WORKTREES_DELETE_SQL: LazyLock<String> = LazyLock::new(|| {
 
 const WORKSPACES_DELETE_SQL: &str = "DELETE FROM workspaces WHERE session_id = @sessionId";
 
+/// The states a purge marks a session from, by the deletion that asks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PurgeCaller {
+    /// `Delete old data`: an archived or closed session, or one a failed purge left marked.
+    Retention,
+    /// `Delete session` on a session whose history is damaged: any state but `provisioning`,
+    /// which only [`PurgeCaller::UnfinishedCreate`] takes.
+    DamagedHistory,
+    /// `Delete session` on a session whose create never finished: `provisioning`, `archived`,
+    /// `closed`, or one a failed purge left marked, never activated, so a finish that activated it
+    /// meanwhile refuses the mark.
+    UnfinishedCreate,
+}
+
+/// The session's row as the purge found it, which its delete's write holds to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PurgedRow {
+    /// Marked `purgeRequested`.
+    Marked,
+    /// No row: a damaged session whose row was never written or is gone.
+    Absent,
+}
+
+/// What the purge reads before it deletes a file: the session's workflow runs, the payloads its
+/// manifests name, the managed folders it holds and its own folders on other volumes.
+pub(super) struct PurgeTargets {
+    /// The session's workflow runs.
+    pub(super) workflow_run_ids: Vec<WorkflowRunId>,
+    /// The payloads the session's manifests name, and those of every version of each chat folder
+    /// it is the last holder of.
+    pub(super) payload_hashes: Vec<ContentHash>,
+    /// The managed folders the session holds, each with whether another chat holds it too.
+    pub(super) held_folders: Vec<HeldManagedFolder>,
+    /// The session's own folders on other volumes, read before their rows go so each is removed
+    /// or owed.
+    pub(super) volume_folders: Vec<VolumeFolder>,
+}
+
+/// One worktree the session made that its rows may take with them, as the read finds it.
+pub(super) struct GoneWorktreeCandidate {
+    id: String,
+    is_failed: bool,
+    fs_root: PathBuf,
+}
+
+/// Why a read of the purge failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PurgeReadError {
+    /// SQLite refused the read.
+    #[error("a read of the purged session's rows failed")]
+    Database(#[from] rusqlite::Error),
+    /// A stored payload key is no content hash.
+    #[error(transparent)]
+    ContentHash(#[from] NotAContentHash),
+}
+
+/// A session's event rows' first and last sequence, `None` when it has none, and the sessions it is
+/// linked to.
+pub(super) type RangeAndLinks = (Option<(i64, i64)>, Vec<SessionId>);
+
 /// The mark's write: its hand-off guard, refused while a hand-off of a plan the session made has no
 /// queue item for its seed, then the mark, which moves the session to `purgeRequested` from one of
 /// the states `caller` purges and while the caller's condition holds, one row expected, so a
@@ -421,21 +411,6 @@ pub(super) fn read_purge_targets(
     })
 }
 
-/// Why a read of the purge failed.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum PurgeReadError {
-    /// SQLite refused the read.
-    #[error("a read of the purged session's rows failed")]
-    Database(#[from] rusqlite::Error),
-    /// A stored payload key is no content hash.
-    #[error(transparent)]
-    ContentHash(#[from] NotAContentHash),
-}
-
-/// A session's event rows' first and last sequence, `None` when it has none, and the sessions it is
-/// linked to.
-pub(super) type RangeAndLinks = (Option<(i64, i64)>, Vec<SessionId>);
-
 /// The session's event rows' first and last sequence, `None` when it has none, and the sessions
 /// it is linked to, whose related lists the purge has scored again.
 pub(super) fn read_range_and_links(
@@ -458,13 +433,6 @@ pub(super) fn read_range_and_links(
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok((range, linked))
-}
-
-/// One worktree the session made that its rows may take with them, as the read finds it.
-pub(super) struct GoneWorktreeCandidate {
-    id: String,
-    is_failed: bool,
-    fs_root: PathBuf,
 }
 
 /// The session's worktrees that may go, before their folders are checked, and every folder a
@@ -612,6 +580,38 @@ pub(super) fn session_deletion_statements(
     );
     statements.extend(owed_folders.iter().map(insert_owed_folder_statement));
     statements
+}
+
+impl PurgeCaller {
+    fn markable_states(self) -> &'static [SessionState] {
+        match self {
+            Self::UnfinishedCreate => &[
+                SessionState::Provisioning,
+                SessionState::Archived,
+                SessionState::Closed,
+                SessionState::PurgeRequested,
+            ],
+            Self::Retention => &[
+                SessionState::Archived,
+                SessionState::Closed,
+                SessionState::PurgeRequested,
+            ],
+            Self::DamagedHistory => &[
+                SessionState::Active,
+                SessionState::Archived,
+                SessionState::Closed,
+                SessionState::PurgeRequested,
+            ],
+        }
+    }
+
+    // What the mark holds to beside the session's state.
+    fn mark_condition(self) -> Option<String> {
+        match self {
+            Self::UnfinishedCreate => Some(never_activated_sql("@sessionId")),
+            Self::Retention | Self::DamagedHistory => None,
+        }
+    }
 }
 
 // What `session_id`'s purge does with `folder`'s versions, under the folder's guard: hands the ones

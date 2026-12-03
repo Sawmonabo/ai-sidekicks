@@ -35,80 +35,23 @@ use crate::client::requests::RequestWait;
 use crate::client::test_server::{test_client, test_scope};
 use crate::sign_in::address_digest::{ServerAddressDigest, ServerAddressKey};
 
-// The keyed digest a test's connection to `address` is stamped with.
-fn test_digest(address: &McpServerAddress) -> ServerAddressDigest {
-    ServerAddressKey::of_test_fill(1).digest(address)
+/// An authorizer that signs with a `DPoP` token, `token-1` until a refusal it answers renews it to
+/// `token-2`, and a proof naming the nonce it was handed; it keeps the `error` of each refusal put
+/// to it and answers yes only to `invalid_token`.
+struct RenewingAuthorizer {
+    token: Mutex<&'static str>,
+    refusals: Mutex<Vec<Option<String>>>,
 }
 
-/// A 2025-11-25 server at an address whose event stream sends one small event with an id,
-/// then one past the bound; the stream requests it received are counted.
-async fn serve_oversized_event(stream_requests: Arc<AtomicUsize>) -> McpServerAddress {
-    let oversized = format!(
-        "id: e1\ndata: {{}}\n\ndata: {}\n\n",
-        "x".repeat(DEFAULT_MAX_SSE_EVENT_SIZE + 1)
-    );
-    let router = Router::new().route(
-        "/mcp",
-        post(|body: String| async move { answer_post(&body) }).get(
-            move |headers: HeaderMap| async move {
-                stream_requests.fetch_add(1, Ordering::SeqCst);
-                let resumed = headers.contains_key("last-event-id");
-                let body = if resumed {
-                    "id: e2\ndata: {}\n\n".to_owned()
-                } else {
-                    oversized
-                };
-                Response::builder()
-                    .header(header::CONTENT_TYPE, "text/event-stream")
-                    .body(Body::from(body))
-                    .expect("a stream response")
-            },
-        ),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a local port");
-    let address = listener.local_addr().expect("the port's address");
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    McpServerAddress::new(&format!("http://{address}/mcp")).expect("a loopback address")
-}
-
-fn answer_post(body: &str) -> Response {
-    let message: Value = serde_json::from_str(body).expect("the client posts JSON");
-    let Some(id) = message.get("id").cloned() else {
-        return StatusCode::ACCEPTED.into_response();
-    };
-    let reply = |status: StatusCode, member: Value| {
-        let mut reply = json!({ "jsonrpc": "2.0", "id": id });
-        reply
-            .as_object_mut()
-            .expect("an object")
-            .extend(member.as_object().expect("an object").clone());
-        Response::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("mcp-session-id", "session-1")
-            .body(Body::from(reply.to_string()))
-            .expect("a reply")
-    };
-    match message["method"].as_str() {
-        Some("initialize") => reply(
-            StatusCode::OK,
-            json!({ "result": {
-                "protocolVersion": "2025-11-25",
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "tracker", "version": "1.0.0" },
-            } }),
-        ),
-        Some("server/discover") => reply(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": { "code": -32601, "message": "Method not found" } }),
-        ),
-        _ => reply(
-            StatusCode::OK,
-            json!({ "error": { "code": -32601, "message": "Method not found" } }),
-        ),
-    }
+/// How the fake server refuses a request with a 401.
+#[derive(Clone, Copy)]
+enum Unauthorized {
+    /// Any request whose proof is not bound to its nonce `n1`, asking for it.
+    UntilNonceBound,
+    /// Any request not carrying `token-2`, as `invalid_token`.
+    UntilRenewed,
+    /// Every request, as `invalid_token`.
+    Always,
 }
 
 // Mutation: in `McpHttpClient::events`, leave out the mark of a stream cut past the bound;
@@ -142,51 +85,6 @@ async fn an_event_past_the_bound_ends_the_stream_without_a_resume() {
 
     assert_eq!(stream_requests.load(Ordering::SeqCst), 1);
     connection.close().await;
-}
-
-/// A 2025-11-25 server at an address whose `tasks/get` reply streams one event past the bound
-/// before any id, and whose standalone stream sends nothing: the first closes once `release` is
-/// notified, every later one stays open. The stream requests it received are counted.
-async fn serve_id_less_cut(
-    stream_requests: Arc<AtomicUsize>,
-    release: Arc<Notify>,
-) -> McpServerAddress {
-    let router = Router::new().route(
-        "/mcp",
-        post(|body: String| async move {
-            let message: Value = serde_json::from_str(&body).expect("the client posts JSON");
-            if message["method"] != "tasks/get" {
-                return answer_post(&body);
-            }
-            let oversized = format!("data: {}\n\n", "x".repeat(DEFAULT_MAX_SSE_EVENT_SIZE + 1));
-            Response::builder()
-                .header(header::CONTENT_TYPE, "text/event-stream")
-                .header("mcp-session-id", "session-1")
-                .body(Body::from(oversized))
-                .expect("a stream response")
-        })
-        .get(move || async move {
-            let body = if stream_requests.fetch_add(1, Ordering::SeqCst) == 0 {
-                let closed = async move {
-                    release.notified().await;
-                    Ok::<_, Infallible>(Bytes::from_static(b": closing\n\n"))
-                };
-                Body::from_stream(futures::stream::once(closed))
-            } else {
-                Body::from_stream(futures::stream::pending::<Result<Bytes, Infallible>>())
-            };
-            Response::builder()
-                .header(header::CONTENT_TYPE, "text/event-stream")
-                .body(body)
-                .expect("a stream response")
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a local port");
-    let address = listener.local_addr().expect("the port's address");
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    McpServerAddress::new(&format!("http://{address}/mcp")).expect("a loopback address")
 }
 
 // Mutation: in `McpHttpClient::events`, mark a stream cut before any event id; the standalone
@@ -231,122 +129,6 @@ async fn a_cut_before_any_event_id_leaves_the_standalone_stream_resuming() {
     .await
     .expect("the standalone stream closed with no id is opened again");
     connection.close().await;
-}
-
-/// An authorizer that signs with a `DPoP` token, `token-1` until a refusal it answers renews it to
-/// `token-2`, and a proof naming the nonce it was handed; it keeps the `error` of each refusal put
-/// to it and answers yes only to `invalid_token`.
-struct RenewingAuthorizer {
-    token: Mutex<&'static str>,
-    refusals: Mutex<Vec<Option<String>>>,
-}
-
-impl Default for RenewingAuthorizer {
-    fn default() -> Self {
-        Self {
-            token: Mutex::new("token-1"),
-            refusals: Mutex::default(),
-        }
-    }
-}
-
-impl McpRequestAuthorizer for RenewingAuthorizer {
-    fn authorize(
-        &self,
-        _method: &Method,
-        _uri: &str,
-        dpop_nonce: Option<&str>,
-    ) -> BoxFuture<'_, AuthorizationResult> {
-        let token = *self.token.lock().expect("never poisoned");
-        let proof = format!("proof-{}", dpop_nonce.unwrap_or("none"));
-        Box::pin(async move {
-            Ok(vec![
-                (
-                    AUTHORIZATION,
-                    HeaderValue::from_str(&format!("DPoP {token}")).expect("a header value"),
-                ),
-                (
-                    HeaderName::from_static("dpop"),
-                    HeaderValue::from_str(&proof).expect("a header value"),
-                ),
-            ])
-        })
-    }
-
-    fn answer_refusal<'call>(
-        &'call self,
-        _sent_authorization: Option<&'call HeaderValue>,
-        challenge_error: Option<&'call str>,
-    ) -> BoxFuture<'call, RefusalAnswer> {
-        self.refusals
-            .lock()
-            .expect("never poisoned")
-            .push(challenge_error.map(str::to_owned));
-        let is_renewed = challenge_error == Some("invalid_token");
-        if is_renewed {
-            *self.token.lock().expect("never poisoned") = "token-2";
-        }
-        Box::pin(async move { Ok(is_renewed) })
-    }
-}
-
-/// How the fake server refuses a request with a 401.
-#[derive(Clone, Copy)]
-enum Unauthorized {
-    /// Any request whose proof is not bound to its nonce `n1`, asking for it.
-    UntilNonceBound,
-    /// Any request not carrying `token-2`, as `invalid_token`.
-    UntilRenewed,
-    /// Every request, as `invalid_token`.
-    Always,
-}
-
-/// A 2025-11-25 server at an address that refuses requests as `unauthorized` says, and takes one
-/// only with a single `Authorization` header; the body of each request it receives is kept.
-async fn serve_unauthorized(
-    unauthorized: Unauthorized,
-    posts: Arc<Mutex<Vec<String>>>,
-) -> McpServerAddress {
-    let router = Router::new().route(
-        "/mcp",
-        post(move |headers: HeaderMap, body: String| async move {
-            posts.lock().expect("never poisoned").push(body.clone());
-            if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
-                return StatusCode::BAD_REQUEST.into_response();
-            }
-            let challenge = match unauthorized {
-                Unauthorized::UntilNonceBound
-                    if headers.get("dpop").is_none_or(|proof| proof != "proof-n1") =>
-                {
-                    "DPoP error=\"use_dpop_nonce\", error_description=\"a nonce is needed\""
-                }
-                Unauthorized::UntilRenewed
-                    if headers
-                        .get(header::AUTHORIZATION)
-                        .is_none_or(|token| token != "DPoP token-2") =>
-                {
-                    "DPoP error=\"invalid_token\""
-                }
-                Unauthorized::Always => "DPoP error=\"invalid_token\"",
-                Unauthorized::UntilNonceBound | Unauthorized::UntilRenewed => {
-                    return answer_post(&body);
-                }
-            };
-            Response::builder()
-                .status(StatusCode::UNAUTHORIZED)
-                .header(header::WWW_AUTHENTICATE, challenge)
-                .header("dpop-nonce", "n1")
-                .body(Body::empty())
-                .expect("a refusal")
-        })
-        .get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a local port");
-    let address = listener.local_addr().expect("the port's address");
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    McpServerAddress::new(&format!("http://{address}/mcp")).expect("a loopback address")
 }
 
 // Mutations: in `McpHttpClient::send`, put a nonce challenge to the authorizer, return the 401
@@ -443,4 +225,222 @@ async fn a_server_entry_setting_a_header_the_transport_sets_is_refused(#[case] n
         Err(McpConnectionError::ReservedHeader { name: refused })
             if refused.eq_ignore_ascii_case(name)
     ));
+}
+
+/// A 2025-11-25 server at an address whose `tasks/get` reply streams one event past the bound
+/// before any id, and whose standalone stream sends nothing: the first closes once `release` is
+/// notified, every later one stays open. The stream requests it received are counted.
+async fn serve_id_less_cut(
+    stream_requests: Arc<AtomicUsize>,
+    release: Arc<Notify>,
+) -> McpServerAddress {
+    let router = Router::new().route(
+        "/mcp",
+        post(|body: String| async move {
+            let message: Value = serde_json::from_str(&body).expect("the client posts JSON");
+            if message["method"] != "tasks/get" {
+                return answer_post(&body);
+            }
+            let oversized = format!("data: {}\n\n", "x".repeat(DEFAULT_MAX_SSE_EVENT_SIZE + 1));
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .header("mcp-session-id", "session-1")
+                .body(Body::from(oversized))
+                .expect("a stream response")
+        })
+        .get(move || async move {
+            let body = if stream_requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                let closed = async move {
+                    release.notified().await;
+                    Ok::<_, Infallible>(Bytes::from_static(b": closing\n\n"))
+                };
+                Body::from_stream(futures::stream::once(closed))
+            } else {
+                Body::from_stream(futures::stream::pending::<Result<Bytes, Infallible>>())
+            };
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(body)
+                .expect("a stream response")
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a local port");
+    let address = listener.local_addr().expect("the port's address");
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    McpServerAddress::new(&format!("http://{address}/mcp")).expect("a loopback address")
+}
+
+/// A 2025-11-25 server at an address that refuses requests as `unauthorized` says, and takes one
+/// only with a single `Authorization` header; the body of each request it receives is kept.
+async fn serve_unauthorized(
+    unauthorized: Unauthorized,
+    posts: Arc<Mutex<Vec<String>>>,
+) -> McpServerAddress {
+    let router = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, body: String| async move {
+            posts.lock().expect("never poisoned").push(body.clone());
+            if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let challenge = match unauthorized {
+                Unauthorized::UntilNonceBound
+                    if headers.get("dpop").is_none_or(|proof| proof != "proof-n1") =>
+                {
+                    "DPoP error=\"use_dpop_nonce\", error_description=\"a nonce is needed\""
+                }
+                Unauthorized::UntilRenewed
+                    if headers
+                        .get(header::AUTHORIZATION)
+                        .is_none_or(|token| token != "DPoP token-2") =>
+                {
+                    "DPoP error=\"invalid_token\""
+                }
+                Unauthorized::Always => "DPoP error=\"invalid_token\"",
+                Unauthorized::UntilNonceBound | Unauthorized::UntilRenewed => {
+                    return answer_post(&body);
+                }
+            };
+            Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(header::WWW_AUTHENTICATE, challenge)
+                .header("dpop-nonce", "n1")
+                .body(Body::empty())
+                .expect("a refusal")
+        })
+        .get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a local port");
+    let address = listener.local_addr().expect("the port's address");
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    McpServerAddress::new(&format!("http://{address}/mcp")).expect("a loopback address")
+}
+
+// The keyed digest a test's connection to `address` is stamped with.
+fn test_digest(address: &McpServerAddress) -> ServerAddressDigest {
+    ServerAddressKey::of_test_fill(1).digest(address)
+}
+
+/// A 2025-11-25 server at an address whose event stream sends one small event with an id,
+/// then one past the bound; the stream requests it received are counted.
+async fn serve_oversized_event(stream_requests: Arc<AtomicUsize>) -> McpServerAddress {
+    let oversized = format!(
+        "id: e1\ndata: {{}}\n\ndata: {}\n\n",
+        "x".repeat(DEFAULT_MAX_SSE_EVENT_SIZE + 1)
+    );
+    let router = Router::new().route(
+        "/mcp",
+        post(|body: String| async move { answer_post(&body) }).get(
+            move |headers: HeaderMap| async move {
+                stream_requests.fetch_add(1, Ordering::SeqCst);
+                let resumed = headers.contains_key("last-event-id");
+                let body = if resumed {
+                    "id: e2\ndata: {}\n\n".to_owned()
+                } else {
+                    oversized
+                };
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(body))
+                    .expect("a stream response")
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a local port");
+    let address = listener.local_addr().expect("the port's address");
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    McpServerAddress::new(&format!("http://{address}/mcp")).expect("a loopback address")
+}
+
+fn answer_post(body: &str) -> Response {
+    let message: Value = serde_json::from_str(body).expect("the client posts JSON");
+    let Some(id) = message.get("id").cloned() else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let reply = |status: StatusCode, member: Value| {
+        let mut reply = json!({ "jsonrpc": "2.0", "id": id });
+        reply
+            .as_object_mut()
+            .expect("an object")
+            .extend(member.as_object().expect("an object").clone());
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("mcp-session-id", "session-1")
+            .body(Body::from(reply.to_string()))
+            .expect("a reply")
+    };
+    match message["method"].as_str() {
+        Some("initialize") => reply(
+            StatusCode::OK,
+            json!({ "result": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "tracker", "version": "1.0.0" },
+            } }),
+        ),
+        Some("server/discover") => reply(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": { "code": -32601, "message": "Method not found" } }),
+        ),
+        _ => reply(
+            StatusCode::OK,
+            json!({ "error": { "code": -32601, "message": "Method not found" } }),
+        ),
+    }
+}
+
+impl Default for RenewingAuthorizer {
+    fn default() -> Self {
+        Self {
+            token: Mutex::new("token-1"),
+            refusals: Mutex::default(),
+        }
+    }
+}
+
+impl McpRequestAuthorizer for RenewingAuthorizer {
+    fn authorize(
+        &self,
+        _method: &Method,
+        _uri: &str,
+        dpop_nonce: Option<&str>,
+    ) -> BoxFuture<'_, AuthorizationResult> {
+        let token = *self.token.lock().expect("never poisoned");
+        let proof = format!("proof-{}", dpop_nonce.unwrap_or("none"));
+        Box::pin(async move {
+            Ok(vec![
+                (
+                    AUTHORIZATION,
+                    HeaderValue::from_str(&format!("DPoP {token}")).expect("a header value"),
+                ),
+                (
+                    HeaderName::from_static("dpop"),
+                    HeaderValue::from_str(&proof).expect("a header value"),
+                ),
+            ])
+        })
+    }
+
+    fn answer_refusal<'call>(
+        &'call self,
+        _sent_authorization: Option<&'call HeaderValue>,
+        challenge_error: Option<&'call str>,
+    ) -> BoxFuture<'call, RefusalAnswer> {
+        self.refusals
+            .lock()
+            .expect("never poisoned")
+            .push(challenge_error.map(str::to_owned));
+        let is_renewed = challenge_error == Some("invalid_token");
+        if is_renewed {
+            *self.token.lock().expect("never poisoned") = "token-2";
+        }
+        Box::pin(async move { Ok(is_renewed) })
+    }
 }

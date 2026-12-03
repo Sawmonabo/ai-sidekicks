@@ -36,6 +36,60 @@ use crate::run::superseded::{
 };
 use crate::run::transitions::is_run_terminal_event_type;
 
+// The rows that end a tool call's held opening: its result, its error and its move to the
+// background.
+const TOOL_CALL_CLOSING_EVENT_TYPES: [&str; 3] = [
+    SessionEventType::AgentToolCallCompleted.as_str(),
+    SessionEventType::AgentToolCallFailed.as_str(),
+    SessionEventType::AgentToolCallBackgrounded.as_str(),
+];
+
+/// The statements a read of where a run stands prepares: its rollbacks, and its turn starts and
+/// steers.
+pub const RUN_STANDING_STATEMENT_CAPACITY: usize = 2;
+
+// Each read seeks the run's rows through the event log's run-and-type index, bounded strictly
+// before the event being seeded, and reads only rows the log can read. The position read names
+// that index for its two types, turn starts and steers, which the planner would otherwise leave
+// for an index that walks every row of the range.
+static SELECT_ROLLBACKS_BEFORE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT sequence, payload FROM session_events AS event
+  WHERE session_id = @session_id AND type = @type AND sequence < @before_sequence
+    AND run_id = @run_id AND {}
+  ORDER BY sequence",
+        readable_event_sql("event")
+    )
+});
+
+static SELECT_POSITIONS_BETWEEN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT payload FROM session_events AS event INDEXED BY {SESSION_EVENTS_RUN_INDEX}
+  WHERE session_id = @session_id AND type IN ({})
+    AND sequence > @after_sequence AND sequence < @before_sequence
+    AND run_id = @run_id AND {}
+  ORDER BY sequence",
+        sql_list_of(RUN_POSITION_EVENT_TYPES),
+        readable_event_sql("event")
+    )
+});
+
+// The latest opening wins: a provider may reuse a call's key after a cut.
+static SELECT_TOOL_CALL_OPENING_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT sequence, payload FROM session_events AS event
+  WHERE session_id = @session_id AND type = @type AND sequence < @before_sequence
+    AND run_id = @run_id AND {}
+    AND json_extract(payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}') = @tool_call_id
+  ORDER BY sequence DESC
+  LIMIT 1",
+        readable_event_sql("event")
+    )
+});
+
+// A call's opening as its row holds it: its sequence and its payload.
+type ToolCallOpening = (i64, serde_json::Map<String, serde_json::Value>);
+
 /// Why an event could not be attributed to its turn.
 #[derive(Debug, thiserror::Error)]
 pub enum TurnAttributionError {
@@ -82,60 +136,6 @@ struct RunFold {
     opened_tool_calls: HashMap<String, EpochPosition>,
 }
 
-// The rows that end a tool call's held opening: its result, its error and its move to the
-// background.
-const TOOL_CALL_CLOSING_EVENT_TYPES: [&str; 3] = [
-    SessionEventType::AgentToolCallCompleted.as_str(),
-    SessionEventType::AgentToolCallFailed.as_str(),
-    SessionEventType::AgentToolCallBackgrounded.as_str(),
-];
-
-/// The statements a read of where a run stands prepares: its rollbacks, and its turn starts and
-/// steers.
-pub const RUN_STANDING_STATEMENT_CAPACITY: usize = 2;
-
-// Each read seeks the run's rows through the event log's run-and-type index, bounded strictly
-// before the event being seeded, and reads only rows the log can read. The position read names
-// that index for its two types, turn starts and steers, which the planner would otherwise leave
-// for an index that walks every row of the range.
-static SELECT_ROLLBACKS_BEFORE_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT sequence, payload FROM session_events AS event
-  WHERE session_id = @session_id AND type = @type AND sequence < @before_sequence
-    AND run_id = @run_id AND {}
-  ORDER BY sequence",
-        readable_event_sql("event")
-    )
-});
-
-static SELECT_POSITIONS_BETWEEN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT payload FROM session_events AS event INDEXED BY {SESSION_EVENTS_RUN_INDEX}
-  WHERE session_id = @session_id AND type IN ({})
-    AND sequence > @after_sequence AND sequence < @before_sequence
-    AND run_id = @run_id AND {}
-  ORDER BY sequence",
-        sql_list_of(RUN_POSITION_EVENT_TYPES),
-        readable_event_sql("event")
-    )
-});
-
-// A call's opening as its row holds it: its sequence and its payload.
-type ToolCallOpening = (i64, serde_json::Map<String, serde_json::Value>);
-
-// The latest opening wins: a provider may reuse a call's key after a cut.
-static SELECT_TOOL_CALL_OPENING_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT sequence, payload FROM session_events AS event
-  WHERE session_id = @session_id AND type = @type AND sequence < @before_sequence
-    AND run_id = @run_id AND {}
-    AND json_extract(payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}') = @tool_call_id
-  ORDER BY sequence DESC
-  LIMIT 1",
-        readable_event_sql("event")
-    )
-});
-
 /// The log reads that seed a run's fold on the daemon's read-only connection, none reading past a
 /// damaged session's last good point or in a range it skipped. Each fails with
 /// [`TurnAttributionError`] when SQLite refuses it or a stored rollback does not match its
@@ -143,6 +143,15 @@ static SELECT_TOOL_CALL_OPENING_SQL: LazyLock<String> = LazyLock::new(|| {
 pub struct RunTurnReads<'reader, DamagedFrom> {
     reader: &'reader Connection,
     read_damaged_from_sequence: DamagedFrom,
+}
+
+/// Attributes one session's events to the turns of their runs. Feed it one ascending stretch of
+/// the log in sequence order, a window read or a stream's deliveries; each run is seeded from the
+/// log on first sight and after its terminal event, and marked against every rollback of it the
+/// log holds by then. It holds one fold per run until that run's terminal event.
+pub struct SessionTurnAttribution {
+    session_id: SessionId,
+    fold_by_run_id: HashMap<RunId, RunFold>,
 }
 
 impl<'reader, DamagedFrom> RunTurnReads<'reader, DamagedFrom>
@@ -282,15 +291,6 @@ where
             opened_tool_calls: HashMap::new(),
         })
     }
-}
-
-/// Attributes one session's events to the turns of their runs. Feed it one ascending stretch of
-/// the log in sequence order, a window read or a stream's deliveries; each run is seeded from the
-/// log on first sight and after its terminal event, and marked against every rollback of it the
-/// log holds by then. It holds one fold per run until that run's terminal event.
-pub struct SessionTurnAttribution {
-    session_id: SessionId,
-    fold_by_run_id: HashMap<RunId, RunFold>,
 }
 
 impl SessionTurnAttribution {

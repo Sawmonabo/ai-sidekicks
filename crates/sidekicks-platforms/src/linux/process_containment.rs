@@ -59,6 +59,12 @@ const CGROUP_END_BOUND: Duration = Duration::from_secs(5);
 /// none.
 static SHELL_CGROUP_PARENT: OnceLock<PathBuf> = OnceLock::new();
 
+/// One shell's cgroup, ended and removed as it drops: off the runtime's workers, through its
+/// blocking pool, when dropped inside the runtime, and in place otherwise.
+pub(crate) struct ShellCgroup {
+    folder: PathBuf,
+}
+
 /// Makes this process a child subreaper, so an orphan below it becomes its child rather than
 /// init's. Fails with the system's error.
 pub(crate) fn take_in_orphans() -> io::Result<()> {
@@ -91,22 +97,6 @@ pub(crate) fn contain_daemon_descendants() -> io::Result<()> {
     Ok(())
 }
 
-/// One shell's cgroup, ended and removed as it drops: off the runtime's workers, through its
-/// blocking pool, when dropped inside the runtime, and in place otherwise.
-pub(crate) struct ShellCgroup {
-    folder: PathBuf,
-}
-
-impl Drop for ShellCgroup {
-    fn drop(&mut self) {
-        let folder = std::mem::take(&mut self.folder);
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(move || end_cgroup(&folder))),
-            Err(_outside_runtime) => end_cgroup(&folder),
-        }
-    }
-}
-
 /// Makes the cgroup `shell-<pid>` in the daemon's delegated cgroup and moves the shell process
 /// `pid` into it; `None` where the daemon took no cgroup. A cgroup of that name a crash left is
 /// ended first. Fails with the system's error; a cgroup made but not joined is removed.
@@ -122,6 +112,16 @@ pub(crate) fn contain_shell(pid: u32) -> io::Result<Option<ShellCgroup>> {
 pub(crate) fn end_leftover_shell_cgroups() {
     if let Some(parent) = SHELL_CGROUP_PARENT.get() {
         end_leftover_shell_cgroups_in(parent);
+    }
+}
+
+impl Drop for ShellCgroup {
+    fn drop(&mut self) {
+        let folder = std::mem::take(&mut self.folder);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || end_cgroup(&folder))),
+            Err(_outside_runtime) => end_cgroup(&folder),
+        }
     }
 }
 

@@ -56,24 +56,6 @@ struct ReleaseState {
     held_counts: HashMap<CodexServiceId, watch::Sender<usize>>,
 }
 
-impl ReleaseState {
-    fn count_on(&self, service_id: CodexServiceId) -> usize {
-        self.held
-            .values()
-            .filter(|held| held.service_id == service_id)
-            .count()
-    }
-
-    // Publishes how many conversations `service_id` holds now.
-    fn publish_count(&mut self, service_id: CodexServiceId) {
-        let count = self.count_on(service_id);
-        self.held_counts
-            .entry(service_id)
-            .or_insert_with(|| watch::channel(count).0)
-            .send_replace(count);
-    }
-}
-
 // The members of a frame the release reads: the item's type on `item/completed` and the status's
 // type on `thread/status/changed`.
 #[derive(Deserialize)]
@@ -86,12 +68,6 @@ struct ReleaseFrame {
 struct TypedMember {
     #[serde(rename = "type")]
     member_type: Option<Box<RawValue>>,
-}
-
-fn read_member_type(member: Option<TypedMember>) -> Option<String> {
-    member?
-        .member_type
-        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
 }
 
 /// Holds each conversation a session moved off until no command of it runs, then lets it go.
@@ -375,6 +351,24 @@ impl CodexConversationRelease {
     }
 }
 
+impl ReleaseState {
+    fn count_on(&self, service_id: CodexServiceId) -> usize {
+        self.held
+            .values()
+            .filter(|held| held.service_id == service_id)
+            .count()
+    }
+
+    // Publishes how many conversations `service_id` holds now.
+    fn publish_count(&mut self, service_id: CodexServiceId) {
+        let count = self.count_on(service_id);
+        self.held_counts
+            .entry(service_id)
+            .or_insert_with(|| watch::channel(count).0)
+            .send_replace(count);
+    }
+}
+
 /// Whether a frame may have changed what the conversation runs: a command's end, or the
 /// conversation going idle at a turn's end.
 pub(crate) fn is_list_change(method: &str, params: &RawValue) -> bool {
@@ -390,6 +384,12 @@ pub(crate) fn is_list_change(method: &str, params: &RawValue) -> bool {
         return read_member_type(frame.item).as_deref() == Some(CODEX_COMMAND_ITEM_TYPE);
     }
     read_member_type(frame.status).as_deref() == Some(CODEX_IDLE_THREAD_STATUS)
+}
+
+fn read_member_type(member: Option<TypedMember>) -> Option<String> {
+    member?
+        .member_type
+        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
 }
 
 #[cfg(test)]

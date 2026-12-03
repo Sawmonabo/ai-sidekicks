@@ -86,6 +86,29 @@ pub(crate) struct CodexServiceSocketReceiver {
     _hold: Arc<ProviderServiceHold>,
 }
 
+/// Why one try at a service's socket failed.
+enum DialAttemptError {
+    /// No socket is there yet, or one a killed service left that nothing listens on.
+    NotListening(io::Error),
+    /// Any other failure, which ends the dial.
+    Failed(CodexError),
+}
+
+/// The changes seen in the watched folders, counted so a change during a dial is never missed,
+/// and the watch's failure, which ends the wait.
+#[derive(Default)]
+struct FolderChanges {
+    count: u64,
+    failure: Option<String>,
+}
+
+/// The watch of a dial's socket folders; each folder is watched once, until this drops.
+struct SocketFolderChanges {
+    watcher: RecommendedWatcher,
+    watched_folders: Vec<PathBuf>,
+    changes: watch::Receiver<FolderChanges>,
+}
+
 impl CodexServiceSocketSender {
     /// The largest message the service takes, in UTF-8 bytes, as it named it when the socket
     /// opened, or 16 MiB when it named none.
@@ -154,14 +177,6 @@ pub(crate) async fn dial_codex_service_socket(
         }),
         dialed = dial => dialed,
     }
-}
-
-/// Why one try at a service's socket failed.
-enum DialAttemptError {
-    /// No socket is there yet, or one a killed service left that nothing listens on.
-    NotListening(io::Error),
-    /// Any other failure, which ends the dial.
-    Failed(CodexError),
 }
 
 impl DialAttemptError {
@@ -375,21 +390,6 @@ fn transport_failure(what: &str, error: impl Into<Box<dyn Error + Send + Sync>>)
         detail: what.to_owned(),
         cause: Some(error.into()),
     }
-}
-
-/// The changes seen in the watched folders, counted so a change during a dial is never missed,
-/// and the watch's failure, which ends the wait.
-#[derive(Default)]
-struct FolderChanges {
-    count: u64,
-    failure: Option<String>,
-}
-
-/// The watch of a dial's socket folders; each folder is watched once, until this drops.
-struct SocketFolderChanges {
-    watcher: RecommendedWatcher,
-    watched_folders: Vec<PathBuf>,
-    changes: watch::Receiver<FolderChanges>,
 }
 
 impl SocketFolderChanges {

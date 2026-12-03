@@ -13,8 +13,6 @@
 //! nor this account's system service runs holds the folder; otherwise it unloads the login agent,
 //! which ends its service, and installs the system service directly.
 
-mod data_folder_holder;
-
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
@@ -49,6 +47,8 @@ use crate::commands::data::offline_mode::run_offline_mode;
 use crate::connected_command::run_listening_for_ctrl_c;
 use crate::daemon_program::daemon_program;
 use crate::exit_codes::{CommandFailure, ExitCode};
+
+mod data_folder_holder;
 
 /// The line printed before anything changes, saying where the secrets will be kept.
 const FILES_LINE: &str = "With this on, sign-ins and secrets are kept in files readable by this \
@@ -86,6 +86,36 @@ pub(crate) enum LoggedOutServiceRefusal {
     NotInstalled {
         /// macOS's message, or what could not be started.
         message: String,
+    },
+}
+
+/// How the system service's install failed: a refusal the person is told as one, or any other
+/// failure.
+enum InstallFailure {
+    Refused(LoggedOutServiceRefusal),
+    Other(anyhow::Error),
+}
+
+/// The steps that put the system service in the login agent's place, and what puts them back.
+struct Takeover {
+    registration: ServiceRegistration,
+    owner: ServiceOwner,
+    was_agent_loaded: bool,
+    program: PathBuf,
+}
+
+/// What the logged-out install found before it changes anything.
+enum Goal {
+    /// This account's system service already starts this program, with no login agent beside it.
+    Holds,
+    /// The system service is to take the place of what runs the service now.
+    Takeover {
+        /// Which account's system service is installed, and at which program.
+        system_service_owner: SystemServiceOwner,
+        /// Which registration starts the service at login.
+        owner: ServiceOwner,
+        /// Whether the login agent was loaded.
+        was_agent_loaded: bool,
     },
 }
 
@@ -351,21 +381,6 @@ fn install_as_root<Output: Write, ErrorOutput: Write>(
     write_line(context, INSTALLED_LINE)
 }
 
-/// What the logged-out install found before it changes anything.
-enum Goal {
-    /// This account's system service already starts this program, with no login agent beside it.
-    Holds,
-    /// The system service is to take the place of what runs the service now.
-    Takeover {
-        /// Which account's system service is installed, and at which program.
-        system_service_owner: SystemServiceOwner,
-        /// Which registration starts the service at login.
-        owner: ServiceOwner,
-        /// Whether the login agent was loaded.
-        was_agent_loaded: bool,
-    },
-}
-
 /// Whether the system service already runs `program` for this account through `registration`,
 /// else what it is to replace. Fails with [`LoggedOutServiceRefusal::OtherAccount`] when another
 /// account has it installed, and as the registration's reads fail.
@@ -435,14 +450,6 @@ pub(crate) fn write_line<Output: Write, ErrorOutput: Write>(
     context.stdout.write_all(line.as_bytes())?;
     context.stdout.flush()?;
     Ok(ExitCode::Success)
-}
-
-/// The steps that put the system service in the login agent's place, and what puts them back.
-struct Takeover {
-    registration: ServiceRegistration,
-    owner: ServiceOwner,
-    was_agent_loaded: bool,
-    program: PathBuf,
 }
 
 impl Takeover {
@@ -618,13 +625,6 @@ fn warn_left_stopped(
         stderr.write_all(SERVICE_LEFT_STOPPED_LINE.as_bytes())?;
     }
     Ok(put_back.map(|_is_left_stopped| ()))
-}
-
-/// How the system service's install failed: a refusal the person is told as one, or any other
-/// failure.
-enum InstallFailure {
-    Refused(LoggedOutServiceRefusal),
-    Other(anyhow::Error),
 }
 
 /// The refusal for `cause`, carrying the failure of `put_back` where putting back failed.

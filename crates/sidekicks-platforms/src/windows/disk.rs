@@ -25,6 +25,10 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use crate::windows::real_path::verbatim_path;
 use crate::windows::volume::{is_remote_root, read_volume_root};
 
+/// Whether a reader that keeps a file open reads it through a memory map: never on Windows, where
+/// a mapped file cannot be deleted.
+pub const SHOULD_MEMORY_MAP_READS: bool = false;
+
 /// A file's flush failed, and so did setting its read-only attribute back afterwards.
 #[derive(Debug, thiserror::Error)]
 #[error("setting the read-only attribute back after the flush failed too: {restore}")]
@@ -120,10 +124,6 @@ pub fn flush_file(path: &Path) -> io::Result<()> {
         )),
     }
 }
-
-/// Whether a reader that keeps a file open reads it through a memory map: never on Windows, where
-/// a mapped file cannot be deleted.
-pub const SHOULD_MEMORY_MAP_READS: bool = false;
 
 /// Fills `buffer` from `file` at byte `offset`; each read names its own offset, so threads sharing
 /// one handle read independently. Fails with `UnexpectedEof` when the file ends first, or with the

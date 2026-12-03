@@ -62,23 +62,6 @@ pub struct ProviderCommandsSubscription {
     end: Option<Box<dyn FnOnce() + Send>>,
 }
 
-impl ProviderCommandsSubscription {
-    /// A subscription that runs `end` once when it drops.
-    pub(crate) fn new(end: impl FnOnce() + Send + 'static) -> Self {
-        Self {
-            end: Some(Box::new(end)),
-        }
-    }
-}
-
-impl Drop for ProviderCommandsSubscription {
-    fn drop(&mut self) {
-        if let Some(end) = self.end.take() {
-            end();
-        }
-    }
-}
-
 /// One declared row's new value, already checked against its declaration and stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplyRowValueParams {
@@ -322,4 +305,21 @@ pub enum StandaloneTerminalActivity {
     WaitingOnPerson,
     /// No turn is running, or the record does not say.
     Idle,
+}
+
+impl ProviderCommandsSubscription {
+    /// A subscription that runs `end` once when it drops.
+    pub(crate) fn new(end: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            end: Some(Box::new(end)),
+        }
+    }
+}
+
+impl Drop for ProviderCommandsSubscription {
+    fn drop(&mut self) {
+        if let Some(end) = self.end.take() {
+            end();
+        }
+    }
 }

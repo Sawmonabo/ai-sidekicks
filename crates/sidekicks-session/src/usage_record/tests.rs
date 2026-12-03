@@ -1,6 +1,3 @@
-mod cost;
-mod sightings;
-
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -56,8 +53,227 @@ use crate::run::epochs::{EpochBinding, ExecutionEpochs};
 use crate::run::inbound::RunInboundDispatch;
 use crate::run::inbound::tests::UnreadRunStates;
 use crate::run::limit_interrupter::{HandedCut, LimitInterruptFailure, LimitInterrupter};
+mod cost;
+mod sightings;
 
 const ACCOUNT: &str = "account-1";
+
+const THREAD: &str = "thread-1";
+const MODEL: &str = "model-1";
+// How long a report is given to return while its stop is held.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const RECORDED: &str = "usage.tokenCount.recorded";
+const REACHED: &str = "agent.run.tokenLimit.reached";
+
+// Killed by counting a side question's usage toward the lead (it would pass the limit at once), by
+// counting cache reads (the lead's first reading would pass its limit), by recording or counting a
+// helper's rows on its lead (the rows' runs, and the lead stopping at the helper's reading), by a
+// second reached event or interrupt on a run past its limit, by interrupting a helper (an
+// interrupt would be handed for it), and by marking a failed stop as gone through (it would never
+// be asked again).
+#[tokio::test]
+async fn a_run_stops_once_past_its_own_count_and_a_helper_stops_alone() {
+    let harness = Harness::new(Some(100), true).await;
+    let subagent_id = SubagentId::new("helper-1".to_owned()).expect("a helper id");
+    let helper_run_id = harness.start_helper(&subagent_id).await;
+    let lead = Some(harness.lead_run_id.text().as_str().to_owned());
+    let helper = Some(helper_run_id.text().as_str().to_owned());
+
+    // A side question's 5,000 is the session's, counted toward no run.
+    harness
+        .record(MeteredUsageOwner::Session, None, 4_000, 1_000, 0)
+        .await
+        .expect("the side question's reading is recorded");
+    assert_eq!(
+        harness.stored(RECORDED, "inputTokens"),
+        vec![(None, Some("4000".to_owned()))]
+    );
+
+    // 60 input and output against the lead's 100; the cache read never counts.
+    harness
+        .record(MeteredUsageOwner::Run, None, 40, 20, 5_000)
+        .await
+        .expect("the lead's reading is recorded");
+    // The helper's 90 is its own run's, under the 100 it shares with its lead's admission.
+    harness
+        .record(
+            MeteredUsageOwner::Helper(subagent_id.clone()),
+            None,
+            60,
+            30,
+            0,
+        )
+        .await
+        .expect("the helper's first reading is recorded");
+    assert_eq!(
+        harness.stored(RECORDED, "subagentId"),
+        vec![
+            (None, None),
+            (lead.clone(), None),
+            (helper.clone(), Some(subagent_id.as_str().to_owned()))
+        ]
+    );
+    assert_eq!(harness.stored(REACHED, "runId"), []);
+    assert_eq!(harness.interrupts.calls.load(Ordering::SeqCst), 0);
+
+    // The helper's 120 passes its limit: its reached event, no interrupt, and its driver asked,
+    // which the test's registry does not hold, so the stop fails and stays to be asked again.
+    harness
+        .record(
+            MeteredUsageOwner::Helper(subagent_id.clone()),
+            None,
+            20,
+            10,
+            0,
+        )
+        .await
+        .expect("the helper's reading is recorded whatever its stop answers");
+    harness.settle_stops().await;
+    assert_eq!(
+        harness.stored(REACHED, "runId"),
+        vec![(helper.clone(), helper.clone())]
+    );
+    assert_eq!(harness.interrupts.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        harness.limit_stop(helper_run_id).await,
+        Some(TokenLimitStop::Unasked)
+    );
+
+    // The lead's 130 passes its own limit, twice: one reached event, its interrupt handed.
+    for _ in 0..2 {
+        harness
+            .record(MeteredUsageOwner::Run, None, 50, 20, 0)
+            .await
+            .expect("the lead's reading is recorded and its run stopped");
+        harness.settle_stops().await;
+    }
+    assert_eq!(
+        harness.stored(REACHED, "runId"),
+        vec![(helper.clone(), helper), (lead.clone(), lead)]
+    );
+    assert_eq!(harness.interrupts.calls.load(Ordering::SeqCst), 1);
+}
+
+// Killed by ranking a usage row by its arrival: the turn-4 row delivered during turn 8 would stand
+// at turn 8, which a cut back to turn 5 supersedes.
+#[tokio::test]
+async fn a_turn_4_usage_row_delivered_during_turn_8_stays_current_after_a_cut_to_turn_5() {
+    let harness = Harness::new(None, true).await;
+    for turn in 1..=8_u64 {
+        append(
+            &harness.engine,
+            harness.session_id,
+            &SessionEvent::AgentTurnStarted(AgentTurnStartedPayload {
+                session_id: harness.session_id,
+                run_id: harness.lead_run_id,
+                run_version: SafeInt::ZERO,
+                turn_number: SafeInt::new(turn).expect("a turn number is positive"),
+                position: None,
+                provider_turn_id: Some(
+                    ProviderTurnId::new(format!("turn-{turn}")).expect("a provider turn id"),
+                ),
+            }),
+        )
+        .await;
+    }
+
+    harness
+        .record(MeteredUsageOwner::Run, Some("turn-4"), 10, 5, 0)
+        .await
+        .expect("the turn-4 reading is recorded");
+
+    let stored = harness.stored(RECORDED, "sourcePosition");
+    let [(_, Some(position))] = stored.as_slice() else {
+        panic!("the row carries the turn it opened in: {stored:?}");
+    };
+    let source = EpochPosition {
+        epoch: SourceEpoch(SafeInt::ZERO),
+        position: SourcePosition(
+            SafeInt::new(position.parse().expect("a position is a number"))
+                .expect("a position is a safe integer"),
+        ),
+    };
+    let cut_to_turn_5 = add_superseding_cut(
+        &SupersededTurns {
+            run_id: harness.lead_run_id,
+            cuts: Vec::new(),
+        },
+        SourcePosition(SafeInt::new(5).expect("5 is a position")),
+    );
+    assert_eq!(source.position.0.get(), 4);
+    assert!(
+        transcript_run_stamp_at(&cut_to_turn_5, source)
+            .superseded
+            .is_none()
+    );
+}
+
+// A report past the limit returns while the stop's interrupt is still unanswered, a second report
+// then asks for no second stop, and the stop marks the run stopped once it goes through. Killed by
+// a stop awaited inline (the report would wait on the held interrupt), and by a stop asked again
+// while one is under way (a second interrupt).
+#[tokio::test]
+async fn a_report_past_the_limit_returns_before_its_stop_answers() {
+    let harness = Harness::new(Some(100), true).await;
+    let held_answers = harness.interrupts.answers.lock().await;
+
+    for _ in 0..2 {
+        tokio::time::timeout(
+            STOP_WAIT,
+            harness.record(MeteredUsageOwner::Run, None, 90, 20, 0),
+        )
+        .await
+        .expect("the report never waits on the stop's interrupt")
+        .expect("the lead's reading is recorded");
+    }
+    assert_eq!(
+        harness.limit_stop(harness.lead_run_id).await,
+        Some(TokenLimitStop::InFlight)
+    );
+    drop(held_answers);
+    harness.settle_stops().await;
+
+    assert_eq!(harness.interrupts.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        harness.limit_stop(harness.lead_run_id).await,
+        Some(TokenLimitStop::Stopped)
+    );
+    assert_eq!(harness.stored(RECORDED, "inputTokens").len(), 2);
+}
+
+fn account() -> ProviderAccountId {
+    ProviderAccountId::new(ACCOUNT.to_owned()).expect("the test's account id is one")
+}
+
+// `run_id`'s `agent.run.queued`, beneath `parent_run_id` as a provider subagent where one is
+// named, admitted with `token_limit`.
+fn queued(
+    session_id: SessionId,
+    run_id: RunId,
+    parent_run_id: Option<RunId>,
+    token_limit: Option<u64>,
+) -> SessionEvent {
+    SessionEvent::AgentRunQueued(AgentRunQueuedPayload::SessionAgent(
+        RunQueuedSessionAgentPayload {
+            session_id,
+            run_id,
+            run_version: SafeInt::ZERO,
+            new_state: AgentRunQueuedNewState::Value,
+            agent_id: AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id"),
+            resolved_agent: None,
+            provider_child: None,
+            parent_run_id,
+            reached_by: parent_run_id.map(|_| ChildRunProvenance::ProviderSubagent),
+            effective_run_config: token_limit.map(|limit| OrchestrationRunConfig {
+                token_limit: Some(TokensPerRun(
+                    SafeInt::new(limit).expect("the test's limit is a safe integer"),
+                )),
+            }),
+            admitted_model_family: None,
+            admitted_provider_account_id: account(),
+        },
+    ))
+}
 
 // An interventions service that takes every limit's interrupt and counts them, each answering
 // once the test lets `answers` go.
@@ -350,221 +566,4 @@ impl Harness {
             })
             .collect()
     }
-}
-
-fn account() -> ProviderAccountId {
-    ProviderAccountId::new(ACCOUNT.to_owned()).expect("the test's account id is one")
-}
-
-// `run_id`'s `agent.run.queued`, beneath `parent_run_id` as a provider subagent where one is
-// named, admitted with `token_limit`.
-fn queued(
-    session_id: SessionId,
-    run_id: RunId,
-    parent_run_id: Option<RunId>,
-    token_limit: Option<u64>,
-) -> SessionEvent {
-    SessionEvent::AgentRunQueued(AgentRunQueuedPayload::SessionAgent(
-        RunQueuedSessionAgentPayload {
-            session_id,
-            run_id,
-            run_version: SafeInt::ZERO,
-            new_state: AgentRunQueuedNewState::Value,
-            agent_id: AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id"),
-            resolved_agent: None,
-            provider_child: None,
-            parent_run_id,
-            reached_by: parent_run_id.map(|_| ChildRunProvenance::ProviderSubagent),
-            effective_run_config: token_limit.map(|limit| OrchestrationRunConfig {
-                token_limit: Some(TokensPerRun(
-                    SafeInt::new(limit).expect("the test's limit is a safe integer"),
-                )),
-            }),
-            admitted_model_family: None,
-            admitted_provider_account_id: account(),
-        },
-    ))
-}
-
-const THREAD: &str = "thread-1";
-const MODEL: &str = "model-1";
-// How long a report is given to return while its stop is held.
-const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-const RECORDED: &str = "usage.tokenCount.recorded";
-const REACHED: &str = "agent.run.tokenLimit.reached";
-
-// Killed by counting a side question's usage toward the lead (it would pass the limit at once), by
-// counting cache reads (the lead's first reading would pass its limit), by recording or counting a
-// helper's rows on its lead (the rows' runs, and the lead stopping at the helper's reading), by a
-// second reached event or interrupt on a run past its limit, by interrupting a helper (an
-// interrupt would be handed for it), and by marking a failed stop as gone through (it would never
-// be asked again).
-#[tokio::test]
-async fn a_run_stops_once_past_its_own_count_and_a_helper_stops_alone() {
-    let harness = Harness::new(Some(100), true).await;
-    let subagent_id = SubagentId::new("helper-1".to_owned()).expect("a helper id");
-    let helper_run_id = harness.start_helper(&subagent_id).await;
-    let lead = Some(harness.lead_run_id.text().as_str().to_owned());
-    let helper = Some(helper_run_id.text().as_str().to_owned());
-
-    // A side question's 5,000 is the session's, counted toward no run.
-    harness
-        .record(MeteredUsageOwner::Session, None, 4_000, 1_000, 0)
-        .await
-        .expect("the side question's reading is recorded");
-    assert_eq!(
-        harness.stored(RECORDED, "inputTokens"),
-        vec![(None, Some("4000".to_owned()))]
-    );
-
-    // 60 input and output against the lead's 100; the cache read never counts.
-    harness
-        .record(MeteredUsageOwner::Run, None, 40, 20, 5_000)
-        .await
-        .expect("the lead's reading is recorded");
-    // The helper's 90 is its own run's, under the 100 it shares with its lead's admission.
-    harness
-        .record(
-            MeteredUsageOwner::Helper(subagent_id.clone()),
-            None,
-            60,
-            30,
-            0,
-        )
-        .await
-        .expect("the helper's first reading is recorded");
-    assert_eq!(
-        harness.stored(RECORDED, "subagentId"),
-        vec![
-            (None, None),
-            (lead.clone(), None),
-            (helper.clone(), Some(subagent_id.as_str().to_owned()))
-        ]
-    );
-    assert_eq!(harness.stored(REACHED, "runId"), []);
-    assert_eq!(harness.interrupts.calls.load(Ordering::SeqCst), 0);
-
-    // The helper's 120 passes its limit: its reached event, no interrupt, and its driver asked,
-    // which the test's registry does not hold, so the stop fails and stays to be asked again.
-    harness
-        .record(
-            MeteredUsageOwner::Helper(subagent_id.clone()),
-            None,
-            20,
-            10,
-            0,
-        )
-        .await
-        .expect("the helper's reading is recorded whatever its stop answers");
-    harness.settle_stops().await;
-    assert_eq!(
-        harness.stored(REACHED, "runId"),
-        vec![(helper.clone(), helper.clone())]
-    );
-    assert_eq!(harness.interrupts.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        harness.limit_stop(helper_run_id).await,
-        Some(TokenLimitStop::Unasked)
-    );
-
-    // The lead's 130 passes its own limit, twice: one reached event, its interrupt handed.
-    for _ in 0..2 {
-        harness
-            .record(MeteredUsageOwner::Run, None, 50, 20, 0)
-            .await
-            .expect("the lead's reading is recorded and its run stopped");
-        harness.settle_stops().await;
-    }
-    assert_eq!(
-        harness.stored(REACHED, "runId"),
-        vec![(helper.clone(), helper), (lead.clone(), lead)]
-    );
-    assert_eq!(harness.interrupts.calls.load(Ordering::SeqCst), 1);
-}
-
-// Killed by ranking a usage row by its arrival: the turn-4 row delivered during turn 8 would stand
-// at turn 8, which a cut back to turn 5 supersedes.
-#[tokio::test]
-async fn a_turn_4_usage_row_delivered_during_turn_8_stays_current_after_a_cut_to_turn_5() {
-    let harness = Harness::new(None, true).await;
-    for turn in 1..=8_u64 {
-        append(
-            &harness.engine,
-            harness.session_id,
-            &SessionEvent::AgentTurnStarted(AgentTurnStartedPayload {
-                session_id: harness.session_id,
-                run_id: harness.lead_run_id,
-                run_version: SafeInt::ZERO,
-                turn_number: SafeInt::new(turn).expect("a turn number is positive"),
-                position: None,
-                provider_turn_id: Some(
-                    ProviderTurnId::new(format!("turn-{turn}")).expect("a provider turn id"),
-                ),
-            }),
-        )
-        .await;
-    }
-
-    harness
-        .record(MeteredUsageOwner::Run, Some("turn-4"), 10, 5, 0)
-        .await
-        .expect("the turn-4 reading is recorded");
-
-    let stored = harness.stored(RECORDED, "sourcePosition");
-    let [(_, Some(position))] = stored.as_slice() else {
-        panic!("the row carries the turn it opened in: {stored:?}");
-    };
-    let source = EpochPosition {
-        epoch: SourceEpoch(SafeInt::ZERO),
-        position: SourcePosition(
-            SafeInt::new(position.parse().expect("a position is a number"))
-                .expect("a position is a safe integer"),
-        ),
-    };
-    let cut_to_turn_5 = add_superseding_cut(
-        &SupersededTurns {
-            run_id: harness.lead_run_id,
-            cuts: Vec::new(),
-        },
-        SourcePosition(SafeInt::new(5).expect("5 is a position")),
-    );
-    assert_eq!(source.position.0.get(), 4);
-    assert!(
-        transcript_run_stamp_at(&cut_to_turn_5, source)
-            .superseded
-            .is_none()
-    );
-}
-
-// A report past the limit returns while the stop's interrupt is still unanswered, a second report
-// then asks for no second stop, and the stop marks the run stopped once it goes through. Killed by
-// a stop awaited inline (the report would wait on the held interrupt), and by a stop asked again
-// while one is under way (a second interrupt).
-#[tokio::test]
-async fn a_report_past_the_limit_returns_before_its_stop_answers() {
-    let harness = Harness::new(Some(100), true).await;
-    let held_answers = harness.interrupts.answers.lock().await;
-
-    for _ in 0..2 {
-        tokio::time::timeout(
-            STOP_WAIT,
-            harness.record(MeteredUsageOwner::Run, None, 90, 20, 0),
-        )
-        .await
-        .expect("the report never waits on the stop's interrupt")
-        .expect("the lead's reading is recorded");
-    }
-    assert_eq!(
-        harness.limit_stop(harness.lead_run_id).await,
-        Some(TokenLimitStop::InFlight)
-    );
-    drop(held_answers);
-    harness.settle_stops().await;
-
-    assert_eq!(harness.interrupts.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        harness.limit_stop(harness.lead_run_id).await,
-        Some(TokenLimitStop::Stopped)
-    );
-    assert_eq!(harness.stored(RECORDED, "inputTokens").len(), 2);
 }

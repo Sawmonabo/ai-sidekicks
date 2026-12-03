@@ -57,19 +57,6 @@ impl RetiredWorktreeKeeper for RecordingKeeper {
     }
 }
 
-// The kept copies the list shows.
-async fn listed_ids(fixture: &KeptCopyFixture) -> Vec<RemovedWorktreeId> {
-    fixture
-        .store
-        .list(&WorktreeRemovedListRequest { project_id: None })
-        .await
-        .expect("the kept worktrees are listed")
-        .removed_worktrees
-        .into_iter()
-        .map(|listed| listed.removed_worktree_id)
-        .collect()
-}
-
 #[derive(Clone, Copy, Debug)]
 enum RefusalCase {
     ProjectNotAttached,
@@ -461,4 +448,17 @@ async fn a_put_back_refuses_a_head_pin_moved_off_the_recorded_commit() {
     );
     assert_eq!(listed_ids(&fixture).await, vec![removed_worktree_id]);
     assert!(kept_folder.join(KEPT_TREE_ENTRY).is_dir());
+}
+
+// The kept copies the list shows.
+async fn listed_ids(fixture: &KeptCopyFixture) -> Vec<RemovedWorktreeId> {
+    fixture
+        .store
+        .list(&WorktreeRemovedListRequest { project_id: None })
+        .await
+        .expect("the kept worktrees are listed")
+        .removed_worktrees
+        .into_iter()
+        .map(|listed| listed.removed_worktree_id)
+        .collect()
 }

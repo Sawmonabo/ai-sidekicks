@@ -23,61 +23,6 @@ use super::insert_run_event;
 /// The provider's own id of the helper that was live before the restart.
 const LIVE_HELPER: &str = "helper-live";
 
-// Writes the provider's helper `subagent_id` of `lead` as `run_id` in `state`, its start at
-// `sequence` of the session's log, and its node in the session's tree.
-fn insert_helper(
-    opening: &Opening,
-    (run_id, lead): (RunId, RunId),
-    subagent_id: &str,
-    state: &str,
-    sequence: i64,
-) {
-    let reader = opening.database.reader();
-    reader
-        .execute(
-            "INSERT INTO runs (run_id, session_id, parent_run_id, reached_by, state, run_version)
-             VALUES (?1, ?2, ?3, 'providerSubagent', ?4, 1)",
-            params![
-                run_id.text().as_str(),
-                opening.session_id.text().as_str(),
-                lead.text().as_str(),
-                state,
-            ],
-        )
-        .expect("the test writes the helper's run");
-    insert_run_event(
-        &opening.database,
-        opening.session_id,
-        sequence,
-        (SessionEventType::AgentSubagentStarted, lead, None),
-        &json!({
-            "sessionId": opening.session_id.text().as_str(),
-            "runId": lead.text().as_str(),
-            "provider": first_provider().as_str(),
-            "subagentId": subagent_id,
-            "childRunId": run_id.text().as_str(),
-        }),
-    );
-    let node = NewAgentTreeNode {
-        child_handle: ChildHandle::new(format!("handle-{subagent_id}")).expect("a child handle"),
-        session_id: opening.session_id,
-        provider_name: first_provider(),
-        subagent_id: subagent_id.to_owned(),
-        parent_subagent_id: None,
-        parent_child_handle: None,
-        name: None,
-        role: None,
-        provider_path: None,
-        ask: None,
-        model_id: None,
-        effort: None,
-        start_call_id: None,
-        own_run_id: run_id,
-        started_at: WireInstant::now(),
-    };
-    run_statement(&reader, &insert_node(&node)).expect("the test writes the helper's node");
-}
-
 /// How a relaunch with a helper in the tree goes.
 #[derive(Clone, Copy, Debug)]
 enum HelperRelaunch {
@@ -147,4 +92,59 @@ async fn a_relaunch_reattaches_only_a_live_helper_and_survives_a_failed_one(
         0,
         "no process is closed"
     );
+}
+
+// Writes the provider's helper `subagent_id` of `lead` as `run_id` in `state`, its start at
+// `sequence` of the session's log, and its node in the session's tree.
+fn insert_helper(
+    opening: &Opening,
+    (run_id, lead): (RunId, RunId),
+    subagent_id: &str,
+    state: &str,
+    sequence: i64,
+) {
+    let reader = opening.database.reader();
+    reader
+        .execute(
+            "INSERT INTO runs (run_id, session_id, parent_run_id, reached_by, state, run_version)
+             VALUES (?1, ?2, ?3, 'providerSubagent', ?4, 1)",
+            params![
+                run_id.text().as_str(),
+                opening.session_id.text().as_str(),
+                lead.text().as_str(),
+                state,
+            ],
+        )
+        .expect("the test writes the helper's run");
+    insert_run_event(
+        &opening.database,
+        opening.session_id,
+        sequence,
+        (SessionEventType::AgentSubagentStarted, lead, None),
+        &json!({
+            "sessionId": opening.session_id.text().as_str(),
+            "runId": lead.text().as_str(),
+            "provider": first_provider().as_str(),
+            "subagentId": subagent_id,
+            "childRunId": run_id.text().as_str(),
+        }),
+    );
+    let node = NewAgentTreeNode {
+        child_handle: ChildHandle::new(format!("handle-{subagent_id}")).expect("a child handle"),
+        session_id: opening.session_id,
+        provider_name: first_provider(),
+        subagent_id: subagent_id.to_owned(),
+        parent_subagent_id: None,
+        parent_child_handle: None,
+        name: None,
+        role: None,
+        provider_path: None,
+        ask: None,
+        model_id: None,
+        effort: None,
+        start_call_id: None,
+        own_run_id: run_id,
+        started_at: WireInstant::now(),
+    };
+    run_statement(&reader, &insert_node(&node)).expect("the test writes the helper's node");
 }

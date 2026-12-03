@@ -97,6 +97,48 @@ struct CommandListener {
     stop_watching: Option<Box<dyn FnOnce() + Send>>,
 }
 
+/// A field of one listed skill the contract's bounds refused, or a skill that is no object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexSkillRejection {
+    /// A skill that is no object, which names nothing; dropped.
+    NotAnObject,
+    /// A name the bounds refuse; the skill is dropped.
+    Name {
+        /// The name's length, `None` where it was no text.
+        name_length: Option<usize>,
+    },
+    /// A description the bounds refuse; the skill is kept without one.
+    Description {
+        /// The name's length.
+        name_length: Option<usize>,
+        /// The refused value's length, `None` where it was no text.
+        value_length: Option<usize>,
+    },
+    /// A scope the bounds refuse; the skill is kept without one.
+    Scope {
+        /// The name's length.
+        name_length: Option<usize>,
+        /// The refused value's length, `None` where it was no text.
+        value_length: Option<usize>,
+    },
+}
+
+/// One `skills/list` reply's listing and every field reading it refused.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CodexSkillListReading {
+    /// The listing.
+    pub(crate) listing: CodexSkillListing,
+    /// The refusals, in the reply's order.
+    pub(crate) rejections: Vec<CodexSkillRejection>,
+}
+
+// One optional field: read, undeclared, or refused by its bound with the refused value's length.
+enum FieldReading<const MAX: usize> {
+    Read(FreeFormText<MAX>),
+    Undeclared,
+    Rejected(Option<usize>),
+}
+
 impl CodexProviderCommandCache {
     /// A cache reading the tool servers' prompts through `server_prompts` and each live session's
     /// source through `source_for`.
@@ -321,50 +363,55 @@ impl CodexProviderCommandCache {
     }
 }
 
-// Asks the service for the skills of `working_directory`, with no forced re-scan: freshness comes
-// from `skills/changed`.
-async fn request_skills(
-    service: &CodexService,
-    working_directory: String,
-) -> Result<Value, CodexError> {
-    let params = SkillsListParams {
-        cwds: vec![working_directory],
-        force_reload: None,
+/// Reads a `skills/list` reply, its per-folder groups joined, into its entries and each skill's
+/// file. Fails for a reply with no `data` list: reading it as no skills would claim the provider
+/// has none.
+pub(crate) fn read_codex_skill_listing(
+    reply: &Value,
+    provider_account_id: ProviderAccountId,
+) -> Result<CodexSkillListReading, CodexError> {
+    let Some(groups) = reply.get("data").and_then(Value::as_array) else {
+        return Err(CodexError::Transport {
+            detail: format!(
+                "The Codex app-server's \"{CODEX_SKILLS_LIST_METHOD}\" reply carries no skill list."
+            ),
+            cause: None,
+        });
     };
-    let reply = service
-        .connection()?
-        .request(CODEX_SKILLS_LIST_METHOD, &params)
-        .await?;
-    serde_json::from_str(reply.get()).map_err(|error| CodexError::Transport {
-        detail: format!("The Codex service's \"{CODEX_SKILLS_LIST_METHOD}\" reply is no JSON."),
-        cause: Some(Box::new(error)),
-    })
-}
-
-/// A field of one listed skill the contract's bounds refused, or a skill that is no object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CodexSkillRejection {
-    /// A skill that is no object, which names nothing; dropped.
-    NotAnObject,
-    /// A name the bounds refuse; the skill is dropped.
-    Name {
-        /// The name's length, `None` where it was no text.
-        name_length: Option<usize>,
-    },
-    /// A description the bounds refuse; the skill is kept without one.
-    Description {
-        /// The name's length.
-        name_length: Option<usize>,
-        /// The refused value's length, `None` where it was no text.
-        value_length: Option<usize>,
-    },
-    /// A scope the bounds refuse; the skill is kept without one.
-    Scope {
-        /// The name's length.
-        name_length: Option<usize>,
-        /// The refused value's length, `None` where it was no text.
-        value_length: Option<usize>,
-    },
+    let binding = ProviderCommandBinding {
+        provider_name: DESCRIPTOR.provider_id(),
+        provider_account_id,
+    };
+    let mut reading = CodexSkillListReading {
+        listing: CodexSkillListing::default(),
+        rejections: Vec::new(),
+    };
+    let skills = groups
+        .iter()
+        .filter_map(|group| group.get("skills")?.as_array())
+        .flatten();
+    for skill in skills {
+        let Some(skill) = skill.as_object() else {
+            reading.rejections.push(CodexSkillRejection::NotAnObject);
+            continue;
+        };
+        let Some(entry) = read_skill_entry(skill, &binding, &mut reading.rejections) else {
+            continue;
+        };
+        // A row with no readable file cannot be picked: no path but Codex's own reaches it.
+        let path = skill
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(|path| NonEmptyText::new(path.to_owned()));
+        if let (Some(path), ProviderCommandEntry::Skill { name, .. }) = (path, &entry) {
+            reading.listing.skill_files.push(PickedSkill {
+                name: NonEmptyText::new(name.as_str().to_owned()).expect("a checked name is text"),
+                path,
+            });
+        }
+        reading.listing.entries.push(entry);
+    }
+    Ok(reading)
 }
 
 impl CodexSkillRejection {
@@ -424,64 +471,24 @@ impl CodexSkillRejection {
     }
 }
 
-/// One `skills/list` reply's listing and every field reading it refused.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct CodexSkillListReading {
-    /// The listing.
-    pub(crate) listing: CodexSkillListing,
-    /// The refusals, in the reply's order.
-    pub(crate) rejections: Vec<CodexSkillRejection>,
-}
-
-/// Reads a `skills/list` reply, its per-folder groups joined, into its entries and each skill's
-/// file. Fails for a reply with no `data` list: reading it as no skills would claim the provider
-/// has none.
-pub(crate) fn read_codex_skill_listing(
-    reply: &Value,
-    provider_account_id: ProviderAccountId,
-) -> Result<CodexSkillListReading, CodexError> {
-    let Some(groups) = reply.get("data").and_then(Value::as_array) else {
-        return Err(CodexError::Transport {
-            detail: format!(
-                "The Codex app-server's \"{CODEX_SKILLS_LIST_METHOD}\" reply carries no skill list."
-            ),
-            cause: None,
-        });
+// Asks the service for the skills of `working_directory`, with no forced re-scan: freshness comes
+// from `skills/changed`.
+async fn request_skills(
+    service: &CodexService,
+    working_directory: String,
+) -> Result<Value, CodexError> {
+    let params = SkillsListParams {
+        cwds: vec![working_directory],
+        force_reload: None,
     };
-    let binding = ProviderCommandBinding {
-        provider_name: DESCRIPTOR.provider_id(),
-        provider_account_id,
-    };
-    let mut reading = CodexSkillListReading {
-        listing: CodexSkillListing::default(),
-        rejections: Vec::new(),
-    };
-    let skills = groups
-        .iter()
-        .filter_map(|group| group.get("skills")?.as_array())
-        .flatten();
-    for skill in skills {
-        let Some(skill) = skill.as_object() else {
-            reading.rejections.push(CodexSkillRejection::NotAnObject);
-            continue;
-        };
-        let Some(entry) = read_skill_entry(skill, &binding, &mut reading.rejections) else {
-            continue;
-        };
-        // A row with no readable file cannot be picked: no path but Codex's own reaches it.
-        let path = skill
-            .get("path")
-            .and_then(Value::as_str)
-            .and_then(|path| NonEmptyText::new(path.to_owned()));
-        if let (Some(path), ProviderCommandEntry::Skill { name, .. }) = (path, &entry) {
-            reading.listing.skill_files.push(PickedSkill {
-                name: NonEmptyText::new(name.as_str().to_owned()).expect("a checked name is text"),
-                path,
-            });
-        }
-        reading.listing.entries.push(entry);
-    }
-    Ok(reading)
+    let reply = service
+        .connection()?
+        .request(CODEX_SKILLS_LIST_METHOD, &params)
+        .await?;
+    serde_json::from_str(reply.get()).map_err(|error| CodexError::Transport {
+        detail: format!("The Codex service's \"{CODEX_SKILLS_LIST_METHOD}\" reply is no JSON."),
+        cause: Some(Box::new(error)),
+    })
 }
 
 // One listed skill as its entry, each field the bounds refuse recorded; only a refused name drops
@@ -529,13 +536,6 @@ fn read_skill_entry(
         server: None,
         title: None,
     })
-}
-
-// One optional field: read, undeclared, or refused by its bound with the refused value's length.
-enum FieldReading<const MAX: usize> {
-    Read(FreeFormText<MAX>),
-    Undeclared,
-    Rejected(Option<usize>),
 }
 
 // Reads an optional field against its bound; `is_blank_undeclared` is per field, since only some

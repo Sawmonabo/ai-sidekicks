@@ -83,25 +83,6 @@ pub(crate) struct DriverMethodSources {
     pub(crate) accounts: Arc<ProviderAccountRegistry>,
 }
 
-impl DriverMethodSources {
-    /// The provider `session_id`'s lead runs on and its driver, once the session and its provider
-    /// pass. Fails with [`DriverMethodReadError::Refused`] for a session the daemon does not hold
-    /// or whose provider no driver answers, and as the read fails.
-    pub(crate) async fn resolve_driver(
-        &self,
-        session_id: SessionId,
-    ) -> Result<(ProviderId, Arc<dyn ProviderDriver>), DriverMethodReadError> {
-        let (provider, _, driver) = read_session_driver::<DriverMethodReadError>(
-            &self.pool,
-            &self.providers,
-            self.read_damaged_from_sequence.as_ref(),
-            session_id,
-        )
-        .await?;
-        Ok((provider, driver))
-    }
-}
-
 /// Why a driver method's read of a session did not answer: a refusal the caller reads by its code,
 /// or a read that did not run, a fault in the daemon.
 #[derive(Debug, thiserror::Error)]
@@ -117,16 +98,17 @@ pub(crate) enum DriverMethodReadError {
     Pool(#[from] DatabaseReadError),
 }
 
-impl From<DriverMethodReadError> for HandlerError {
-    fn from(error: DriverMethodReadError) -> Self {
-        match error {
-            DriverMethodReadError::Refused(refusal) => Self::Refused(refusal),
-            fault @ (DriverMethodReadError::Read(_) | DriverMethodReadError::Pool(_)) => {
-                Self::Internal(Box::new(fault))
-            }
-        }
-    }
+// One provider's read of its catalog: the provider, the rule that prices its requests, what the
+// read answered, and each account whose failed read a listed catalog leaves out.
+struct CatalogRead {
+    provider: ProviderId,
+    pricer: Option<Arc<dyn RequestPricer>>,
+    read: ModelsRead,
+    unread_accounts: Vec<(ProviderAccountId, DriverError)>,
 }
+
+// What one read of a provider's models answered.
+type ModelsRead = Result<Vec<ProviderModel>, DriverError>;
 
 /// Registers `provider.model.list`, `provider.mode.list`, `agent.run.context.compact`,
 /// `provider.command.list` and `provider.terminalSession.list` over `sources`. Fails the start
@@ -170,50 +152,24 @@ pub(crate) fn register_driver_methods(
     )
 }
 
-// The sessions typed in a terminal that a provider's shared service holds, in the table's order,
-// with the name and resume command of each provider that has one; a driver's failed list fails the
-// call under its own code, so a service that is on never reads as holding none.
-async fn list_terminal_sessions(
-    directory: &SessionDirectory,
-    providers: &ProviderRegistry,
-) -> Result<ProviderTerminalSessionListResponse, HandlerError> {
-    let sessions = directory.read_shared_service_sessions().await?;
-    let mut terminal_providers = Vec::new();
-    for (provider, _) in providers.drivers() {
-        if !sessions.iter().any(|session| session.provider == *provider) {
-            continue;
-        }
-        let descriptor = providers.descriptor(provider)?;
-        terminal_providers.push(TerminalSessionProvider {
-            provider: provider.clone(),
-            name: declaration_text(descriptor.name()),
-            resume_command: declaration_text(descriptor.terminal_resume_command()),
-        });
+impl DriverMethodSources {
+    /// The provider `session_id`'s lead runs on and its driver, once the session and its provider
+    /// pass. Fails with [`DriverMethodReadError::Refused`] for a session the daemon does not hold
+    /// or whose provider no driver answers, and as the read fails.
+    pub(crate) async fn resolve_driver(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(ProviderId, Arc<dyn ProviderDriver>), DriverMethodReadError> {
+        let (provider, _, driver) = read_session_driver::<DriverMethodReadError>(
+            &self.pool,
+            &self.providers,
+            self.read_damaged_from_sequence.as_ref(),
+            session_id,
+        )
+        .await?;
+        Ok((provider, driver))
     }
-    Ok(ProviderTerminalSessionListResponse {
-        sessions,
-        providers: terminal_providers,
-    })
 }
-
-// A descriptor's fixed words on the wire; the provider table's build check holds them to the
-// declaration text's rules.
-fn declaration_text(text: &'static str) -> ProviderDeclarationText {
-    ProviderDeclarationText::new(text.to_owned())
-        .expect("the provider table's build check holds a descriptor's words")
-}
-
-// One provider's read of its catalog: the provider, the rule that prices its requests, what the
-// read answered, and each account whose failed read a listed catalog leaves out.
-struct CatalogRead {
-    provider: ProviderId,
-    pricer: Option<Arc<dyn RequestPricer>>,
-    read: ModelsRead,
-    unread_accounts: Vec<(ProviderAccountId, DriverError)>,
-}
-
-// What one read of a provider's models answered.
-type ModelsRead = Result<Vec<ProviderModel>, DriverError>;
 
 // Each installed provider's catalog: with a session, its own provider first, read against its
 // bound account; with none, every provider in the table's order, read against each of its
@@ -284,6 +240,211 @@ async fn list_models(
         })
         .collect();
     Ok(ProviderModelListResponse { providers })
+}
+
+// Each installed provider's levels, the session's own provider first and read against its bound
+// account and the model the lead runs on now, every other one against this system alone; a
+// provider whose bare command name no search found is not installed and is left out, and one whose
+// read failed carries its failure.
+async fn list_modes(
+    sources: &DriverMethodSources,
+    session_id: SessionId,
+) -> Result<ProviderModeListResponse, HandlerError> {
+    let drivers = read_drivers_own_first(sources, session_id).await?;
+    let reads = drivers.into_iter().map(|(provider, driver, own_lead)| {
+        let read = driver.list_modes(match own_lead {
+            Some(lead) => ListModesParams {
+                session_id: Some(session_id),
+                provider_account_id: lead.binding.provider_account_id,
+                model: Some(lead.running_model),
+            },
+            None => ListModesParams {
+                session_id: None,
+                provider_account_id: None,
+                model: None,
+            },
+        });
+        async move { (provider.clone(), read.await) }
+    });
+    let providers = join_all(reads)
+        .await
+        .into_iter()
+        .filter_map(|(provider_name, read)| {
+            provider_outcome(
+                provider_name,
+                read,
+                |provider_name, modes| {
+                    ProviderModeReport::Listed(ProviderModesListed {
+                        provider_name,
+                        modes,
+                        failure: None,
+                    })
+                },
+                |provider_name, failure| {
+                    ProviderModeReport::Failed(ProviderModesFailed {
+                        provider_name,
+                        failure,
+                        modes: None,
+                    })
+                },
+            )
+        })
+        .collect();
+    Ok(ProviderModeListResponse { providers })
+}
+
+// Refused in order: the session, then the run, then a run with no live binding, then a provider
+// no driver answers, then a driver without the flag; the driver's answer is data.
+async fn compact_context(
+    sources: &DriverMethodSources,
+    request: AgentRunContextCompactRequest,
+) -> Result<AgentRunContextCompactResponse, HandlerError> {
+    let AgentRunContextCompactRequest { session_id, run_id } = request;
+    let resolution = sources
+        .pool
+        .read(
+            ReadLength::Short,
+            move |reader| -> Result<_, DriverMethodReadError> {
+                if !session_exists(reader, &session_id)? {
+                    return Ok(None);
+                }
+                Ok(Some(resolve_run_binding(reader, &session_id, &run_id)?))
+            },
+        )
+        .await?;
+    let (provider, binding_id) = match resolution {
+        None => return Err(session_not_found(&session_id).into()),
+        Some(RunBindingResolution::UnknownRun {}) => {
+            return Err(DomainError::from(RunRefusal::NotFound { run_id }).into());
+        }
+        Some(RunBindingResolution::NoLiveBinding {}) => {
+            return Err(no_live_binding(json!({ "runId": run_id })).into());
+        }
+        Some(RunBindingResolution::Bound {
+            provider_name,
+            binding_id,
+        }) => (provider_name, binding_id),
+    };
+    let driver = sources.providers.lookup(&provider)?;
+    sources
+        .providers
+        .check_capability(&provider, DriverCapabilityFlag::ContextCompaction)?;
+    Ok(driver
+        .compact_context(CompactContextParams {
+            session_id,
+            binding_id,
+        })
+        .await?)
+}
+
+// Refused in order: the session, then an agent the log names nowhere, then an agent with no live
+// binding; then every binding is admitted (its driver and flag) before any is read, and the reads
+// run together, answered in the agent's binding order.
+async fn list_provider_commands(
+    sources: &DriverMethodSources,
+    request: ProviderCommandListRequest,
+) -> Result<ProviderCommandListResponse, HandlerError> {
+    let ProviderCommandListRequest {
+        session_id,
+        agent_id,
+    } = request;
+    let read_bound = session_read_bound(
+        sources.read_damaged_from_sequence.as_ref(),
+        &session_id,
+        None,
+    );
+    let resolution = sources
+        .pool
+        .read(
+            ReadLength::Short,
+            move |reader| -> Result<_, DriverMethodReadError> {
+                if !session_exists(reader, &session_id)? {
+                    return Ok(None);
+                }
+                Ok(Some(resolve_agent_bindings(
+                    reader,
+                    &session_id,
+                    &agent_id,
+                    read_bound,
+                )?))
+            },
+        )
+        .await?;
+    let bindings = match resolution {
+        None => return Err(session_not_found(&session_id).into()),
+        Some(AgentBindingResolution::UnknownAgent {}) => {
+            return Err(agent_not_found(&agent_id).into());
+        }
+        Some(AgentBindingResolution::NoLiveBinding {}) => {
+            return Err(no_live_binding(json!({ "agentId": agent_id })).into());
+        }
+        Some(AgentBindingResolution::Bound(bindings)) => bindings,
+    };
+    let admitted = bindings
+        .into_iter()
+        .map(|binding| {
+            let driver = sources.providers.lookup(&binding.provider_name)?;
+            sources.providers.check_capability(
+                &binding.provider_name,
+                DriverCapabilityFlag::ProviderCommands,
+            )?;
+            Ok((driver, binding))
+        })
+        .collect::<Result<Vec<_>, DomainError>>()?;
+    let groups = try_join_all(admitted.into_iter().map(|(driver, binding)| async move {
+        driver
+            .list_provider_commands(ListProviderCommandsParams {
+                session_id,
+                binding_id: binding.binding_id,
+                binding: ProviderCommandBinding {
+                    provider_name: binding.provider_name,
+                    provider_account_id: binding.provider_account_id,
+                },
+                run_id: binding.run_id,
+            })
+            .await
+    }))
+    .await?;
+    Ok(ProviderCommandListResponse {
+        bindings: BoundedVec::new(groups).expect("an agent with a live binding has a group"),
+    })
+}
+
+// The sessions typed in a terminal that a provider's shared service holds, in the table's order,
+// with the name and resume command of each provider that has one; a driver's failed list fails the
+// call under its own code, so a service that is on never reads as holding none.
+async fn list_terminal_sessions(
+    directory: &SessionDirectory,
+    providers: &ProviderRegistry,
+) -> Result<ProviderTerminalSessionListResponse, HandlerError> {
+    let sessions = directory.read_shared_service_sessions().await?;
+    let mut terminal_providers = Vec::new();
+    for (provider, _) in providers.drivers() {
+        if !sessions.iter().any(|session| session.provider == *provider) {
+            continue;
+        }
+        let descriptor = providers.descriptor(provider)?;
+        terminal_providers.push(TerminalSessionProvider {
+            provider: provider.clone(),
+            name: declaration_text(descriptor.name()),
+            resume_command: declaration_text(descriptor.terminal_resume_command()),
+        });
+    }
+    Ok(ProviderTerminalSessionListResponse {
+        sessions,
+        providers: terminal_providers,
+    })
+}
+
+impl From<DriverMethodReadError> for HandlerError {
+    fn from(error: DriverMethodReadError) -> Self {
+        match error {
+            DriverMethodReadError::Refused(refusal) => Self::Refused(refusal),
+            fault @ (DriverMethodReadError::Read(_) | DriverMethodReadError::Pool(_)) => {
+                Self::Internal(Box::new(fault))
+            }
+        }
+    }
 }
 
 // The catalogs a session's model control reads: the session's own provider first, read against
@@ -520,172 +681,11 @@ fn read_failure(provider: &ProviderId, failed: DriverError) -> ProviderReadFailu
     }
 }
 
-// Each installed provider's levels, the session's own provider first and read against its bound
-// account and the model the lead runs on now, every other one against this system alone; a
-// provider whose bare command name no search found is not installed and is left out, and one whose
-// read failed carries its failure.
-async fn list_modes(
-    sources: &DriverMethodSources,
-    session_id: SessionId,
-) -> Result<ProviderModeListResponse, HandlerError> {
-    let drivers = read_drivers_own_first(sources, session_id).await?;
-    let reads = drivers.into_iter().map(|(provider, driver, own_lead)| {
-        let read = driver.list_modes(match own_lead {
-            Some(lead) => ListModesParams {
-                session_id: Some(session_id),
-                provider_account_id: lead.binding.provider_account_id,
-                model: Some(lead.running_model),
-            },
-            None => ListModesParams {
-                session_id: None,
-                provider_account_id: None,
-                model: None,
-            },
-        });
-        async move { (provider.clone(), read.await) }
-    });
-    let providers = join_all(reads)
-        .await
-        .into_iter()
-        .filter_map(|(provider_name, read)| {
-            provider_outcome(
-                provider_name,
-                read,
-                |provider_name, modes| {
-                    ProviderModeReport::Listed(ProviderModesListed {
-                        provider_name,
-                        modes,
-                        failure: None,
-                    })
-                },
-                |provider_name, failure| {
-                    ProviderModeReport::Failed(ProviderModesFailed {
-                        provider_name,
-                        failure,
-                        modes: None,
-                    })
-                },
-            )
-        })
-        .collect();
-    Ok(ProviderModeListResponse { providers })
-}
-
-// Refused in order: the session, then the run, then a run with no live binding, then a provider
-// no driver answers, then a driver without the flag; the driver's answer is data.
-async fn compact_context(
-    sources: &DriverMethodSources,
-    request: AgentRunContextCompactRequest,
-) -> Result<AgentRunContextCompactResponse, HandlerError> {
-    let AgentRunContextCompactRequest { session_id, run_id } = request;
-    let resolution = sources
-        .pool
-        .read(
-            ReadLength::Short,
-            move |reader| -> Result<_, DriverMethodReadError> {
-                if !session_exists(reader, &session_id)? {
-                    return Ok(None);
-                }
-                Ok(Some(resolve_run_binding(reader, &session_id, &run_id)?))
-            },
-        )
-        .await?;
-    let (provider, binding_id) = match resolution {
-        None => return Err(session_not_found(&session_id).into()),
-        Some(RunBindingResolution::UnknownRun {}) => {
-            return Err(DomainError::from(RunRefusal::NotFound { run_id }).into());
-        }
-        Some(RunBindingResolution::NoLiveBinding {}) => {
-            return Err(no_live_binding(json!({ "runId": run_id })).into());
-        }
-        Some(RunBindingResolution::Bound {
-            provider_name,
-            binding_id,
-        }) => (provider_name, binding_id),
-    };
-    let driver = sources.providers.lookup(&provider)?;
-    sources
-        .providers
-        .check_capability(&provider, DriverCapabilityFlag::ContextCompaction)?;
-    Ok(driver
-        .compact_context(CompactContextParams {
-            session_id,
-            binding_id,
-        })
-        .await?)
-}
-
-// Refused in order: the session, then an agent the log names nowhere, then an agent with no live
-// binding; then every binding is admitted (its driver and flag) before any is read, and the reads
-// run together, answered in the agent's binding order.
-async fn list_provider_commands(
-    sources: &DriverMethodSources,
-    request: ProviderCommandListRequest,
-) -> Result<ProviderCommandListResponse, HandlerError> {
-    let ProviderCommandListRequest {
-        session_id,
-        agent_id,
-    } = request;
-    let read_bound = session_read_bound(
-        sources.read_damaged_from_sequence.as_ref(),
-        &session_id,
-        None,
-    );
-    let resolution = sources
-        .pool
-        .read(
-            ReadLength::Short,
-            move |reader| -> Result<_, DriverMethodReadError> {
-                if !session_exists(reader, &session_id)? {
-                    return Ok(None);
-                }
-                Ok(Some(resolve_agent_bindings(
-                    reader,
-                    &session_id,
-                    &agent_id,
-                    read_bound,
-                )?))
-            },
-        )
-        .await?;
-    let bindings = match resolution {
-        None => return Err(session_not_found(&session_id).into()),
-        Some(AgentBindingResolution::UnknownAgent {}) => {
-            return Err(agent_not_found(&agent_id).into());
-        }
-        Some(AgentBindingResolution::NoLiveBinding {}) => {
-            return Err(no_live_binding(json!({ "agentId": agent_id })).into());
-        }
-        Some(AgentBindingResolution::Bound(bindings)) => bindings,
-    };
-    let admitted = bindings
-        .into_iter()
-        .map(|binding| {
-            let driver = sources.providers.lookup(&binding.provider_name)?;
-            sources.providers.check_capability(
-                &binding.provider_name,
-                DriverCapabilityFlag::ProviderCommands,
-            )?;
-            Ok((driver, binding))
-        })
-        .collect::<Result<Vec<_>, DomainError>>()?;
-    let groups = try_join_all(admitted.into_iter().map(|(driver, binding)| async move {
-        driver
-            .list_provider_commands(ListProviderCommandsParams {
-                session_id,
-                binding_id: binding.binding_id,
-                binding: ProviderCommandBinding {
-                    provider_name: binding.provider_name,
-                    provider_account_id: binding.provider_account_id,
-                },
-                run_id: binding.run_id,
-            })
-            .await
-    }))
-    .await?;
-    Ok(ProviderCommandListResponse {
-        bindings: BoundedVec::new(groups).expect("an agent with a live binding has a group"),
-    })
+// A descriptor's fixed words on the wire; the provider table's build check holds them to the
+// declaration text's rules.
+fn declaration_text(text: &'static str) -> ProviderDeclarationText {
+    ProviderDeclarationText::new(text.to_owned())
+        .expect("the provider table's build check holds a descriptor's words")
 }
 
 // The refusal of a call whose run or agent has no live binding: none was started, or its process

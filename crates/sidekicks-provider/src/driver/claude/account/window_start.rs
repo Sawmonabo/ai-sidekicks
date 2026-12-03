@@ -65,25 +65,27 @@ pub(super) const CLAUDE_WINDOW_TURN_LINE: &str = "ok";
 /// The data folder's folder of the smallest turns' own configuration folders, one per turn.
 const CLAUDE_WINDOW_TURN_FOLDER: [&str; 2] = ["claude", "window-start"];
 
-impl ProviderWindowTurnLegs for ClaudeAccountLegs {
-    fn start_window(
-        &self,
-        provider_account_id: ProviderAccountId,
-        folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>> {
-        start_claude_window(self, provider_account_id, folders).boxed()
-    }
+// What the smallest turn wrote: the model its start named, each `rate_limit_event`'s members, and
+// its lead `result`.
+struct SmallestTurn {
+    model_id: Option<String>,
+    rate_limit_events: Vec<Map<String, Value>>,
+    is_error: bool,
+    usage: Option<UsageAxisCounts>,
 }
 
-impl ProviderTokenLimitsLegs for ClaudeAccountLegs {
-    fn read_token_limits<'call>(
-        &'call self,
-        provider_account_id: &'call ProviderAccountId,
-        folders: &'call ProviderAccountFolders,
-        token: &'call SecretString,
-    ) -> BoxFuture<'call, Result<TokenLimitsReading, DriverError>> {
-        read_claude_token_limits(self, provider_account_id, folders, token).boxed()
-    }
+// The members of the `system/init` frame the turn reads.
+#[derive(Deserialize)]
+struct InitFrame {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+// The member of a lead `result` frame that says the turn ended in an error.
+#[derive(Deserialize)]
+struct ResultFrame {
+    #[serde(default, deserialize_with = "read_lenient")]
+    is_error: Option<bool>,
 }
 
 // Sends the smallest turn on `provider_account_id`'s credential store and answers what it spent,
@@ -133,13 +135,25 @@ async fn read_claude_token_limits(
     })
 }
 
-// What the smallest turn wrote: the model its start named, each `rate_limit_event`'s members, and
-// its lead `result`.
-struct SmallestTurn {
-    model_id: Option<String>,
-    rate_limit_events: Vec<Map<String, Value>>,
-    is_error: bool,
-    usage: Option<UsageAxisCounts>,
+impl ProviderWindowTurnLegs for ClaudeAccountLegs {
+    fn start_window(
+        &self,
+        provider_account_id: ProviderAccountId,
+        folders: ProviderAccountFolders,
+    ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>> {
+        start_claude_window(self, provider_account_id, folders).boxed()
+    }
+}
+
+impl ProviderTokenLimitsLegs for ClaudeAccountLegs {
+    fn read_token_limits<'call>(
+        &'call self,
+        provider_account_id: &'call ProviderAccountId,
+        folders: &'call ProviderAccountFolders,
+        token: &'call SecretString,
+    ) -> BoxFuture<'call, Result<TokenLimitsReading, DriverError>> {
+        read_claude_token_limits(self, provider_account_id, folders, token).boxed()
+    }
 }
 
 impl SmallestTurn {
@@ -164,13 +178,6 @@ impl SmallestTurn {
             DriverError::Internal("the smallest turn's counts are past the wire's range".into())
         })
     }
-}
-
-// The members of the `system/init` frame the turn reads.
-#[derive(Deserialize)]
-struct InitFrame {
-    #[serde(default)]
-    model: Option<String>,
 }
 
 // Runs the smallest turn in a configuration folder of its own over the account's store, in the
@@ -288,13 +295,6 @@ async fn read_smallest_turn(
         is_error,
         usage,
     })
-}
-
-// The member of a lead `result` frame that says the turn ended in an error.
-#[derive(Deserialize)]
-struct ResultFrame {
-    #[serde(default, deserialize_with = "read_lenient")]
-    is_error: Option<bool>,
 }
 
 #[cfg(test)]

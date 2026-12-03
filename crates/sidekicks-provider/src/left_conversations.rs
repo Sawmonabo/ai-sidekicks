@@ -19,6 +19,41 @@ use sidekicks_store::database::stored_column::json_object_column;
 use crate::output_validation::check_resume_handle;
 use crate::runtime_binding::store::{RuntimeBinding, RuntimeBindingStoreError};
 
+// Lands only beside the binding update stamped `@left_at` in the same write, and takes the
+// provider from that binding. The recovery data is bound, never read from that binding, whose
+// row by then holds the new leg's data, or another binding's after a fork onto it. A conversation
+// the session already recorded, a fork an undo moved it onto, takes the time it was left and the
+// leg's own account and recovery data.
+const INSERT_LEFT_CONVERSATION_SQL: &str = "
+  INSERT INTO left_conversations
+    (session_id, provider_name, provider_account_id, conversation_id, left_at, runtime_metadata)
+  SELECT @session_id, provider_name, @provider_account_id, @conversation_id, @left_at,
+         @runtime_metadata
+    FROM runtime_bindings
+   WHERE id = @binding_id AND updated_at = @left_at
+  ON CONFLICT (provider_name, conversation_id) DO UPDATE
+     SET provider_account_id = excluded.provider_account_id,
+         left_at = excluded.left_at,
+         runtime_metadata = excluded.runtime_metadata
+   WHERE left_conversations.session_id = excluded.session_id";
+
+// Takes the provider from the binding the session forked off, with no stamp to match, since it
+// lands in the fork's own cut, before the fork's binding is written.
+const INSERT_FORK_LEFT_CONVERSATION_SQL: &str = "
+  INSERT OR IGNORE INTO left_conversations
+    (session_id, provider_name, provider_account_id, conversation_id, left_at, runtime_metadata)
+  SELECT @session_id, provider_name, @provider_account_id, @conversation_id, @left_at,
+         @runtime_metadata
+    FROM runtime_bindings
+   WHERE id = @binding_id";
+
+// Every row it returns is the asked session's, so the session id is not read back.
+const SELECT_LEFT_CONVERSATIONS_SQL: &str = "
+  SELECT provider_name, provider_account_id, conversation_id, left_at, runtime_metadata
+    FROM left_conversations
+   WHERE session_id = ?
+   ORDER BY left_at, conversation_id";
+
 /// A conversation a session moved off, on the account whose home holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeftConversation {
@@ -66,40 +101,15 @@ pub struct LeftConversationRecord {
     pub(crate) left_at: String,
 }
 
-// Lands only beside the binding update stamped `@left_at` in the same write, and takes the
-// provider from that binding. The recovery data is bound, never read from that binding, whose
-// row by then holds the new leg's data, or another binding's after a fork onto it. A conversation
-// the session already recorded, a fork an undo moved it onto, takes the time it was left and the
-// leg's own account and recovery data.
-const INSERT_LEFT_CONVERSATION_SQL: &str = "
-  INSERT INTO left_conversations
-    (session_id, provider_name, provider_account_id, conversation_id, left_at, runtime_metadata)
-  SELECT @session_id, provider_name, @provider_account_id, @conversation_id, @left_at,
-         @runtime_metadata
-    FROM runtime_bindings
-   WHERE id = @binding_id AND updated_at = @left_at
-  ON CONFLICT (provider_name, conversation_id) DO UPDATE
-     SET provider_account_id = excluded.provider_account_id,
-         left_at = excluded.left_at,
-         runtime_metadata = excluded.runtime_metadata
-   WHERE left_conversations.session_id = excluded.session_id";
+/// A stored provider id that is not a valid one.
+#[derive(Debug, thiserror::Error)]
+#[error("the stored provider id is not a valid provider id")]
+pub(crate) struct StoredProviderIdInvalidError;
 
-// Takes the provider from the binding the session forked off, with no stamp to match, since it
-// lands in the fork's own cut, before the fork's binding is written.
-const INSERT_FORK_LEFT_CONVERSATION_SQL: &str = "
-  INSERT OR IGNORE INTO left_conversations
-    (session_id, provider_name, provider_account_id, conversation_id, left_at, runtime_metadata)
-  SELECT @session_id, provider_name, @provider_account_id, @conversation_id, @left_at,
-         @runtime_metadata
-    FROM runtime_bindings
-   WHERE id = @binding_id";
-
-// Every row it returns is the asked session's, so the session id is not read back.
-const SELECT_LEFT_CONVERSATIONS_SQL: &str = "
-  SELECT provider_name, provider_account_id, conversation_id, left_at, runtime_metadata
-    FROM left_conversations
-   WHERE session_id = ?
-   ORDER BY left_at, conversation_id";
+/// A stored account id that is not a valid one: empty or past its length bound.
+#[derive(Debug, thiserror::Error)]
+#[error("the stored provider account id is not a valid account id")]
+struct StoredAccountIdInvalidError;
 
 /// The statement recording `conversation`, written after the update that stamped binding
 /// `binding_id` with `left_at`; it adds nothing when that update changed no row, so it expects no
@@ -197,16 +207,6 @@ pub fn read_left_conversations(
     })?;
     rows.collect()
 }
-
-/// A stored provider id that is not a valid one.
-#[derive(Debug, thiserror::Error)]
-#[error("the stored provider id is not a valid provider id")]
-pub(crate) struct StoredProviderIdInvalidError;
-
-/// A stored account id that is not a valid one: empty or past its length bound.
-#[derive(Debug, thiserror::Error)]
-#[error("the stored provider account id is not a valid account id")]
-struct StoredAccountIdInvalidError;
 
 // The stored account id; a value that is no valid id fails the read.
 fn read_provider_account_id(stored: String) -> rusqlite::Result<ProviderAccountId> {

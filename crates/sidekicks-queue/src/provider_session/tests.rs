@@ -6,13 +6,6 @@
 //! sleep's wake in `resume`; a start whose provider is missing posts the session's
 //! `providerMissing` notice in `opening`, `resume` and `ended_session`.
 
-mod controls;
-mod cut_held_calls;
-mod ended_session;
-mod opening;
-mod restart;
-mod resume;
-
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -82,6 +75,13 @@ use super::{
     ProviderSessions, ProviderSessionsDeps,
 };
 
+mod controls;
+mod cut_held_calls;
+mod ended_session;
+mod opening;
+mod restart;
+mod resume;
+
 /// The statements the test's read pool prepares.
 const READ_STATEMENT_CAPACITY: usize = 16;
 
@@ -134,6 +134,17 @@ struct Opening {
     handed_rows_at_take: Arc<Mutex<Vec<bool>>>,
     orphaned_approvals: Arc<OrphanedAnswersStandIn<ApprovalRequestId>>,
 }
+
+// What a test's own driver expectations watch: the cursors, and each binding an opening handed its
+// process.
+struct OpeningWatch {
+    handed_ids: Arc<Mutex<Vec<RuntimeBindingId>>>,
+    store: Arc<RuntimeBindingStore>,
+}
+
+// What one composition's opening was handed: the set a resume's leg stored, `None` where the
+// opening composed its own.
+type StoredSet = Option<Option<Vec<SessionToolServer>>>;
 
 impl Opening {
     // `on_resume` runs inside the driver's resume, `on_closed_append` as the close's
@@ -448,17 +459,6 @@ fn queue_on_test_account(database: &TestDatabase, session_id: SessionId, run_id:
         )
         .expect("the test queues the run");
 }
-
-// What a test's own driver expectations watch: the cursors, and each binding an opening handed its
-// process.
-struct OpeningWatch {
-    handed_ids: Arc<Mutex<Vec<RuntimeBindingId>>>,
-    store: Arc<RuntimeBindingStore>,
-}
-
-// What one composition's opening was handed: the set a resume's leg stored, `None` where the
-// opening composed its own.
-type StoredSet = Option<Option<Vec<SessionToolServer>>>;
 
 // The test composer's opening, its callbacks recording each binding they are bound to and each
 // composition's stored set, on `git_folder` and `provider` once each is set.

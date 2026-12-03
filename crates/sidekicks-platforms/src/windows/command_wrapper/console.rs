@@ -51,6 +51,42 @@ const COPY_BYTES: usize = 4096;
 const IO_CANCEL_CHECK_MS: u32 = 10;
 const OUTPUT_DRAIN: Duration = Duration::from_secs(2);
 
+enum RelayEnd<'a> {
+    Process(RawHandle),
+    Output(&'a OutputWrites),
+}
+
+struct OutputCopy {
+    thread: CopyThread,
+    writes: Arc<OutputWrites>,
+}
+
+struct OutputWrites {
+    changed: OwnedHandle,
+    writing: AtomicBool,
+    observing: AtomicBool,
+}
+
+struct CopyThread {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<io::Result<()>>>,
+}
+
+struct PseudoConsole {
+    handle: HPCON,
+    attachment_pipes: Option<(PipeReader, PipeWriter)>,
+}
+
+/// The original standard-input mode, restored when the wrapper leaves raw input.
+struct RawStandardInput(ConsoleMode);
+
+struct ConsoleMode {
+    handle: RawHandle,
+    saved: Option<CONSOLE_MODE>,
+}
+
+type ReleasePseudoConsole = unsafe extern "system" fn(HPCON) -> i32;
+
 /// Runs an executable in a private ConPTY sized to the outer console. Reports the native
 /// command id, the command's exit status, and when forwarded input or output reaches its
 /// destination. The relay can stay open after reporting the initial process's exit.
@@ -164,11 +200,6 @@ fn relay(
     Ok((status, process))
 }
 
-enum RelayEnd<'a> {
-    Process(RawHandle),
-    Output(&'a OutputWrites),
-}
-
 fn wait_for_relay(
     end: RelayEnd<'_>,
     input: &mut CopyThread,
@@ -226,17 +257,6 @@ fn wait_for_relay(
         };
         finished.join()?;
     }
-}
-
-struct OutputCopy {
-    thread: CopyThread,
-    writes: Arc<OutputWrites>,
-}
-
-struct OutputWrites {
-    changed: OwnedHandle,
-    writing: AtomicBool,
-    observing: AtomicBool,
 }
 
 impl OutputWrites {
@@ -383,11 +403,6 @@ fn drain_and_close(console: PseudoConsole, mut output: CopyThread) -> io::Result
     drain
 }
 
-struct CopyThread {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<io::Result<()>>>,
-}
-
 impl CopyThread {
     fn spawn(
         name: &str,
@@ -453,12 +468,6 @@ impl CopyThread {
     }
 }
 
-fn join_copy(thread: JoinHandle<io::Result<()>>) -> io::Result<()> {
-    thread
-        .join()
-        .map_err(|_| io::Error::other("a command console copy thread panicked"))?
-}
-
 impl Drop for CopyThread {
     fn drop(&mut self) {
         if let Err(error) = self.stop() {
@@ -468,6 +477,12 @@ impl Drop for CopyThread {
             );
         }
     }
+}
+
+fn join_copy(thread: JoinHandle<io::Result<()>>) -> io::Result<()> {
+    thread
+        .join()
+        .map_err(|_| io::Error::other("a command console copy thread panicked"))?
 }
 
 fn wait_handle(handle: RawHandle, milliseconds: u32) -> io::Result<bool> {
@@ -481,11 +496,6 @@ fn wait_handle(handle: RawHandle, milliseconds: u32) -> io::Result<bool> {
 
 fn duration_ms(duration: Duration) -> u32 {
     u32::try_from(duration.as_millis()).expect("the console wait fits a u32")
-}
-
-struct PseudoConsole {
-    handle: HPCON,
-    attachment_pipes: Option<(PipeReader, PipeWriter)>,
 }
 
 impl PseudoConsole {
@@ -546,8 +556,6 @@ impl Drop for PseudoConsole {
         unsafe { ClosePseudoConsole(self.handle) };
     }
 }
-
-type ReleasePseudoConsole = unsafe extern "system" fn(HPCON) -> i32;
 
 fn release_pseudo_console() -> Option<ReleasePseudoConsole> {
     // SAFETY: kernel32 is already loaded. This named export has the signature below.
@@ -612,9 +620,6 @@ fn read_standard_input_window_size() -> io::Result<Option<WindowSize>> {
     }))
 }
 
-/// The original standard-input mode, restored when the wrapper leaves raw input.
-struct RawStandardInput(ConsoleMode);
-
 impl RawStandardInput {
     /// Enter byte-oriented VT input with echo, line editing and Ctrl+C processing disabled.
     /// Returns none for a redirected stream and fails with a native error otherwise.
@@ -631,11 +636,6 @@ impl RawStandardInput {
     fn leave(self) -> io::Result<()> {
         self.0.restore()
     }
-}
-
-struct ConsoleMode {
-    handle: RawHandle,
-    saved: Option<CONSOLE_MODE>,
 }
 
 impl ConsoleMode {

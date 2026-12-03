@@ -41,18 +41,6 @@ use crate::test_rows::project_and_mount_rows;
 
 const READ_STATEMENT_CAPACITY: usize = 16;
 
-/// The plan for `tail` of the fixture's session, as the creator would build it.
-pub(super) fn plan_for(fixture: &CreationFixture, tail: &str) -> WorktreeNamePlan {
-    WorktreeNamePlan::for_tail(
-        WorktreeNameBase {
-            pattern: title_only_pattern(),
-            session_short_id: fixture.session_short_id(),
-            project_folder: fixture.project_folder(),
-        },
-        tail.to_owned(),
-    )
-}
-
 /// A repository `app` on `main` with one commit, its attached mount, and a creator over them
 /// making trees under the scratch folder's `worktrees`.
 pub(super) struct CreationFixture {
@@ -491,4 +479,16 @@ async fn an_undo_leaves_a_folder_that_appeared_at_the_name_after_the_free_check(
         std::fs::read_to_string(name.folder_path.join("notes.txt")).expect("the file is left"),
         "kept"
     );
+}
+
+/// The plan for `tail` of the fixture's session, as the creator would build it.
+pub(super) fn plan_for(fixture: &CreationFixture, tail: &str) -> WorktreeNamePlan {
+    WorktreeNamePlan::for_tail(
+        WorktreeNameBase {
+            pattern: title_only_pattern(),
+            session_short_id: fixture.session_short_id(),
+            project_folder: fixture.project_folder(),
+        },
+        tail.to_owned(),
+    )
 }

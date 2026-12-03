@@ -31,18 +31,6 @@ pub struct ExpressionTemplate<'text> {
     shape: TemplateShape,
 }
 
-impl<'text> ExpressionTemplate<'text> {
-    /// The parts in text order, the `=` left out; no text part is empty.
-    pub fn parts(&self) -> &[TemplatePart<'text>] {
-        &self.parts
-    }
-
-    /// Whether the template's value is its one expression's or the parts joined into a string.
-    pub fn shape(&self) -> TemplateShape {
-        self.shape
-    }
-}
-
 /// One piece of a template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemplatePart<'text> {
@@ -110,6 +98,18 @@ pub fn read_template(text: &str) -> Result<TemplateText<'_>, TemplateError> {
         parts,
         shape,
     }))
+}
+
+impl<'text> ExpressionTemplate<'text> {
+    /// The parts in text order, the `=` left out; no text part is empty.
+    pub fn parts(&self) -> &[TemplatePart<'text>] {
+        &self.parts
+    }
+
+    /// Whether the template's value is its one expression's or the parts joined into a string.
+    pub fn shape(&self) -> TemplateShape {
+        self.shape
+    }
 }
 
 // The byte offset of the `}}` that closes the part whose expression starts at `start`, or `None`

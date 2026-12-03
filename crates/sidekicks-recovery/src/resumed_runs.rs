@@ -239,16 +239,6 @@ impl ResumedRunsFinalize {
     }
 }
 
-/// The ids of the messages among `waiting`, in its order: the only items a provider's record of a
-/// conversation can hold, since a review is never handed.
-pub(crate) fn waiting_message_ids(waiting: Vec<QueueItemRecord>) -> Vec<QueueItemId> {
-    waiting
-        .into_iter()
-        .filter(|item| item.body.as_message().is_some())
-        .map(|item| item.id)
-        .collect()
-}
-
 impl ResumedRunsIngress for ResumedRunsFinalize {
     fn take_resumed_runs(
         &self,
@@ -289,6 +279,16 @@ impl ResumedRunsIngress for ResumedRunsFinalize {
         }
         .boxed()
     }
+}
+
+/// The ids of the messages among `waiting`, in its order: the only items a provider's record of a
+/// conversation can hold, since a review is never handed.
+pub(crate) fn waiting_message_ids(waiting: Vec<QueueItemRecord>) -> Vec<QueueItemId> {
+    waiting
+        .into_iter()
+        .filter(|item| item.body.as_message().is_some())
+        .map(|item| item.id)
+        .collect()
 }
 
 #[cfg(test)]

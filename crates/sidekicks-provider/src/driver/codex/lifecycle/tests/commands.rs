@@ -19,14 +19,6 @@ use crate::port::running_command_publisher::{
 
 const CALL: &str = "call-1";
 
-fn command_frame(method: &str, item: &Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": method,
-        "params": { "threadId": TEST_THREAD, "turnId": TEST_TURN, "item": item },
-    })
-}
-
 // A command's row survives its turn's end and its service's exit, a stop of it reaches Codex's
 // own terminate for its process although the relay holds no record of it, and only its item's end
 // ends the row. Killed by closing the row at its turn's end or at the service's exit
@@ -121,4 +113,12 @@ async fn a_commands_row_outlives_its_turn_and_service_and_its_stop_reaches_codex
         |is_running| !is_running,
     )
     .await;
+}
+
+fn command_frame(method: &str, item: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": { "threadId": TEST_THREAD, "turnId": TEST_TURN, "item": item },
+    })
 }

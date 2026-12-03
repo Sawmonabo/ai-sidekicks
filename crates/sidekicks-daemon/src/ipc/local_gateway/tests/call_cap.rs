@@ -12,24 +12,6 @@ use super::{
     channel_feed, harness, settle, subscribe, subscription_id, within,
 };
 
-/// Asserts `answer` refuses call `id` for the cap.
-fn assert_call_limit(answer: &Value, id: u64) {
-    assert_refusal(
-        answer,
-        &json!(id),
-        -31000,
-        "connection.call.limitReached",
-        "resourceExhausted",
-        Some(&json!({ "limit": 100 })),
-    );
-}
-
-/// Sends `test.wait` calls under `ids`, each holding its slot until canceled.
-async fn hold_calls(connection: &mut Connection, ids: std::ops::RangeInclusive<u64>) -> usize {
-    let calls: Vec<Value> = ids.map(|id| call(id, "test.wait", &json!({}))).collect();
-    connection.client.send_all(&calls).await
-}
-
 #[tokio::test(start_paused = true)]
 async fn the_call_cap_precedes_dispatch_restores_credit_and_applies_per_connection() {
     let harness = harness();
@@ -283,6 +265,24 @@ async fn at_most_a_hundred_subscription_cancels_run_and_a_freed_count_takes_the_
     }
     answered.sort_unstable();
     assert_eq!(answered, (2..=103).collect::<Vec<u64>>());
+}
+
+/// Asserts `answer` refuses call `id` for the cap.
+fn assert_call_limit(answer: &Value, id: u64) {
+    assert_refusal(
+        answer,
+        &json!(id),
+        -31000,
+        "connection.call.limitReached",
+        "resourceExhausted",
+        Some(&json!({ "limit": 100 })),
+    );
+}
+
+/// Sends `test.wait` calls under `ids`, each holding its slot until canceled.
+async fn hold_calls(connection: &mut Connection, ids: std::ops::RangeInclusive<u64>) -> usize {
+    let calls: Vec<Value> = ids.map(|id| call(id, "test.wait", &json!({}))).collect();
+    connection.client.send_all(&calls).await
 }
 
 /// The id of the next event's answer when it is on lane 0, failing once the step stalls.

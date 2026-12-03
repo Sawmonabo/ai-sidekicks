@@ -38,40 +38,6 @@ enum Answer {
     Refused(&'static str),
 }
 
-impl Fixture {
-    /// Moves `item_id` to not delivered as a failed hand does.
-    async fn fail_delivery(&self, item_id: QueueItemId) {
-        self.queue
-            .recorder
-            .record_outcome(
-                &self.stored_item(item_id),
-                FAILED_DELIVERY,
-                &WireInstant::now(),
-            )
-            .await
-            .expect("the test fails the item's delivery");
-    }
-}
-
-// The answer of a refusal, by its change-refused reason.
-fn answer_of(answered: Result<(), QueueError>) -> Answer {
-    match answered {
-        Ok(()) => Answer::Canceled,
-        Err(QueueError::Refused(DomainError { code, detail, .. })) => {
-            assert_eq!(code, RefusalCode::AgentQueueItemChangeRefused);
-            let reason = detail
-                .and_then(|detail| detail.get("reason").cloned())
-                .expect("a change refusal names its reason");
-            match reason.as_str() {
-                Some("notDelivered") => Answer::Refused("notDelivered"),
-                Some("alreadyTaken") => Answer::Refused("alreadyTaken"),
-                other => panic!("an unexpected reason {other:?}"),
-            }
-        }
-        Err(error) => panic!("the removal fails, got {error:?}"),
-    }
-}
-
 // Cancel a not-delivered lead message or plan build, refuse a helper message, and keep any
 // admission that lands first. Removing the last queued item stops its run in the same write.
 #[rstest]
@@ -184,5 +150,39 @@ async fn a_removal_answers_by_what_the_item_reads(
             );
             assert_eq!(canceled_events, 0);
         }
+    }
+}
+
+impl Fixture {
+    /// Moves `item_id` to not delivered as a failed hand does.
+    async fn fail_delivery(&self, item_id: QueueItemId) {
+        self.queue
+            .recorder
+            .record_outcome(
+                &self.stored_item(item_id),
+                FAILED_DELIVERY,
+                &WireInstant::now(),
+            )
+            .await
+            .expect("the test fails the item's delivery");
+    }
+}
+
+// The answer of a refusal, by its change-refused reason.
+fn answer_of(answered: Result<(), QueueError>) -> Answer {
+    match answered {
+        Ok(()) => Answer::Canceled,
+        Err(QueueError::Refused(DomainError { code, detail, .. })) => {
+            assert_eq!(code, RefusalCode::AgentQueueItemChangeRefused);
+            let reason = detail
+                .and_then(|detail| detail.get("reason").cloned())
+                .expect("a change refusal names its reason");
+            match reason.as_str() {
+                Some("notDelivered") => Answer::Refused("notDelivered"),
+                Some("alreadyTaken") => Answer::Refused("alreadyTaken"),
+                other => panic!("an unexpected reason {other:?}"),
+            }
+        }
+        Err(error) => panic!("the removal fails, got {error:?}"),
     }
 }

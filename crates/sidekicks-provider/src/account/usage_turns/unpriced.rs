@@ -29,9 +29,6 @@ use sidekicks_store::database::stored_column::{
 
 use crate::account::registry::StoredValueRefused;
 
-/// A request key or a speed, region or thread tier as its token event carried it.
-type RequestFact = BoundedText<1, EVENT_FIELD_MAX_LEN>;
-
 // Read from the unpriced index alone.
 const SELECT_UNPRICED_KEYS_SQL: &str = "
   SELECT DISTINCT provider, account_id, model_id, speed, processing_region
@@ -84,6 +81,9 @@ static REQUEST_REST_SQL: LazyLock<String> = LazyLock::new(|| {
    ORDER BY turn_id"
     )
 });
+
+/// A request key or a speed, region or thread tier as its token event carried it.
+type RequestFact = BoundedText<1, EVENT_FIELD_MAX_LEN>;
 
 /// What a price list prices a held row by: its account and the account's provider, and the
 /// request's model, speed and region as its token event carried them.

@@ -222,13 +222,6 @@ pub(crate) struct ReportedStep<'tick> {
     pub(crate) wait_cause: Option<WorkflowWaitCause>,
 }
 
-impl ReportedStep<'_> {
-    /// The step's status and wait cause before the report.
-    fn standing(&self) -> (WorkflowStepStatus, Option<WorkflowWaitCause>) {
-        (self.status, self.wait_cause)
-    }
-}
-
 /// What a settled step hands back to the tick, moved, never copied: what follows and what the
 /// tick keeps of it.
 #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
@@ -757,6 +750,13 @@ impl RunTurnCommit {
         {
             self.artifact_ids.push(*artifact_id);
         }
+    }
+}
+
+impl ReportedStep<'_> {
+    /// The step's status and wait cause before the report.
+    fn standing(&self) -> (WorkflowStepStatus, Option<WorkflowWaitCause>) {
+        (self.status, self.wait_cause)
     }
 }
 

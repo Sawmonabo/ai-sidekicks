@@ -50,170 +50,6 @@ impl RunStatePublisher for UnreadRunStates {
     fn publish(&self, _hold: RunSafetyBufferingUpdatedPayload) {}
 }
 
-// A dispatch over one binding of one run, its cursor remembering two operations.
-struct Harness {
-    database: TestDatabase,
-    _home: TempDir,
-    run_id: RunId,
-    binding_id: RuntimeBindingId,
-    epochs: Arc<Mutex<ExecutionEpochs>>,
-    engine: Arc<RunEngine>,
-    dispatch: Arc<RunInboundDispatch>,
-}
-
-impl Harness {
-    // A run stored in `state`, with its binding's cursor open at the run's start.
-    async fn new(state: RunState) -> Self {
-        // The checkpoint table takes the rows a turn's start and a steer's landing write.
-        let database = TestDatabase::new(schema_parts().with_parts(checkpoint_schema_parts()));
-        let home = tempfile::tempdir().expect("the test makes a home folder");
-        // Opening the writer creates the file with the daemon's schema.
-        let log = open_log(&database, None).await;
-        let engine = test_engine(&database, Arc::clone(&log.service), home.path());
-        let epochs = Arc::new(Mutex::new(ExecutionEpochs::new(
-            NonZeroUsize::new(2).expect("the cap is not zero"),
-        )));
-        let dispatch = Arc::new(RunInboundDispatch::new(
-            Arc::clone(&engine),
-            Arc::clone(&epochs),
-            Arc::new(UnreadRunStates),
-            Arc::clone(&log.service),
-            test_choices(&database, &engine),
-        ));
-        let run_id = new_run_id();
-        insert_run(&database, test_session_id(), run_id, "running");
-        database
-            .reader()
-            .execute(
-                "UPDATE runs SET state = ?1 WHERE run_id = ?2",
-                params![<&'static str>::from(state), run_id.text().as_str()],
-            )
-            .expect("the test sets the run's state");
-        let binding_id =
-            RuntimeBindingId::new(mint_uuid_v7().to_string()).expect("a UUID is a binding id");
-        epochs
-            .lock()
-            .expect("no test thread panics holding the cursors")
-            .open_binding(
-                EpochBinding {
-                    id: binding_id.clone(),
-                    run_id,
-                    provider_name: test_provider(),
-                    provider_account_id: test_provider_account_id(),
-                },
-                RUN_START_POSITION,
-            )
-            .expect("the binding has no cursor yet");
-        Self {
-            database,
-            _home: home,
-            run_id,
-            binding_id,
-            epochs,
-            engine,
-            dispatch,
-        }
-    }
-
-    // A delivery on the binding, of `operation` where it names one.
-    fn on_binding(
-        &self,
-        operation: Option<DeliveryOperation<'static>>,
-    ) -> DeliveryBinding<'static> {
-        DeliveryBinding {
-            binding_id: self.binding_id.clone(),
-            operation,
-        }
-    }
-
-    async fn dispatched(&self, delivery: InboundDelivery<'_>) -> InboundOutcome {
-        tokio::time::timeout(SETTLE_WAIT, self.dispatch.dispatch(delivery))
-            .await
-            .expect("the dispatch settles")
-            .expect("the delivery is dispatched")
-    }
-
-    fn session_id(&self) -> SessionId {
-        self.database
-            .reader()
-            .query_row(
-                "SELECT session_id FROM runs WHERE run_id = ?1",
-                [self.run_id.text().as_str()],
-                |row| row.get::<_, String>(0),
-            )
-            .map(|text| SessionId::new(&text).expect("the run's session is a session id"))
-            .expect("the test reads the run's session")
-    }
-
-    // A piece of the run's reply or reasoning `message_id`, without the stamp.
-    fn piece_payload(&self, message_id: &str) -> RunAgentOutputPayload {
-        serde_json::from_value(json!({
-            "sessionId": self.session_id(),
-            "runId": self.run_id,
-            "providerMessageId": message_id,
-        }))
-        .expect("the test writes a piece's payload")
-    }
-
-    // A piece of `payload`'s reply, or of its reasoning, holding `text`, on the binding.
-    fn piece(
-        &self,
-        payload: RunAgentOutputPayload,
-        is_reasoning: bool,
-        text: &str,
-    ) -> InboundDelivery<'static> {
-        if is_reasoning {
-            InboundDelivery::ThinkingUpdate {
-                binding: self.on_binding(None),
-                payload,
-                content: text.to_owned(),
-            }
-        } else {
-            InboundDelivery::SessionRow {
-                binding: self.on_binding(None),
-                row: LateAppendableRow::AgentMessageSent(payload),
-                content: Some(text.to_owned()),
-            }
-        }
-    }
-
-    // The sequence of the event `event_id` and the row it joins, where it joins one.
-    fn stored_join(&self, event_id: &str) -> (i64, Option<i64>) {
-        self.database
-            .reader()
-            .query_row(
-                "SELECT sequence, joins_sequence FROM session_events WHERE id = ?1",
-                [event_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("the test reads the piece's stamp")
-    }
-
-    // The run's stored event types, in log order.
-    fn stored_event_types(&self) -> Vec<String> {
-        self.database
-            .reader()
-            .prepare("SELECT type FROM session_events WHERE run_id = ?1 ORDER BY sequence")
-            .and_then(|mut statement| {
-                statement
-                    .query_map([self.run_id.text().as_str()], |row| row.get(0))?
-                    .collect()
-            })
-            .expect("the test reads the run's events")
-    }
-
-    fn stored_event_count(&self) -> i64 {
-        self.database
-            .reader()
-            .query_row(
-                "SELECT COUNT(*) FROM session_events WHERE run_id = ?1",
-                [self.run_id.text().as_str()],
-                |row| row.get(0),
-            )
-            .expect("the test counts the run's events")
-    }
-}
-
 // Killed by a guard without its open-turn clause, which absorbs the piece sent after a person's
 // interrupt, by the run's end closing the row of its open turn, by a piece taken once every turn of
 // the ended run has ended, by its refusal surfaced as a failure, and by its diagnostic left out.
@@ -459,4 +295,168 @@ async fn inbound_stores_long_reasoning_as_pieces_the_reasoning_read_joins_back()
         })
         .await;
     assert_eq!(harness.stored_event_count(), 4);
+}
+
+// A dispatch over one binding of one run, its cursor remembering two operations.
+struct Harness {
+    database: TestDatabase,
+    _home: TempDir,
+    run_id: RunId,
+    binding_id: RuntimeBindingId,
+    epochs: Arc<Mutex<ExecutionEpochs>>,
+    engine: Arc<RunEngine>,
+    dispatch: Arc<RunInboundDispatch>,
+}
+
+impl Harness {
+    // A run stored in `state`, with its binding's cursor open at the run's start.
+    async fn new(state: RunState) -> Self {
+        // The checkpoint table takes the rows a turn's start and a steer's landing write.
+        let database = TestDatabase::new(schema_parts().with_parts(checkpoint_schema_parts()));
+        let home = tempfile::tempdir().expect("the test makes a home folder");
+        // Opening the writer creates the file with the daemon's schema.
+        let log = open_log(&database, None).await;
+        let engine = test_engine(&database, Arc::clone(&log.service), home.path());
+        let epochs = Arc::new(Mutex::new(ExecutionEpochs::new(
+            NonZeroUsize::new(2).expect("the cap is not zero"),
+        )));
+        let dispatch = Arc::new(RunInboundDispatch::new(
+            Arc::clone(&engine),
+            Arc::clone(&epochs),
+            Arc::new(UnreadRunStates),
+            Arc::clone(&log.service),
+            test_choices(&database, &engine),
+        ));
+        let run_id = new_run_id();
+        insert_run(&database, test_session_id(), run_id, "running");
+        database
+            .reader()
+            .execute(
+                "UPDATE runs SET state = ?1 WHERE run_id = ?2",
+                params![<&'static str>::from(state), run_id.text().as_str()],
+            )
+            .expect("the test sets the run's state");
+        let binding_id =
+            RuntimeBindingId::new(mint_uuid_v7().to_string()).expect("a UUID is a binding id");
+        epochs
+            .lock()
+            .expect("no test thread panics holding the cursors")
+            .open_binding(
+                EpochBinding {
+                    id: binding_id.clone(),
+                    run_id,
+                    provider_name: test_provider(),
+                    provider_account_id: test_provider_account_id(),
+                },
+                RUN_START_POSITION,
+            )
+            .expect("the binding has no cursor yet");
+        Self {
+            database,
+            _home: home,
+            run_id,
+            binding_id,
+            epochs,
+            engine,
+            dispatch,
+        }
+    }
+
+    // A delivery on the binding, of `operation` where it names one.
+    fn on_binding(
+        &self,
+        operation: Option<DeliveryOperation<'static>>,
+    ) -> DeliveryBinding<'static> {
+        DeliveryBinding {
+            binding_id: self.binding_id.clone(),
+            operation,
+        }
+    }
+
+    async fn dispatched(&self, delivery: InboundDelivery<'_>) -> InboundOutcome {
+        tokio::time::timeout(SETTLE_WAIT, self.dispatch.dispatch(delivery))
+            .await
+            .expect("the dispatch settles")
+            .expect("the delivery is dispatched")
+    }
+
+    fn session_id(&self) -> SessionId {
+        self.database
+            .reader()
+            .query_row(
+                "SELECT session_id FROM runs WHERE run_id = ?1",
+                [self.run_id.text().as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .map(|text| SessionId::new(&text).expect("the run's session is a session id"))
+            .expect("the test reads the run's session")
+    }
+
+    // A piece of the run's reply or reasoning `message_id`, without the stamp.
+    fn piece_payload(&self, message_id: &str) -> RunAgentOutputPayload {
+        serde_json::from_value(json!({
+            "sessionId": self.session_id(),
+            "runId": self.run_id,
+            "providerMessageId": message_id,
+        }))
+        .expect("the test writes a piece's payload")
+    }
+
+    // A piece of `payload`'s reply, or of its reasoning, holding `text`, on the binding.
+    fn piece(
+        &self,
+        payload: RunAgentOutputPayload,
+        is_reasoning: bool,
+        text: &str,
+    ) -> InboundDelivery<'static> {
+        if is_reasoning {
+            InboundDelivery::ThinkingUpdate {
+                binding: self.on_binding(None),
+                payload,
+                content: text.to_owned(),
+            }
+        } else {
+            InboundDelivery::SessionRow {
+                binding: self.on_binding(None),
+                row: LateAppendableRow::AgentMessageSent(payload),
+                content: Some(text.to_owned()),
+            }
+        }
+    }
+
+    // The sequence of the event `event_id` and the row it joins, where it joins one.
+    fn stored_join(&self, event_id: &str) -> (i64, Option<i64>) {
+        self.database
+            .reader()
+            .query_row(
+                "SELECT sequence, joins_sequence FROM session_events WHERE id = ?1",
+                [event_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the test reads the piece's stamp")
+    }
+
+    // The run's stored event types, in log order.
+    fn stored_event_types(&self) -> Vec<String> {
+        self.database
+            .reader()
+            .prepare("SELECT type FROM session_events WHERE run_id = ?1 ORDER BY sequence")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([self.run_id.text().as_str()], |row| row.get(0))?
+                    .collect()
+            })
+            .expect("the test reads the run's events")
+    }
+
+    fn stored_event_count(&self) -> i64 {
+        self.database
+            .reader()
+            .query_row(
+                "SELECT COUNT(*) FROM session_events WHERE run_id = ?1",
+                [self.run_id.text().as_str()],
+                |row| row.get(0),
+            )
+            .expect("the test counts the run's events")
+    }
 }

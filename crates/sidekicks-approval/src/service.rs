@@ -19,9 +19,6 @@
 //!   and the provider ask that carries them out takes the correction once, in a guarded write. A
 //!   decline records the person's words with the answer, so a resend hands its provider the same.
 
-mod cancel;
-pub mod session_sweep;
-
 use std::error::Error;
 use std::sync::Arc;
 
@@ -72,6 +69,11 @@ use crate::store::{
     run_live_statement, session_open_statement, settle_pending_statement,
 };
 use crate::workflow_gate::{ApprovalWaitAnswer, ApprovalWaits};
+
+mod cancel;
+pub mod session_sweep;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixture;
 
 // The positions of a create's guards among its statements.
 const SESSION_OPEN_GUARD_INDEX: usize = 0;
@@ -217,21 +219,6 @@ pub enum ApprovalServiceError {
     /// The workflow wait holding the card could not take its answer.
     #[error("the workflow wait did not take the approval's answer")]
     Wait(#[source] Box<dyn Error + Send + Sync>),
-}
-
-impl From<ApprovalServiceError> for HandlerError {
-    /// A refusal answers by its code; the rest are faults in the daemon.
-    fn from(error: ApprovalServiceError) -> Self {
-        match error {
-            ApprovalServiceError::Refused(refusal) => Self::Refused(refusal),
-            fault @ (ApprovalServiceError::Read(_)
-            | ApprovalServiceError::Pool(_)
-            | ApprovalServiceError::Draft(_)
-            | ApprovalServiceError::Cancel(_)
-            | ApprovalServiceError::WaitsUnregistered(_)
-            | ApprovalServiceError::Wait(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
 }
 
 /// Raises asks, records their answers, and cancels the ones their run, their session or their
@@ -704,6 +691,21 @@ impl ApprovalService {
     }
 }
 
+impl From<ApprovalServiceError> for HandlerError {
+    /// A refusal answers by its code; the rest are faults in the daemon.
+    fn from(error: ApprovalServiceError) -> Self {
+        match error {
+            ApprovalServiceError::Refused(refusal) => Self::Refused(refusal),
+            fault @ (ApprovalServiceError::Read(_)
+            | ApprovalServiceError::Pool(_)
+            | ApprovalServiceError::Draft(_)
+            | ApprovalServiceError::Cancel(_)
+            | ApprovalServiceError::WaitsUnregistered(_)
+            | ApprovalServiceError::Wait(_)) => Self::Internal(Box::new(fault)),
+        }
+    }
+}
+
 /// The refusal of a failed write: a write the session refused is answered by the session's own
 /// code; any other failure means the record could not be kept, so the action it gates does not
 /// proceed.
@@ -829,7 +831,5 @@ fn refuse_unfit_answer(
     Ok(())
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_fixture;
 #[cfg(test)]
 pub(crate) mod tests;

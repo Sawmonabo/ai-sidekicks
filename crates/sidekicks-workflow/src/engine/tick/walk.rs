@@ -10,14 +10,6 @@
 //! loop holding it are not its to reach. Once the run is quiet, the flush decides what still
 //! waits, a node only once none of its ancestors waits.
 
-mod first_to_arrive;
-mod graph;
-mod lineage;
-mod reuse;
-mod round;
-#[cfg(test)]
-mod tests;
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -32,11 +24,18 @@ use sidekicks_contracts::workflow::run::step::record::{
 
 use self::first_to_arrive::{DecidedWin, FirstToArriveWin};
 use self::graph::SlotTarget;
-pub(crate) use self::graph::{RunGraph, RunGraphError};
 use self::lineage::StepLineage;
-pub(crate) use self::reuse::{KeptStep, ReusedSeedStep};
 use self::round::{NodeRounds, Round, RoundSlot, SlotOpenings};
 use crate::expressions::lineage::{StepKey, StepOutputs};
+
+mod first_to_arrive;
+mod graph;
+mod lineage;
+mod reuse;
+mod round;
+
+pub(crate) use self::graph::{RunGraph, RunGraphError};
+pub(crate) use self::reuse::{KeptStep, ReusedSeedStep};
 
 /// What one walk turn answers: the steps it readied, the steps it skipped, the first-to-arrive
 /// wins it decided and the steps on a losing branch of a win of the turn that it canceled, each in
@@ -790,3 +789,6 @@ impl RunWalk {
         inputs
     }
 }
+
+#[cfg(test)]
+mod tests;

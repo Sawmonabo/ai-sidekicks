@@ -1,8 +1,3 @@
-mod process_exit;
-mod restart;
-mod stop;
-mod turn_causes;
-
 use rusqlite::params;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::events::{AgentRunInterruptedNewState, AgentRunInterruptedPayload};
@@ -26,103 +21,16 @@ use crate::run::engine::tests::{
 };
 use crate::run::read::{LiveRun, RunRead};
 use crate::run::state_change::RunWriteCompanions;
+mod process_exit;
+mod restart;
+mod stop;
+mod turn_causes;
 
 // The test's interrupt rows: the daemon's own at the token limit and at the step limit, and a
 // person's.
 const LIMIT_INTERRUPT_ID: &str = "0199f3a0-0000-7000-8000-000000000001";
 const PERSON_INTERRUPT_ID: &str = "0199f3a0-0000-7000-8000-000000000002";
 const STEP_INTERRUPT_ID: &str = "0199f3a0-0000-7000-8000-000000000003";
-
-// The stored record of the daemon's own interrupt at `limit`, naming the turn it cut.
-fn limit_record(limit: &str, turn_number: u64) -> String {
-    format!(r#"{{"limit":"{limit}","turnNumber":{turn_number}}}"#)
-}
-
-// Records an interrupt of `run_id` with `record` in `state`, a person's from a phone where
-// `is_person`, else the daemon's own, and returns its id.
-fn record_interrupt(
-    database: &TestDatabase,
-    run_id: RunId,
-    record: &str,
-    state: &str,
-    is_person: bool,
-) -> String {
-    let id = mint_uuid_v7().to_string();
-    database
-        .reader()
-        .execute(
-            &format!(
-                "INSERT INTO interventions (id, target_run_id, type, state, payload, device_id,
-                   expected_run_version, client_idempotency_key, created_at)
-                 VALUES (?1, ?2, 'interrupt', ?3, ?4, ?5, 1, ?1, {DATABASE_NOW_SQL})"
-            ),
-            params![
-                id,
-                run_id.text().as_str(),
-                state,
-                record,
-                is_person.then_some("phone"),
-            ],
-        )
-        .expect("the test records the run's interrupt");
-    id
-}
-
-// The state of the interrupt `id`.
-fn interrupt_state(database: &TestDatabase, id: &str) -> String {
-    database
-        .reader()
-        .query_row(
-            "SELECT state FROM interventions WHERE id = ?1",
-            [id],
-            |row| row.get(0),
-        )
-        .expect("the test reads the run's interrupt")
-}
-
-fn token_limit_reached(session_id: SessionId, run_id: RunId) -> SessionEvent {
-    SessionEvent::AgentRunTokenLimitReached(AgentRunTokenLimitReachedPayload {
-        session_id,
-        run_id,
-        token_limit: token_limit(),
-    })
-}
-
-fn step_limit_reached(session_id: SessionId, run_id: RunId) -> SessionEvent {
-    SessionEvent::AgentRunStepLimitReached(AgentRunStepLimitReachedPayload {
-        session_id,
-        run_id,
-        count: STEP_BOUND,
-    })
-}
-
-// `run_id` as a restart finds it, running at `version`.
-fn running_at(session_id: SessionId, run_id: RunId, version: i64) -> LiveRun {
-    LiveRun {
-        run_id,
-        run: RunRead {
-            version,
-            session_id,
-            state: RunState::Running,
-        },
-        parent_run_id: None,
-        reached_by: None,
-    }
-}
-
-fn interrupted_at(session_id: SessionId, run_id: RunId, version: u64) -> SessionEvent {
-    SessionEvent::AgentRunInterrupted(AgentRunInterruptedPayload {
-        session_id,
-        run_id,
-        run_version: run_version(version),
-        previous_state: RunState::Running,
-        new_state: AgentRunInterruptedNewState::Value,
-        failure_category: None,
-        recovery_condition: None,
-        intended_close: None,
-        trigger: None,
-    })
-}
 
 // Killed by the limit's end leaving the cut turn's end to its provider, which writes it with
 // no cause; by the since-guard's refusal read at the position the turn end's guard shifts it
@@ -231,4 +139,95 @@ async fn a_limit_end_writes_its_cut_turn_end_and_leaves_a_run_that_ended_since()
         stored_run_state(&database, &run_id),
         ("interrupted".to_owned(), 6)
     );
+}
+
+// The stored record of the daemon's own interrupt at `limit`, naming the turn it cut.
+fn limit_record(limit: &str, turn_number: u64) -> String {
+    format!(r#"{{"limit":"{limit}","turnNumber":{turn_number}}}"#)
+}
+
+// Records an interrupt of `run_id` with `record` in `state`, a person's from a phone where
+// `is_person`, else the daemon's own, and returns its id.
+fn record_interrupt(
+    database: &TestDatabase,
+    run_id: RunId,
+    record: &str,
+    state: &str,
+    is_person: bool,
+) -> String {
+    let id = mint_uuid_v7().to_string();
+    database
+        .reader()
+        .execute(
+            &format!(
+                "INSERT INTO interventions (id, target_run_id, type, state, payload, device_id,
+                   expected_run_version, client_idempotency_key, created_at)
+                 VALUES (?1, ?2, 'interrupt', ?3, ?4, ?5, 1, ?1, {DATABASE_NOW_SQL})"
+            ),
+            params![
+                id,
+                run_id.text().as_str(),
+                state,
+                record,
+                is_person.then_some("phone"),
+            ],
+        )
+        .expect("the test records the run's interrupt");
+    id
+}
+
+// The state of the interrupt `id`.
+fn interrupt_state(database: &TestDatabase, id: &str) -> String {
+    database
+        .reader()
+        .query_row(
+            "SELECT state FROM interventions WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .expect("the test reads the run's interrupt")
+}
+
+fn token_limit_reached(session_id: SessionId, run_id: RunId) -> SessionEvent {
+    SessionEvent::AgentRunTokenLimitReached(AgentRunTokenLimitReachedPayload {
+        session_id,
+        run_id,
+        token_limit: token_limit(),
+    })
+}
+
+fn step_limit_reached(session_id: SessionId, run_id: RunId) -> SessionEvent {
+    SessionEvent::AgentRunStepLimitReached(AgentRunStepLimitReachedPayload {
+        session_id,
+        run_id,
+        count: STEP_BOUND,
+    })
+}
+
+// `run_id` as a restart finds it, running at `version`.
+fn running_at(session_id: SessionId, run_id: RunId, version: i64) -> LiveRun {
+    LiveRun {
+        run_id,
+        run: RunRead {
+            version,
+            session_id,
+            state: RunState::Running,
+        },
+        parent_run_id: None,
+        reached_by: None,
+    }
+}
+
+fn interrupted_at(session_id: SessionId, run_id: RunId, version: u64) -> SessionEvent {
+    SessionEvent::AgentRunInterrupted(AgentRunInterruptedPayload {
+        session_id,
+        run_id,
+        run_version: run_version(version),
+        previous_state: RunState::Running,
+        new_state: AgentRunInterruptedNewState::Value,
+        failure_category: None,
+        recovery_condition: None,
+        intended_close: None,
+        trigger: None,
+    })
 }

@@ -28,9 +28,6 @@ use crate::client::dispatch::{McpCallCompletionError, McpToolDispatch};
 use crate::client::tasks::McpTaskContact;
 use crate::command_receipts::{InFlightReceipt, read_in_flight_receipts};
 
-#[cfg(test)]
-mod tests;
-
 /// The distinct statements the sweep keeps prepared on each read connection, beside those of the
 /// session read its caller passes.
 pub const MCP_RESTART_SWEEP_STATEMENT_CAPACITY: usize = 1;
@@ -219,3 +216,6 @@ async fn sweep_receipt(client: &McpClient, dispatch: &McpToolDispatch, swept: Sw
         ),
     }
 }
+
+#[cfg(test)]
+mod tests;

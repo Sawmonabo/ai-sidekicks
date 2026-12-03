@@ -7,6 +7,13 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 
 use crate::errors::McpRefusal;
 
+/// What an owed sign-out holds while its removal runs: its release runs when the hold drops, so a
+/// removal whose future is dropped mid-write releases it too. Empty where nothing is owed.
+#[derive(Default)]
+pub struct McpRemovalSignOutHold {
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
 /// Owes and settles the sign-out a removed binding's server is due.
 pub trait McpRemovalSignOut: Send + Sync {
     /// Owes the sign-out of the server `binding` names, before its removal is written, answering
@@ -22,13 +29,6 @@ pub trait McpRemovalSignOut: Send + Sync {
     /// Settles every owed sign-out: signs out each server no binding still names and clears its
     /// record. A failure is logged and keeps the records it reached for the next settle.
     fn settle_owed_sign_outs(&self) -> BoxFuture<'_, ()>;
-}
-
-/// What an owed sign-out holds while its removal runs: its release runs when the hold drops, so a
-/// removal whose future is dropped mid-write releases it too. Empty where nothing is owed.
-#[derive(Default)]
-pub struct McpRemovalSignOutHold {
-    release: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl McpRemovalSignOutHold {

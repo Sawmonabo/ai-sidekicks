@@ -32,6 +32,131 @@ const READ_STATEMENT_CAPACITY: usize = 16;
 /// Past the idle limit, from the check that starts the idle clock.
 const PAST_IDLE_LIMIT: Duration = Duration::from_mins(31);
 
+// A message and a voice call's hold that reach a session while its process stops are kept, and
+// one resume wakes the session once the process exited, answering both. Killed by a trigger or a
+// hold dropped in the stopping state, and by a resume per trigger.
+#[tokio::test(start_paused = true)]
+async fn a_message_during_the_stop_wakes_the_session_after_the_exit() {
+    let calls = Arc::new(DriverCalls::default());
+    let (stopping, stop_reached) = oneshot::channel::<()>();
+    let (exit, exited) = oneshot::channel::<()>();
+    let stopping = std::sync::Mutex::new(Some(stopping));
+    let exited = futures::FutureExt::shared(exited);
+    let mut driver = MockProviderDriver::new();
+    driver
+        .expect_idle_sleep_holds()
+        .returning(|_| async { Ok(IdleSleepHolds::default()) }.boxed());
+    driver.expect_sleep_session().returning(move |_| {
+        if let Some(stopping) = stopping.lock().expect("never poisoned").take() {
+            stopping.send(()).expect("the test waits for the stop");
+        }
+        let exited = exited.clone();
+        async move {
+            exited.await.expect("the test lets the process exit");
+            Ok(SessionSleepState::Asleep)
+        }
+        .boxed()
+    });
+    let wakes = Arc::clone(&calls);
+    driver.expect_wake_session().returning(move |_| {
+        wakes.wakes.fetch_add(1, Ordering::SeqCst);
+        async { Ok(SessionSleepState::Awake) }.boxed()
+    });
+    let fixture = fixture(driver).await;
+    let session_id = fixture.add_session();
+    fixture
+        .idle_sleep
+        .wake_for_message(session_id)
+        .await
+        .expect("the session is awake");
+    fixture.idle_sleep.check().await;
+    tokio::time::advance(PAST_IDLE_LIMIT).await;
+    fixture.idle_sleep.check().await;
+    stop_reached.await.expect("the stop reaches the driver");
+
+    let mut message = fixture.idle_sleep.wake_for_message(session_id);
+    assert!(futures::poll!(&mut message).is_pending());
+    let mut voice_call = fixture.idle_sleep.hold(session_id).boxed();
+    assert!(futures::poll!(&mut voice_call).is_pending());
+    exit.send(()).expect("the stop waits for the exit");
+    fixture.idle_sleep.settle_transitions().await;
+
+    message.await.expect("the session woke for the message");
+    let _voice_call = voice_call.await.expect("the voice call holds the session");
+    assert_eq!(calls.wakes.load(Ordering::SeqCst), 2);
+}
+
+// A recurring job lets the session sleep and arms its wake two minutes before the job's next run,
+// and that wake resumes the session. Killed by a recurring job held as a hold, and by a wake
+// armed at the run itself.
+#[tokio::test(start_paused = true)]
+async fn a_recurring_job_sleeps_and_wakes_the_session_before_its_run() {
+    let calls = Arc::new(DriverCalls::default());
+    let next_run = Timestamp::now() + SignedDuration::from_hours(3);
+    let holds = IdleSleepHolds {
+        schedules: vec![KeptSchedule::Recurring {
+            cron: "0 * * * *".to_owned(),
+            next_fire_at: Some(next_run),
+            expires_at: next_run + SignedDuration::from_hours(24),
+        }],
+        ..IdleSleepHolds::default()
+    };
+    let fixture = fixture(counting_driver(holds, &calls)).await;
+    let session_id = fixture.add_session();
+
+    fixture.idle_past_the_limit(session_id).await;
+
+    assert_eq!(calls.sleeps.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.idle_sleep.armed_wake_at(session_id),
+        Some(next_run - SignedDuration::from_mins(2))
+    );
+    fixture.idle_sleep.fire_scheduled_wake(session_id);
+    fixture.idle_sleep.settle_transitions().await;
+    assert_eq!(calls.wakes.load(Ordering::SeqCst), 1);
+}
+
+// A session whose recurring job could not be stored stays awake past the limit, so a restart never
+// finds it asleep with its job lost, and it sleeps once a later check stores the job. Killed by a
+// failed store that still lets the stop go on.
+#[tokio::test(start_paused = true)]
+async fn a_session_whose_fires_were_not_stored_stays_awake_until_they_are() {
+    let calls = Arc::new(DriverCalls::default());
+    let holds = IdleSleepHolds {
+        schedules: vec![KeptSchedule::Recurring {
+            cron: "0 * * * *".to_owned(),
+            next_fire_at: Some(Timestamp::now() + SignedDuration::from_hours(3)),
+            expires_at: Timestamp::now() + SignedDuration::from_hours(24),
+        }],
+        ..IdleSleepHolds::default()
+    };
+    let fixture = fixture(counting_driver(holds, &calls)).await;
+    let session_id = fixture.add_session();
+    let reader = fixture.database.reader();
+    reader
+        .execute_batch(
+            "CREATE TRIGGER refuse_kept_schedules BEFORE INSERT ON session_kept_schedules
+             BEGIN SELECT RAISE(ABORT, 'the test refuses the store'); END;",
+        )
+        .expect("the test refuses the kept schedules' store");
+
+    fixture.idle_past_the_limit(session_id).await;
+    let sleeps_unstored = calls.sleeps.load(Ordering::SeqCst);
+    reader
+        .execute_batch("DROP TRIGGER refuse_kept_schedules")
+        .expect("the test lets the store through");
+    fixture.idle_sleep.check().await;
+    tokio::time::advance(PAST_IDLE_LIMIT).await;
+    fixture.idle_sleep.check().await;
+    fixture.idle_sleep.settle_transitions().await;
+
+    assert_eq!(
+        sleeps_unstored, 0,
+        "the session stays awake while its job is not stored"
+    );
+    assert_eq!(calls.sleeps.load(Ordering::SeqCst), 1);
+}
+
 struct DroppedEndings;
 
 impl CommandEndingAppender for DroppedEndings {
@@ -161,129 +286,4 @@ fn counting_driver(holds: IdleSleepHolds, calls: &Arc<DriverCalls>) -> MockProvi
         async { Ok(SessionSleepState::Awake) }.boxed()
     });
     driver
-}
-
-// A message and a voice call's hold that reach a session while its process stops are kept, and
-// one resume wakes the session once the process exited, answering both. Killed by a trigger or a
-// hold dropped in the stopping state, and by a resume per trigger.
-#[tokio::test(start_paused = true)]
-async fn a_message_during_the_stop_wakes_the_session_after_the_exit() {
-    let calls = Arc::new(DriverCalls::default());
-    let (stopping, stop_reached) = oneshot::channel::<()>();
-    let (exit, exited) = oneshot::channel::<()>();
-    let stopping = std::sync::Mutex::new(Some(stopping));
-    let exited = futures::FutureExt::shared(exited);
-    let mut driver = MockProviderDriver::new();
-    driver
-        .expect_idle_sleep_holds()
-        .returning(|_| async { Ok(IdleSleepHolds::default()) }.boxed());
-    driver.expect_sleep_session().returning(move |_| {
-        if let Some(stopping) = stopping.lock().expect("never poisoned").take() {
-            stopping.send(()).expect("the test waits for the stop");
-        }
-        let exited = exited.clone();
-        async move {
-            exited.await.expect("the test lets the process exit");
-            Ok(SessionSleepState::Asleep)
-        }
-        .boxed()
-    });
-    let wakes = Arc::clone(&calls);
-    driver.expect_wake_session().returning(move |_| {
-        wakes.wakes.fetch_add(1, Ordering::SeqCst);
-        async { Ok(SessionSleepState::Awake) }.boxed()
-    });
-    let fixture = fixture(driver).await;
-    let session_id = fixture.add_session();
-    fixture
-        .idle_sleep
-        .wake_for_message(session_id)
-        .await
-        .expect("the session is awake");
-    fixture.idle_sleep.check().await;
-    tokio::time::advance(PAST_IDLE_LIMIT).await;
-    fixture.idle_sleep.check().await;
-    stop_reached.await.expect("the stop reaches the driver");
-
-    let mut message = fixture.idle_sleep.wake_for_message(session_id);
-    assert!(futures::poll!(&mut message).is_pending());
-    let mut voice_call = fixture.idle_sleep.hold(session_id).boxed();
-    assert!(futures::poll!(&mut voice_call).is_pending());
-    exit.send(()).expect("the stop waits for the exit");
-    fixture.idle_sleep.settle_transitions().await;
-
-    message.await.expect("the session woke for the message");
-    let _voice_call = voice_call.await.expect("the voice call holds the session");
-    assert_eq!(calls.wakes.load(Ordering::SeqCst), 2);
-}
-
-// A recurring job lets the session sleep and arms its wake two minutes before the job's next run,
-// and that wake resumes the session. Killed by a recurring job held as a hold, and by a wake
-// armed at the run itself.
-#[tokio::test(start_paused = true)]
-async fn a_recurring_job_sleeps_and_wakes_the_session_before_its_run() {
-    let calls = Arc::new(DriverCalls::default());
-    let next_run = Timestamp::now() + SignedDuration::from_hours(3);
-    let holds = IdleSleepHolds {
-        schedules: vec![KeptSchedule::Recurring {
-            cron: "0 * * * *".to_owned(),
-            next_fire_at: Some(next_run),
-            expires_at: next_run + SignedDuration::from_hours(24),
-        }],
-        ..IdleSleepHolds::default()
-    };
-    let fixture = fixture(counting_driver(holds, &calls)).await;
-    let session_id = fixture.add_session();
-
-    fixture.idle_past_the_limit(session_id).await;
-
-    assert_eq!(calls.sleeps.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        fixture.idle_sleep.armed_wake_at(session_id),
-        Some(next_run - SignedDuration::from_mins(2))
-    );
-    fixture.idle_sleep.fire_scheduled_wake(session_id);
-    fixture.idle_sleep.settle_transitions().await;
-    assert_eq!(calls.wakes.load(Ordering::SeqCst), 1);
-}
-
-// A session whose recurring job could not be stored stays awake past the limit, so a restart never
-// finds it asleep with its job lost, and it sleeps once a later check stores the job. Killed by a
-// failed store that still lets the stop go on.
-#[tokio::test(start_paused = true)]
-async fn a_session_whose_fires_were_not_stored_stays_awake_until_they_are() {
-    let calls = Arc::new(DriverCalls::default());
-    let holds = IdleSleepHolds {
-        schedules: vec![KeptSchedule::Recurring {
-            cron: "0 * * * *".to_owned(),
-            next_fire_at: Some(Timestamp::now() + SignedDuration::from_hours(3)),
-            expires_at: Timestamp::now() + SignedDuration::from_hours(24),
-        }],
-        ..IdleSleepHolds::default()
-    };
-    let fixture = fixture(counting_driver(holds, &calls)).await;
-    let session_id = fixture.add_session();
-    let reader = fixture.database.reader();
-    reader
-        .execute_batch(
-            "CREATE TRIGGER refuse_kept_schedules BEFORE INSERT ON session_kept_schedules
-             BEGIN SELECT RAISE(ABORT, 'the test refuses the store'); END;",
-        )
-        .expect("the test refuses the kept schedules' store");
-
-    fixture.idle_past_the_limit(session_id).await;
-    let sleeps_unstored = calls.sleeps.load(Ordering::SeqCst);
-    reader
-        .execute_batch("DROP TRIGGER refuse_kept_schedules")
-        .expect("the test lets the store through");
-    fixture.idle_sleep.check().await;
-    tokio::time::advance(PAST_IDLE_LIMIT).await;
-    fixture.idle_sleep.check().await;
-    fixture.idle_sleep.settle_transitions().await;
-
-    assert_eq!(
-        sleeps_unstored, 0,
-        "the session stays awake while its job is not stored"
-    );
-    assert_eq!(calls.sleeps.load(Ordering::SeqCst), 1);
 }

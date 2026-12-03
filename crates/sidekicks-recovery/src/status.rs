@@ -80,15 +80,6 @@ enum SessionRecovery {
     Damaged,
 }
 
-impl SessionRecovery {
-    fn history_damage(&self) -> SessionHistoryDamagedRecovery {
-        match self {
-            Self::Degraded(_) => SessionHistoryDamagedRecovery::Degraded,
-            Self::Damaged => SessionHistoryDamagedRecovery::Damaged,
-        }
-    }
-}
-
 /// Holds the daemon's recovery state as the restart's pass and the person's repairs move it.
 pub struct RecoveryStatusTracker {
     state: Mutex<TrackerState>,
@@ -108,18 +99,6 @@ struct TrackerState {
     // The runs that need the person, by session and run, each session holding at least one. Only
     // the status read sees them; no refusal does.
     halted_runs: BTreeMap<SessionId, BTreeMap<RunId, DaemonRecoveryHaltedRun>>,
-}
-
-impl Default for RecoveryStatusTracker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HaltedRunRecord for RecoveryStatusTracker {
-    fn halt_run(&self, session_id: &SessionId, run: DaemonRecoveryHaltedRun) {
-        self.mark_run_halted(session_id, run);
-    }
 }
 
 impl RecoveryStatusTracker {
@@ -424,6 +403,27 @@ impl RecoveryStatusTracker {
     // poisoned lock is taken as it stands.
     fn lock(&self) -> MutexGuard<'_, TrackerState> {
         lock(&self.state)
+    }
+}
+
+impl Default for RecoveryStatusTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HaltedRunRecord for RecoveryStatusTracker {
+    fn halt_run(&self, session_id: &SessionId, run: DaemonRecoveryHaltedRun) {
+        self.mark_run_halted(session_id, run);
+    }
+}
+
+impl SessionRecovery {
+    fn history_damage(&self) -> SessionHistoryDamagedRecovery {
+        match self {
+            Self::Degraded(_) => SessionHistoryDamagedRecovery::Degraded,
+            Self::Damaged => SessionHistoryDamagedRecovery::Damaged,
+        }
     }
 }
 

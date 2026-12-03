@@ -129,16 +129,6 @@ fn a_windows_shell_is_told_its_folder_by_its_own_means(
     );
 }
 
-// The units of `start`'s line as the `shell` mode hands it to Windows: the program and arguments
-// as Windows quotes them, its NUL, and the raw tail after one space.
-fn start_units(start: &ShellFolderStart) -> usize {
-    compose_command_line(start.program.encode_utf16(), &start.arguments).len()
-        + start
-            .raw_command_tail
-            .as_ref()
-            .map_or(0, |tail| 1 + tail.encode_utf16().count())
-}
-
 // Fails when a folder start whose line passes Windows' bound is still taken, so the shell cannot
 // start, or when one that fills the line to its last unit is refused: for Windows PowerShell's
 // wrapped text, for cmd's raw tail on a share (its leading space or its whole length left out of
@@ -202,4 +192,14 @@ fn windows_powershell_measures_its_text_with_its_quotes_doubled() {
     assert_eq!(quoted.arguments, arguments);
     assert_eq!(quoted.shell_folder, Path::new(r"C:\wt"));
     assert!(start_units(&quoted) <= COMMAND_LINE_UNITS);
+}
+
+// The units of `start`'s line as the `shell` mode hands it to Windows: the program and arguments
+// as Windows quotes them, its NUL, and the raw tail after one space.
+fn start_units(start: &ShellFolderStart) -> usize {
+    compose_command_line(start.program.encode_utf16(), &start.arguments).len()
+        + start
+            .raw_command_tail
+            .as_ref()
+            .map_or(0, |tail| 1 + tail.encode_utf16().count())
 }

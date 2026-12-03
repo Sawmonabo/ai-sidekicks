@@ -41,32 +41,6 @@ use crate::schema::MountOrigin;
 /// The distinct statements the folder reads keep prepared on each read connection.
 pub const REPO_FOLDER_USAGE_STATEMENT_CAPACITY: usize = 4;
 
-/// The subquery answering the earliest live holder of the chat folder whose mount id the SQL
-/// expression `mount_id` names, leaving out the chat `excluded_session_id` names where given:
-/// holders marked for purge or not yet born after the rest, then the earliest bound, as the bound
-/// sessions read orders them, a holder not yet bound last, then the first by id.
-pub fn earliest_live_holder_sql(mount_id: &str, excluded_session_id: Option<&str>) -> String {
-    let excluded = excluded_session_id
-        .map(|session_id| format!(" AND hold.session_id <> {session_id}"))
-        .unwrap_or_default();
-    format!(
-        "(SELECT hold.session_id
-          FROM managed_folder_holds AS hold
-          LEFT JOIN sessions AS holder ON holder.id = hold.session_id
-          LEFT JOIN workspaces AS workspace
-            ON workspace.repo_mount_id = hold.repo_mount_id
-           AND workspace.session_id = hold.session_id AND workspace.state <> '{archived}'
-         WHERE hold.repo_mount_id = {mount_id}{excluded}
-         GROUP BY hold.session_id
-         ORDER BY MAX(coalesce(holder.state = '{purge_requested}', 1)) ASC,
-                  MIN(workspace.created_at) IS NULL ASC, MIN(workspace.created_at) ASC,
-                  hold.session_id ASC
-         LIMIT 1)",
-        archived = <&'static str>::from(WorkspaceState::Archived),
-        purge_requested = <&'static str>::from(SessionState::PurgeRequested),
-    )
-}
-
 // A mount's row with its origin's facts; for a chat's folder, its earliest live holder.
 static MOUNT_ORIGIN_COLUMNS: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -150,33 +124,6 @@ pub enum RepoFolderUsageError {
     /// A mount's stored root does not read as a wire path.
     #[error("a mount's root is not a path the reply can carry")]
     MountRoot(#[from] TextError),
-}
-
-impl From<RepoFolderUsageError> for HandlerError {
-    /// A refusal is answered with its code; every other failure is a fault.
-    fn from(error: RepoFolderUsageError) -> Self {
-        match error {
-            RepoFolderUsageError::Refused(refusal)
-            | RepoFolderUsageError::Mount(RepoMountServiceError::Refused(refusal)) => {
-                Self::Refused(refusal.into())
-            }
-            fault @ (RepoFolderUsageError::Pool(_)
-            | RepoFolderUsageError::Database(_)
-            | RepoFolderUsageError::Folder(_)
-            | RepoFolderUsageError::Mount(_)
-            | RepoFolderUsageError::MountRoot(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
-impl From<OccupancyReadError> for RepoFolderUsageError {
-    fn from(error: OccupancyReadError) -> Self {
-        match error {
-            OccupancyReadError::Pool(error) => Self::Pool(error),
-            OccupancyReadError::Database(error) => Self::Database(error),
-            OccupancyReadError::Folder(error) => Self::Folder(error),
-        }
-    }
 }
 
 // One mount's row with its origin's facts.
@@ -333,6 +280,59 @@ impl RepoFolderUsage {
                 Ok(origin_of(&read_reachable_mount(connection, repo_mount_id)?))
             })
             .await
+    }
+}
+
+/// The subquery answering the earliest live holder of the chat folder whose mount id the SQL
+/// expression `mount_id` names, leaving out the chat `excluded_session_id` names where given:
+/// holders marked for purge or not yet born after the rest, then the earliest bound, as the bound
+/// sessions read orders them, a holder not yet bound last, then the first by id.
+pub fn earliest_live_holder_sql(mount_id: &str, excluded_session_id: Option<&str>) -> String {
+    let excluded = excluded_session_id
+        .map(|session_id| format!(" AND hold.session_id <> {session_id}"))
+        .unwrap_or_default();
+    format!(
+        "(SELECT hold.session_id
+          FROM managed_folder_holds AS hold
+          LEFT JOIN sessions AS holder ON holder.id = hold.session_id
+          LEFT JOIN workspaces AS workspace
+            ON workspace.repo_mount_id = hold.repo_mount_id
+           AND workspace.session_id = hold.session_id AND workspace.state <> '{archived}'
+         WHERE hold.repo_mount_id = {mount_id}{excluded}
+         GROUP BY hold.session_id
+         ORDER BY MAX(coalesce(holder.state = '{purge_requested}', 1)) ASC,
+                  MIN(workspace.created_at) IS NULL ASC, MIN(workspace.created_at) ASC,
+                  hold.session_id ASC
+         LIMIT 1)",
+        archived = <&'static str>::from(WorkspaceState::Archived),
+        purge_requested = <&'static str>::from(SessionState::PurgeRequested),
+    )
+}
+
+impl From<RepoFolderUsageError> for HandlerError {
+    /// A refusal is answered with its code; every other failure is a fault.
+    fn from(error: RepoFolderUsageError) -> Self {
+        match error {
+            RepoFolderUsageError::Refused(refusal)
+            | RepoFolderUsageError::Mount(RepoMountServiceError::Refused(refusal)) => {
+                Self::Refused(refusal.into())
+            }
+            fault @ (RepoFolderUsageError::Pool(_)
+            | RepoFolderUsageError::Database(_)
+            | RepoFolderUsageError::Folder(_)
+            | RepoFolderUsageError::Mount(_)
+            | RepoFolderUsageError::MountRoot(_)) => Self::Internal(Box::new(fault)),
+        }
+    }
+}
+
+impl From<OccupancyReadError> for RepoFolderUsageError {
+    fn from(error: OccupancyReadError) -> Self {
+        match error {
+            OccupancyReadError::Pool(error) => Self::Pool(error),
+            OccupancyReadError::Database(error) => Self::Database(error),
+            OccupancyReadError::Folder(error) => Self::Folder(error),
+        }
     }
 }
 

@@ -31,38 +31,6 @@ pub struct MissedFire {
     pub cron: Option<String>,
 }
 
-impl HeldRunContinue {
-    /// The continue of `lead_run_id` with `entries`, naming each of the session's
-    /// `kept_schedules` whose fire, as the provider stated it, is already past at `now` while the
-    /// provider still kept it; a recurring job the provider named no time for has no run known to
-    /// have come due, and one due at or past its expiry was deleted before it could run.
-    pub fn new(
-        lead_run_id: RunId,
-        entries: Vec<ContinueEntry>,
-        kept_schedules: &[KeptSchedule],
-        now: Timestamp,
-    ) -> Self {
-        let missed_fires = kept_schedules
-            .iter()
-            .filter_map(|schedule| {
-                let due_at = schedule
-                    .stated_fire_at()
-                    .filter(|fire| *fire <= now && schedule.is_kept_at(*fire))?;
-                let cron = match schedule {
-                    KeptSchedule::Once { .. } => None,
-                    KeptSchedule::Recurring { cron, .. } => Some(cron.clone()),
-                };
-                Some(MissedFire { due_at, cron })
-            })
-            .collect();
-        Self {
-            lead_run_id,
-            entries,
-            missed_fires,
-        }
-    }
-}
-
 /// One answer a held lead's continue carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContinueEntry {
@@ -107,6 +75,38 @@ pub enum ContinueAnswer {
         /// The waiting messages' words, each file a line naming its path; `None` with none.
         words: Option<String>,
     },
+}
+
+impl HeldRunContinue {
+    /// The continue of `lead_run_id` with `entries`, naming each of the session's
+    /// `kept_schedules` whose fire, as the provider stated it, is already past at `now` while the
+    /// provider still kept it; a recurring job the provider named no time for has no run known to
+    /// have come due, and one due at or past its expiry was deleted before it could run.
+    pub fn new(
+        lead_run_id: RunId,
+        entries: Vec<ContinueEntry>,
+        kept_schedules: &[KeptSchedule],
+        now: Timestamp,
+    ) -> Self {
+        let missed_fires = kept_schedules
+            .iter()
+            .filter_map(|schedule| {
+                let due_at = schedule
+                    .stated_fire_at()
+                    .filter(|fire| *fire <= now && schedule.is_kept_at(*fire))?;
+                let cron = match schedule {
+                    KeptSchedule::Once { .. } => None,
+                    KeptSchedule::Recurring { cron, .. } => Some(cron.clone()),
+                };
+                Some(MissedFire { due_at, cron })
+            })
+            .collect();
+        Self {
+            lead_run_id,
+            entries,
+            missed_fires,
+        }
+    }
 }
 
 /// The text a driver sends the held lead to continue it: one line naming what was asked and the

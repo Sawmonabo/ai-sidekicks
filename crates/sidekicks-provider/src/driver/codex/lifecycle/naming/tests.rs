@@ -1,5 +1,3 @@
-mod one_shot;
-
 use std::sync::Arc;
 
 use rstest::rstest;
@@ -23,6 +21,8 @@ use crate::driver::test_registry::new_session_id;
 use crate::runtime_binding::store::mint_runtime_binding_id;
 use crate::runtime_binding::test_store::test_provider_account_id;
 
+mod one_shot;
+
 /// The session's folder, which the title conversation is read and started under.
 const FOLDER: &str = "/work/repository";
 
@@ -31,6 +31,48 @@ const TITLE_THREAD: &str = "title-thread";
 
 /// The session's own model.
 const SESSION_MODEL: &str = "gpt-5";
+
+/// How a title pass's start is refused before any turn runs.
+enum Refusal {
+    /// The config naming the MCP servers could not be read.
+    UnreadConfig,
+    /// The conversation started under another sandbox.
+    WritableSandbox,
+}
+
+// Killed by reading past a failed `config/read`, and by dropping the check of the start's sandbox:
+// either would start a turn on a conversation not known to be locked down.
+#[rstest]
+#[case::an_unread_config(Refusal::UnreadConfig)]
+#[case::a_writable_sandbox(Refusal::WritableSandbox)]
+#[tokio::test(start_paused = true)]
+async fn a_title_pass_that_cannot_name_its_servers_or_runs_writable_starts_no_turn(
+    #[case] refusal: Refusal,
+) {
+    let (pass, mut script, _scripted) = start_pass(CancellationToken::new());
+    match refusal {
+        Refusal::UnreadConfig => {
+            let read = script.next_sent().await;
+            assert_eq!(read["method"], "config/read");
+            script.send(&json!({
+                "jsonrpc": "2.0",
+                "id": read["id"],
+                "error": {"code": -32603, "message": "the config could not be loaded"},
+            }));
+        }
+        Refusal::WritableSandbox => {
+            answer_config_read(&mut script).await;
+            answer_model_list(&mut script, &[SESSION_MODEL]).await;
+            answer_thread_start(&mut script, "workspaceWrite").await;
+        }
+    }
+
+    assert!(pass.await.expect("the pass's task ends").is_err());
+    assert!(
+        script.sent.try_recv().is_err(),
+        "the pass sent nothing more"
+    );
+}
 
 fn filing_over(ports: &DriverPorts) -> SessionUsageFiling {
     SessionUsageFiling {
@@ -168,46 +210,4 @@ fn locked_down_config() -> Value {
         "default_permissions": ":read-only",
         "mcp_servers": {"docs": {"enabled": false}, "team.search": {"enabled": false}},
     })
-}
-
-/// How a title pass's start is refused before any turn runs.
-enum Refusal {
-    /// The config naming the MCP servers could not be read.
-    UnreadConfig,
-    /// The conversation started under another sandbox.
-    WritableSandbox,
-}
-
-// Killed by reading past a failed `config/read`, and by dropping the check of the start's sandbox:
-// either would start a turn on a conversation not known to be locked down.
-#[rstest]
-#[case::an_unread_config(Refusal::UnreadConfig)]
-#[case::a_writable_sandbox(Refusal::WritableSandbox)]
-#[tokio::test(start_paused = true)]
-async fn a_title_pass_that_cannot_name_its_servers_or_runs_writable_starts_no_turn(
-    #[case] refusal: Refusal,
-) {
-    let (pass, mut script, _scripted) = start_pass(CancellationToken::new());
-    match refusal {
-        Refusal::UnreadConfig => {
-            let read = script.next_sent().await;
-            assert_eq!(read["method"], "config/read");
-            script.send(&json!({
-                "jsonrpc": "2.0",
-                "id": read["id"],
-                "error": {"code": -32603, "message": "the config could not be loaded"},
-            }));
-        }
-        Refusal::WritableSandbox => {
-            answer_config_read(&mut script).await;
-            answer_model_list(&mut script, &[SESSION_MODEL]).await;
-            answer_thread_start(&mut script, "workspaceWrite").await;
-        }
-    }
-
-    assert!(pass.await.expect("the pass's task ends").is_err());
-    assert!(
-        script.sent.try_recv().is_err(),
-        "the pass sent nothing more"
-    );
 }

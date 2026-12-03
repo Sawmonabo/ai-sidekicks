@@ -153,6 +153,46 @@ pub(super) async fn follow_task(
     end
 }
 
+/// The task's `tasks/get` reply, read raw. Fails as the request fails or when the reply names no
+/// status.
+pub(super) async fn read_task(
+    connection: &McpServerConnection,
+    mcp_task_id: &str,
+) -> Result<V1TaskReading, McpRequestError> {
+    let reply = connection
+        .requests
+        .send_raw(
+            "tasks/get",
+            Some(json!({ "taskId": mcp_task_id })),
+            RequestWait::Ordinary,
+        )
+        .await?;
+    let status =
+        reply
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpRequestError::Malformed {
+                method: "tasks/get".to_owned(),
+            })?;
+    Ok(V1TaskReading {
+        status: status.to_owned(),
+        ttl_ms: reply.get("ttl").and_then(Value::as_u64),
+        poll_interval_ms: reply.get("pollInterval").and_then(Value::as_u64),
+    })
+}
+
+/// The end of task `mcp_task_id` from one `tasks/get`, as its follow reads a terminal status;
+/// `None` for any other status. Fails as either request fails.
+pub(super) async fn read_task_end(
+    connection: &McpServerConnection,
+    mcp_task_id: &str,
+) -> Result<Option<McpToolCallEnd>, McpRequestError> {
+    let reading = read_task(connection, mcp_task_id).await?;
+    read_terminal_end(connection, mcp_task_id, &reading.status)
+        .await
+        .transpose()
+}
+
 /// One poll, `answered` the answered clock as it starts: a held result that came back ends the
 /// call; else the task's status, which settles a restarted follow's cancel and keeps a re-bound
 /// follow's bound, holds the result on `input_required` and reads it at a terminal status.
@@ -363,18 +403,6 @@ fn write_did_not_ask_again(watch: &TaskWatch<'_>, has_undelivered_answer: bool) 
         });
 }
 
-/// The end of task `mcp_task_id` from one `tasks/get`, as its follow reads a terminal status;
-/// `None` for any other status. Fails as either request fails.
-pub(super) async fn read_task_end(
-    connection: &McpServerConnection,
-    mcp_task_id: &str,
-) -> Result<Option<McpToolCallEnd>, McpRequestError> {
-    let reading = read_task(connection, mcp_task_id).await?;
-    read_terminal_end(connection, mcp_task_id, &reading.status)
-        .await
-        .transpose()
-}
-
 /// The end a terminal `status` of task `mcp_task_id` gives: canceled, or the result `tasks/result`
 /// reads after `completed` or `failed`; `None` for a status that is not terminal.
 async fn read_terminal_end(
@@ -434,34 +462,6 @@ fn take_held_end(
         "a tool server task's held result failed; it is held again at the task's next question"
     );
     None
-}
-
-/// The task's `tasks/get` reply, read raw. Fails as the request fails or when the reply names no
-/// status.
-pub(super) async fn read_task(
-    connection: &McpServerConnection,
-    mcp_task_id: &str,
-) -> Result<V1TaskReading, McpRequestError> {
-    let reply = connection
-        .requests
-        .send_raw(
-            "tasks/get",
-            Some(json!({ "taskId": mcp_task_id })),
-            RequestWait::Ordinary,
-        )
-        .await?;
-    let status =
-        reply
-            .get("status")
-            .and_then(Value::as_str)
-            .ok_or_else(|| McpRequestError::Malformed {
-                method: "tasks/get".to_owned(),
-            })?;
-    Ok(V1TaskReading {
-        status: status.to_owned(),
-        ttl_ms: reply.get("ttl").and_then(Value::as_u64),
-        poll_interval_ms: reply.get("pollInterval").and_then(Value::as_u64),
-    })
 }
 
 /// The task's result through `tasks/result`, waiting within `wait`'s bound, `has_ended` saying

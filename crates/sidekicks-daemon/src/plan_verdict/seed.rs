@@ -62,6 +62,18 @@ pub(crate) struct WriterVocabulary {
     pub(crate) fixed_sentences: Vec<String>,
 }
 
+/// The known names by their first character, each list longest first, so the longest name a
+/// position starts with wins.
+struct NameIndex<'a> {
+    by_first_character: HashMap<char, Vec<IndexedName<'a>>>,
+}
+
+/// A known name and what replaces it: its description on one line, or nothing.
+struct IndexedName<'a> {
+    written: &'a str,
+    replacement: Option<String>,
+}
+
 /// Composes a fresh session's seed: the opening, a blank line, the plan's Markdown, a blank line,
 /// then the pointer naming `transcript_file`, an absolute path. `crossing` holds the writer's
 /// vocabulary when the fresh session runs on another provider, and is `None` on the same one,
@@ -134,18 +146,6 @@ fn is_attribution_or_trailer(line: &str) -> bool {
         && token_words
             .all(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphabetic()));
     is_by_token && !value.trim().is_empty()
-}
-
-/// The known names by their first character, each list longest first, so the longest name a
-/// position starts with wins.
-struct NameIndex<'a> {
-    by_first_character: HashMap<char, Vec<IndexedName<'a>>>,
-}
-
-/// A known name and what replaces it: its description on one line, or nothing.
-struct IndexedName<'a> {
-    written: &'a str,
-    replacement: Option<String>,
 }
 
 impl<'a> NameIndex<'a> {

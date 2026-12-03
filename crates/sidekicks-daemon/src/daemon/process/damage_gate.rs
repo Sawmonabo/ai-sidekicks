@@ -16,19 +16,6 @@ use crate::daemon::process::jobs::IdleMemoryCollect;
 #[derive(Clone)]
 pub(crate) struct DispatchDamageWatch(pub(crate) Arc<DatabaseDamageWatch>);
 
-impl DispatchFailureWatch for DispatchDamageWatch {
-    /// Records the failure as damage as [`DatabaseDamageWatch::report`] does. An internal fault
-    /// forwards its message and sources straight through, so its source walk skips the fault
-    /// itself; the fault is reported directly, where its own SQLite code is read.
-    fn report_dispatch_failure(&self, failure: &DispatchError) {
-        if let DispatchError::Internal(fault) = failure {
-            self.0.report(fault.as_ref());
-        } else {
-            self.0.report(failure);
-        }
-    }
-}
-
 /// The gate that tells the watch of every failure a call meets, then hands the failure on to the
 /// caller unchanged, holding the idle memory collect off while the call runs.
 pub(crate) struct DamageReportGate {
@@ -52,6 +39,19 @@ impl DamageReportGate {
             next,
             watch,
             idle_memory,
+        }
+    }
+}
+
+impl DispatchFailureWatch for DispatchDamageWatch {
+    /// Records the failure as damage as [`DatabaseDamageWatch::report`] does. An internal fault
+    /// forwards its message and sources straight through, so its source walk skips the fault
+    /// itself; the fault is reported directly, where its own SQLite code is read.
+    fn report_dispatch_failure(&self, failure: &DispatchError) {
+        if let DispatchError::Internal(fault) = failure {
+            self.0.report(fault.as_ref());
+        } else {
+            self.0.report(failure);
         }
     }
 }

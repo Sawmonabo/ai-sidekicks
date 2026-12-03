@@ -37,6 +37,14 @@ struct ClaudePermissionModeSends {
     in_flight: HashMap<ClaudePermissionMode, usize>,
 }
 
+/// One `set_permission_mode` send in flight, settled once: by [`Self::acknowledge`] on Claude
+/// Code's success reply, else when dropped.
+pub(crate) struct ClaudePermissionModeSend<'a> {
+    record: &'a ClaudePermissionModeRecord,
+    mode: ClaudePermissionMode,
+    is_settled: bool,
+}
+
 impl ClaudePermissionModeRecord {
     /// The record of a process started in `running`, with no report yet.
     pub(crate) fn new(running: ClaudePermissionMode) -> Self {
@@ -174,14 +182,6 @@ pub(crate) async fn follow_claude_reported_levels(
             );
         }
     }
-}
-
-/// One `set_permission_mode` send in flight, settled once: by [`Self::acknowledge`] on Claude
-/// Code's success reply, else when dropped.
-pub(crate) struct ClaudePermissionModeSend<'a> {
-    record: &'a ClaudePermissionModeRecord,
-    mode: ClaudePermissionMode,
-    is_settled: bool,
 }
 
 impl ClaudePermissionModeSend<'_> {

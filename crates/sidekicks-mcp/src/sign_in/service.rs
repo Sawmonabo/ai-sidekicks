@@ -72,6 +72,8 @@ use crate::sign_in::registration::{
 use crate::sign_in::server::OwnerClientSecretReads;
 use crate::sign_in::service::redirect::SignInRedirect;
 
+mod redirect;
+
 /// How long an attempt waits for the browser's return before it ends.
 pub(super) const ATTEMPT_LIFETIME: Duration = Duration::from_mins(15);
 
@@ -139,31 +141,6 @@ pub(crate) struct AddressedServer {
     /// discovery; `None` discovers it.
     pub(super) authorization_server_metadata: Option<Url>,
     asks_offline_access_where_listed: bool,
-}
-
-impl AddressedServer {
-    /// The server at `address`, signed in to as `owner_client` where the entry gives either half,
-    /// its authorization request also naming `oauth_resource` where the entry names one, its
-    /// metadata read at `authorization_server_metadata` where the entry names one, any address
-    /// taken as given, and `offline_access` added to pinned scopes where
-    /// `asks_offline_access_where_listed` and the metadata lists it. `address` is the whole one the
-    /// server's entry declares, its user name and query kept, held only in memory and never the
-    /// stripped address the inventory serves.
-    pub(crate) fn new(
-        address: McpServerAddress,
-        owner_client: Option<OwnerIssuedClient>,
-        oauth_resource: Option<String>,
-        authorization_server_metadata: Option<Url>,
-        asks_offline_access_where_listed: bool,
-    ) -> Self {
-        Self {
-            address,
-            owner_client,
-            oauth_resource,
-            authorization_server_metadata,
-            asks_offline_access_where_listed,
-        }
-    }
 }
 
 /// A client the server's owner issued for it, from whichever half the entry gives, at least one:
@@ -254,6 +231,11 @@ struct AttemptAuthorization {
     scope_retry: Option<ScopeRetry>,
 }
 
+/// Why a launch that finished after the daemon's stop began opened nothing.
+#[derive(Debug, thiserror::Error)]
+#[error("the daemon is stopping, so no sign-in opens")]
+pub(super) struct SignInServiceClosed;
+
 impl SignInAttempt {
     /// Ends the attempt, closing its listener and stopping its timer, and answers its server's
     /// digest.
@@ -262,10 +244,30 @@ impl SignInAttempt {
     }
 }
 
-/// Why a launch that finished after the daemon's stop began opened nothing.
-#[derive(Debug, thiserror::Error)]
-#[error("the daemon is stopping, so no sign-in opens")]
-pub(super) struct SignInServiceClosed;
+impl AddressedServer {
+    /// The server at `address`, signed in to as `owner_client` where the entry gives either half,
+    /// its authorization request also naming `oauth_resource` where the entry names one, its
+    /// metadata read at `authorization_server_metadata` where the entry names one, any address
+    /// taken as given, and `offline_access` added to pinned scopes where
+    /// `asks_offline_access_where_listed` and the metadata lists it. `address` is the whole one the
+    /// server's entry declares, its user name and query kept, held only in memory and never the
+    /// stripped address the inventory serves.
+    pub(crate) fn new(
+        address: McpServerAddress,
+        owner_client: Option<OwnerIssuedClient>,
+        oauth_resource: Option<String>,
+        authorization_server_metadata: Option<Url>,
+        asks_offline_access_where_listed: bool,
+    ) -> Self {
+        Self {
+            address,
+            owner_client,
+            oauth_resource,
+            authorization_server_metadata,
+            asks_offline_access_where_listed,
+        }
+    }
+}
 
 impl SignInService {
     /// The service over `custody`, `admitted_clients` and the OAuth `pools`, offering the relay's
@@ -869,6 +871,5 @@ pub(super) fn addressed_server(target: &SignInTarget) -> Option<&AddressedServer
     }
 }
 
-mod redirect;
 #[cfg(test)]
 mod tests;

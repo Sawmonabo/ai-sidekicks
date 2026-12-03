@@ -37,6 +37,78 @@ const ESCAPED_BODY: &str = concat!(
     "\u{1b}\u{1f600}Third.\n",
 );
 
+// Killed by a window's last children kept, by a start off its child's line, by offsets past a
+// NUL or a byte order mark left in the parser's bytes, by UTF-16 offsets counted in bytes, by a
+// streamed start sent twice, moved or left out, by a still-arriving row cut whole, whose last
+// starts could still move, and by a seed that froze other starts than a read of the same text.
+#[test]
+fn block_cut_starts_equal_one_whole_parse_in_any_window_and_streamed() {
+    for text in texts() {
+        let expected = whole_parse_starts(&text);
+        for window_bytes in [16, 64, 256, 1_024, 4_096, 65_536, 262_144] {
+            let ends = block_ends_of(&text, true, window_bytes, SETTLE_LAG_BLOCKS, MARKDOWN_PARSE)
+                .expect("the cut advances");
+            let starts: Vec<usize> = std::iter::once(0)
+                .chain(ends.into_iter().filter(|&end| end < text.len()))
+                .filter(|_| !text.is_empty())
+                .collect();
+            assert_eq!(starts, expected, "{window_bytes}-byte windows of {text:?}");
+        }
+        let expected_utf16 = utf16_offsets_of(&text, &expected, 0);
+        assert_eq!(drawn_starts(&text, true), expected_utf16);
+        let open = drawn_starts(&text, false);
+        assert!(
+            expected_utf16.starts_with(&open)
+                && expected_utf16.len() - open.len() <= SETTLE_LAG_BLOCKS,
+            "a still-arriving cut of {text:?} sends a prefix holding back at most two blocks"
+        );
+        let seeded = StreamingBlockCut::seeded(ProseBody::Declared, &text, MARKDOWN_PARSE)
+            .expect("it advances");
+        let mut read_then_streamed = open;
+        read_then_streamed.extend(unpacked(seeded.finish().expect("the cut advances")));
+        assert_eq!(read_then_streamed, expected_utf16, "seeded {text:?}");
+        for seed in 1..=3 {
+            let mut cut = StreamingBlockCut::new(ProseBody::Declared, MARKDOWN_PARSE);
+            let mut streamed = Vec::new();
+            let mut from = 0;
+            for end in piece_ends(&text, seed) {
+                streamed.extend(unpacked(cut.push(&text[from..end]).expect("it advances")));
+                from = end;
+            }
+            streamed.extend(unpacked(cut.finish().expect("the cut advances")));
+            assert_eq!(streamed, expected_utf16, "streamed {text:?}");
+        }
+    }
+}
+
+// Killed by an ended body's cut, handed a stretch at a time, that keeps a start at another stored
+// byte or drawn offset than one cut of the whole body, which cuts the body's parts at the wrong
+// byte: on a body whose escape sequences move its stored offsets off the drawn ones, a long body
+// of many blocks, and one block past two windows, whose tail is parsed again only once a window or
+// an eighth of it, whichever is more, arrived.
+#[test]
+fn an_ended_body_cut_a_stretch_at_a_time_keeps_the_starts_of_one_whole_cut() {
+    let code_lines = "a line of code\n".repeat(CUT_WINDOW_BYTES / 4);
+    let one_long_block = format!("Intro.\n\n```\n{code_lines}```\n\nAfter.\n\n- one\n- two\n");
+    let many_blocks = texts().pop().expect("the long body is the last text");
+    for body in [ESCAPED_BODY.to_owned(), many_blocks, one_long_block] {
+        let whole = body_block_starts(&body, true, MARKDOWN_PARSE).expect("the cut advances");
+        let mut cut = EndedBodyCut::new(ProseBody::Declared, MARKDOWN_PARSE);
+        let mut from = 0;
+        for end in piece_ends(&body, 1) {
+            let pushed = cut.push(&body[from..end]).expect("the cut advances");
+            assert!(pushed.is_continue(), "a declared body stays markdown");
+            from = end;
+        }
+        let opening = &body[..body.floor_char_boundary(40)];
+        assert_eq!(
+            cut.finish().expect("the cut advances"),
+            Some(whole),
+            "{opening:?}"
+        );
+    }
+}
+
 // Every text a case checks: the hand cases, the edge cases and one long body built from both.
 fn texts() -> Vec<String> {
     let hand: BTreeMap<String, String> =
@@ -123,76 +195,4 @@ fn piece_ends(text: &str, seed: u64) -> Vec<usize> {
         ends.push(at);
     }
     ends
-}
-
-// Killed by a window's last children kept, by a start off its child's line, by offsets past a
-// NUL or a byte order mark left in the parser's bytes, by UTF-16 offsets counted in bytes, by a
-// streamed start sent twice, moved or left out, by a still-arriving row cut whole, whose last
-// starts could still move, and by a seed that froze other starts than a read of the same text.
-#[test]
-fn block_cut_starts_equal_one_whole_parse_in_any_window_and_streamed() {
-    for text in texts() {
-        let expected = whole_parse_starts(&text);
-        for window_bytes in [16, 64, 256, 1_024, 4_096, 65_536, 262_144] {
-            let ends = block_ends_of(&text, true, window_bytes, SETTLE_LAG_BLOCKS, MARKDOWN_PARSE)
-                .expect("the cut advances");
-            let starts: Vec<usize> = std::iter::once(0)
-                .chain(ends.into_iter().filter(|&end| end < text.len()))
-                .filter(|_| !text.is_empty())
-                .collect();
-            assert_eq!(starts, expected, "{window_bytes}-byte windows of {text:?}");
-        }
-        let expected_utf16 = utf16_offsets_of(&text, &expected, 0);
-        assert_eq!(drawn_starts(&text, true), expected_utf16);
-        let open = drawn_starts(&text, false);
-        assert!(
-            expected_utf16.starts_with(&open)
-                && expected_utf16.len() - open.len() <= SETTLE_LAG_BLOCKS,
-            "a still-arriving cut of {text:?} sends a prefix holding back at most two blocks"
-        );
-        let seeded = StreamingBlockCut::seeded(ProseBody::Declared, &text, MARKDOWN_PARSE)
-            .expect("it advances");
-        let mut read_then_streamed = open;
-        read_then_streamed.extend(unpacked(seeded.finish().expect("the cut advances")));
-        assert_eq!(read_then_streamed, expected_utf16, "seeded {text:?}");
-        for seed in 1..=3 {
-            let mut cut = StreamingBlockCut::new(ProseBody::Declared, MARKDOWN_PARSE);
-            let mut streamed = Vec::new();
-            let mut from = 0;
-            for end in piece_ends(&text, seed) {
-                streamed.extend(unpacked(cut.push(&text[from..end]).expect("it advances")));
-                from = end;
-            }
-            streamed.extend(unpacked(cut.finish().expect("the cut advances")));
-            assert_eq!(streamed, expected_utf16, "streamed {text:?}");
-        }
-    }
-}
-
-// Killed by an ended body's cut, handed a stretch at a time, that keeps a start at another stored
-// byte or drawn offset than one cut of the whole body, which cuts the body's parts at the wrong
-// byte: on a body whose escape sequences move its stored offsets off the drawn ones, a long body
-// of many blocks, and one block past two windows, whose tail is parsed again only once a window or
-// an eighth of it, whichever is more, arrived.
-#[test]
-fn an_ended_body_cut_a_stretch_at_a_time_keeps_the_starts_of_one_whole_cut() {
-    let code_lines = "a line of code\n".repeat(CUT_WINDOW_BYTES / 4);
-    let one_long_block = format!("Intro.\n\n```\n{code_lines}```\n\nAfter.\n\n- one\n- two\n");
-    let many_blocks = texts().pop().expect("the long body is the last text");
-    for body in [ESCAPED_BODY.to_owned(), many_blocks, one_long_block] {
-        let whole = body_block_starts(&body, true, MARKDOWN_PARSE).expect("the cut advances");
-        let mut cut = EndedBodyCut::new(ProseBody::Declared, MARKDOWN_PARSE);
-        let mut from = 0;
-        for end in piece_ends(&body, 1) {
-            let pushed = cut.push(&body[from..end]).expect("the cut advances");
-            assert!(pushed.is_continue(), "a declared body stays markdown");
-            from = end;
-        }
-        let opening = &body[..body.floor_char_boundary(40)];
-        assert_eq!(
-            cut.finish().expect("the cut advances"),
-            Some(whole),
-            "{opening:?}"
-        );
-    }
 }

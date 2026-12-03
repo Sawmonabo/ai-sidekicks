@@ -123,15 +123,6 @@ pub enum TranscriptRowContent {
     },
 }
 
-/// The length a stored event's payload states for its body, echoed rather than recomputed, so a
-/// reader that loaded only part of the body still reports the whole body's length.
-fn echoed_content_length_of(payload: Option<&Map<String, Value>>) -> Option<SafeInt<0>> {
-    payload
-        .and_then(|payload| payload.get(CONTENT_LENGTH_PAYLOAD_KEY))
-        .and_then(Value::as_u64)
-        .and_then(SafeInt::new)
-}
-
 /// A `transcript.body.read` offset that is no place to resume from: inside a character, or past
 /// the body's end. It is refused `transcript.body.offsetInvalid`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -154,151 +145,6 @@ pub struct BodyWindow<'text> {
     pub start: usize,
     /// The whole body's UTF-8 length.
     pub body_length: usize,
-}
-
-impl<'text> BodyWindow<'text> {
-    /// The window that holds the whole of `body`.
-    pub fn whole(body: &'text str) -> Self {
-        Self {
-            text: body,
-            start: 0,
-            body_length: body.len(),
-        }
-    }
-}
-
-/// A row's body as `transcript.body.read` reports it, the part that starts at `offset`: `absent`
-/// when none is stored, never an empty `available` body, which would claim the agent said nothing.
-/// The body is the row's whole body, its pieces joined when the provider sent it in several, read
-/// through `window`, which must start at or before `offset`. A part holds as much of the window as
-/// fits one page and names where the next part starts, so a client reading from each `nextOffset`
-/// until it is `null` joins the whole body. The length is the payload's own. Each part carries the
-/// block starts of `block_cut` whose stored offset falls in it, charged against its page, or the
-/// cut's failure. Refuses an offset outside the window or inside a character.
-pub fn stored_body_content_of(
-    payload: Option<&Map<String, Value>>,
-    window: Option<BodyWindow<'_>>,
-    offset: u64,
-    block_cut: BodyBlockCut<'_>,
-) -> Result<TranscriptBodyReadResponse, BodyReadOffsetRefused> {
-    let Some(window) = window else {
-        return Ok(TranscriptBodyReadResponse::Unavailable {
-            reason: HydratedContentUnavailableReason::Absent,
-        });
-    };
-    let text = window.text;
-    let Some(start) = usize::try_from(offset)
-        .ok()
-        .and_then(|offset| offset.checked_sub(window.start))
-        .filter(|start| text.is_char_boundary(*start))
-    else {
-        return Err(BodyReadOffsetRefused {
-            offset,
-            body_length: window.body_length,
-        });
-    };
-    let (starts, block_cut_failure) = match block_cut {
-        BodyBlockCut::NotCut => (&[][..], None),
-        BodyBlockCut::Starts(starts) => (starts, None),
-        BodyBlockCut::Failed(failure) => (&[][..], Some(failure)),
-    };
-    // The starts before a place in the window, by the stored offsets they are sorted on.
-    let starts_before = |end: usize| {
-        starts.partition_point(|block_start| block_start.stored_offset < window.start + end)
-    };
-    let first_start = starts_before(start);
-    // A part's text and the four bytes of each start it carries share one page.
-    let end = page_end(text, start, |end, text_bytes| {
-        text_bytes + 4 * (starts_before(end) - first_start) <= PAGE_MAX_BYTES
-    });
-    let part_starts = &starts[first_start..starts_before(end)];
-    let block_starts = (!part_starts.is_empty()).then(|| {
-        let bytes: Vec<u8> = part_starts
-            .iter()
-            .flat_map(|block_start| block_start.drawn_offset.to_le_bytes())
-            .collect();
-        BlockStarts::new(bytes.into()).expect("a part's starts fit the page it was cut to fit")
-    });
-    let next = window.start + end;
-    Ok(TranscriptBodyReadResponse::Available {
-        body: StoredBodyText::new(text[start..end].to_owned())
-            .expect("a part fits one page, so its code points do"),
-        offset: SafeInt::from_usize(window.start + start),
-        next_offset: (next < window.body_length).then(|| SafeInt::from_usize(next)),
-        content_length: echoed_content_length_of(payload),
-        block_starts,
-        block_cut_failure,
-    })
-}
-
-/// Where the part of `body` that starts at `offset` ends: the furthest character boundary for
-/// which `fits` holds of the end and the stretch's JSON bytes, measured as the reply's check
-/// measures them; `fits` grows stricter as the end moves on. One character's JSON and its one start
-/// fit a page, so a part short of the end holds at least one character.
-fn page_end(body: &str, offset: usize, fits: impl Fn(usize, usize) -> bool) -> usize {
-    let fits = |end: usize| {
-        json_utf8_byte_length(&&body[offset..end]).is_ok_and(|length| fits(end, length))
-    };
-    if fits(body.len()) {
-        return body.len();
-    }
-    // The fitting ends form a prefix of the boundaries, so the last one is found by halving the
-    // byte range between a boundary that fits and one that does not.
-    let (mut fitting, mut over) = (offset, body.len());
-    loop {
-        let middle = body.floor_char_boundary(fitting + (over - fitting) / 2);
-        if middle == fitting {
-            break;
-        }
-        if fits(middle) {
-            fitting = middle;
-        } else {
-            over = middle;
-        }
-    }
-    (fitting > offset)
-        .then_some(fitting)
-        .expect("one character's JSON fits a page")
-}
-
-/// A stored body as a row read finds it: its UTF-8 length, and its text when that length still
-/// lets it travel with its row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StoredRowBody<'body> {
-    /// The body's UTF-8 byte length.
-    pub byte_length: SafeInt<0>,
-    /// The body's text, when it was read.
-    pub body: Option<&'body str>,
-}
-
-/// The body a row carries, from what the read found stored: none is `absent`; a body whose JSON
-/// takes more than [`TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES`] bytes, or whose text was not read, is
-/// the `large` arm, sized by the payload's `contentLength`, else by `byte_length`.
-pub fn transcript_row_content_of(
-    payload: Option<&Map<String, Value>>,
-    stored: Option<StoredRowBody<'_>>,
-) -> TranscriptRowContent {
-    let Some(stored) = stored else {
-        return TranscriptRowContent::Unavailable {
-            reason: HydratedContentUnavailableReason::Absent,
-        };
-    };
-    let content_length = echoed_content_length_of(payload);
-    if let Some(body) = stored
-        .body
-        .filter(|body| fits_budget(body, TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES).is_ok())
-        && let Some(body) = BoundedText::new(body.to_owned())
-    {
-        return TranscriptRowContent::Available {
-            body,
-            content_length,
-            block_starts: None,
-            block_cut_failure: None,
-        };
-    }
-    TranscriptRowContent::Large {
-        content_length: content_length.unwrap_or(stored.byte_length),
-    }
 }
 
 /// The one row whose large body or full output a client opens. `rowId` is the row's `id`, the id
@@ -378,6 +224,160 @@ pub enum TranscriptBodyReadResponse {
         /// Why.
         reason: HydratedContentUnavailableReason,
     },
+}
+
+/// A stored body as a row read finds it: its UTF-8 length, and its text when that length still
+/// lets it travel with its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredRowBody<'body> {
+    /// The body's UTF-8 byte length.
+    pub byte_length: SafeInt<0>,
+    /// The body's text, when it was read.
+    pub body: Option<&'body str>,
+}
+
+impl<'text> BodyWindow<'text> {
+    /// The window that holds the whole of `body`.
+    pub fn whole(body: &'text str) -> Self {
+        Self {
+            text: body,
+            start: 0,
+            body_length: body.len(),
+        }
+    }
+}
+
+/// A row's body as `transcript.body.read` reports it, the part that starts at `offset`: `absent`
+/// when none is stored, never an empty `available` body, which would claim the agent said nothing.
+/// The body is the row's whole body, its pieces joined when the provider sent it in several, read
+/// through `window`, which must start at or before `offset`. A part holds as much of the window as
+/// fits one page and names where the next part starts, so a client reading from each `nextOffset`
+/// until it is `null` joins the whole body. The length is the payload's own. Each part carries the
+/// block starts of `block_cut` whose stored offset falls in it, charged against its page, or the
+/// cut's failure. Refuses an offset outside the window or inside a character.
+pub fn stored_body_content_of(
+    payload: Option<&Map<String, Value>>,
+    window: Option<BodyWindow<'_>>,
+    offset: u64,
+    block_cut: BodyBlockCut<'_>,
+) -> Result<TranscriptBodyReadResponse, BodyReadOffsetRefused> {
+    let Some(window) = window else {
+        return Ok(TranscriptBodyReadResponse::Unavailable {
+            reason: HydratedContentUnavailableReason::Absent,
+        });
+    };
+    let text = window.text;
+    let Some(start) = usize::try_from(offset)
+        .ok()
+        .and_then(|offset| offset.checked_sub(window.start))
+        .filter(|start| text.is_char_boundary(*start))
+    else {
+        return Err(BodyReadOffsetRefused {
+            offset,
+            body_length: window.body_length,
+        });
+    };
+    let (starts, block_cut_failure) = match block_cut {
+        BodyBlockCut::NotCut => (&[][..], None),
+        BodyBlockCut::Starts(starts) => (starts, None),
+        BodyBlockCut::Failed(failure) => (&[][..], Some(failure)),
+    };
+    // The starts before a place in the window, by the stored offsets they are sorted on.
+    let starts_before = |end: usize| {
+        starts.partition_point(|block_start| block_start.stored_offset < window.start + end)
+    };
+    let first_start = starts_before(start);
+    // A part's text and the four bytes of each start it carries share one page.
+    let end = page_end(text, start, |end, text_bytes| {
+        text_bytes + 4 * (starts_before(end) - first_start) <= PAGE_MAX_BYTES
+    });
+    let part_starts = &starts[first_start..starts_before(end)];
+    let block_starts = (!part_starts.is_empty()).then(|| {
+        let bytes: Vec<u8> = part_starts
+            .iter()
+            .flat_map(|block_start| block_start.drawn_offset.to_le_bytes())
+            .collect();
+        BlockStarts::new(bytes.into()).expect("a part's starts fit the page it was cut to fit")
+    });
+    let next = window.start + end;
+    Ok(TranscriptBodyReadResponse::Available {
+        body: StoredBodyText::new(text[start..end].to_owned())
+            .expect("a part fits one page, so its code points do"),
+        offset: SafeInt::from_usize(window.start + start),
+        next_offset: (next < window.body_length).then(|| SafeInt::from_usize(next)),
+        content_length: echoed_content_length_of(payload),
+        block_starts,
+        block_cut_failure,
+    })
+}
+
+/// The body a row carries, from what the read found stored: none is `absent`; a body whose JSON
+/// takes more than [`TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES`] bytes, or whose text was not read, is
+/// the `large` arm, sized by the payload's `contentLength`, else by `byte_length`.
+pub fn transcript_row_content_of(
+    payload: Option<&Map<String, Value>>,
+    stored: Option<StoredRowBody<'_>>,
+) -> TranscriptRowContent {
+    let Some(stored) = stored else {
+        return TranscriptRowContent::Unavailable {
+            reason: HydratedContentUnavailableReason::Absent,
+        };
+    };
+    let content_length = echoed_content_length_of(payload);
+    if let Some(body) = stored
+        .body
+        .filter(|body| fits_budget(body, TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES).is_ok())
+        && let Some(body) = BoundedText::new(body.to_owned())
+    {
+        return TranscriptRowContent::Available {
+            body,
+            content_length,
+            block_starts: None,
+            block_cut_failure: None,
+        };
+    }
+    TranscriptRowContent::Large {
+        content_length: content_length.unwrap_or(stored.byte_length),
+    }
+}
+
+/// Where the part of `body` that starts at `offset` ends: the furthest character boundary for
+/// which `fits` holds of the end and the stretch's JSON bytes, measured as the reply's check
+/// measures them; `fits` grows stricter as the end moves on. One character's JSON and its one start
+/// fit a page, so a part short of the end holds at least one character.
+fn page_end(body: &str, offset: usize, fits: impl Fn(usize, usize) -> bool) -> usize {
+    let fits = |end: usize| {
+        json_utf8_byte_length(&&body[offset..end]).is_ok_and(|length| fits(end, length))
+    };
+    if fits(body.len()) {
+        return body.len();
+    }
+    // The fitting ends form a prefix of the boundaries, so the last one is found by halving the
+    // byte range between a boundary that fits and one that does not.
+    let (mut fitting, mut over) = (offset, body.len());
+    loop {
+        let middle = body.floor_char_boundary(fitting + (over - fitting) / 2);
+        if middle == fitting {
+            break;
+        }
+        if fits(middle) {
+            fitting = middle;
+        } else {
+            over = middle;
+        }
+    }
+    (fitting > offset)
+        .then_some(fitting)
+        .expect("one character's JSON fits a page")
+}
+
+/// The length a stored event's payload states for its body, echoed rather than recomputed, so a
+/// reader that loaded only part of the body still reports the whole body's length.
+fn echoed_content_length_of(payload: Option<&Map<String, Value>>) -> Option<SafeInt<0>> {
+    payload
+        .and_then(|payload| payload.get(CONTENT_LENGTH_PAYLOAD_KEY))
+        .and_then(Value::as_u64)
+        .and_then(SafeInt::new)
 }
 
 /// Where a part of a patch read starts: the left-out file's index in the call's `omittedPatches`

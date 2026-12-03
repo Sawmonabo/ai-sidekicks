@@ -25,46 +25,6 @@ use crate::daemon::schema::schema_parts;
 /// Long enough for a frame that is coming to come, many windows over.
 const QUIET: Duration = Duration::from_millis(250);
 
-/// A table of providers no session in these tests runs on.
-fn no_drivers() -> Arc<ProviderRegistry> {
-    Arc::new(registry_of_first_provider(Arc::new(
-        MockProviderDriver::new(),
-    )))
-}
-
-async fn pin(log: &EventLogService, session_id: SessionId) {
-    let pinned = serde_json::from_value(json!({
-        "type": "session.pinned",
-        "payload": { "sessionId": session_id, "at": "2026-10-14T09:00:00.000Z" },
-    }))
-    .expect("the test writes a session.pinned event");
-    log.append(
-        test_envelope(session_id, &pinned),
-        EventLogAppendOptions::default(),
-    )
-    .await
-    .expect("the append commits");
-}
-
-/// The sequences of the next frame's events.
-async fn next_sequences(feed: &mut Box<dyn EncodedFeed>, gate: &CreditGate) -> Vec<u64> {
-    let value = feed
-        .next(gate)
-        .await
-        .expect("the log reads")
-        .expect("the stream goes on");
-    let frame: SessionStreamFrame =
-        serde_json::from_slice(&value.json).expect("the frame reads as its type");
-    let SessionStreamFrame::Changes { changes } = frame else {
-        panic!("the stream was moved to the head: {frame:?}");
-    };
-    changes
-        .into_vec()
-        .into_iter()
-        .map(|change| change.event.sequence.get())
-        .collect()
-}
-
 #[tokio::test]
 async fn the_catch_up_reads_past_its_first_page_only_once_the_lane_has_credit_then_follows() {
     let database = TestDatabase::new(schema_parts());
@@ -119,55 +79,6 @@ async fn the_catch_up_reads_past_its_first_page_only_once_the_lane_has_credit_th
     );
     let (followed, ()) = tokio::join!(next_sequences(&mut feed, &gate), pin(&log, session_id));
     assert_eq!(followed, [61]);
-}
-
-/// Appends a piece of block `block` of `run_id`'s reply `message_id` holding `body`; returns
-/// its id.
-async fn reply_piece(
-    log: &EventLogService,
-    session_id: SessionId,
-    run_id: &str,
-    (message_id, block): (&str, u64),
-    body: &str,
-) -> String {
-    let piece = serde_json::from_value(json!({
-        "type": "agent.message.sent",
-        "payload": {
-            "sessionId": session_id,
-            "runId": run_id,
-            "providerMessageId": message_id,
-            "providerBlock": { "index": block, "attempt": 1 },
-        },
-    }))
-    .expect("the test writes a reply piece");
-    let receipt = log
-        .append(
-            test_envelope(session_id, &piece),
-            EventLogAppendOptions {
-                content_body: Some(body.to_owned()),
-                ..EventLogAppendOptions::default()
-            },
-        )
-        .await
-        .expect("the append commits");
-    receipt.id.as_str().to_owned()
-}
-
-/// Each change's piece, as its row's id, its offset and its inline text.
-fn pieces_of(
-    page: &RecordPage<EventCursor, SessionStreamChange>,
-) -> Vec<(String, u64, serde_json::Value)> {
-    page.changes
-        .iter()
-        .map(|change| {
-            let piece = change.piece.as_ref().expect("each change is a piece");
-            (
-                piece.row_id.as_str().to_owned(),
-                piece.offset.get(),
-                serde_json::to_value(&piece.content).expect("a body serializes")["body"].clone(),
-            )
-        })
-        .collect()
 }
 
 // Killed by a piece placed relative to itself rather than its row, by a frame over the page
@@ -279,26 +190,6 @@ async fn event_subscribe_sends_a_patch_bearing_completion_once_whole_and_no_part
     assert!(change.piece.is_none());
 }
 
-/// Appends the end of `run_id`'s first turn.
-async fn turn_end(log: &EventLogService, session_id: SessionId, run_id: &str) {
-    let end = serde_json::from_value(json!({
-        "type": "agent.turn.completed",
-        "payload": {
-            "sessionId": session_id,
-            "runId": run_id,
-            "runVersion": 1,
-            "turnNumber": 1,
-        },
-    }))
-    .expect("the test writes a turn end");
-    log.append(
-        test_envelope(session_id, &end),
-        EventLogAppendOptions::default(),
-    )
-    .await
-    .expect("the append commits");
-}
-
 // Killed by the stream's cut call removed, by an ended row's held-back starts never sent, by a
 // later row of the run ending the open one, by the turn's end not ending it, by a stalled cut
 // not refused, and by one row's failed cut failing the frame or another row.
@@ -347,50 +238,6 @@ async fn event_subscribe_sends_each_rows_block_starts_and_a_failed_cut_fails_its
         &end_attachments,
     ));
     assert_eq!(starts, [0, 8, 17, 25]);
-}
-
-/// The block starts each row of a window read on `database` carries, by row id.
-fn window_starts(database: &TestDatabase, session_id: SessionId) -> HashMap<String, Vec<u32>> {
-    let request = serde_json::from_value(json!({ "sessionId": session_id }))
-        .expect("the test's request reads");
-    let page = read_transcript_window(
-        &database.reader(),
-        &|_: &SessionId| None,
-        &|_| None,
-        &request,
-        MARKDOWN_PARSE,
-    )
-    .expect("the window reads");
-    let (page, attachments) = wire_message(&page);
-    page["entries"]
-        .as_array()
-        .expect("a page holds entries")
-        .iter()
-        .filter_map(|row| {
-            let starts = wire_block_starts(&row["content"]["blockStarts"], &attachments);
-            Some((row["id"].as_str()?.to_owned(), starts))
-        })
-        .collect()
-}
-
-/// Every start the changes of `page` send, by row id, in the order sent.
-fn streamed_starts(
-    page: &RecordPage<EventCursor, SessionStreamChange>,
-) -> HashMap<String, Vec<u32>> {
-    let mut starts: HashMap<String, Vec<u32>> = HashMap::new();
-    for change in &page.changes {
-        let (change, attachments) = wire_message(change);
-        let ended = change["endedRows"].as_array().cloned().unwrap_or_default();
-        for row in std::iter::once(&change["piece"]).chain(&ended) {
-            if let Some(row_id) = row["rowId"].as_str() {
-                starts
-                    .entry(row_id.to_owned())
-                    .or_default()
-                    .extend(wire_block_starts(&row["blockStarts"], &attachments));
-            }
-        }
-    }
-    starts
 }
 
 // Killed by a row ended when another row of its run starts, whose later piece then sends its
@@ -560,4 +407,157 @@ async fn a_read_ending_in_a_task_list_call_reads_through_it() {
     assert_eq!(tail.changes, []);
     assert_eq!(tail.read_through, Some(through_task_list));
     assert!(tail.is_cut_short);
+}
+
+/// A table of providers no session in these tests runs on.
+fn no_drivers() -> Arc<ProviderRegistry> {
+    Arc::new(registry_of_first_provider(Arc::new(
+        MockProviderDriver::new(),
+    )))
+}
+
+async fn pin(log: &EventLogService, session_id: SessionId) {
+    let pinned = serde_json::from_value(json!({
+        "type": "session.pinned",
+        "payload": { "sessionId": session_id, "at": "2026-10-14T09:00:00.000Z" },
+    }))
+    .expect("the test writes a session.pinned event");
+    log.append(
+        test_envelope(session_id, &pinned),
+        EventLogAppendOptions::default(),
+    )
+    .await
+    .expect("the append commits");
+}
+
+/// The sequences of the next frame's events.
+async fn next_sequences(feed: &mut Box<dyn EncodedFeed>, gate: &CreditGate) -> Vec<u64> {
+    let value = feed
+        .next(gate)
+        .await
+        .expect("the log reads")
+        .expect("the stream goes on");
+    let frame: SessionStreamFrame =
+        serde_json::from_slice(&value.json).expect("the frame reads as its type");
+    let SessionStreamFrame::Changes { changes } = frame else {
+        panic!("the stream was moved to the head: {frame:?}");
+    };
+    changes
+        .into_vec()
+        .into_iter()
+        .map(|change| change.event.sequence.get())
+        .collect()
+}
+
+/// Appends a piece of block `block` of `run_id`'s reply `message_id` holding `body`; returns
+/// its id.
+async fn reply_piece(
+    log: &EventLogService,
+    session_id: SessionId,
+    run_id: &str,
+    (message_id, block): (&str, u64),
+    body: &str,
+) -> String {
+    let piece = serde_json::from_value(json!({
+        "type": "agent.message.sent",
+        "payload": {
+            "sessionId": session_id,
+            "runId": run_id,
+            "providerMessageId": message_id,
+            "providerBlock": { "index": block, "attempt": 1 },
+        },
+    }))
+    .expect("the test writes a reply piece");
+    let receipt = log
+        .append(
+            test_envelope(session_id, &piece),
+            EventLogAppendOptions {
+                content_body: Some(body.to_owned()),
+                ..EventLogAppendOptions::default()
+            },
+        )
+        .await
+        .expect("the append commits");
+    receipt.id.as_str().to_owned()
+}
+
+/// Each change's piece, as its row's id, its offset and its inline text.
+fn pieces_of(
+    page: &RecordPage<EventCursor, SessionStreamChange>,
+) -> Vec<(String, u64, serde_json::Value)> {
+    page.changes
+        .iter()
+        .map(|change| {
+            let piece = change.piece.as_ref().expect("each change is a piece");
+            (
+                piece.row_id.as_str().to_owned(),
+                piece.offset.get(),
+                serde_json::to_value(&piece.content).expect("a body serializes")["body"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// Appends the end of `run_id`'s first turn.
+async fn turn_end(log: &EventLogService, session_id: SessionId, run_id: &str) {
+    let end = serde_json::from_value(json!({
+        "type": "agent.turn.completed",
+        "payload": {
+            "sessionId": session_id,
+            "runId": run_id,
+            "runVersion": 1,
+            "turnNumber": 1,
+        },
+    }))
+    .expect("the test writes a turn end");
+    log.append(
+        test_envelope(session_id, &end),
+        EventLogAppendOptions::default(),
+    )
+    .await
+    .expect("the append commits");
+}
+
+/// The block starts each row of a window read on `database` carries, by row id.
+fn window_starts(database: &TestDatabase, session_id: SessionId) -> HashMap<String, Vec<u32>> {
+    let request = serde_json::from_value(json!({ "sessionId": session_id }))
+        .expect("the test's request reads");
+    let page = read_transcript_window(
+        &database.reader(),
+        &|_: &SessionId| None,
+        &|_| None,
+        &request,
+        MARKDOWN_PARSE,
+    )
+    .expect("the window reads");
+    let (page, attachments) = wire_message(&page);
+    page["entries"]
+        .as_array()
+        .expect("a page holds entries")
+        .iter()
+        .filter_map(|row| {
+            let starts = wire_block_starts(&row["content"]["blockStarts"], &attachments);
+            Some((row["id"].as_str()?.to_owned(), starts))
+        })
+        .collect()
+}
+
+/// Every start the changes of `page` send, by row id, in the order sent.
+fn streamed_starts(
+    page: &RecordPage<EventCursor, SessionStreamChange>,
+) -> HashMap<String, Vec<u32>> {
+    let mut starts: HashMap<String, Vec<u32>> = HashMap::new();
+    for change in &page.changes {
+        let (change, attachments) = wire_message(change);
+        let ended = change["endedRows"].as_array().cloned().unwrap_or_default();
+        for row in std::iter::once(&change["piece"]).chain(&ended) {
+            if let Some(row_id) = row["rowId"].as_str() {
+                starts
+                    .entry(row_id.to_owned())
+                    .or_default()
+                    .extend(wire_block_starts(&row["blockStarts"], &attachments));
+            }
+        }
+    }
+    starts
 }

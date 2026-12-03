@@ -103,23 +103,6 @@ pub(crate) struct BranchFigures {
     pub(crate) checked_out_at: Option<PathBuf>,
 }
 
-/// A count of commits as the wire carries it, which no repository brings near the safe integer's
-/// bound.
-pub(crate) fn commit_count(count: u64) -> SafeInt<0> {
-    SafeInt::new(count).expect("a count of commits is a safe integer")
-}
-
-/// A tree's name as the wire carries it: its folder's last part. Fails when that part is no text
-/// the wire carries (absent, blank, or past a path's length).
-pub(crate) fn tree_name_of(folder: &Path) -> Result<FreeFormText<FILE_PATH_MAX_LEN>, TextError> {
-    FreeFormText::new(
-        folder
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-    )
-}
-
 /// A ref's commit and, for a branch, the tree git lists with it checked out and its upstream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RefHead {
@@ -845,6 +828,23 @@ pub(crate) async fn read_record_git_file(record_folder: &Path) -> io::Result<Opt
         ));
     };
     resolve_path_against(base, named).map(|resolved| Some(PathBuf::from(resolved)))
+}
+
+/// A count of commits as the wire carries it, which no repository brings near the safe integer's
+/// bound.
+pub(crate) fn commit_count(count: u64) -> SafeInt<0> {
+    SafeInt::new(count).expect("a count of commits is a safe integer")
+}
+
+/// A tree's name as the wire carries it: its folder's last part. Fails when that part is no text
+/// the wire carries (absent, blank, or past a path's length).
+pub(crate) fn tree_name_of(folder: &Path) -> Result<FreeFormText<FILE_PATH_MAX_LEN>, TextError> {
+    FreeFormText::new(
+        folder
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    )
 }
 
 // The records of a `for-each-ref` listing whose format ends each record's last field with a NUL:

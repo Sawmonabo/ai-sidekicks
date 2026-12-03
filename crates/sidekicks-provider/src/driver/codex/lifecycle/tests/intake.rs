@@ -124,29 +124,6 @@ async fn an_interrupt_that_stops_a_retry_answers_no_steer_its_held_turns_end_gav
     assert_eq!(*lock(&session.queue.given_back), [steer.to_string()]);
 }
 
-// A retry of the session's run on [`TEST_TURN`] onto the faster model.
-fn retry_params(session: &LiveCodexSession) -> FasterModelRetryParams {
-    FasterModelRetryParams {
-        session_id: session.session_id,
-        run_id: session.run_id,
-        expected_turn_id: TEST_TURN.to_owned(),
-        model: ProviderToken::new("gpt-5-fast".to_owned()).expect("a model token"),
-    }
-}
-
-// Each message the queue was told a hook refused, with the hook's words.
-fn refused_words(session: &LiveCodexSession) -> Vec<(String, String)> {
-    lock(&session.queue.refused)
-        .iter()
-        .map(|(message_id, reason)| {
-            let QueueItemNotDeliveredReason::RefusedByHook { words } = reason else {
-                panic!("each steer is refused by its hook");
-            };
-            (message_id.clone(), words.as_str().to_owned())
-        })
-        .collect()
-}
-
 // Real time under a timeout, as above. Codex lets a question go with its turn's end while its
 // record's write is still queued: the turn's withdrawal finds nothing on the card, and the
 // question's own take withdraws it once the record lands. Killed by leaving the let-go out of
@@ -186,4 +163,27 @@ async fn a_question_its_turn_let_go_before_its_record_landed_is_withdrawn_once_i
     assert_eq!(card.withdrawals(), [r#""question-1""#, r#""question-1""#]);
     assert_eq!(card.taken().len(), 1, "the record landed");
     card.wait_until_none_open().await;
+}
+
+// A retry of the session's run on [`TEST_TURN`] onto the faster model.
+fn retry_params(session: &LiveCodexSession) -> FasterModelRetryParams {
+    FasterModelRetryParams {
+        session_id: session.session_id,
+        run_id: session.run_id,
+        expected_turn_id: TEST_TURN.to_owned(),
+        model: ProviderToken::new("gpt-5-fast".to_owned()).expect("a model token"),
+    }
+}
+
+// Each message the queue was told a hook refused, with the hook's words.
+fn refused_words(session: &LiveCodexSession) -> Vec<(String, String)> {
+    lock(&session.queue.refused)
+        .iter()
+        .map(|(message_id, reason)| {
+            let QueueItemNotDeliveredReason::RefusedByHook { words } = reason else {
+                panic!("each steer is refused by its hook");
+            };
+            (message_id.clone(), words.as_str().to_owned())
+        })
+        .collect()
 }

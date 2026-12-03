@@ -51,6 +51,77 @@ struct RegistryServer {
     requests: Arc<Mutex<Vec<(String, Instant)>>>,
 }
 
+// How a case's tarball or its record entry is hostile.
+#[derive(Clone, Copy, Debug)]
+enum Hostility {
+    DigestDiffers,
+    ForeignOrigin,
+    SdkFileLink,
+    TarReachesCap,
+}
+
+#[rstest]
+#[case::digest_differs(Hostility::DigestDiffers)]
+#[case::foreign_origin(Hostility::ForeignOrigin)]
+#[case::sdk_file_link(Hostility::SdkFileLink)]
+#[case::tar_reaches_cap(Hostility::TarReachesCap)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_sdk_tarball_the_record_does_not_vouch_for_is_refused_and_nothing_is_kept(
+    #[case] hostility: Hostility,
+) {
+    let tools = tempfile::tempdir().expect("a tools folder");
+    let tarball = hostile_tarball(hostility);
+    let path = tarball_path("0.3.318");
+    let server = serve_registry(|origin, port| {
+        let integrity = match hostility {
+            Hostility::DigestDiffers => {
+                let mut digest = Sha512::digest(&tarball);
+                digest[0] ^= 1;
+                format!("sha512-{}", STANDARD.encode(digest.as_slice()))
+            }
+            Hostility::ForeignOrigin | Hostility::SdkFileLink | Hostility::TarReachesCap => {
+                integrity_of(&tarball)
+            }
+        };
+        let tarball_url = match hostility {
+            Hostility::ForeignOrigin => format!("http://localhost:{port}{path}"),
+            Hostility::DigestDiffers | Hostility::SdkFileLink | Hostility::TarReachesCap => {
+                format!("{origin}{path}")
+            }
+        };
+        Registry {
+            record: record(vec![(
+                "0.3.318",
+                release(Some("2.1.318"), &tarball_url, &integrity),
+            )]),
+            failed_records: 0,
+            tarballs: HashMap::from([(path.clone(), tarball.clone())]),
+            gate: None,
+        }
+    })
+    .await;
+    let sdk = ClaudeAgentSdk::new(tools.path(), reqwest::Client::new(), server.record_url());
+
+    let refusal = ensure_bounded(&sdk, "2.1.318")
+        .await
+        .expect_err("the tarball is refused");
+
+    let (is_expected, tarball_requests) = match hostility {
+        Hostility::DigestDiffers => (
+            matches!(&*refusal, AgentSdkFetchError::Download(failure)
+                if matches!(failure.original(), CheckedDownloadError::DigestMismatch { .. })),
+            1,
+        ),
+        Hostility::ForeignOrigin => (matches!(*refusal, AgentSdkFetchError::ForeignTarball), 0),
+        Hostility::SdkFileLink => (matches!(*refusal, AgentSdkFetchError::EntryRefused(_)), 1),
+        Hostility::TarReachesCap => (matches!(*refusal, AgentSdkFetchError::ArchiveTooLarge), 1),
+    };
+    assert!(is_expected, "{hostility:?} answered {refusal:?}");
+    assert_eq!(server.count(RECORD_PATH), 1, "a refusal is not tried again");
+    assert_eq!(server.count(&path), tarball_requests);
+    assert_eq!(files_under(tools.path()), Vec::<PathBuf>::new());
+}
+
 impl RegistryServer {
     fn record_url(&self) -> Url {
         Url::parse(&format!("{}{RECORD_PATH}", self.origin)).expect("a loopback address")
@@ -213,15 +284,6 @@ async fn ensure_bounded(
         .expect("the fetch ends")
 }
 
-// How a case's tarball or its record entry is hostile.
-#[derive(Clone, Copy, Debug)]
-enum Hostility {
-    DigestDiffers,
-    ForeignOrigin,
-    SdkFileLink,
-    TarReachesCap,
-}
-
 const SDK_BYTES: &[u8] = b"export const query = () => {};\n";
 
 // The case's tarball.
@@ -256,66 +318,4 @@ fn hostile_tarball(hostility: Hostility) -> Vec<u8> {
             encoder.finish().expect("the tar compresses")
         }
     }
-}
-
-#[rstest]
-#[case::digest_differs(Hostility::DigestDiffers)]
-#[case::foreign_origin(Hostility::ForeignOrigin)]
-#[case::sdk_file_link(Hostility::SdkFileLink)]
-#[case::tar_reaches_cap(Hostility::TarReachesCap)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_sdk_tarball_the_record_does_not_vouch_for_is_refused_and_nothing_is_kept(
-    #[case] hostility: Hostility,
-) {
-    let tools = tempfile::tempdir().expect("a tools folder");
-    let tarball = hostile_tarball(hostility);
-    let path = tarball_path("0.3.318");
-    let server = serve_registry(|origin, port| {
-        let integrity = match hostility {
-            Hostility::DigestDiffers => {
-                let mut digest = Sha512::digest(&tarball);
-                digest[0] ^= 1;
-                format!("sha512-{}", STANDARD.encode(digest.as_slice()))
-            }
-            Hostility::ForeignOrigin | Hostility::SdkFileLink | Hostility::TarReachesCap => {
-                integrity_of(&tarball)
-            }
-        };
-        let tarball_url = match hostility {
-            Hostility::ForeignOrigin => format!("http://localhost:{port}{path}"),
-            Hostility::DigestDiffers | Hostility::SdkFileLink | Hostility::TarReachesCap => {
-                format!("{origin}{path}")
-            }
-        };
-        Registry {
-            record: record(vec![(
-                "0.3.318",
-                release(Some("2.1.318"), &tarball_url, &integrity),
-            )]),
-            failed_records: 0,
-            tarballs: HashMap::from([(path.clone(), tarball.clone())]),
-            gate: None,
-        }
-    })
-    .await;
-    let sdk = ClaudeAgentSdk::new(tools.path(), reqwest::Client::new(), server.record_url());
-
-    let refusal = ensure_bounded(&sdk, "2.1.318")
-        .await
-        .expect_err("the tarball is refused");
-
-    let (is_expected, tarball_requests) = match hostility {
-        Hostility::DigestDiffers => (
-            matches!(&*refusal, AgentSdkFetchError::Download(failure)
-                if matches!(failure.original(), CheckedDownloadError::DigestMismatch { .. })),
-            1,
-        ),
-        Hostility::ForeignOrigin => (matches!(*refusal, AgentSdkFetchError::ForeignTarball), 0),
-        Hostility::SdkFileLink => (matches!(*refusal, AgentSdkFetchError::EntryRefused(_)), 1),
-        Hostility::TarReachesCap => (matches!(*refusal, AgentSdkFetchError::ArchiveTooLarge), 1),
-    };
-    assert!(is_expected, "{hostility:?} answered {refusal:?}");
-    assert_eq!(server.count(RECORD_PATH), 1, "a refusal is not tried again");
-    assert_eq!(server.count(&path), tarball_requests);
-    assert_eq!(files_under(tools.path()), Vec::<PathBuf>::new());
 }

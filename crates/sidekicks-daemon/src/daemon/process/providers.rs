@@ -178,6 +178,121 @@ pub(crate) struct Providers {
     staged_changes: StagedChangesWorktrees,
 }
 
+/// The services behind the drivers' ports, each built after the drivers.
+pub(crate) struct DriverPortOwners {
+    /// The reads of the accounts a provider runs on.
+    pub(crate) provider_accounts: Arc<dyn ProviderAccountReader>,
+    /// The account registry, which the drivers' account legs read and write.
+    pub(crate) provider_account_registry: Arc<ProviderAccountRegistry>,
+    /// The run engine.
+    pub(crate) run_engine: Arc<RunEngine>,
+    /// The run engine's dispatch of what a provider delivers.
+    pub(crate) inbound_dispatch: Arc<RunInboundDispatch>,
+    /// The run queue's admission, which opens the binding of a turn the daemon starts.
+    pub(crate) queue_admission: Arc<QueueAdmission>,
+    /// The run queue's delivery, which hears of each message a provider took, refused or gave
+    /// back, and holds the messages waiting for paused runs.
+    pub(crate) queue_delivery: QueueDelivery,
+    /// The run queue's intake of a session's provider process that ended.
+    pub(crate) process_gone: Arc<dyn ProcessGoneListener>,
+    /// The run queue's intake of a held lead's continue its provider did not carry.
+    pub(crate) continue_given_back: Arc<dyn ContinueGivenBackListener>,
+    /// The approval pipeline's permission asks.
+    pub(crate) permission_asks: Arc<PermissionAsks>,
+    /// The questions card's service.
+    pub(crate) questions: Arc<QuestionsService>,
+    /// The tool servers' client, which reads their prompts for the `/` list.
+    pub(crate) server_prompts: Arc<dyn ServerPromptPort>,
+    /// The plan record's service.
+    pub(crate) plans: Arc<PlansService>,
+    /// The approval pipeline's reviewer blocks.
+    pub(crate) reviewer_denials: Arc<ReviewerDenials>,
+    /// The database writer, which records the advisor a provider resolved for a session and which
+    /// the drivers store their measured limits through.
+    pub(crate) writer: Arc<DatabaseWriter>,
+    /// The rules in force on each session.
+    pub(crate) approval_rules: Arc<ApprovalRules>,
+    /// The places the daemon runs sessions in.
+    pub(crate) session_places: Arc<[SessionPlace]>,
+    /// The repository resolver, which the drivers read a working folder's repository through.
+    pub(crate) repository_resolver: RepoRootResolver,
+    /// The pause and continue of runs.
+    pub(crate) run_pauses: Arc<RunPauseControl>,
+    /// The usage record, which meters each provider reading and stops a run at its token limit.
+    pub(crate) usage: Arc<UsageRecord>,
+    /// Every session's running commands, which each driver reports its agent's commands to.
+    pub(crate) running_commands: Arc<RunningCommandSets>,
+    /// The copy kept before each edit an agent's file tool makes, which each driver's hook awaits.
+    pub(crate) edit_checkpoints: Arc<EditCheckpoints>,
+    /// The captures around every command an agent runs, which each driver's command legs open.
+    pub(crate) command_windows: Arc<CommandWindows>,
+    /// Each run's latest turn readings.
+    pub(crate) turn_readings: Arc<TurnReadings>,
+    /// Each session's latest context reading.
+    pub(crate) context_readings: Arc<ContextReadings>,
+    /// The status line of each tool call running in the background.
+    pub(crate) tool_call_statuses: Arc<ToolCallStatuses>,
+    /// The session logs' tool calls held in the background, which a resume rebuilds.
+    pub(crate) held_tool_calls: Arc<StoredHeldToolCalls>,
+    /// The session's agent tree, which the drivers' hooks look a named helper up in.
+    pub(crate) agent_tree_lookup: Arc<StoredAgentTreeLookup>,
+    /// The idle sleep, which wakes a sleeping session for a message.
+    pub(crate) idle_sleep: Arc<SessionIdleSleep>,
+    /// The stored resume of a sleeping session a driver holds nothing for.
+    pub(crate) session_resumes: Arc<StoredSessionResumes>,
+    /// Each session's provider session, which follows a level or mode its provider reported.
+    pub(crate) provider_sessions: Arc<ProviderSessions>,
+    /// The record of each session a driver moves onto another account outside a switch.
+    pub(crate) session_account_moves: Arc<dyn SessionAccountMoveRecorder>,
+    /// The one lock on account homes, which a driver's renewal in an account's home holds.
+    pub(crate) account_home_lock: Arc<AccountHomeLock>,
+    /// bun's install, which a driver asks bun's path from for a step that runs under bun.
+    pub(crate) bun_program: Arc<BunInstall>,
+    /// The `driver_raw_events` recorder, which each driver's reader hands every provider message.
+    pub(crate) raw_provider_messages: Arc<RawMessageRecorder>,
+    /// The `tool_traces` recorder, which each driver hands every tool call it delivers.
+    pub(crate) tool_traces: Arc<ToolTraceRecorder>,
+    /// The chats' file versions, which take each write a provider's own file tool makes.
+    pub(crate) chat_versions: Arc<ChatFileVersions>,
+}
+
+/// The provider sessions as the drivers' level follower, held weakly: they hold the registry whose
+/// drivers hold this port, so a strong hold would keep both alive for good.
+struct WeakLevelFollower(Weak<ProviderSessions>);
+
+/// The drivers' repository reads, answered by the repository resolver, and their owner reads, as
+/// the operating system tells.
+struct ResolvedRepositories(RepoRootResolver);
+
+/// Why no session's inbox addresses can be composed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SessionInboxAddressesError {
+    /// No registered driver's sessions answer an inbox.
+    #[error("no registered provider's sessions answer an inbox")]
+    NoAddresser,
+    /// A place the daemon runs sessions in is not one this computer's system holds.
+    #[error(transparent)]
+    ForeignPlace(#[from] ForeignPlaceError),
+}
+
+/// The providers' first capability reads running on their own task, which the start waits for
+/// before the run queue's recovery and the stop ends before the drivers.
+pub(crate) struct ProvidersRegistration {
+    /// The task, until it is seen to end; dropped, it ends the task.
+    task: Option<AbortOnDropHandle<()>>,
+}
+
+/// Why the providers' registration did not end cleanly at the stop.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProvidersRegistrationStopFailure {
+    /// It ran past what was left of the drain bound, so it was ended where it stood.
+    #[error("the providers' registration did not end within {0:?} and was ended")]
+    Aborted(Duration),
+    /// Its task panicked.
+    #[error("the providers' registration ended abnormally")]
+    Ended(#[source] JoinError),
+}
+
 /// Builds the driver of every provider in `registrations`, in its order, over the one bundle of
 /// shared services, with every port unregistered, and starts the capability refresh over them, no
 /// pass asked yet. Builds start no process and do no I/O; called inside the daemon's runtime,
@@ -307,84 +422,6 @@ pub(crate) async fn hydrate_capabilities(providers: &Providers) {
     }
 }
 
-/// The services behind the drivers' ports, each built after the drivers.
-pub(crate) struct DriverPortOwners {
-    /// The reads of the accounts a provider runs on.
-    pub(crate) provider_accounts: Arc<dyn ProviderAccountReader>,
-    /// The account registry, which the drivers' account legs read and write.
-    pub(crate) provider_account_registry: Arc<ProviderAccountRegistry>,
-    /// The run engine.
-    pub(crate) run_engine: Arc<RunEngine>,
-    /// The run engine's dispatch of what a provider delivers.
-    pub(crate) inbound_dispatch: Arc<RunInboundDispatch>,
-    /// The run queue's admission, which opens the binding of a turn the daemon starts.
-    pub(crate) queue_admission: Arc<QueueAdmission>,
-    /// The run queue's delivery, which hears of each message a provider took, refused or gave
-    /// back, and holds the messages waiting for paused runs.
-    pub(crate) queue_delivery: QueueDelivery,
-    /// The run queue's intake of a session's provider process that ended.
-    pub(crate) process_gone: Arc<dyn ProcessGoneListener>,
-    /// The run queue's intake of a held lead's continue its provider did not carry.
-    pub(crate) continue_given_back: Arc<dyn ContinueGivenBackListener>,
-    /// The approval pipeline's permission asks.
-    pub(crate) permission_asks: Arc<PermissionAsks>,
-    /// The questions card's service.
-    pub(crate) questions: Arc<QuestionsService>,
-    /// The tool servers' client, which reads their prompts for the `/` list.
-    pub(crate) server_prompts: Arc<dyn ServerPromptPort>,
-    /// The plan record's service.
-    pub(crate) plans: Arc<PlansService>,
-    /// The approval pipeline's reviewer blocks.
-    pub(crate) reviewer_denials: Arc<ReviewerDenials>,
-    /// The database writer, which records the advisor a provider resolved for a session and which
-    /// the drivers store their measured limits through.
-    pub(crate) writer: Arc<DatabaseWriter>,
-    /// The rules in force on each session.
-    pub(crate) approval_rules: Arc<ApprovalRules>,
-    /// The places the daemon runs sessions in.
-    pub(crate) session_places: Arc<[SessionPlace]>,
-    /// The repository resolver, which the drivers read a working folder's repository through.
-    pub(crate) repository_resolver: RepoRootResolver,
-    /// The pause and continue of runs.
-    pub(crate) run_pauses: Arc<RunPauseControl>,
-    /// The usage record, which meters each provider reading and stops a run at its token limit.
-    pub(crate) usage: Arc<UsageRecord>,
-    /// Every session's running commands, which each driver reports its agent's commands to.
-    pub(crate) running_commands: Arc<RunningCommandSets>,
-    /// The copy kept before each edit an agent's file tool makes, which each driver's hook awaits.
-    pub(crate) edit_checkpoints: Arc<EditCheckpoints>,
-    /// The captures around every command an agent runs, which each driver's command legs open.
-    pub(crate) command_windows: Arc<CommandWindows>,
-    /// Each run's latest turn readings.
-    pub(crate) turn_readings: Arc<TurnReadings>,
-    /// Each session's latest context reading.
-    pub(crate) context_readings: Arc<ContextReadings>,
-    /// The status line of each tool call running in the background.
-    pub(crate) tool_call_statuses: Arc<ToolCallStatuses>,
-    /// The session logs' tool calls held in the background, which a resume rebuilds.
-    pub(crate) held_tool_calls: Arc<StoredHeldToolCalls>,
-    /// The session's agent tree, which the drivers' hooks look a named helper up in.
-    pub(crate) agent_tree_lookup: Arc<StoredAgentTreeLookup>,
-    /// The idle sleep, which wakes a sleeping session for a message.
-    pub(crate) idle_sleep: Arc<SessionIdleSleep>,
-    /// The stored resume of a sleeping session a driver holds nothing for.
-    pub(crate) session_resumes: Arc<StoredSessionResumes>,
-    /// Each session's provider session, which follows a level or mode its provider reported.
-    pub(crate) provider_sessions: Arc<ProviderSessions>,
-    /// The record of each session a driver moves onto another account outside a switch.
-    pub(crate) session_account_moves: Arc<dyn SessionAccountMoveRecorder>,
-    /// The one lock on account homes, which a driver's renewal in an account's home holds.
-    pub(crate) account_home_lock: Arc<AccountHomeLock>,
-    /// bun's install, which a driver asks bun's path from for a step that runs under bun.
-    pub(crate) bun_program: Arc<BunInstall>,
-    /// The `driver_raw_events` recorder, which each driver's reader hands every provider message.
-    pub(crate) raw_provider_messages: Arc<RawMessageRecorder>,
-    /// The `tool_traces` recorder, which each driver hands every tool call it delivers.
-    pub(crate) tool_traces: Arc<ToolTraceRecorder>,
-    /// The chats' file versions, which take each write a provider's own file tool makes.
-    pub(crate) chat_versions: Arc<ChatFileVersions>,
-}
-
 /// The places the daemon runs sessions in: this computer's own system alone, its login shell's
 /// environment `base_environment` and the current user's id.
 pub(crate) fn native_session_places(base_environment: &[(String, String)]) -> Arc<[SessionPlace]> {
@@ -471,10 +508,6 @@ pub(crate) fn register_driver_ports(
     ports.run_pauses.register(owners.run_pauses)
 }
 
-/// The provider sessions as the drivers' level follower, held weakly: they hold the registry whose
-/// drivers hold this port, so a strong hold would keep both alive for good.
-struct WeakLevelFollower(Weak<ProviderSessions>);
-
 impl SessionLevelFollower for WeakLevelFollower {
     /// Follows the report through the provider sessions; fails once they are gone, as while the
     /// daemon stops.
@@ -490,10 +523,6 @@ impl SessionLevelFollower for WeakLevelFollower {
         .boxed()
     }
 }
-
-/// The drivers' repository reads, answered by the repository resolver, and their owner reads, as
-/// the operating system tells.
-struct ResolvedRepositories(RepoRootResolver);
 
 impl RepositoryReader for ResolvedRepositories {
     /// The resolver's main checkout and common git folder of `working_folder`; `None` on git's
@@ -534,26 +563,6 @@ impl RepositoryReader for ResolvedRepositories {
         }
         .boxed()
     }
-}
-
-// Whether this user owns the entry at `path`, `false` where there is none. Fails with the
-// `notReadable` refusal and the system's own reason where the owner cannot be read.
-fn read_entry_owner(path: &Path) -> Result<bool, DomainError> {
-    match is_owned_by_user(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        owned => owned.map_err(|error| refusal_of_filesystem_failure(&error).into()),
-    }
-}
-
-/// Why no session's inbox addresses can be composed.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum SessionInboxAddressesError {
-    /// No registered driver's sessions answer an inbox.
-    #[error("no registered provider's sessions answer an inbox")]
-    NoAddresser,
-    /// A place the daemon runs sessions in is not one this computer's system holds.
-    #[error(transparent)]
-    ForeignPlace(#[from] ForeignPlaceError),
 }
 
 /// The inbox addresses of every session, answered by the first driver in the table's order whose
@@ -624,24 +633,6 @@ pub(crate) async fn sweep_left_settings_files(providers: &Providers) {
     }
 }
 
-/// The providers' first capability reads running on their own task, which the start waits for
-/// before the run queue's recovery and the stop ends before the drivers.
-pub(crate) struct ProvidersRegistration {
-    /// The task, until it is seen to end; dropped, it ends the task.
-    task: Option<AbortOnDropHandle<()>>,
-}
-
-/// Why the providers' registration did not end cleanly at the stop.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ProvidersRegistrationStopFailure {
-    /// It ran past what was left of the drain bound, so it was ended where it stood.
-    #[error("the providers' registration did not end within {0:?} and was ended")]
-    Aborted(Duration),
-    /// Its task panicked.
-    #[error("the providers' registration ended abnormally")]
-    Ended(#[source] JoinError),
-}
-
 impl ProvidersRegistration {
     /// Waits until every driver's first read landed, failed or missed its deadline; at once when it
     /// ended already. Fails when its task panicked.
@@ -709,6 +700,15 @@ pub(crate) async fn shut_down_drivers(
             .map(|(_, driver)| driver.shutdown(intent, deadline)),
     )
     .await;
+}
+
+// Whether this user owns the entry at `path`, `false` where there is none. Fails with the
+// `notReadable` refusal and the system's own reason where the owner cannot be read.
+fn read_entry_owner(path: &Path) -> Result<bool, DomainError> {
+    match is_owned_by_user(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        owned => owned.map_err(|error| refusal_of_filesystem_failure(&error).into()),
+    }
 }
 
 #[cfg(test)]

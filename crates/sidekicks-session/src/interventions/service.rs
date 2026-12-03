@@ -18,17 +18,6 @@
 //! another, so a stop never waits behind a retry and a retry still queued when it lands meets the
 //! advanced version and expires.
 
-pub(crate) mod errors;
-pub(super) mod reached_state;
-mod request;
-mod restart_hand;
-mod saved;
-mod send_now;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_fixture;
-#[cfg(test)]
-pub(crate) mod tests;
-
 use std::sync::Arc;
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -60,7 +49,6 @@ use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
-pub use self::errors::InterventionError;
 use self::errors::{DispatchError, failure_text_of};
 use self::reached_state::{ReachedState, draft};
 use self::request::{
@@ -85,6 +73,16 @@ use crate::run::read::{RunRead, read_run_through, safe_run_version};
 use crate::run::refusals::RunRefusal;
 use crate::run::state_change::RunWriteCompanions;
 use crate::run::transitions::states_that_may_enter;
+
+pub(crate) mod errors;
+pub(super) mod reached_state;
+mod request;
+mod restart_hand;
+mod saved;
+mod send_now;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixture;
+pub use self::errors::InterventionError;
 
 /// The statements the service's reads prepare on its pooled connection that no other reading
 /// service's set holds: an intervention's row by its id and under a reused key, and a send-now
@@ -231,6 +229,14 @@ enum HoldRelease {
 struct Applied {
     answer: Result<AgentRunInterveneResponse, InterventionError>,
     hold_release: HoldRelease,
+}
+
+/// What an interrupt's verdict ends its run with.
+pub(super) struct RunEndOfVerdict {
+    /// The run version the interrupt was accepted at.
+    pub(super) accepted_run_version: i64,
+    /// Whose interrupt it is.
+    pub(super) cause: InterruptCause,
 }
 
 impl Applied {
@@ -876,14 +882,6 @@ impl InterventionService {
     }
 }
 
-/// What an interrupt's verdict ends its run with.
-pub(super) struct RunEndOfVerdict {
-    /// The run version the interrupt was accepted at.
-    pub(super) accepted_run_version: i64,
-    /// Whose interrupt it is.
-    pub(super) cause: InterruptCause,
-}
-
 /// A fresh intervention id.
 pub(super) fn mint_intervention_id() -> InterventionId {
     InterventionId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is an intervention id")
@@ -896,3 +894,6 @@ fn device_of(actor: &InterventionActor) -> Option<DeviceId> {
         InterventionActor::Device(device) => Some(device.device_id().clone()),
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -3,8 +3,8 @@
 //!
 //! - Every write that changes the kind drops the account's entry in its commit hook, which runs
 //!   after the commit and before any caller hears, so no read after the write answers the old kind.
-//! - A fill is stored only while no drop ran since its read began: a drop raises one generation, and
-//!   a fill that saw an older one is refused, so a row read before a write never outlives it.
+//! - A fill is stored only while no drop ran since its read began: a drop raises one generation,
+//!   and a fill that saw an older one is refused, so a row read before a write never outlives it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -25,48 +25,6 @@ use crate::attention::delivery::web_address::signature::mint_signing_secret;
 const MESSAGE_ID: &str = "018f0000-0000-7000-8000-0000000000e1";
 const BODY: &[u8] = br#"{"text":"Nightly bump \u00b7 Finished","kind":"finished"}"#;
 
-/// The service log, captured at TRACE from every target, `log` records included.
-#[derive(Clone, Default)]
-struct CapturedLog(Arc<Mutex<Vec<u8>>>);
-
-impl Write for CapturedLog {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .expect("the captured log")
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl CapturedLog {
-    /// Installs the capture as the process's subscriber and `log` logger; nextest runs each test in
-    /// a process of its own.
-    fn install() -> Self {
-        let log = Self::default();
-        let writer = log.clone();
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .try_init()
-            .expect("the test installs the one subscriber");
-        log
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().expect("the captured log")).into_owned()
-    }
-}
-
-fn address(text: &str) -> WebAddress {
-    WebAddress::new(text).expect("a test web address")
-}
-
 /// Mutations: an error kept or logged with its address (`without_url` dropped), the answer's body
 /// logged, connection tracing turned on, the path in the shown host, user info left in the address
 /// or dropped instead of moved into the header.
@@ -187,12 +145,6 @@ async fn nothing_past_the_scheme_and_host_leaves_and_user_info_moves_to_the_head
     }
 }
 
-/// The secret a fixed key makes, whose base64 holds both characters the two alphabets differ in.
-fn fixed_secret() -> SecretString {
-    let key: Vec<u8> = [0xfb, 0xff, 0xbf].into_iter().cycle().take(32).collect();
-    SecretString::from(format!("whsec_{}", STANDARD.encode(key)))
-}
-
 /// Mutations: the body signed alone, the secret read or the signature written in another
 /// alphabet, the first attempt's timestamp reused, the id or the body changed between attempts.
 #[rstest]
@@ -268,4 +220,52 @@ async fn every_attempt_verifies_with_one_id_one_body_and_its_own_timestamp(
             .expect("a header value"),
     );
     assert!(verifier.verify(&second.body, &changed_id).is_err());
+}
+
+/// The secret a fixed key makes, whose base64 holds both characters the two alphabets differ in.
+fn fixed_secret() -> SecretString {
+    let key: Vec<u8> = [0xfb, 0xff, 0xbf].into_iter().cycle().take(32).collect();
+    SecretString::from(format!("whsec_{}", STANDARD.encode(key)))
+}
+
+/// The service log, captured at TRACE from every target, `log` records included.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("the captured log")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl CapturedLog {
+    /// Installs the capture as the process's subscriber and `log` logger; nextest runs each test in
+    /// a process of its own.
+    fn install() -> Self {
+        let log = Self::default();
+        let writer = log.clone();
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .try_init()
+            .expect("the test installs the one subscriber");
+        log
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("the captured log")).into_owned()
+    }
+}
+
+fn address(text: &str) -> WebAddress {
+    WebAddress::new(text).expect("a test web address")
 }

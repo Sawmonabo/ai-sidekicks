@@ -32,93 +32,6 @@ const ENDLESS_WRITE_SQL: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELE
                                  state, updated_at) SELECT 'endless', 'endless', count(*), \
                                  'stale', 'now' FROM c";
 
-fn statement(sql: &'static str, expected_row_count: Option<usize>) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed(sql),
-        bindings: StatementBindings::None,
-        expected_row_count,
-    }
-}
-
-fn append(session_id: &SessionId) -> WriteJob {
-    WriteJob {
-        statements: Vec::new(),
-        events: vec![session_event_row(session_id)],
-    }
-}
-
-async fn open_writer(
-    database: &TestDatabase,
-    writes_held_until: Option<oneshot::Receiver<Result<(), WritesHeldError>>>,
-    on_write_failed: Option<WriteFailureListener>,
-) -> DatabaseWriter {
-    let options = DatabaseWriterOptions {
-        writes_held_until,
-        on_write_failed,
-        ..DatabaseWriterOptions::default()
-    };
-    DatabaseWriter::open(database.opener(), options)
-        .await
-        .expect("the writer opens its database")
-}
-
-/// A listener that counts the failures it hears.
-fn counting_listener() -> (Arc<AtomicUsize>, WriteFailureListener) {
-    let heard = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&heard);
-    let listener: WriteFailureListener = Box::new(move |_failure: &(dyn Error + 'static)| {
-        counter.fetch_add(1, Ordering::Relaxed);
-    });
-    (heard, listener)
-}
-
-/// A writer whose thread the test stands in for: it receives each request the thread would. The
-/// writer serves while the returned exit sender lives.
-fn stand_in_writer(
-    options: DatabaseWriterOptions,
-) -> (
-    DatabaseWriter,
-    mpsc::Receiver<ThreadRequest>,
-    oneshot::Sender<ThreadExit>,
-) {
-    let (requests, thread_requests) = mpsc::channel(1);
-    let (exit, exited) = oneshot::channel();
-    let interrupt_source = Connection::open_in_memory().expect("an in-memory connection opens");
-    let writer = DatabaseWriter::serve(
-        WriterThread {
-            requests,
-            interrupt: interrupt_source.get_interrupt_handle(),
-            stop: Arc::new(ThreadStop::new()),
-            exit: exited,
-            join: None,
-        },
-        options,
-    );
-    (writer, thread_requests, exit)
-}
-
-fn queue(writer: &DatabaseWriter, job: WriteJob) -> PendingWrite {
-    writer
-        .enqueue(job, None)
-        .expect("the writer takes the write")
-}
-
-fn stored_event_count(database: &TestDatabase) -> i64 {
-    database
-        .reader()
-        .query_row("SELECT count(*) FROM session_events", [], |row| row.get(0))
-        .expect("the test counts the stored events")
-}
-
-fn sequences(written: Result<CommittedWrite, WriteError>) -> Vec<u64> {
-    written
-        .expect("the write commits")
-        .sequences
-        .into_iter()
-        .map(SafeInt::get)
-        .collect()
-}
-
 #[tokio::test]
 async fn a_refused_write_rolls_back_alone_and_uses_no_sequence() {
     let database = TestDatabase::new(schema_parts());
@@ -201,28 +114,6 @@ async fn every_read_after_a_commit_runs_and_each_failure_is_heard() {
     assert_eq!(*ran.lock().expect("the order is whole"), [0, 1]);
     assert_eq!(heard.load(Ordering::Relaxed), 1);
     assert_eq!(writer.close(None).await.expect("the writer closes"), 0);
-}
-
-/// Answers a batch as committed, each of its writes' one row at the next of `sequences`, the
-/// thread's count of committing batches at `commit_count`.
-fn commit_each(
-    reply: oneshot::Sender<BatchAnswer>,
-    sequences: std::ops::Range<u64>,
-    commit_count: u64,
-) {
-    let outcomes = sequences
-        .map(|sequence| WriteJobOutcome::Committed {
-            statement_results: Vec::new(),
-            sequences: vec![SafeInt::new(sequence).expect("a test sequence is a safe integer")],
-        })
-        .collect();
-    reply
-        .send(Ok(CommittedBatch {
-            outcomes,
-            commit_count,
-            after_commit_failures: Vec::new(),
-        }))
-        .expect("the writer waits on the batch");
 }
 
 #[tokio::test(start_paused = true)]
@@ -411,4 +302,113 @@ async fn sqlite_ending_the_transaction_fails_the_whole_batch(
         expected_failures_heard
     );
     assert_eq!(writer.close(None).await.expect("the writer closes"), 0);
+}
+
+fn statement(sql: &'static str, expected_row_count: Option<usize>) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(sql),
+        bindings: StatementBindings::None,
+        expected_row_count,
+    }
+}
+
+fn append(session_id: &SessionId) -> WriteJob {
+    WriteJob {
+        statements: Vec::new(),
+        events: vec![session_event_row(session_id)],
+    }
+}
+
+async fn open_writer(
+    database: &TestDatabase,
+    writes_held_until: Option<oneshot::Receiver<Result<(), WritesHeldError>>>,
+    on_write_failed: Option<WriteFailureListener>,
+) -> DatabaseWriter {
+    let options = DatabaseWriterOptions {
+        writes_held_until,
+        on_write_failed,
+        ..DatabaseWriterOptions::default()
+    };
+    DatabaseWriter::open(database.opener(), options)
+        .await
+        .expect("the writer opens its database")
+}
+
+/// A listener that counts the failures it hears.
+fn counting_listener() -> (Arc<AtomicUsize>, WriteFailureListener) {
+    let heard = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&heard);
+    let listener: WriteFailureListener = Box::new(move |_failure: &(dyn Error + 'static)| {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    (heard, listener)
+}
+
+/// A writer whose thread the test stands in for: it receives each request the thread would. The
+/// writer serves while the returned exit sender lives.
+fn stand_in_writer(
+    options: DatabaseWriterOptions,
+) -> (
+    DatabaseWriter,
+    mpsc::Receiver<ThreadRequest>,
+    oneshot::Sender<ThreadExit>,
+) {
+    let (requests, thread_requests) = mpsc::channel(1);
+    let (exit, exited) = oneshot::channel();
+    let interrupt_source = Connection::open_in_memory().expect("an in-memory connection opens");
+    let writer = DatabaseWriter::serve(
+        WriterThread {
+            requests,
+            interrupt: interrupt_source.get_interrupt_handle(),
+            stop: Arc::new(ThreadStop::new()),
+            exit: exited,
+            join: None,
+        },
+        options,
+    );
+    (writer, thread_requests, exit)
+}
+
+fn queue(writer: &DatabaseWriter, job: WriteJob) -> PendingWrite {
+    writer
+        .enqueue(job, None)
+        .expect("the writer takes the write")
+}
+
+fn stored_event_count(database: &TestDatabase) -> i64 {
+    database
+        .reader()
+        .query_row("SELECT count(*) FROM session_events", [], |row| row.get(0))
+        .expect("the test counts the stored events")
+}
+
+fn sequences(written: Result<CommittedWrite, WriteError>) -> Vec<u64> {
+    written
+        .expect("the write commits")
+        .sequences
+        .into_iter()
+        .map(SafeInt::get)
+        .collect()
+}
+
+/// Answers a batch as committed, each of its writes' one row at the next of `sequences`, the
+/// thread's count of committing batches at `commit_count`.
+fn commit_each(
+    reply: oneshot::Sender<BatchAnswer>,
+    sequences: std::ops::Range<u64>,
+    commit_count: u64,
+) {
+    let outcomes = sequences
+        .map(|sequence| WriteJobOutcome::Committed {
+            statement_results: Vec::new(),
+            sequences: vec![SafeInt::new(sequence).expect("a test sequence is a safe integer")],
+        })
+        .collect();
+    reply
+        .send(Ok(CommittedBatch {
+            outcomes,
+            commit_count,
+            after_commit_failures: Vec::new(),
+        }))
+        .expect("the writer waits on the batch");
 }

@@ -40,6 +40,18 @@ pub(crate) struct ExpectedIssuer {
     is_required: bool,
 }
 
+/// The owner of one attempt's receiver: it checks each callback's issuer and settles the attempt
+/// on the first one that passes.
+pub(crate) struct AttemptRedemption {
+    service: Weak<SignInService>,
+    digest: ServerAddressDigest,
+    attempt_id: u64,
+    expected_issuer: ExpectedIssuer,
+    // The settled attempt, kept until the receiver is done with its result page: dropping the
+    // attempt drops the receiver, which before its answer is written would cut the browser off.
+    settled: Mutex<Option<SignInAttempt>>,
+}
+
 impl ExpectedIssuer {
     /// The check for a server whose metadata names `issuer`, which sends `iss` with every response
     /// when `is_required`.
@@ -60,18 +72,6 @@ impl ExpectedIssuer {
             (Some(_) | None, None) => !self.is_required,
         }
     }
-}
-
-/// The owner of one attempt's receiver: it checks each callback's issuer and settles the attempt
-/// on the first one that passes.
-pub(crate) struct AttemptRedemption {
-    service: Weak<SignInService>,
-    digest: ServerAddressDigest,
-    attempt_id: u64,
-    expected_issuer: ExpectedIssuer,
-    // The settled attempt, kept until the receiver is done with its result page: dropping the
-    // attempt drops the receiver, which before its answer is written would cut the browser off.
-    settled: Mutex<Option<SignInAttempt>>,
 }
 
 impl AttemptRedemption {

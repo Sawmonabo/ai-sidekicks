@@ -95,6 +95,15 @@ pub(crate) struct AdmittedPayload<Recorded> {
     pub(crate) recorded: Recorded,
 }
 
+/// Whether a payload written in chunks is valid UTF-8, checked chunk by chunk: a character cut
+/// across two chunks is carried, at most three bytes, into the next.
+#[derive(Clone, Debug)]
+pub(crate) struct Utf8Check {
+    carry: [u8; 3],
+    carry_len: usize,
+    is_valid: bool,
+}
+
 /// Runs the pipeline over `payload`: reads its type and a picture's size, then moves it into
 /// `store` and awaits `record_reference` with that reading inside the store's exclusion. Fails as
 /// the size's read of the spool does, with the store's failure or with the record's, as
@@ -134,40 +143,6 @@ where
         derived_media_type,
         recorded,
     })
-}
-
-// The media type recorded for a payload whose leading bytes name `format`, or none: that format's,
-// else the declared text type or plain text for UTF-8 bytes, else an unknown binary.
-fn media_type_of(
-    format: Option<FileFormat>,
-    is_utf8: bool,
-    declared_media_type: Option<&str>,
-) -> String {
-    match format {
-        Some(format) => format.media_type().to_owned(),
-        None if is_utf8 => text_media_type_of(declared_media_type),
-        None => UNKNOWN_MEDIA_TYPE.to_owned(),
-    }
-}
-
-// The declared type's essence when it names text, otherwise plain text.
-fn text_media_type_of(declared_media_type: Option<&str>) -> String {
-    let essence = declared_media_type.map(|declared| {
-        declared
-            .split_once(';')
-            .map_or(declared, |(essence, _parameters)| essence)
-            .trim_matches(is_ecmascript_whitespace)
-            .to_lowercase()
-    });
-    match essence {
-        Some(essence)
-            if essence.starts_with(TEXT_MEDIA_TYPE_PREFIX)
-                || TEXT_MEDIA_TYPES_OUTSIDE_TEXT.contains(&essence.as_str()) =>
-        {
-            essence
-        }
-        Some(_) | None => PLAIN_TEXT_MEDIA_TYPE.to_owned(),
-    }
 }
 
 /// The manifest metadata naming the file at `path`, by its name as [`normalize_file_name`] keeps
@@ -225,25 +200,6 @@ pub(crate) fn normalize_metadata_file_name(metadata: JsonRecord) -> JsonRecord {
         .expect("a record with no __proto__ gains none when a value is rewritten")
 }
 
-/// Whether a payload written in chunks is valid UTF-8, checked chunk by chunk: a character cut
-/// across two chunks is carried, at most three bytes, into the next.
-#[derive(Clone, Debug)]
-pub(crate) struct Utf8Check {
-    carry: [u8; 3],
-    carry_len: usize,
-    is_valid: bool,
-}
-
-impl Default for Utf8Check {
-    fn default() -> Self {
-        Self {
-            carry: [0; 3],
-            carry_len: 0,
-            is_valid: true,
-        }
-    }
-}
-
 impl Utf8Check {
     /// Checks the next chunk of the payload.
     pub(crate) fn feed(&mut self, mut chunk: &[u8]) {
@@ -291,10 +247,54 @@ impl Utf8Check {
     }
 }
 
+impl Default for Utf8Check {
+    fn default() -> Self {
+        Self {
+            carry: [0; 3],
+            carry_len: 0,
+            is_valid: true,
+        }
+    }
+}
+
 /// Keeps a payload's first [`DETECTION_PREFIX_BYTES`] as its chunks are written.
 pub(crate) fn keep_leading_bytes(leading_bytes: &mut Vec<u8>, chunk: &[u8]) {
     let room = DETECTION_PREFIX_BYTES.saturating_sub(leading_bytes.len());
     leading_bytes.extend_from_slice(&chunk[..room.min(chunk.len())]);
+}
+
+// The media type recorded for a payload whose leading bytes name `format`, or none: that format's,
+// else the declared text type or plain text for UTF-8 bytes, else an unknown binary.
+fn media_type_of(
+    format: Option<FileFormat>,
+    is_utf8: bool,
+    declared_media_type: Option<&str>,
+) -> String {
+    match format {
+        Some(format) => format.media_type().to_owned(),
+        None if is_utf8 => text_media_type_of(declared_media_type),
+        None => UNKNOWN_MEDIA_TYPE.to_owned(),
+    }
+}
+
+// The declared type's essence when it names text, otherwise plain text.
+fn text_media_type_of(declared_media_type: Option<&str>) -> String {
+    let essence = declared_media_type.map(|declared| {
+        declared
+            .split_once(';')
+            .map_or(declared, |(essence, _parameters)| essence)
+            .trim_matches(is_ecmascript_whitespace)
+            .to_lowercase()
+    });
+    match essence {
+        Some(essence)
+            if essence.starts_with(TEXT_MEDIA_TYPE_PREFIX)
+                || TEXT_MEDIA_TYPES_OUTSIDE_TEXT.contains(&essence.as_str()) =>
+        {
+            essence
+        }
+        Some(_) | None => PLAIN_TEXT_MEDIA_TYPE.to_owned(),
+    }
 }
 
 #[cfg(test)]

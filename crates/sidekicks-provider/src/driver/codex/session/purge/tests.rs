@@ -8,8 +8,9 @@ use tokio::time::{Instant, timeout};
 
 use super::{CodexServiceRestarts, purge_codex_conversations};
 use crate::driver::codex::service::registry::CodexServiceRegistry;
-use crate::driver::codex::service::supervisor::test_service::start_scripted_codex_service_whose_start_waits;
-use crate::driver::codex::service::supervisor::{CodexService, CodexServiceId};
+use crate::driver::codex::service::supervisor::{
+    CodexService, CodexServiceId, test_service::start_scripted_codex_service_whose_start_waits,
+};
 use crate::driver::codex::session::inbound::{CodexSessionCall, CodexSessionInbound};
 use crate::driver::codex::session::recovery::CodexServiceRecovery;
 use crate::driver::codex::session::recovery::build_move::CodexServiceRestart;
@@ -31,26 +32,6 @@ const OTHER_SESSION_THREAD: &str = "other-session-thread";
 struct CountedRestarts {
     recovery: Arc<CodexServiceRecovery>,
     requests: AtomicUsize,
-}
-
-impl CodexServiceRestarts for CountedRestarts {
-    fn is_restarting(&self, service_id: CodexServiceId) -> bool {
-        self.recovery.is_restarting(service_id)
-    }
-
-    fn restart(&self, service: &Arc<CodexService>) {
-        self.requests.fetch_add(1, Ordering::SeqCst);
-        self.recovery
-            .request_restart(service, CodexServiceRestart::InPlace);
-    }
-}
-
-fn conversation(thread_id: &str) -> SessionConversation {
-    SessionConversation {
-        resume_handle: thread_id.to_owned(),
-        provider_account_id: test_provider_account_id(),
-        runtime_metadata: Map::new(),
-    }
 }
 
 // Killed by a delete sent before its conversation is let go, or with no let-go; by a delete bound
@@ -160,4 +141,24 @@ async fn a_missed_delete_restarts_its_service_once_and_no_purge_sends_it_more_me
         "the restart's first ask of the session reads it"
     );
     assert!(restarted.is_ok(), "the restart started no new process");
+}
+
+impl CodexServiceRestarts for CountedRestarts {
+    fn is_restarting(&self, service_id: CodexServiceId) -> bool {
+        self.recovery.is_restarting(service_id)
+    }
+
+    fn restart(&self, service: &Arc<CodexService>) {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.recovery
+            .request_restart(service, CodexServiceRestart::InPlace);
+    }
+}
+
+fn conversation(thread_id: &str) -> SessionConversation {
+    SessionConversation {
+        resume_handle: thread_id.to_owned(),
+        provider_account_id: test_provider_account_id(),
+        runtime_metadata: Map::new(),
+    }
 }

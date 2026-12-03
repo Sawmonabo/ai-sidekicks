@@ -11,6 +11,12 @@ use sidekicks_platforms::{
 
 use crate::file::removal_after_failure::remove_file_after_failure;
 
+/// The mode a new copy's file is made with, before it takes its source's own.
+pub(crate) const NEW_COPY_MODE: u32 = 0o600;
+
+// What a failed clone names as its operation when removing what it left fails too.
+const CLONING: &str = "cloning the file";
+
 /// Why an open file was not cloned.
 #[derive(Debug, thiserror::Error)]
 pub enum CloneOpenFileError {
@@ -23,12 +29,6 @@ pub enum CloneOpenFileError {
     #[error("the clone failed")]
     Failed(#[source] io::Error),
 }
-
-/// The mode a new copy's file is made with, before it takes its source's own.
-pub(crate) const NEW_COPY_MODE: u32 = 0o600;
-
-// What a failed clone names as its operation when removing what it left fails too.
-const CLONING: &str = "cloning the file";
 
 /// Clones the open file `source` into a new file at `destination`, which takes the source's
 /// permissions, never as a byte copy and never over an entry already there; a failed clone leaves

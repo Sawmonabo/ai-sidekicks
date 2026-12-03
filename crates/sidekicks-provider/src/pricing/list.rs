@@ -29,15 +29,6 @@ pub enum PriceRowSelection<'a> {
     Every,
 }
 
-impl PriceRowSelection<'_> {
-    fn selects(self, model_id: &str) -> bool {
-        match self {
-            Self::InUse(is_in_use) => is_in_use(model_id),
-            Self::Every => true,
-        }
-    }
-}
-
 /// Why a copy of the list was refused whole.
 #[derive(Debug, thiserror::Error)]
 pub enum PriceTableRefusal {
@@ -82,14 +73,6 @@ pub struct PriceTable {
     rows: HashMap<String, PriceRow>,
 }
 
-impl PriceTable {
-    /// The row of exactly this model id; a suffix such as a context-size mark is the driver's to
-    /// strip first.
-    pub fn row(&self, model_id: &str) -> Option<&PriceRow> {
-        self.rows.get(model_id)
-    }
-}
-
 /// The four kinds of per-token rate a row carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RateBase {
@@ -101,19 +84,6 @@ pub enum RateBase {
     CacheRead,
     /// Input tokens written to the cache.
     CacheWrite,
-}
-
-impl RateBase {
-    const ALL: [Self; 4] = [Self::Input, Self::Output, Self::CacheRead, Self::CacheWrite];
-
-    fn field_name(self) -> &'static str {
-        match self {
-            Self::Input => "input_cost_per_token",
-            Self::Output => "output_cost_per_token",
-            Self::CacheRead => "cache_read_input_token_cost",
-            Self::CacheWrite => "cache_creation_input_token_cost",
-        }
-    }
 }
 
 /// How a row prices a request's speed.
@@ -146,6 +116,73 @@ pub struct PriceRow {
     is_provider_specific_entry_refused: bool,
     regional_multipliers: Vec<(String, Option<ExactDecimal>)>,
     search_rates: Vec<(String, ExactDecimal)>,
+}
+
+// Where a rate field sits in the suffix grammar: its base, then `_above_<H>hr`, then
+// `_above_<N>k_tokens`, then `_<speed>`, each optional and in that order.
+#[derive(Debug, PartialEq, Eq)]
+struct RateKey {
+    base: RateBase,
+    cache_lifetime_hours: Option<u32>,
+    above_thousand_tokens: Option<u32>,
+    speed: Option<String>,
+}
+
+// One rate or multiplier field's value.
+enum FieldValue {
+    Absent,
+    Kept(ExactDecimal),
+    Refused,
+}
+
+type ObjectEntries<'a> = Vec<(Cow<'a, str>, &'a RawValue)>;
+
+// The top level's visitor: each selected row taken raw, the example row and every other row
+// skipped unread.
+struct SelectedRowsVisitor<'s> {
+    selection: PriceRowSelection<'s>,
+}
+
+/// Reads a copy of the list into exact rates for the selected rows. A bad rate is refused alone and
+/// named in `refused_fields`; the copy is refused only when it is not JSON, its top level is not an
+/// object, or a selected row is not an object.
+pub fn decode_price_table(
+    copy: &str,
+    rows: PriceRowSelection<'_>,
+) -> Result<DecodedPriceTable, PriceTableRefusal> {
+    let mut deserializer = serde_json::Deserializer::from_str(copy);
+    let selected = match (&mut deserializer)
+        .deserialize_map(SelectedRowsVisitor { selection: rows })
+        .and_then(|selected| deserializer.end().map(|()| selected))
+    {
+        Ok(selected) => selected,
+        // The visitor reads only a map and takes each value raw, so a type error is the top level.
+        Err(error) if error.is_data() => return Err(PriceTableRefusal::TopLevelNotObject),
+        Err(error) => return Err(PriceTableRefusal::NotJson(error)),
+    };
+    let mut table = HashMap::with_capacity(selected.len());
+    let mut refused_fields = Vec::new();
+    for (model_id, raw_row) in selected {
+        let Some(fields) = object_entries(raw_row) else {
+            return Err(PriceTableRefusal::RowNotObject {
+                model_id: model_id.into_owned(),
+            });
+        };
+        let row = PriceRow::read(&model_id, fields, &mut refused_fields);
+        table.insert(model_id.into_owned(), row);
+    }
+    Ok(DecodedPriceTable {
+        table: PriceTable { rows: table },
+        refused_fields,
+    })
+}
+
+impl PriceTable {
+    /// The row of exactly this model id; a suffix such as a context-size mark is the driver's to
+    /// strip first.
+    pub fn row(&self, model_id: &str) -> Option<&PriceRow> {
+        self.rows.get(model_id)
+    }
 }
 
 impl PriceRow {
@@ -323,37 +360,47 @@ impl PriceRow {
     }
 }
 
-// Sets `key`'s value in `entries`, over an earlier value of the same key.
-fn set_entry<K: PartialEq, V>(entries: &mut Vec<(K, V)>, key: K, value: V) {
-    match entries.iter_mut().find(|(entry_key, _)| *entry_key == key) {
-        Some((_, entry_value)) => *entry_value = value,
-        None => entries.push((key, value)),
+impl<'de> Visitor<'de> for SelectedRowsVisitor<'_> {
+    type Value = ObjectEntries<'de>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object of price rows by model id")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut selected = Vec::new();
+        while let Some(key) = map.next_key::<DeserializeAsWrap<Cow<'de, str>, BorrowCow>>()? {
+            let model_id = key.into_inner();
+            if model_id != SAMPLE_SPEC_KEY && self.selection.selects(&model_id) {
+                selected.push((model_id, map.next_value::<&'de RawValue>()?));
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(selected)
     }
 }
 
-// Drops an earlier value of `key` from `entries`, for a later `null` or unread one.
-fn remove_entry<K: PartialEq<Q>, Q: ?Sized, V>(entries: &mut Vec<(K, V)>, key: &Q) {
-    entries.retain(|(entry_key, _)| *entry_key != *key);
+impl PriceRowSelection<'_> {
+    fn selects(self, model_id: &str) -> bool {
+        match self {
+            Self::InUse(is_in_use) => is_in_use(model_id),
+            Self::Every => true,
+        }
+    }
 }
 
-// The carried multiplier of this name, its value `None` when it was refused.
-fn named_multiplier<'a>(
-    multipliers: &'a [(String, Option<ExactDecimal>)],
-    name: &str,
-) -> Option<&'a (String, Option<ExactDecimal>)> {
-    multipliers
-        .iter()
-        .find(|(multiplier_name, _)| multiplier_name == name)
-}
+impl RateBase {
+    const ALL: [Self; 4] = [Self::Input, Self::Output, Self::CacheRead, Self::CacheWrite];
 
-// Where a rate field sits in the suffix grammar: its base, then `_above_<H>hr`, then
-// `_above_<N>k_tokens`, then `_<speed>`, each optional and in that order.
-#[derive(Debug, PartialEq, Eq)]
-struct RateKey {
-    base: RateBase,
-    cache_lifetime_hours: Option<u32>,
-    above_thousand_tokens: Option<u32>,
-    speed: Option<String>,
+    fn field_name(self) -> &'static str {
+        match self {
+            Self::Input => "input_cost_per_token",
+            Self::Output => "output_cost_per_token",
+            Self::CacheRead => "cache_read_input_token_cost",
+            Self::CacheWrite => "cache_creation_input_token_cost",
+        }
+    }
 }
 
 impl RateKey {
@@ -387,6 +434,39 @@ impl RateKey {
     }
 }
 
+impl FieldValue {
+    // `null` is absent; a number is kept exact or refused; any other type is refused.
+    fn read(value: &RawValue) -> Self {
+        if is_null(value) {
+            return Self::Absent;
+        }
+        ExactDecimal::parse_json_number(value.get()).map_or(Self::Refused, Self::Kept)
+    }
+}
+
+// Sets `key`'s value in `entries`, over an earlier value of the same key.
+fn set_entry<K: PartialEq, V>(entries: &mut Vec<(K, V)>, key: K, value: V) {
+    match entries.iter_mut().find(|(entry_key, _)| *entry_key == key) {
+        Some((_, entry_value)) => *entry_value = value,
+        None => entries.push((key, value)),
+    }
+}
+
+// Drops an earlier value of `key` from `entries`, for a later `null` or unread one.
+fn remove_entry<K: PartialEq<Q>, Q: ?Sized, V>(entries: &mut Vec<(K, V)>, key: &Q) {
+    entries.retain(|(entry_key, _)| *entry_key != *key);
+}
+
+// The carried multiplier of this name, its value `None` when it was refused.
+fn named_multiplier<'a>(
+    multipliers: &'a [(String, Option<ExactDecimal>)],
+    name: &str,
+) -> Option<&'a (String, Option<ExactDecimal>)> {
+    multipliers
+        .iter()
+        .find(|(multiplier_name, _)| multiplier_name == name)
+}
+
 // `_above_<digits><unit>` at the start of the suffixes: the number and what follows it, which is
 // empty or starts the next suffix.
 fn take_above<'a>(suffixes: &'a str, unit: &str) -> Option<(u32, &'a str)> {
@@ -401,28 +481,9 @@ fn take_above<'a>(suffixes: &'a str, unit: &str) -> Option<(u32, &'a str)> {
     Some((number, rest))
 }
 
-// One rate or multiplier field's value.
-enum FieldValue {
-    Absent,
-    Kept(ExactDecimal),
-    Refused,
-}
-
-impl FieldValue {
-    // `null` is absent; a number is kept exact or refused; any other type is refused.
-    fn read(value: &RawValue) -> Self {
-        if is_null(value) {
-            return Self::Absent;
-        }
-        ExactDecimal::parse_json_number(value.get()).map_or(Self::Refused, Self::Kept)
-    }
-}
-
 fn is_null(value: &RawValue) -> bool {
     value.get() == "null"
 }
-
-type ObjectEntries<'a> = Vec<(Cow<'a, str>, &'a RawValue)>;
 
 // An object's members in order, an escaped key read owned; `None` when the value is not an object,
 // the one way an already parsed value fails this read.
@@ -430,67 +491,6 @@ fn object_entries(value: &RawValue) -> Option<ObjectEntries<'_>> {
     serde_json::from_str::<DeserializeAsWrap<ObjectEntries<'_>, Map<BorrowCow, Same>>>(value.get())
         .ok()
         .map(DeserializeAsWrap::into_inner)
-}
-
-/// Reads a copy of the list into exact rates for the selected rows. A bad rate is refused alone and
-/// named in `refused_fields`; the copy is refused only when it is not JSON, its top level is not an
-/// object, or a selected row is not an object.
-pub fn decode_price_table(
-    copy: &str,
-    rows: PriceRowSelection<'_>,
-) -> Result<DecodedPriceTable, PriceTableRefusal> {
-    let mut deserializer = serde_json::Deserializer::from_str(copy);
-    let selected = match (&mut deserializer)
-        .deserialize_map(SelectedRowsVisitor { selection: rows })
-        .and_then(|selected| deserializer.end().map(|()| selected))
-    {
-        Ok(selected) => selected,
-        // The visitor reads only a map and takes each value raw, so a type error is the top level.
-        Err(error) if error.is_data() => return Err(PriceTableRefusal::TopLevelNotObject),
-        Err(error) => return Err(PriceTableRefusal::NotJson(error)),
-    };
-    let mut table = HashMap::with_capacity(selected.len());
-    let mut refused_fields = Vec::new();
-    for (model_id, raw_row) in selected {
-        let Some(fields) = object_entries(raw_row) else {
-            return Err(PriceTableRefusal::RowNotObject {
-                model_id: model_id.into_owned(),
-            });
-        };
-        let row = PriceRow::read(&model_id, fields, &mut refused_fields);
-        table.insert(model_id.into_owned(), row);
-    }
-    Ok(DecodedPriceTable {
-        table: PriceTable { rows: table },
-        refused_fields,
-    })
-}
-
-// The top level's visitor: each selected row taken raw, the example row and every other row
-// skipped unread.
-struct SelectedRowsVisitor<'s> {
-    selection: PriceRowSelection<'s>,
-}
-
-impl<'de> Visitor<'de> for SelectedRowsVisitor<'_> {
-    type Value = ObjectEntries<'de>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("an object of price rows by model id")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut selected = Vec::new();
-        while let Some(key) = map.next_key::<DeserializeAsWrap<Cow<'de, str>, BorrowCow>>()? {
-            let model_id = key.into_inner();
-            if model_id != SAMPLE_SPEC_KEY && self.selection.selects(&model_id) {
-                selected.push((model_id, map.next_value::<&'de RawValue>()?));
-            } else {
-                map.next_value::<IgnoredAny>()?;
-            }
-        }
-        Ok(selected)
-    }
 }
 
 #[cfg(test)]

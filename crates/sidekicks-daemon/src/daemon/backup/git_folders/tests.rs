@@ -44,100 +44,6 @@ const SETTINGS: [&str; 10] = [
 // The refs of the test's run in a capture folder.
 const RUN_REFS: &str = "refs/sidekicks/runs/run/epoch-0";
 
-// Runs git with `arguments` before which `location` places it, under the test's settings, and
-// answers what it printed; a failure fails the test.
-async fn git_with(git: &GitRunner, location: Vec<OsString>, arguments: &[&str]) -> String {
-    let call = SETTINGS
-        .iter()
-        .map(OsString::from)
-        .chain(location)
-        .chain(arguments.iter().map(OsString::from));
-    let output = git
-        .run(None, GitCall::read(call))
-        .await
-        .unwrap_or_else(|failure| panic!("git {arguments:?} failed: {failure}"));
-    String::from_utf8(output.stdout).expect("git prints text")
-}
-
-// Runs git in the work tree `folder`.
-async fn git_in(git: &GitRunner, folder: &Path, arguments: &[&str]) -> String {
-    git_with(git, in_folder(folder, &[]), arguments).await
-}
-
-// Runs git against the git folder `folder`.
-async fn git_at(git: &GitRunner, folder: &Path, arguments: &[&str]) -> String {
-    let mut location = OsString::from("--git-dir=");
-    location.push(folder);
-    git_with(git, vec![location], arguments).await
-}
-
-// A repository at `folder` with one commit on `main`.
-async fn make_repository(git: &GitRunner, folder: &Path) {
-    fs::create_dir_all(folder).expect("the repository's folder is made");
-    git_in(git, folder, &["init", "--quiet"]).await;
-    fs::write(folder.join("notes.md"), "notes\n").expect("written");
-    git_in(git, folder, &["add", "notes.md"]).await;
-    git_in(git, folder, &["commit", "--quiet", "-m", "first"]).await;
-}
-
-// The one capture folder of the owner whose folder is `owner`.
-fn only_capture_folder(owner: &Path) -> PathBuf {
-    let folders: Vec<PathBuf> = fs::read_dir(owner.join("captures"))
-        .expect("the captures folder is listed")
-        .map(|entry| entry.expect("the entry reads").path())
-        .filter(|folder| is_capture_folder(folder))
-        .collect();
-    assert_eq!(folders.len(), 1, "one capture folder, got {folders:?}");
-    folders.into_iter().next().expect("one folder")
-}
-
-// The mirror run over `roots` on a blocking thread, as the backup runs it.
-async fn mirror_on_thread(
-    mirror: &Path,
-    home: &Path,
-    roots: &[MirrorRoot],
-    git_folders: Arc<dyn LiveGitFolders>,
-    stop: &CancellationToken,
-) -> Result<MirrorReport, MirrorError> {
-    let (mirror, home, roots, stop) = (
-        mirror.to_path_buf(),
-        home.to_path_buf(),
-        roots.to_vec(),
-        stop.clone(),
-    );
-    tokio::task::spawn_blocking(move || mirror_roots(&mirror, &home, &roots, &*git_folders, &stop))
-        .await
-        .expect("the mirror's thread ends")
-}
-
-// The files in the copied git folder `copy` that git reads as a ref: `HEAD`, `packed-refs`, and
-// each file under `refs/` whose name does not start with `.`.
-fn refs_git_reads(copy: &Path) -> Vec<PathBuf> {
-    fn walk(folder: &Path, found: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(folder) else {
-            return;
-        };
-        for entry in entries {
-            let path = entry.expect("the entry reads").path();
-            if path.is_dir() {
-                walk(&path, found);
-            } else if !path
-                .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
-            {
-                found.push(path);
-            }
-        }
-    }
-    let mut found: Vec<PathBuf> = ["HEAD", "packed-refs"]
-        .into_iter()
-        .map(|name| copy.join(name))
-        .filter(|path| path.exists())
-        .collect();
-    walk(&copy.join("refs"), &mut found);
-    found
-}
-
 // The real git folders, the run's stop fired as the copy asks for a hold.
 struct StopAtHold {
     inner: BackupGitFolders,
@@ -234,7 +140,9 @@ impl LiveGitFolders for SweepDuringCopy {
         });
         runtime.block_on(async {
             tokio::select! {
-                swept = &mut sweep => panic!("the sweep pass ran inside the copy's hold: {swept:?}"),
+                swept = &mut sweep => {
+                    panic!("the sweep pass ran inside the copy's hold: {swept:?}");
+                }
                 () = folder_lock.wait_for_queue_past(self.folder.clone(), handles) => {}
             }
         });
@@ -433,21 +341,6 @@ impl LiveGitFolders for ActOnHold {
     }
 }
 
-// The objects the index of the work tree `folder` names, one per entry.
-async fn index_objects(git: &GitRunner, folder: &Path) -> Vec<String> {
-    git_in(git, folder, &["ls-files", "--stage"])
-        .await
-        .lines()
-        .map(|entry| {
-            entry
-                .split(' ')
-                .nth(1)
-                .expect("an entry names its object")
-                .to_owned()
-        })
-        .collect()
-}
-
 // A live repository whose ref moves and whose object is pruned between the copy's first read and
 // its objects' copy is read again and copied whole; one whose refs move at every hold keeps its
 // last copy after three rounds and is named skipped; an index entry unstaged and pruned the same
@@ -595,4 +488,113 @@ async fn a_live_repository_copy_reads_its_refs_again_when_they_move_during_it() 
     assert_eq!(absent_from_copy, Vec::<String>::new());
     assert!(ghost_run.skipped_folders.is_empty(), "got {ghost_run:?}");
     assert!(ghost_index.contains(&ghost), "got {ghost_index:?}");
+}
+
+// The objects the index of the work tree `folder` names, one per entry.
+async fn index_objects(git: &GitRunner, folder: &Path) -> Vec<String> {
+    git_in(git, folder, &["ls-files", "--stage"])
+        .await
+        .lines()
+        .map(|entry| {
+            entry
+                .split(' ')
+                .nth(1)
+                .expect("an entry names its object")
+                .to_owned()
+        })
+        .collect()
+}
+
+// Runs git with `arguments` before which `location` places it, under the test's settings, and
+// answers what it printed; a failure fails the test.
+async fn git_with(git: &GitRunner, location: Vec<OsString>, arguments: &[&str]) -> String {
+    let call = SETTINGS
+        .iter()
+        .map(OsString::from)
+        .chain(location)
+        .chain(arguments.iter().map(OsString::from));
+    let output = git
+        .run(None, GitCall::read(call))
+        .await
+        .unwrap_or_else(|failure| panic!("git {arguments:?} failed: {failure}"));
+    String::from_utf8(output.stdout).expect("git prints text")
+}
+
+// Runs git in the work tree `folder`.
+async fn git_in(git: &GitRunner, folder: &Path, arguments: &[&str]) -> String {
+    git_with(git, in_folder(folder, &[]), arguments).await
+}
+
+// Runs git against the git folder `folder`.
+async fn git_at(git: &GitRunner, folder: &Path, arguments: &[&str]) -> String {
+    let mut location = OsString::from("--git-dir=");
+    location.push(folder);
+    git_with(git, vec![location], arguments).await
+}
+
+// A repository at `folder` with one commit on `main`.
+async fn make_repository(git: &GitRunner, folder: &Path) {
+    fs::create_dir_all(folder).expect("the repository's folder is made");
+    git_in(git, folder, &["init", "--quiet"]).await;
+    fs::write(folder.join("notes.md"), "notes\n").expect("written");
+    git_in(git, folder, &["add", "notes.md"]).await;
+    git_in(git, folder, &["commit", "--quiet", "-m", "first"]).await;
+}
+
+// The one capture folder of the owner whose folder is `owner`.
+fn only_capture_folder(owner: &Path) -> PathBuf {
+    let folders: Vec<PathBuf> = fs::read_dir(owner.join("captures"))
+        .expect("the captures folder is listed")
+        .map(|entry| entry.expect("the entry reads").path())
+        .filter(|folder| is_capture_folder(folder))
+        .collect();
+    assert_eq!(folders.len(), 1, "one capture folder, got {folders:?}");
+    folders.into_iter().next().expect("one folder")
+}
+
+// The mirror run over `roots` on a blocking thread, as the backup runs it.
+async fn mirror_on_thread(
+    mirror: &Path,
+    home: &Path,
+    roots: &[MirrorRoot],
+    git_folders: Arc<dyn LiveGitFolders>,
+    stop: &CancellationToken,
+) -> Result<MirrorReport, MirrorError> {
+    let (mirror, home, roots, stop) = (
+        mirror.to_path_buf(),
+        home.to_path_buf(),
+        roots.to_vec(),
+        stop.clone(),
+    );
+    tokio::task::spawn_blocking(move || mirror_roots(&mirror, &home, &roots, &*git_folders, &stop))
+        .await
+        .expect("the mirror's thread ends")
+}
+
+// The files in the copied git folder `copy` that git reads as a ref: `HEAD`, `packed-refs`, and
+// each file under `refs/` whose name does not start with `.`.
+fn refs_git_reads(copy: &Path) -> Vec<PathBuf> {
+    fn walk(folder: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.expect("the entry reads").path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if !path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+            {
+                found.push(path);
+            }
+        }
+    }
+    let mut found: Vec<PathBuf> = ["HEAD", "packed-refs"]
+        .into_iter()
+        .map(|name| copy.join(name))
+        .filter(|path| path.exists())
+        .collect();
+    walk(&copy.join("refs"), &mut found);
+    found
 }

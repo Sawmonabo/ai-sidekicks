@@ -45,18 +45,6 @@ pub(super) enum ProcessEventKind {
     Closed,
 }
 
-impl ProcessEventKind {
-    /// The kind of event `method` reports; `None` for any other method.
-    pub(super) fn from_method(method: &str) -> Option<Self> {
-        match method {
-            PROCESS_OUTPUT_METHOD => Some(Self::Output),
-            PROCESS_EXITED_METHOD => Some(Self::Exited),
-            PROCESS_CLOSED_METHOD => Some(Self::Closed),
-            _ => None,
-        }
-    }
-}
-
 /// The stream an output chunk came on.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +72,18 @@ struct ReportedProcess {
 #[derive(Default)]
 pub(super) struct ProcessLedger {
     processes: HashMap<String, ReportedProcess>,
+}
+
+impl ProcessEventKind {
+    /// The kind of event `method` reports; `None` for any other method.
+    pub(super) fn from_method(method: &str) -> Option<Self> {
+        match method {
+            PROCESS_OUTPUT_METHOD => Some(Self::Output),
+            PROCESS_EXITED_METHOD => Some(Self::Exited),
+            PROCESS_CLOSED_METHOD => Some(Self::Closed),
+            _ => None,
+        }
+    }
 }
 
 impl ProcessLedger {

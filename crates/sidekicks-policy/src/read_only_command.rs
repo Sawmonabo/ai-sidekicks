@@ -4,8 +4,6 @@
 //! reading programs, and every option it gives one is on that program's own closed set, none of
 //! which writes a file or runs another program; any other line does not.
 
-mod programs;
-
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -17,6 +15,11 @@ use crate::destructive_git::read_git_subcommand;
 use crate::shell_commands::{
     ShellCommand, ShellLineReader, ShellWord, WordText, is_option, unwrap_shell_command_line,
 };
+
+mod programs;
+
+// Past this many characters a line is not read for a verdict at all.
+const MAX_LINE_CHARACTERS: usize = 10_000;
 
 /// Whether `line`, a provider's command line, only reads: it holds at most 10,000 characters and,
 /// after any `<shell> -lc '…'` wrapper is taken off, `provider_shells` being the shells the
@@ -52,9 +55,6 @@ pub fn is_read_only_command(
     }
     reading.commands().all(is_reading_command)
 }
-
-// Past this many characters a line is not read for a verdict at all.
-const MAX_LINE_CHARACTERS: usize = 10_000;
 
 // The line with each line continuation joined as the shell joins it, or `None` when the parser
 // would part words where the shell does not: a control character or a blank other than space, tab

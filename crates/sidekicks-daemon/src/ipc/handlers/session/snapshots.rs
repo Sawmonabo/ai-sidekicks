@@ -37,8 +37,6 @@ use sidekicks_store::events::session::read::{
 /// its checkpoints and the prompts at their sequences.
 pub(crate) const SESSION_SNAPSHOTS_STATEMENT_CAPACITY: usize = 3;
 
-const SESSION_SHAPE_SQL: &str = "SELECT shape FROM sessions WHERE id = @sessionId";
-
 /// What `session.snapshot.list` reads through.
 pub(crate) struct SessionSnapshotSources {
     /// The read pool the one read runs on.
@@ -76,20 +74,6 @@ enum SnapshotListError {
     },
 }
 
-impl From<SnapshotListError> for HandlerError {
-    fn from(error: SnapshotListError) -> Self {
-        match error {
-            SnapshotListError::Refused(refusal) => Self::Refused(refusal),
-            fault @ (SnapshotListError::Pool(_)
-            | SnapshotListError::Read(_)
-            | SnapshotListError::Checkpoints(_)
-            | SnapshotListError::Log(_)
-            | SnapshotListError::Event(_)
-            | SnapshotListError::NotAPrompt { .. }) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
 /// Registers `session.snapshot.list` over `sources`, refusing a session the daemon does not hold
 /// `session.notFound`. Fails the start when the method is already registered.
 pub(crate) fn register_session_snapshots(
@@ -103,6 +87,20 @@ pub(crate) fn register_session_snapshots(
             async move { Ok(list_snapshots(&sources, request.session_id).await?) }.boxed()
         },
     )
+}
+
+impl From<SnapshotListError> for HandlerError {
+    fn from(error: SnapshotListError) -> Self {
+        match error {
+            SnapshotListError::Refused(refusal) => Self::Refused(refusal),
+            fault @ (SnapshotListError::Pool(_)
+            | SnapshotListError::Read(_)
+            | SnapshotListError::Checkpoints(_)
+            | SnapshotListError::Log(_)
+            | SnapshotListError::Event(_)
+            | SnapshotListError::NotAPrompt { .. }) => Self::Internal(Box::new(fault)),
+        }
+    }
 }
 
 // The session's snapshots in one read: none for a chat, else one per checkpoint no later rollback
@@ -129,6 +127,8 @@ fn read_snapshots(
     read_damaged_from_sequence: &DamagedFromSequenceReader,
     session_id: SessionId,
 ) -> Result<SessionSnapshotListResponse, SnapshotListError> {
+    const SESSION_SHAPE_SQL: &str = "SELECT shape FROM sessions WHERE id = @sessionId";
+
     let snapshot = reader.unchecked_transaction()?;
     let shape = snapshot
         .prepare_cached(SESSION_SHAPE_SQL)?

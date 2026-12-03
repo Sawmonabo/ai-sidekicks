@@ -43,6 +43,63 @@ impl Acted {
     }
 }
 
+/// A repeated request replays its saved result without the authorization address. A different
+/// request under the same key conflicts, even after the first request was refused.
+#[rstest]
+#[case::served(Acted::Served, Ok(json!({ "authorizationUrl": AUTHORIZATION_URL })), Ok(json!({})))]
+#[case::refused(
+    Acted::Refused,
+    Err(Some(RefusalCode::McpServerSignInFailed)),
+    Err(Some(RefusalCode::McpServerSignInFailed))
+)]
+#[tokio::test]
+async fn a_command_runs_once_per_key_and_replays_what_it_saved(
+    #[case] acted: Acted,
+    #[case] first_answer: Result<Value, Option<RefusalCode>>,
+    #[case] retry_answer: Result<Value, Option<RefusalCode>>,
+) {
+    let fixture = Fixture::new(vec![Arc::new(MockProviderDriver::new())], None).await;
+    let (key, acts) = (idempotency_key(), Arc::new(AtomicUsize::new(0)));
+    let request = sign_in_request(&key, "docs");
+    let answered = |answer: Result<Value, HandlerError>| answer.map_err(|error| code(&Err(error)));
+
+    let first = sign_in(&fixture, &key, &request, &acts, acted).await;
+    let retry = sign_in(&fixture, &key, &request, &acts, acted).await;
+    let different = sign_in(&fixture, &key, &sign_in_request(&key, "mail"), &acts, acted).await;
+
+    assert_eq!(answered(first), first_answer);
+    assert_eq!(answered(retry), retry_answer);
+    assert_eq!(
+        code(&different),
+        Some(RefusalCode::McpServerIdempotencyConflict)
+    );
+    assert_eq!(acts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.receipt_status(&key).as_deref(), Some("committed"));
+    let kept_addresses = fixture.count(
+        "SELECT count(*) FROM mcp_mutation_receipts WHERE response_json LIKE '%authorizationUrl%'",
+    );
+    assert_eq!(kept_addresses, 0);
+}
+
+/// A stopped command's key still detects a conflict before the pending receipt can be expired.
+#[tokio::test]
+async fn a_pending_command_key_conflicts_without_expiring_its_receipt() {
+    let fixture = Fixture::new(vec![Arc::new(MockProviderDriver::new())], None).await;
+    let (key, acts) = (idempotency_key(), Arc::new(AtomicUsize::new(0)));
+    let first_request = sign_in_request(&key, "docs");
+    begin_pending(&fixture, &key, &first_request).await;
+
+    let other_request = sign_in_request(&key, "mail");
+    let reused = sign_in(&fixture, &key, &other_request, &acts, Acted::Served).await;
+
+    assert_eq!(
+        code(&reused),
+        Some(RefusalCode::McpServerIdempotencyConflict)
+    );
+    assert_eq!(acts.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.receipt_status(&key).as_deref(), Some("pending"));
+}
+
 /// The code a command's call was refused with, `None` where it was served or faulted.
 fn code(answer: &Result<Value, HandlerError>) -> Option<RefusalCode> {
     match answer {
@@ -105,61 +162,4 @@ async fn begin_pending(fixture: &Fixture, key: &ClientUuid, request: &Value) {
         .begin(&intent)
         .await
         .expect("the intent begins");
-}
-
-/// A repeated request replays its saved result without the authorization address. A different
-/// request under the same key conflicts, even after the first request was refused.
-#[rstest]
-#[case::served(Acted::Served, Ok(json!({ "authorizationUrl": AUTHORIZATION_URL })), Ok(json!({})))]
-#[case::refused(
-    Acted::Refused,
-    Err(Some(RefusalCode::McpServerSignInFailed)),
-    Err(Some(RefusalCode::McpServerSignInFailed))
-)]
-#[tokio::test]
-async fn a_command_runs_once_per_key_and_replays_what_it_saved(
-    #[case] acted: Acted,
-    #[case] first_answer: Result<Value, Option<RefusalCode>>,
-    #[case] retry_answer: Result<Value, Option<RefusalCode>>,
-) {
-    let fixture = Fixture::new(vec![Arc::new(MockProviderDriver::new())], None).await;
-    let (key, acts) = (idempotency_key(), Arc::new(AtomicUsize::new(0)));
-    let request = sign_in_request(&key, "docs");
-    let answered = |answer: Result<Value, HandlerError>| answer.map_err(|error| code(&Err(error)));
-
-    let first = sign_in(&fixture, &key, &request, &acts, acted).await;
-    let retry = sign_in(&fixture, &key, &request, &acts, acted).await;
-    let different = sign_in(&fixture, &key, &sign_in_request(&key, "mail"), &acts, acted).await;
-
-    assert_eq!(answered(first), first_answer);
-    assert_eq!(answered(retry), retry_answer);
-    assert_eq!(
-        code(&different),
-        Some(RefusalCode::McpServerIdempotencyConflict)
-    );
-    assert_eq!(acts.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.receipt_status(&key).as_deref(), Some("committed"));
-    let kept_addresses = fixture.count(
-        "SELECT count(*) FROM mcp_mutation_receipts WHERE response_json LIKE '%authorizationUrl%'",
-    );
-    assert_eq!(kept_addresses, 0);
-}
-
-/// A stopped command's key still detects a conflict before the pending receipt can be expired.
-#[tokio::test]
-async fn a_pending_command_key_conflicts_without_expiring_its_receipt() {
-    let fixture = Fixture::new(vec![Arc::new(MockProviderDriver::new())], None).await;
-    let (key, acts) = (idempotency_key(), Arc::new(AtomicUsize::new(0)));
-    let first_request = sign_in_request(&key, "docs");
-    begin_pending(&fixture, &key, &first_request).await;
-
-    let other_request = sign_in_request(&key, "mail");
-    let reused = sign_in(&fixture, &key, &other_request, &acts, Acted::Served).await;
-
-    assert_eq!(
-        code(&reused),
-        Some(RefusalCode::McpServerIdempotencyConflict)
-    );
-    assert_eq!(acts.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.receipt_status(&key).as_deref(), Some("pending"));
 }

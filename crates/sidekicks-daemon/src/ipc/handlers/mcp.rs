@@ -43,8 +43,6 @@ use self::requests::register_request_methods;
 
 mod inventory;
 mod requests;
-#[cfg(test)]
-mod tests;
 
 /// The governance event types, as the log's typed read filters by them.
 static MCP_GOVERNANCE_EVENT_TYPE_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
@@ -68,6 +66,37 @@ pub(crate) struct McpMethodSources {
     pub(crate) mutations: Arc<McpMutationService>,
     /// The sign-in commands `mcp.server.signIn` and `mcp.server.signOut` answer from.
     pub(crate) sign_ins: Arc<McpSignInCommands>,
+}
+
+/// One stored governance event and the cursor that resumes after it.
+struct McpGovernanceChange {
+    cursor: EventCursor,
+    event: McpGovernanceEvent,
+}
+
+/// Why a page of the governance events could not be read.
+#[derive(Debug, thiserror::Error)]
+enum McpGovernanceStreamError {
+    /// The log could not be read.
+    #[error(transparent)]
+    Log(#[from] EventLogReadError),
+    /// A stored event of a governance type was not of the governance category.
+    #[error("a stored event of an MCP governance type is not of the mcpGovernance category")]
+    Category,
+}
+
+/// The sentinel session's log as the governance stream reads it: only its governance events.
+struct McpGovernanceRecord {
+    log: Arc<EventLogService>,
+}
+
+/// One subscriber's `mcp.subscribe` stream: the governance events, one per emission, and the
+/// board's notices, each read only when the subscription's lane has credit. A frame of events the
+/// log read at once waits here until each is sent, so what waits is at most one frame.
+struct McpSubscribeFeed {
+    events: ChangeFeed<McpGovernanceRecord, FrameChanges<McpGovernanceChange>>,
+    unsent_events: VecDeque<McpGovernanceEvent>,
+    notices: McpNoticeFeed,
 }
 
 /// Registers `mcp.server.list`, `mcp.server.read`, `mcp.server.upsert`,
@@ -141,32 +170,10 @@ async fn open_mcp_subscribe_feed(
     })
 }
 
-/// One stored governance event and the cursor that resumes after it.
-struct McpGovernanceChange {
-    cursor: EventCursor,
-    event: McpGovernanceEvent,
-}
-
-/// Why a page of the governance events could not be read.
-#[derive(Debug, thiserror::Error)]
-enum McpGovernanceStreamError {
-    /// The log could not be read.
-    #[error(transparent)]
-    Log(#[from] EventLogReadError),
-    /// A stored event of a governance type was not of the governance category.
-    #[error("a stored event of an MCP governance type is not of the mcpGovernance category")]
-    Category,
-}
-
 impl From<DatabaseReadError> for McpGovernanceStreamError {
     fn from(error: DatabaseReadError) -> Self {
         Self::Log(error.into())
     }
-}
-
-/// The sentinel session's log as the governance stream reads it: only its governance events.
-struct McpGovernanceRecord {
-    log: Arc<EventLogService>,
 }
 
 impl ChangeRecord for McpGovernanceRecord {
@@ -243,15 +250,6 @@ impl ChangeRecord for McpGovernanceRecord {
     }
 }
 
-/// One subscriber's `mcp.subscribe` stream: the governance events, one per emission, and the
-/// board's notices, each read only when the subscription's lane has credit. A frame of events the
-/// log read at once waits here until each is sent, so what waits is at most one frame.
-struct McpSubscribeFeed {
-    events: ChangeFeed<McpGovernanceRecord, FrameChanges<McpGovernanceChange>>,
-    unsent_events: VecDeque<McpGovernanceEvent>,
-    notices: McpNoticeFeed,
-}
-
 impl Feed for McpSubscribeFeed {
     type Emission = McpSubscribeEmission;
 
@@ -291,3 +289,6 @@ impl Feed for McpSubscribeFeed {
         .boxed()
     }
 }
+
+#[cfg(test)]
+mod tests;

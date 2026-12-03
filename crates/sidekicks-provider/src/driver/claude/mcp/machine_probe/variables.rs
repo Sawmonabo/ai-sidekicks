@@ -16,33 +16,6 @@ use sidekicks_ipc::redaction::scrub_credentials;
 use crate::driver::claude::mcp::config::ClaudePluginFolders;
 use crate::driver::claude::session::transport::control::ClaudeToolServerEntry;
 
-/// What a plugin's placeholders read: `${CLAUDE_PLUGIN_ROOT}` its install root,
-/// `${CLAUDE_PLUGIN_DATA}` its data folder and `${CLAUDE_PROJECT_DIR}` the root the process runs
-/// at, left as written where it runs at none.
-pub(crate) struct ClaudePluginPlaceholders {
-    root: String,
-    data: String,
-    project: Option<String>,
-}
-
-impl ClaudePluginPlaceholders {
-    /// The placeholders of the plugin installed at `folders`, for a process at `project`.
-    pub(crate) fn new(folders: &ClaudePluginFolders, project: Option<String>) -> Self {
-        Self {
-            root: folders.root.to_string_lossy().into_owned(),
-            data: folders.data.to_string_lossy().into_owned(),
-            project,
-        }
-    }
-}
-
-// Where a filled value goes: to a program the probe starts, or to a remote server.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ValueSink {
-    Program,
-    Remote,
-}
-
 // Names a program's values blank where set: the fixed part of Claude Code's own list, its
 // credential variables, its fixed `CLAUDE_CODE_*` names and its background sessions' variables.
 // The names it blanks under `INPUT_` too are `INPUT_COVERED` below.
@@ -267,6 +240,33 @@ const PACKAGE_LOGIN_PREFIXES: &[&str] = &["POETRY_HTTP_BASIC_", "CONAN_LOGIN_USE
 const BUNDLE_SETTING_WORDS: &[&str] = &[
     "BUILD", "LOCAL", "MIRROR", "PATH", "WITH", "WITHOUT", "CACHE", "DISABLE", "IGNORE", "ONLY",
 ];
+
+/// What a plugin's placeholders read: `${CLAUDE_PLUGIN_ROOT}` its install root,
+/// `${CLAUDE_PLUGIN_DATA}` its data folder and `${CLAUDE_PROJECT_DIR}` the root the process runs
+/// at, left as written where it runs at none.
+pub(crate) struct ClaudePluginPlaceholders {
+    root: String,
+    data: String,
+    project: Option<String>,
+}
+
+// Where a filled value goes: to a program the probe starts, or to a remote server.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueSink {
+    Program,
+    Remote,
+}
+
+impl ClaudePluginPlaceholders {
+    /// The placeholders of the plugin installed at `folders`, for a process at `project`.
+    pub(crate) fn new(folders: &ClaudePluginFolders, project: Option<String>) -> Self {
+        Self {
+            root: folders.root.to_string_lossy().into_owned(),
+            data: folders.data.to_string_lossy().into_owned(),
+            project,
+        }
+    }
+}
 
 /// `entry` with each `${VAR}` and `${VAR:-default}` in its program, arguments, environment,
 /// address and headers filled from `environment` by Claude Code's rule, a plugin's placeholders

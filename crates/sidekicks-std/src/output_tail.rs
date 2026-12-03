@@ -36,6 +36,18 @@ impl<const CAP: usize> Default for OutputTail<CAP> {
     }
 }
 
+// The shown text a tail keeps, trimmed from the front past twice the cap to half again the cap, so
+// trimming is rare and the cut at the end still sees the characters before it.
+#[derive(Default)]
+struct ShownTail<const CAP: usize> {
+    text: String,
+    // Code points in `text`.
+    text_len: usize,
+    // Where the current line starts in `text`, in bytes and in code points.
+    line_start: usize,
+    line_start_len: usize,
+}
+
 impl<const CAP: usize> OutputTail<CAP> {
     /// An empty tail.
     pub fn new() -> Self {
@@ -98,16 +110,29 @@ impl<const CAP: usize> OutputTail<CAP> {
     }
 }
 
-// The shown text a tail keeps, trimmed from the front past twice the cap to half again the cap, so
-// trimming is rare and the cut at the end still sees the characters before it.
-#[derive(Default)]
-struct ShownTail<const CAP: usize> {
-    text: String,
-    // Code points in `text`.
-    text_len: usize,
-    // Where the current line starts in `text`, in bytes and in code points.
-    line_start: usize,
-    line_start_len: usize,
+/// Reads `reader`, a child's output, to its end, handing each chunk of at most 8 KiB to
+/// `take_chunk` as it arrives. A read that is interrupted is tried again; one that fails otherwise
+/// is logged as `what`, the output's name, and ends the reading where it stands.
+pub async fn read_output_chunks(
+    mut reader: impl AsyncRead + Unpin,
+    what: &str,
+    mut take_chunk: impl FnMut(&[u8]),
+) {
+    let mut chunk = vec![0; OUTPUT_CHUNK_BYTES];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => return,
+            Ok(read) => take_chunk(&chunk[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "{what} could not be read to its end"
+                );
+                return;
+            }
+        }
+    }
 }
 
 impl<const CAP: usize> ShownTail<CAP> {
@@ -145,31 +170,6 @@ impl<const CAP: usize> ShownText for ShownTail<CAP> {
     fn clear_line(&mut self) {
         self.text.truncate(self.line_start);
         self.text_len = self.line_start_len;
-    }
-}
-
-/// Reads `reader`, a child's output, to its end, handing each chunk of at most 8 KiB to
-/// `take_chunk` as it arrives. A read that is interrupted is tried again; one that fails otherwise
-/// is logged as `what`, the output's name, and ends the reading where it stands.
-pub async fn read_output_chunks(
-    mut reader: impl AsyncRead + Unpin,
-    what: &str,
-    mut take_chunk: impl FnMut(&[u8]),
-) {
-    let mut chunk = vec![0; OUTPUT_CHUNK_BYTES];
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) => return,
-            Ok(read) => take_chunk(&chunk[..read]),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "{what} could not be read to its end"
-                );
-                return;
-            }
-        }
     }
 }
 

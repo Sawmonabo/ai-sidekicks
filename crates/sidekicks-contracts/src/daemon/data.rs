@@ -35,21 +35,6 @@ pub const DAEMON_LOCK_FILE_NAME: &str = "daemon.lock";
 /// be read on every system.
 pub const DAEMON_PROCESS_ID_FILE_NAME: &str = "daemon.pid";
 
-/// Writes the refusal a person reads when another daemon holds the data folder, naming the
-/// holder's `process_id` when it is known.
-pub fn write_data_folder_held(
-    formatter: &mut fmt::Formatter<'_>,
-    process_id: Option<u32>,
-) -> fmt::Result {
-    match process_id {
-        Some(process_id) => write!(
-            formatter,
-            "The background service is already running (process {process_id})."
-        ),
-        None => write!(formatter, "The background service is already running."),
-    }
-}
-
 /// The arguments the daemon's own program is started with to erase everything with the service
 /// stopped.
 pub const DATA_ERASE_MODE: [&str; 2] = ["data", "erase"];
@@ -242,6 +227,21 @@ pub struct DaemonDataEraseResponse {
     pub volume_folders_left: Vec<FilesystemPath>,
     /// Whether the sessions' folders on other volumes could not be read, so none was removed.
     pub is_volume_folder_list_unread: bool,
+}
+
+/// Writes the refusal a person reads when another daemon holds the data folder, naming the
+/// holder's `process_id` when it is known.
+pub fn write_data_folder_held(
+    formatter: &mut fmt::Formatter<'_>,
+    process_id: Option<u32>,
+) -> fmt::Result {
+    match process_id {
+        Some(process_id) => write!(
+            formatter,
+            "The background service is already running (process {process_id})."
+        ),
+        None => write!(formatter, "The background service is already running."),
+    }
 }
 
 methods! {

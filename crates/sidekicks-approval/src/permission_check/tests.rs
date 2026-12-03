@@ -287,12 +287,6 @@ impl CheckFixture {
     }
 }
 
-fn command(line: &str) -> ProviderAskAction {
-    ProviderAskAction::Command {
-        command: line.to_owned(),
-    }
-}
-
 /// One provider ask the check decides, after the rules and answers its case sets up.
 #[derive(Clone, Copy, Debug)]
 enum AskCase {
@@ -454,6 +448,12 @@ async fn a_withdrawn_ask_leaves_its_correction_unspent() {
         "withdrawn"
     );
     assert_eq!(fixture.verdict(&ask).await, "allowed");
+}
+
+fn command(line: &str) -> ProviderAskAction {
+    ProviderAskAction::Command {
+        command: line.to_owned(),
+    }
 }
 
 // Who asks on a step's card.

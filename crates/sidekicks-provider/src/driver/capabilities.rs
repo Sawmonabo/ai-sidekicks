@@ -76,6 +76,16 @@ pub enum DriverCapabilityFlag {
 #[serde(transparent)]
 pub struct DriverCapabilityFlags(BTreeMap<DriverCapabilityFlag, bool>);
 
+/// A driver's capability flags and contract version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DriverCapabilities {
+    /// Each flag's value.
+    pub flags: DriverCapabilityFlags,
+    /// The driver's contract version.
+    pub contract_version: FreeFormText<PROVIDER_WIRE_CONTRACT_VERSION_MAX_LEN>,
+}
+
 impl DriverCapabilityFlags {
     /// Every flag's value, asked of `value_of` once per flag, so no flag can be left out.
     pub fn from_fn(value_of: impl Fn(DriverCapabilityFlag) -> bool) -> Self {
@@ -105,14 +115,4 @@ impl<'de> Deserialize<'de> for DriverCapabilityFlags {
             None => Ok(Self(flags)),
         }
     }
-}
-
-/// A driver's capability flags and contract version.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DriverCapabilities {
-    /// Each flag's value.
-    pub flags: DriverCapabilityFlags,
-    /// The driver's contract version.
-    pub contract_version: FreeFormText<PROVIDER_WIRE_CONTRACT_VERSION_MAX_LEN>,
 }

@@ -22,6 +22,43 @@ pub const UUID_TEXT_FORM_PATTERN: &str = "^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8
                                           |00000000-0000-0000-0000-000000000000\
                                           |[fF]{8}-[fF]{4}-[fF]{4}-[fF]{4}-[fF]{12})$";
 
+/// A client-minted UUID: versions 1 to 8 in either letter case, or the Nil or Max UUID in lower
+/// case.
+const CLIENT_UUID_PATTERN: &str = "^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}\
+                                   -[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}\
+                                   |00000000-0000-0000-0000-000000000000\
+                                   |ffffffff-ffff-ffff-ffff-ffffffffffff)$";
+
+/// [`CLIENT_UUID_PATTERN`], compiled once.
+static CLIENT_UUID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(CLIENT_UUID_PATTERN).expect("the client UUID is a valid regex"));
+
+/// Why an id was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum IdError {
+    /// The text is not an RFC 9562 UUID text form.
+    #[error("the id is not an RFC 9562 UUID text form")]
+    NotUuid,
+}
+
+/// The visitor [`deserialize_uuid_text`] reads with.
+struct UuidTextVisitor;
+
+/// A UUID's lowercase hyphenated text, held on the stack: what a UUID id writes on the wire and
+/// binds to a TEXT column.
+#[derive(Clone, Copy)]
+pub struct UuidText([u8; Hyphenated::LENGTH]);
+
+/// A UUID whose brand another contract declares: the same accept set as every UUID id, written
+/// lowercase, read as a plain string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UuidTextForm(Uuid);
+
+/// A UUID a client mints, such as a staging id or an idempotency key, that no brand names.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ClientUuid(String);
+
 /// A new version 7 UUID from the process-wide context, so ids minted in one process strictly
 /// increase, within one millisecond too: every stored row id and event id the daemon and the
 /// control plane mint. On the Worker it reads `Date.now()` through `uuid`'s `js` feature.
@@ -31,14 +68,6 @@ pub const UUID_TEXT_FORM_PATTERN: &str = "^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8
 )]
 pub fn mint_uuid_v7() -> Uuid {
     Uuid::now_v7()
-}
-
-/// Why an id was refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum IdError {
-    /// The text is not an RFC 9562 UUID text form.
-    #[error("the id is not an RFC 9562 UUID text form")]
-    NotUuid,
 }
 
 /// Reads `text` as a UUID in the form [`UUID_TEXT_FORM_PATTERN`] accepts; refuses the simple,
@@ -67,9 +96,6 @@ pub(crate) fn deserialize_uuid_text<'de, D: Deserializer<'de>>(
     deserializer.deserialize_str(UuidTextVisitor)
 }
 
-/// The visitor [`deserialize_uuid_text`] reads with.
-struct UuidTextVisitor;
-
 impl Visitor<'_> for UuidTextVisitor {
     type Value = Uuid;
 
@@ -81,11 +107,6 @@ impl Visitor<'_> for UuidTextVisitor {
         parse_uuid_text(text).map_err(E::custom)
     }
 }
-
-/// A UUID's lowercase hyphenated text, held on the stack: what a UUID id writes on the wire and
-/// binds to a TEXT column.
-#[derive(Clone, Copy)]
-pub struct UuidText([u8; Hyphenated::LENGTH]);
 
 impl UuidText {
     /// `uuid`'s lowercase hyphenated text.
@@ -106,11 +127,6 @@ impl fmt::Debug for UuidText {
         fmt::Debug::fmt(self.as_str(), formatter)
     }
 }
-
-/// A UUID whose brand another contract declares: the same accept set as every UUID id, written
-/// lowercase, read as a plain string.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct UuidTextForm(Uuid);
 
 impl UuidTextForm {
     /// Reads `text`; refuses anything but the UUID text form.
@@ -160,22 +176,6 @@ impl JsonSchema for UuidTextForm {
         json_schema!({ "type": "string", "pattern": UUID_TEXT_FORM_PATTERN })
     }
 }
-
-/// A client-minted UUID: versions 1 to 8 in either letter case, or the Nil or Max UUID in lower
-/// case.
-const CLIENT_UUID_PATTERN: &str = "^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}\
-                                   -[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}\
-                                   |00000000-0000-0000-0000-000000000000\
-                                   |ffffffff-ffff-ffff-ffff-ffffffffffff)$";
-
-/// [`CLIENT_UUID_PATTERN`], compiled once.
-static CLIENT_UUID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(CLIENT_UUID_PATTERN).expect("the client UUID is a valid regex"));
-
-/// A UUID a client mints, such as a staging id or an idempotency key, that no brand names.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
-pub struct ClientUuid(String);
 
 impl ClientUuid {
     /// Checks `text`; refuses anything but a client UUID.

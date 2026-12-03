@@ -3,8 +3,6 @@
 //! `.git` as it was. The repository is attached to each call by `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
 //! never by an `objects/info/alternates` file, so the folder packs alone with nothing attached.
 
-pub(crate) mod carry;
-
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,6 +23,8 @@ use crate::git::process::{GitCall, GitError, GitRunner};
 use crate::git::turn_snapshot::capture::{ObjectFormat, UnrecognizedObjectFormat};
 use crate::git::turn_snapshot::capture_steps::{INDEX_LOCK_SUFFIX, joined};
 use crate::git::turn_snapshot::repack::CapturePacking;
+
+pub(crate) mod carry;
 
 /// The folder under an owner's folder that holds its capture folders.
 pub const CAPTURES_SEGMENT: &str = "captures";

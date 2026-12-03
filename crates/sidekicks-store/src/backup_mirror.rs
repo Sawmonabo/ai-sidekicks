@@ -19,8 +19,6 @@
 //! files that name them placed last, so a copy cut short holds refs over a superset of their
 //! objects.
 
-mod git_folder;
-
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, FileTimes};
 use std::io;
@@ -38,6 +36,8 @@ use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 use crate::backup_mirror::git_folder::is_git_folder;
+
+mod git_folder;
 
 /// The mirror's folder inside the backups folder; it holds no manifest, so no reader takes it
 /// for a backup.
@@ -103,29 +103,6 @@ pub enum MirrorRootError {
     Source,
 }
 
-impl TryFrom<ListedMirrorRoot> for MirrorRoot {
-    type Error = MirrorRootError;
-
-    fn try_from(listed: ListedMirrorRoot) -> Result<Self, Self::Error> {
-        if !is_plain_component(&listed.name) {
-            return Err(MirrorRootError::Name);
-        }
-        if listed.source.is_empty()
-            || !listed
-                .source
-                .split(LISTED_PATH_SEPARATOR)
-                .all(is_plain_component)
-        {
-            return Err(MirrorRootError::Source);
-        }
-        Ok(Self {
-            name: listed.name,
-            source: listed.source,
-            copy_source: MirrorCopySource::Place,
-        })
-    }
-}
-
 impl MirrorRoot {
     /// The root named `name` keeping `source`, a path relative to the home folder. Fails when the
     /// name is not one plain path component, or the path is empty, absolute, not UTF-8 or holds a
@@ -189,19 +166,6 @@ impl MirrorRoot {
             .split(LISTED_PATH_SEPARATOR)
             .fold(home.to_path_buf(), |place, part| place.join(part))
     }
-}
-
-// Whether `part` is one plain path component on this system and on every other: not empty, not
-// `.` or `..`, and holding neither separator.
-fn is_plain_component(part: &str) -> bool {
-    !part.is_empty()
-        && part != "."
-        && part != ".."
-        && !part.contains(['/', '\\'])
-        && matches!(
-            Path::new(part).components().collect::<Vec<_>>().as_slice(),
-            [Component::Normal(_)]
-        )
 }
 
 /// What one run of the mirror did.
@@ -283,24 +247,23 @@ pub trait LiveGitFolders: Send + Sync {
 // indexes the backup checked when it wrote them.
 struct UnwrittenGitFolders;
 
-impl LiveGitFolders for UnwrittenGitFolders {
-    fn hold(
-        &self,
-        _git_folder: &Path,
-        _stop: &CancellationToken,
-    ) -> Result<Option<Box<dyn Send + '_>>, MirrorError> {
-        Ok(None)
-    }
+// Why a leveling ended before its end.
+enum LevelStop {
+    // The run's stop, or a step the file system refused.
+    Failed(MirrorError),
+    // The folder a root's copy is taken from is gone, so the copy is kept as it stands.
+    Away,
+}
 
-    fn check_copied_indexes(
-        &self,
-        _git_folder: &Path,
-        _copy_objects: &Path,
-        _indexes: &[CopiedIndex],
-        _stop: &CancellationToken,
-    ) -> Result<CopiedIndexCheck, MirrorError> {
-        Ok(CopiedIndexCheck::Whole)
-    }
+// One leveling's settings and the report it adds to.
+struct Leveling<'run> {
+    precision: Duration,
+    git_folders: &'run dyn LiveGitFolders,
+    // The folder a root's copy is taken from when it is not the root's place, whose absence keeps
+    // the copy as it stands.
+    away_folder: Option<&'run Path>,
+    stop: &'run CancellationToken,
+    report: &'run mut MirrorReport,
 }
 
 /// Brings the mirror at `mirror_folder` level with `roots`, each a place under `home`: the folder
@@ -392,6 +355,49 @@ pub fn bring_level(
     Ok(report)
 }
 
+impl TryFrom<ListedMirrorRoot> for MirrorRoot {
+    type Error = MirrorRootError;
+
+    fn try_from(listed: ListedMirrorRoot) -> Result<Self, Self::Error> {
+        if !is_plain_component(&listed.name) {
+            return Err(MirrorRootError::Name);
+        }
+        if listed.source.is_empty()
+            || !listed
+                .source
+                .split(LISTED_PATH_SEPARATOR)
+                .all(is_plain_component)
+        {
+            return Err(MirrorRootError::Source);
+        }
+        Ok(Self {
+            name: listed.name,
+            source: listed.source,
+            copy_source: MirrorCopySource::Place,
+        })
+    }
+}
+
+impl LiveGitFolders for UnwrittenGitFolders {
+    fn hold(
+        &self,
+        _git_folder: &Path,
+        _stop: &CancellationToken,
+    ) -> Result<Option<Box<dyn Send + '_>>, MirrorError> {
+        Ok(None)
+    }
+
+    fn check_copied_indexes(
+        &self,
+        _git_folder: &Path,
+        _copy_objects: &Path,
+        _indexes: &[CopiedIndex],
+        _stop: &CancellationToken,
+    ) -> Result<CopiedIndexCheck, MirrorError> {
+        Ok(CopiedIndexCheck::Whole)
+    }
+}
+
 // Brings `copy` level with `source`, each git folder under it held through `git_folders`, adding
 // what it did to `report`. A source that `is_other_folder`, a root's copy taken from a folder
 // other than its place, that is gone when the leveling starts, before a copy is removed, or after
@@ -423,29 +429,10 @@ fn level_with_git_folders(
     }
 }
 
-// Why a leveling ended before its end.
-enum LevelStop {
-    // The run's stop, or a step the file system refused.
-    Failed(MirrorError),
-    // The folder a root's copy is taken from is gone, so the copy is kept as it stands.
-    Away,
-}
-
 impl From<MirrorError> for LevelStop {
     fn from(failure: MirrorError) -> Self {
         Self::Failed(failure)
     }
-}
-
-// One leveling's settings and the report it adds to.
-struct Leveling<'run> {
-    precision: Duration,
-    git_folders: &'run dyn LiveGitFolders,
-    // The folder a root's copy is taken from when it is not the root's place, whose absence keeps
-    // the copy as it stands.
-    away_folder: Option<&'run Path>,
-    stop: &'run CancellationToken,
-    report: &'run mut MirrorReport,
 }
 
 impl Leveling<'_> {
@@ -620,6 +607,19 @@ impl Leveling<'_> {
         }
         Ok(())
     }
+}
+
+// Whether `part` is one plain path component on this system and on every other: not empty, not
+// `.` or `..`, and holding neither separator.
+fn is_plain_component(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && !part.contains(['/', '\\'])
+        && matches!(
+            Path::new(part).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        )
 }
 
 // `relative` under `root`, `root` itself when `relative` is empty, as for a root that is a file.

@@ -86,41 +86,12 @@ pub enum TokenCustodyError {
     Registry(#[from] ProviderAccountRegistryError),
 }
 
-impl From<TokenCustodyError> for HandlerError {
-    /// A token the keychain could not seal refuses `provider.account.credentialSealRefused` with
-    /// its cause, and one it could not destroy `provider.account.credentialDestroyRefused` with
-    /// its cause; one the provider did not accept `provider.account.tokenNotAccepted`, a re-supply
-    /// of an account that takes no pasted token `provider.account.notFound`, and a registry failure
-    /// as the registry answers it; every other failure is the daemon's own.
-    fn from(error: TokenCustodyError) -> Self {
-        match error {
-            TokenCustodyError::Sealing(refusal) => Self::Refused(DomainError::keychain_refused(
-                refusal,
-                RefusalCode::ProviderAccountCredentialSealRefused,
-                |cause| ProviderAccountCredentialSealRefusedDetails { cause },
-            )),
-            TokenCustodyError::Destroying(refusal) => Self::Refused(DomainError::keychain_refused(
-                refusal,
-                RefusalCode::ProviderAccountCredentialDestroyRefused,
-                |cause| ProviderAccountCredentialDestroyRefusedDetails { cause },
-            )),
-            TokenCustodyError::NotAccepted => Self::Refused(DomainError::new(
-                "The provider did not accept that token",
-                RefusalCode::ProviderAccountTokenNotAccepted,
-            )),
-            TokenCustodyError::NotTokenAccount => Self::Refused(DomainError::new(
-                "The provider account takes no pasted token",
-                RefusalCode::ProviderAccountNotFound,
-            )),
-            TokenCustodyError::StatusRead(failure) => failure.into(),
-            TokenCustodyError::Registry(failure) => failure.into(),
-            error @ (TokenCustodyError::NoStatusRead
-            | TokenCustodyError::Sweep(_)
-            | TokenCustodyError::Unsealing(_)
-            | TokenCustodyError::NotSealed
-            | TokenCustodyError::Handing(_)) => Self::Internal(Box::new(error)),
-        }
-    }
+/// Keeps each pasted token or API key in the daemon's keychain service for provider tokens, one
+/// item per account id, beside the registry row that names it.
+pub struct ProviderTokenCustody {
+    registry: Arc<ProviderAccountRegistry>,
+    keychain: Arc<dyn SecretKeychain>,
+    status_legs: HashMap<ProviderId, Arc<dyn ProviderTokenStatusLegs>>,
 }
 
 /// The token `keychain`, the daemon's service for provider tokens, holds for `account_id`; `None`
@@ -130,14 +101,6 @@ pub async fn read_sealed_token(
     account_id: &ProviderAccountId,
 ) -> Result<Option<SecretString>, KeychainRefusal> {
     keychain.read(account_id.as_str()).await
-}
-
-/// Keeps each pasted token or API key in the daemon's keychain service for provider tokens, one
-/// item per account id, beside the registry row that names it.
-pub struct ProviderTokenCustody {
-    registry: Arc<ProviderAccountRegistry>,
-    keychain: Arc<dyn SecretKeychain>,
-    status_legs: HashMap<ProviderId, Arc<dyn ProviderTokenStatusLegs>>,
 }
 
 impl ProviderTokenCustody {
@@ -308,6 +271,43 @@ impl ProviderTokenCustody {
                 error = &refusal as &(dyn Error + 'static),
                 "an unadmitted token's item was left for the start's sweep"
             );
+        }
+    }
+}
+
+impl From<TokenCustodyError> for HandlerError {
+    /// A token the keychain could not seal refuses `provider.account.credentialSealRefused` with
+    /// its cause, and one it could not destroy `provider.account.credentialDestroyRefused` with
+    /// its cause; one the provider did not accept `provider.account.tokenNotAccepted`, a re-supply
+    /// of an account that takes no pasted token `provider.account.notFound`, and a registry failure
+    /// as the registry answers it; every other failure is the daemon's own.
+    fn from(error: TokenCustodyError) -> Self {
+        match error {
+            TokenCustodyError::Sealing(refusal) => Self::Refused(DomainError::keychain_refused(
+                refusal,
+                RefusalCode::ProviderAccountCredentialSealRefused,
+                |cause| ProviderAccountCredentialSealRefusedDetails { cause },
+            )),
+            TokenCustodyError::Destroying(refusal) => Self::Refused(DomainError::keychain_refused(
+                refusal,
+                RefusalCode::ProviderAccountCredentialDestroyRefused,
+                |cause| ProviderAccountCredentialDestroyRefusedDetails { cause },
+            )),
+            TokenCustodyError::NotAccepted => Self::Refused(DomainError::new(
+                "The provider did not accept that token",
+                RefusalCode::ProviderAccountTokenNotAccepted,
+            )),
+            TokenCustodyError::NotTokenAccount => Self::Refused(DomainError::new(
+                "The provider account takes no pasted token",
+                RefusalCode::ProviderAccountNotFound,
+            )),
+            TokenCustodyError::StatusRead(failure) => failure.into(),
+            TokenCustodyError::Registry(failure) => failure.into(),
+            error @ (TokenCustodyError::NoStatusRead
+            | TokenCustodyError::Sweep(_)
+            | TokenCustodyError::Unsealing(_)
+            | TokenCustodyError::NotSealed
+            | TokenCustodyError::Handing(_)) => Self::Internal(Box::new(error)),
         }
     }
 }

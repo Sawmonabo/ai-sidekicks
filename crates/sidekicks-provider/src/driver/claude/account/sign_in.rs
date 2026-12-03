@@ -87,9 +87,6 @@ const ERROR_LINE_CAP: u64 = 4 * 1024;
 /// How long the error stream is still read once the flow has exited, for the reason it gives.
 const ERROR_DRAIN_WAIT: Duration = Duration::from_secs(1);
 
-/// A failed flow's reason, the last line with text Claude Code wrote to its error stream.
-type ErrorReason = FreeFormText<PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN>;
-
 /// The most output held while the address line is still unread, far above its length.
 const ADDRESS_OUTPUT_CAP: usize = 64 * 1024;
 
@@ -102,6 +99,57 @@ const PROMPT_CAPACITY: usize = 4;
 
 /// The inputs held for the flow, a code or a cancel, each answered before the next.
 const INPUT_CAPACITY: usize = 4;
+
+/// A failed flow's reason, the last line with text Claude Code wrote to its error stream.
+type ErrorReason = FreeFormText<PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN>;
+
+/// The flow's output as read so far, scanned as bytes, never as lines, since the code prompt ends
+/// no line.
+#[derive(Default)]
+struct OutputScan {
+    pending: Vec<u8>,
+}
+
+// One input to a running flow, each answered on its own channel.
+enum FlowInput {
+    Code(
+        FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
+        oneshot::Sender<io::Result<()>>,
+    ),
+    Cancel(CancelAnswer),
+}
+
+// Where a cancel's answer goes.
+type CancelAnswer = oneshot::Sender<io::Result<ProviderSignInCancelStatus>>;
+
+// What one turn of the flow's wait saw.
+enum FlowEvent {
+    Exited(io::Result<ExitStatus>),
+    Output(io::Result<usize>),
+    ErrorLine(io::Result<usize>),
+    Input(Option<FlowInput>),
+    Bound,
+    Abandoned,
+    KillDue,
+}
+
+// A started flow, run to its end on its own task.
+struct Flow {
+    child: Box<dyn ChildWrapper>,
+    input: ChildStdin,
+    output: ChildStdout,
+    errors: Take<BufReader<ChildStderr>>,
+    ending: ChildEnding,
+    scan: OutputScan,
+    prompts: prompt_channel::Sender<()>,
+    inputs: mpsc::Receiver<FlowInput>,
+    end: oneshot::Sender<ProviderSignInEnd>,
+}
+
+// The input of one running flow, handed to its task.
+struct ClaudeSignInInput {
+    inputs: mpsc::Sender<FlowInput>,
+}
 
 /// Why Claude Code's sign-in could not start or take its input.
 #[derive(Debug, thiserror::Error)]
@@ -132,40 +180,10 @@ enum ClaudeSignInError {
     Unended(#[source] io::Error),
 }
 
-impl From<ClaudeSignInError> for DriverError {
-    fn from(error: ClaudeSignInError) -> Self {
-        Self::Internal(Box::new(error))
-    }
-}
-
 // What a sign-in on the person's environment removes, and the hosts its address may name.
 struct SignInScope {
     removed: Vec<&'static str>,
     hosts: Vec<String>,
-}
-
-impl SignInScope {
-    // The variables that would sign in ahead of the home, and a custom sign-in host Claude Code
-    // refuses; an accepted one stays, and its host is a sign-in host beside Claude Code's own.
-    fn read(environment: &[(String, String)]) -> Self {
-        let mut removed = SIGN_IN_OVERRIDE_VARIABLES.to_vec();
-        let mut hosts = vec![CLAUDE_SIGN_IN_HOST.to_owned()];
-        match read_custom_sign_in_base(environment) {
-            ClaudeCustomSignInBase::Unset => {}
-            ClaudeCustomSignInBase::Approved(base) => hosts.extend(
-                url::Url::parse(base)
-                    .ok()
-                    .and_then(|base| base.host_str().map(str::to_owned)),
-            ),
-            ClaudeCustomSignInBase::Refused => removed.push(CUSTOM_SIGN_IN_HOST_VARIABLE),
-        }
-        Self { removed, hosts }
-    }
-}
-
-// The folders of the account whose home is `home`.
-fn claude_home_folders(home: &CredentialHome) -> ClaudeAccountFolders {
-    ClaudeAccountFolders::from(&credential_home_folders(&DESCRIPTOR.provider_id(), home))
 }
 
 /// Starts `claude auth login --claudeai` on `home`'s folders and answers once it wrote its sign-in
@@ -220,6 +238,36 @@ pub(super) async fn observe_claude_sign_in(
         read_claude_sign_in_mode(&sources),
         sources.has_email(),
     ))
+}
+
+impl From<ClaudeSignInError> for DriverError {
+    fn from(error: ClaudeSignInError) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+impl SignInScope {
+    // The variables that would sign in ahead of the home, and a custom sign-in host Claude Code
+    // refuses; an accepted one stays, and its host is a sign-in host beside Claude Code's own.
+    fn read(environment: &[(String, String)]) -> Self {
+        let mut removed = SIGN_IN_OVERRIDE_VARIABLES.to_vec();
+        let mut hosts = vec![CLAUDE_SIGN_IN_HOST.to_owned()];
+        match read_custom_sign_in_base(environment) {
+            ClaudeCustomSignInBase::Unset => {}
+            ClaudeCustomSignInBase::Approved(base) => hosts.extend(
+                url::Url::parse(base)
+                    .ok()
+                    .and_then(|base| base.host_str().map(str::to_owned)),
+            ),
+            ClaudeCustomSignInBase::Refused => removed.push(CUSTOM_SIGN_IN_HOST_VARIABLE),
+        }
+        Self { removed, hosts }
+    }
+}
+
+// The folders of the account whose home is `home`.
+fn claude_home_folders(home: &CredentialHome) -> ClaudeAccountFolders {
+    ClaudeAccountFolders::from(&credential_home_folders(&DESCRIPTOR.provider_id(), home))
 }
 
 // The kind of sign-in the sources name, as `claude auth status` reads them: a claude.ai
@@ -368,13 +416,6 @@ async fn read_address_line(
     }
 }
 
-/// The flow's output as read so far, scanned as bytes, never as lines, since the code prompt ends
-/// no line.
-#[derive(Default)]
-struct OutputScan {
-    pending: Vec<u8>,
-}
-
 impl OutputScan {
     // The address line's text once it has ended, the output up to its end taken; else what could
     // still start the marker is kept.
@@ -410,42 +451,6 @@ impl OutputScan {
         let excess = self.pending.len().saturating_sub(keep);
         self.pending.drain(..excess);
     }
-}
-
-// One input to a running flow, each answered on its own channel.
-enum FlowInput {
-    Code(
-        FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
-        oneshot::Sender<io::Result<()>>,
-    ),
-    Cancel(CancelAnswer),
-}
-
-// Where a cancel's answer goes.
-type CancelAnswer = oneshot::Sender<io::Result<ProviderSignInCancelStatus>>;
-
-// What one turn of the flow's wait saw.
-enum FlowEvent {
-    Exited(io::Result<ExitStatus>),
-    Output(io::Result<usize>),
-    ErrorLine(io::Result<usize>),
-    Input(Option<FlowInput>),
-    Bound,
-    Abandoned,
-    KillDue,
-}
-
-// A started flow, run to its end on its own task.
-struct Flow {
-    child: Box<dyn ChildWrapper>,
-    input: ChildStdin,
-    output: ChildStdout,
-    errors: Take<BufReader<ChildStderr>>,
-    ending: ChildEnding,
-    scan: OutputScan,
-    prompts: prompt_channel::Sender<()>,
-    inputs: mpsc::Receiver<FlowInput>,
-    end: oneshot::Sender<ProviderSignInEnd>,
 }
 
 impl Flow {
@@ -659,11 +664,6 @@ async fn write_code(
     input.write_all(code.as_str().as_bytes()).await?;
     input.write_all(b"\n").await?;
     input.flush().await
-}
-
-// The input of one running flow, handed to its task.
-struct ClaudeSignInInput {
-    inputs: mpsc::Sender<FlowInput>,
 }
 
 impl ClaudeSignInInput {

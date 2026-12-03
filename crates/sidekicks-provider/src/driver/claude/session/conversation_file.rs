@@ -6,12 +6,6 @@
 //! config folder and the daemon's scratch folder, a batch of conversations of one home listing
 //! each folder it searches once.
 
-pub(crate) mod cut_rows;
-pub(crate) mod forks;
-pub(crate) mod lines;
-pub(crate) mod peer_replies;
-pub(crate) mod title;
-
 use std::collections::HashSet;
 use std::fmt;
 use std::io;
@@ -37,6 +31,12 @@ use crate::lenient_json::{
     Lenient, LenientElement, LenientList, LenientVisitor, lenient_object, read_lenient,
     skip_other_shapes,
 };
+
+pub(crate) mod cut_rows;
+pub(crate) mod forks;
+pub(crate) mod lines;
+pub(crate) mod peer_replies;
+pub(crate) mod title;
 
 /// The turns one conversation file holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -67,6 +67,80 @@ pub(crate) struct ClaudeConversation<'a> {
     pub(crate) project_folder: &'a ClaudeProjectFolder<'a>,
 }
 
+// What an entry of a project folder is to one conversation.
+enum ProjectEntry {
+    // Its file, `<id>.jsonl`.
+    Conversation,
+    // Its folder `<id>/` or a copy Claude Code set aside, `<id>.orphaned-<when>-<suffix>.jsonl` or
+    // `<id>.jsonl.superseded-<when>`.
+    SetAside,
+}
+
+// The members of an entry the outline, the taken read, the merged-command read, the purge and the
+// fork reads read, each read leniently: a member of another type reads as absent rather than
+// dropping the line, and nothing else is kept.
+#[derive(Deserialize)]
+struct ConversationEntry {
+    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
+    entry_type: Option<String>,
+    #[serde(rename = "isMeta", default, deserialize_with = "read_lenient")]
+    is_meta: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    uuid: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    slug: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    message: Option<ConversationMessage>,
+    #[serde(rename = "parentUuid", default, deserialize_with = "read_lenient")]
+    parent_uuid: Option<String>,
+    #[serde(rename = "forkedFrom", default, deserialize_with = "read_lenient")]
+    forked_from: Option<ConversationForkSource>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    attachment: Option<ConversationAttachment>,
+    #[serde(rename = "mergedSendUuids", default, deserialize_with = "read_lenient")]
+    merged_send_uuids: Option<LenientList<String>>,
+}
+
+// The row a fork copied an entry from, in the conversation it forked.
+#[derive(Deserialize)]
+struct ConversationForkSource {
+    #[serde(rename = "sessionId", default, deserialize_with = "read_lenient")]
+    session_id: Option<String>,
+    #[serde(rename = "messageUuid", default, deserialize_with = "read_lenient")]
+    message_uuid: Option<String>,
+}
+
+// An attachment entry's kind and, for a prompt Claude Code took mid-turn, the id it was sent with.
+#[derive(Deserialize)]
+struct ConversationAttachment {
+    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
+    attachment_type: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    source_uuid: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ConversationMessage {
+    #[serde(default, deserialize_with = "read_lenient")]
+    content: Option<MessageContent>,
+}
+
+// A message's content as the outline reads it: text, or blocks and whether one is a tool's result.
+enum MessageContent {
+    Text,
+    Blocks { has_tool_result: bool },
+}
+
+// One content block of a message, as the outline reads its `type` and a reply wait a text
+// block's text.
+#[derive(Deserialize)]
+struct ContentBlock {
+    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
+    block_type: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    text: Option<String>,
+}
+
 /// Finds the conversation's file under any project folder of `config_folder`, or `None`. Fails
 /// with any read failure but a missing projects folder, and with `InvalidInput` for an id that is
 /// not one plain path component.
@@ -77,40 +151,6 @@ pub(crate) async fn find_claude_conversation_file(
     check_session_id(provider_session_id)?;
     let project_folders = list_project_folders(config_folder).await?;
     find_conversation_file_in(&project_folders, provider_session_id).await
-}
-
-// The conversation's file in the first of `project_folders` holding it, or `None`; the id is one
-// plain path component already checked. Fails as a file's presence cannot be read.
-async fn find_conversation_file_in(
-    project_folders: &[PathBuf],
-    provider_session_id: &str,
-) -> io::Result<Option<PathBuf>> {
-    let file_name = format!("{provider_session_id}.jsonl");
-    for project_folder in project_folders {
-        let file = project_folder.join(&file_name);
-        if tokio::fs::try_exists(&file).await? {
-            return Ok(Some(file));
-        }
-    }
-    Ok(None)
-}
-
-// The folders of `<config folder>/projects/`, none where it is missing.
-async fn list_project_folders(config_folder: &Path) -> io::Result<Vec<PathBuf>> {
-    let Some(mut entries) = tokio::fs::read_dir(config_folder.join("projects"))
-        .await
-        .none_if_missing()?
-    else {
-        return Ok(Vec::new());
-    };
-    let mut folders = Vec::new();
-    while let Some(entry) = entries.next_entry().await? {
-        // A file among the project folders has no conversations, and asking inside it would fail.
-        if entry.file_type().await?.is_dir() {
-            folders.push(entry.path());
-        }
-    }
-    Ok(folders)
 }
 
 /// Reads a conversation file's turns line by line; a line that is not a JSON object is skipped.
@@ -300,6 +340,71 @@ pub(crate) async fn delete_claude_conversations(
     Ok(())
 }
 
+// The conversation's file in the first of `project_folders` holding it, or `None`; the id is one
+// plain path component already checked. Fails as a file's presence cannot be read.
+async fn find_conversation_file_in(
+    project_folders: &[PathBuf],
+    provider_session_id: &str,
+) -> io::Result<Option<PathBuf>> {
+    let file_name = format!("{provider_session_id}.jsonl");
+    for project_folder in project_folders {
+        let file = project_folder.join(&file_name);
+        if tokio::fs::try_exists(&file).await? {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
+// The folders of `<config folder>/projects/`, none where it is missing.
+async fn list_project_folders(config_folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let Some(mut entries) = tokio::fs::read_dir(config_folder.join("projects"))
+        .await
+        .none_if_missing()?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut folders = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        // A file among the project folders has no conversations, and asking inside it would fail.
+        if entry.file_type().await?.is_dir() {
+            folders.push(entry.path());
+        }
+    }
+    Ok(folders)
+}
+
+/// The file of conversation `handle` in the Claude Code home `spawn_environment` names; `None`
+/// where the home names no folder or holds no such file. Fails as the home cannot be listed.
+pub(crate) async fn conversation_file_of(
+    spawn_environment: &[(String, String)],
+    handle: &str,
+) -> io::Result<Option<PathBuf>> {
+    let Some(config_folder) = claude_config_folder(spawn_environment, PathRules::NATIVE) else {
+        return Ok(None);
+    };
+    find_claude_conversation_file(&config_folder, handle).await
+}
+
+/// How many turns conversation `handle` holds in the Claude Code home `spawn_environment` names;
+/// one with no file yet holds none. Fails as its home cannot be listed or its file read.
+pub(crate) async fn read_turn_count(
+    spawn_environment: &[(String, String)],
+    handle: &str,
+) -> io::Result<SafeInt<0>> {
+    let count = match conversation_file_of(spawn_environment, handle).await? {
+        Some(file) => read_claude_conversation_outline(&file)
+            .await?
+            .turn_end_uuids
+            .len(),
+        None => 0,
+    };
+    Ok(u64::try_from(count)
+        .ok()
+        .and_then(SafeInt::new)
+        .expect("a conversation's turn count is far below the wire's integer cap"))
+}
+
 // Refuses an id that is not one plain path component, `[A-Za-z0-9_-]+`, since the purge joins it
 // onto folders it deletes: an empty id would name the folder itself and `..` its parent.
 fn check_session_id(provider_session_id: &str) -> io::Result<()> {
@@ -315,15 +420,6 @@ fn check_session_id(provider_session_id: &str) -> io::Result<()> {
             "a Claude Code session id is not one plain path component",
         ))
     }
-}
-
-// What an entry of a project folder is to one conversation.
-enum ProjectEntry {
-    // Its file, `<id>.jsonl`.
-    Conversation,
-    // Its folder `<id>/` or a copy Claude Code set aside, `<id>.orphaned-<when>-<suffix>.jsonl` or
-    // `<id>.jsonl.superseded-<when>`.
-    SetAside,
 }
 
 #[expect(
@@ -395,49 +491,6 @@ async fn read_entries(
     Ok(())
 }
 
-// The members of an entry the outline, the taken read, the merged-command read, the purge and the
-// fork reads read, each read leniently: a member of another type reads as absent rather than
-// dropping the line, and nothing else is kept.
-#[derive(Deserialize)]
-struct ConversationEntry {
-    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
-    entry_type: Option<String>,
-    #[serde(rename = "isMeta", default, deserialize_with = "read_lenient")]
-    is_meta: Option<bool>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    uuid: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    slug: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    message: Option<ConversationMessage>,
-    #[serde(rename = "parentUuid", default, deserialize_with = "read_lenient")]
-    parent_uuid: Option<String>,
-    #[serde(rename = "forkedFrom", default, deserialize_with = "read_lenient")]
-    forked_from: Option<ConversationForkSource>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    attachment: Option<ConversationAttachment>,
-    #[serde(rename = "mergedSendUuids", default, deserialize_with = "read_lenient")]
-    merged_send_uuids: Option<LenientList<String>>,
-}
-
-// The row a fork copied an entry from, in the conversation it forked.
-#[derive(Deserialize)]
-struct ConversationForkSource {
-    #[serde(rename = "sessionId", default, deserialize_with = "read_lenient")]
-    session_id: Option<String>,
-    #[serde(rename = "messageUuid", default, deserialize_with = "read_lenient")]
-    message_uuid: Option<String>,
-}
-
-// An attachment entry's kind and, for a prompt Claude Code took mid-turn, the id it was sent with.
-#[derive(Deserialize)]
-struct ConversationAttachment {
-    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
-    attachment_type: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    source_uuid: Option<String>,
-}
-
 impl ConversationEntry {
     // A person's prompt: a user entry that is no tool result and no entry Claude Code wrote itself.
     fn is_person_prompt(&self) -> bool {
@@ -463,28 +516,6 @@ impl ConversationEntry {
             .filter(|source_uuid| !source_uuid.is_empty())
             .or(self.uuid.as_deref())
     }
-}
-
-#[derive(Deserialize)]
-struct ConversationMessage {
-    #[serde(default, deserialize_with = "read_lenient")]
-    content: Option<MessageContent>,
-}
-
-// A message's content as the outline reads it: text, or blocks and whether one is a tool's result.
-enum MessageContent {
-    Text,
-    Blocks { has_tool_result: bool },
-}
-
-// One content block of a message, as the outline reads its `type` and a reply wait a text
-// block's text.
-#[derive(Deserialize)]
-struct ContentBlock {
-    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
-    block_type: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    text: Option<String>,
 }
 
 impl<'de> Visitor<'de> for LenientVisitor<MessageContent> {
@@ -531,37 +562,6 @@ lenient_object!(
     ConversationForkSource,
     ConversationAttachment
 );
-
-/// The file of conversation `handle` in the Claude Code home `spawn_environment` names; `None`
-/// where the home names no folder or holds no such file. Fails as the home cannot be listed.
-pub(crate) async fn conversation_file_of(
-    spawn_environment: &[(String, String)],
-    handle: &str,
-) -> io::Result<Option<PathBuf>> {
-    let Some(config_folder) = claude_config_folder(spawn_environment, PathRules::NATIVE) else {
-        return Ok(None);
-    };
-    find_claude_conversation_file(&config_folder, handle).await
-}
-
-/// How many turns conversation `handle` holds in the Claude Code home `spawn_environment` names;
-/// one with no file yet holds none. Fails as its home cannot be listed or its file read.
-pub(crate) async fn read_turn_count(
-    spawn_environment: &[(String, String)],
-    handle: &str,
-) -> io::Result<SafeInt<0>> {
-    let count = match conversation_file_of(spawn_environment, handle).await? {
-        Some(file) => read_claude_conversation_outline(&file)
-            .await?
-            .turn_end_uuids
-            .len(),
-        None => 0,
-    };
-    Ok(u64::try_from(count)
-        .ok()
-        .and_then(SafeInt::new)
-        .expect("a conversation's turn count is far below the wire's integer cap"))
-}
 
 #[cfg(test)]
 mod tests {

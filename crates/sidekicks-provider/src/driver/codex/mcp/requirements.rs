@@ -23,9 +23,6 @@ use crate::driver::codex::mcp::config::server_entry::CodexServerTransport;
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::mcp_server::read::McpServerPolicyEntry;
 
-#[cfg(test)]
-mod tests;
-
 /// The file in Codex's administrator-managed settings folder that holds the requirements.
 const REQUIREMENTS_FILE_NAME: &str = "requirements.toml";
 
@@ -38,6 +35,92 @@ const MANAGED_PREFERENCE: (&str, &str) = ("com.openai.codex", "requirements_toml
 pub(crate) struct CodexMcpRequirements {
     servers: Option<BTreeMap<String, ServerIdentity>>,
     plugin_servers: BTreeMap<String, BTreeMap<String, ServerIdentity>>,
+}
+
+/// Where Codex's requirements are read from on this computer.
+#[derive(Clone, Copy)]
+pub(crate) struct CodexRequirementsSources<'path> {
+    /// Codex's administrator-managed settings folder, whose `requirements.toml` is read; `None`
+    /// on a system with none.
+    pub(crate) managed_settings_folder: Option<&'path Path>,
+    /// Whether the requirements a device-management profile forces are read too.
+    pub(crate) is_managed_preference_read: bool,
+}
+
+// The members of Codex's requirements file the read takes.
+#[derive(Deserialize)]
+struct RequirementsFile {
+    #[serde(default)]
+    mcp_servers: Option<BTreeMap<String, RequirementEntry>>,
+    #[serde(default)]
+    plugins: Option<BTreeMap<String, PluginRequirements>>,
+}
+
+// One plugin's requirements the read takes: the allow list of its servers.
+#[derive(Deserialize)]
+struct PluginRequirements {
+    #[serde(default)]
+    mcp_servers: Option<BTreeMap<String, RequirementEntry>>,
+}
+
+// One allowed server's entry.
+#[derive(Deserialize)]
+struct RequirementEntry {
+    identity: IdentityEntry,
+}
+
+// What an allowed server's transport must be: a program, exactly or by its arguments, or an
+// address, exactly or by a pattern.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IdentityEntry {
+    Command { command: CommandEntry },
+    Url { url: ValueEntry },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CommandEntry {
+    Program(String),
+    Matcher {
+        executable: String,
+        args: Vec<ValueMatcherEntry>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ValueEntry {
+    Exact(String),
+    Matcher(ValueMatcherEntry),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "match", rename_all = "snake_case", deny_unknown_fields)]
+enum ValueMatcherEntry {
+    Exact { value: String },
+    Prefix { value: String },
+    Regex { expression: String },
+}
+
+// An allowed server's identity, its patterns compiled.
+enum ServerIdentity {
+    // A program by its path alone, whatever its arguments.
+    Program(String),
+    // A program and each of its arguments, which must be as many as the matchers.
+    Command {
+        executable: String,
+        args: Vec<ValueMatcher>,
+    },
+    // An address.
+    Url(ValueMatcher),
+}
+
+// One value's matcher, a pattern matched against the whole value as Codex matches it.
+enum ValueMatcher {
+    Exact(String),
+    Prefix(String),
+    Pattern(Regex),
 }
 
 impl CodexMcpRequirements {
@@ -149,16 +232,6 @@ impl CodexMcpRequirements {
     }
 }
 
-/// Where Codex's requirements are read from on this computer.
-#[derive(Clone, Copy)]
-pub(crate) struct CodexRequirementsSources<'path> {
-    /// Codex's administrator-managed settings folder, whose `requirements.toml` is read; `None`
-    /// on a system with none.
-    pub(crate) managed_settings_folder: Option<&'path Path>,
-    /// Whether the requirements a device-management profile forces are read too.
-    pub(crate) is_managed_preference_read: bool,
-}
-
 /// Reads Codex's requirements from `requirements.toml` in the sources' managed settings folder
 /// and, where they ask for it, from the requirements a device-management profile forces, the
 /// profile's winning key by key; `None` where neither sets an allow list of servers. An absent
@@ -194,6 +267,35 @@ pub(crate) async fn read_codex_mcp_requirements(
         merge_requirements(&mut merged, layer);
     }
     parse_codex_mcp_requirements(merged).map_err(|failure| unreadable("the requirements", &failure))
+}
+
+/// The name `binding` declares a server by where a session at `root`, or at the person's home
+/// folder where `root` is `None`, loads it: every binding but a project's or a root's own at
+/// another root, and a connector, which Codex's config does not hold.
+pub(super) fn server_name_at<'binding>(
+    binding: &'binding McpServerBindingRef,
+    root: Option<&PlacedPath>,
+) -> Option<&'binding McpServerName> {
+    match binding {
+        McpServerBindingRef::User { server_name, .. }
+        | McpServerBindingRef::Managed { server_name, .. }
+        | McpServerBindingRef::Plugin { server_name, .. } => Some(server_name),
+        McpServerBindingRef::Project {
+            scope_ref,
+            place,
+            server_name,
+            ..
+        }
+        | McpServerBindingRef::Local {
+            scope_ref,
+            place,
+            server_name,
+            ..
+        } => root
+            .is_some_and(|root| *scope_ref == root.path && *place == root.place)
+            .then_some(server_name),
+        McpServerBindingRef::Connector { .. } => None,
+    }
 }
 
 // The requirements a device-management profile forces, with the source they are named by; `None`
@@ -281,104 +383,6 @@ fn compile_list(
         .collect()
 }
 
-/// The name `binding` declares a server by where a session at `root`, or at the person's home
-/// folder where `root` is `None`, loads it: every binding but a project's or a root's own at
-/// another root, and a connector, which Codex's config does not hold.
-pub(super) fn server_name_at<'binding>(
-    binding: &'binding McpServerBindingRef,
-    root: Option<&PlacedPath>,
-) -> Option<&'binding McpServerName> {
-    match binding {
-        McpServerBindingRef::User { server_name, .. }
-        | McpServerBindingRef::Managed { server_name, .. }
-        | McpServerBindingRef::Plugin { server_name, .. } => Some(server_name),
-        McpServerBindingRef::Project {
-            scope_ref,
-            place,
-            server_name,
-            ..
-        }
-        | McpServerBindingRef::Local {
-            scope_ref,
-            place,
-            server_name,
-            ..
-        } => root
-            .is_some_and(|root| *scope_ref == root.path && *place == root.place)
-            .then_some(server_name),
-        McpServerBindingRef::Connector { .. } => None,
-    }
-}
-
-// The members of Codex's requirements file the read takes.
-#[derive(Deserialize)]
-struct RequirementsFile {
-    #[serde(default)]
-    mcp_servers: Option<BTreeMap<String, RequirementEntry>>,
-    #[serde(default)]
-    plugins: Option<BTreeMap<String, PluginRequirements>>,
-}
-
-// One plugin's requirements the read takes: the allow list of its servers.
-#[derive(Deserialize)]
-struct PluginRequirements {
-    #[serde(default)]
-    mcp_servers: Option<BTreeMap<String, RequirementEntry>>,
-}
-
-// One allowed server's entry.
-#[derive(Deserialize)]
-struct RequirementEntry {
-    identity: IdentityEntry,
-}
-
-// What an allowed server's transport must be: a program, exactly or by its arguments, or an
-// address, exactly or by a pattern.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum IdentityEntry {
-    Command { command: CommandEntry },
-    Url { url: ValueEntry },
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum CommandEntry {
-    Program(String),
-    Matcher {
-        executable: String,
-        args: Vec<ValueMatcherEntry>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ValueEntry {
-    Exact(String),
-    Matcher(ValueMatcherEntry),
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "match", rename_all = "snake_case", deny_unknown_fields)]
-enum ValueMatcherEntry {
-    Exact { value: String },
-    Prefix { value: String },
-    Regex { expression: String },
-}
-
-// An allowed server's identity, its patterns compiled.
-enum ServerIdentity {
-    // A program by its path alone, whatever its arguments.
-    Program(String),
-    // A program and each of its arguments, which must be as many as the matchers.
-    Command {
-        executable: String,
-        args: Vec<ValueMatcher>,
-    },
-    // An address.
-    Url(ValueMatcher),
-}
-
 impl ServerIdentity {
     fn compile(entry: IdentityEntry) -> Result<Self, String> {
         Ok(match entry {
@@ -428,13 +432,6 @@ impl ServerIdentity {
     }
 }
 
-// One value's matcher, a pattern matched against the whole value as Codex matches it.
-enum ValueMatcher {
-    Exact(String),
-    Prefix(String),
-    Pattern(Regex),
-}
-
 impl ValueMatcher {
     fn compile(entry: ValueMatcherEntry) -> Result<Self, String> {
         Ok(match entry {
@@ -457,3 +454,6 @@ impl ValueMatcher {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -5,8 +5,6 @@
 //! and the command waits for the service's handshake. With
 //! `--while-signed-out` the system service that runs while the person is logged out replaces it.
 
-pub(crate) mod system_service;
-
 use std::convert::Infallible;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,6 +28,8 @@ use crate::commands::daemon::start::RepairLine;
 use crate::connected_command::run_listening_for_ctrl_c;
 use crate::daemon_program::daemon_program;
 use crate::exit_codes::{CommandFailure, ExitCode};
+
+pub(crate) mod system_service;
 
 /// `daemon install`'s options.
 #[derive(Debug, Args)]

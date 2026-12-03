@@ -49,6 +49,17 @@ pub(crate) struct StatusArgs {
     json: bool,
 }
 
+/// The status reply as the service sent it, and whether this command speaks its protocol.
+enum StatusReply {
+    /// The service speaks this command's protocol.
+    Compatible(Box<RawValue>),
+    /// The service speaks another protocol, named.
+    Incompatible {
+        json: Box<RawValue>,
+        service_protocol: String,
+    },
+}
+
 /// Shows the background service's status and answers the exit its state names. Fails as the
 /// connection, the call, a reply that does not read, or the write to stdout does; a service not
 /// answering whose login agent is turned off, or whose status file names why, writes that reason
@@ -92,17 +103,6 @@ fn read_status_login_start(stderr: &mut impl Write) -> io::Result<Option<LoginSt
             Ok(None)
         }
     }
-}
-
-/// The status reply as the service sent it, and whether this command speaks its protocol.
-enum StatusReply {
-    /// The service speaks this command's protocol.
-    Compatible(Box<RawValue>),
-    /// The service speaks another protocol, named.
-    Incompatible {
-        json: Box<RawValue>,
-        service_protocol: String,
-    },
 }
 
 /// Reads `daemon.status.read` unread, so `--json` writes the reply as sent and a service on
@@ -578,9 +578,11 @@ mod tests {
 
     #[test]
     fn a_degraded_service_reports_an_unhealthy_exit_with_its_status_json() {
-        let sent = r#"{
+        let sent = concat!(
+            r#"{
             "processState": "degraded",
-            "processIdentity": { "processId": 4242, "bootId": "test-boot", "processStartTime": "1761743760" },
+            "processIdentity": { "processId": 4242, "bootId": "test-boot", "#,
+            r#""processStartTime": "1761743760" },
             "version": "0.1.0",
             "protocolVersion": "2026-05-01",
             "transportEndpoint": "/run/daemon.sock",
@@ -590,7 +592,8 @@ mod tests {
             "processor": null,
             "memory": null,
             "recovery": { "overall": "degraded", "sessions": [] }
-        }"#;
+        }"#,
+        );
         let reply = StatusReply::Compatible(
             RawValue::from_string(sent.to_owned()).expect("the reply is JSON"),
         );

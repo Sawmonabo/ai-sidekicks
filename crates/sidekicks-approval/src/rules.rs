@@ -21,9 +21,6 @@
 //!   session rule the daemon keeps and honors alone: no provider holds it, so its record, the
 //!   rule it replaces and its revoke reach no provider, and no provider is handed it.
 
-mod driver_reads;
-pub mod session_end;
-
 use std::path::PathBuf;
 use std::slice;
 use std::sync::{Arc, LazyLock};
@@ -79,92 +76,12 @@ use crate::refusals::{
 use crate::request_create::ToolServerTool;
 use crate::store::{StoredApprovalRequest, remembered_scope_statement};
 
+mod driver_reads;
+pub mod session_end;
+
 /// The distinct statements [`ApprovalRules`] prepares, for the reading connection's statement
 /// cache.
 pub const APPROVAL_RULES_STATEMENT_CAPACITY: usize = 8;
-
-/// Takes a revoked rule out of force at the provider of one session, through its driver's
-/// `revoke_rule`; the daemon's start supplies it. Fails with the driver's own error.
-pub type RevokeAtProvider =
-    Box<dyn Fn(RevokeRuleParams) -> BoxFuture<'static, Result<(), DriverError>> + Send + Sync>;
-
-/// Why a rule could not be read, recorded or revoked.
-#[derive(Debug, thiserror::Error)]
-pub enum ApprovalRuleError {
-    /// `session.notFound`, `approval.rule.notFound`, `approval.rule.alreadyRevoked`, or
-    /// `approval.rule.notKept` for a revoke whose rule stayed in a project's rule file.
-    #[error(transparent)]
-    Refused(#[from] DomainError),
-    /// SQLite refused a read, or a stored column does not read as its type.
-    #[error("a read of the approval rules failed")]
-    Database(#[from] rusqlite::Error),
-    /// The read pool is closed, a connection did not open, or the read's task did not finish.
-    #[error(transparent)]
-    Pool(#[from] DatabaseReadError),
-    /// A provider could not take the rule out of force, or put a session's rules back.
-    #[error("a provider could not take the rule out of force")]
-    Provider(#[source] DriverError),
-    /// The rule names no subject, so no record can name it.
-    #[error("the rule names an empty subject")]
-    EmptySubject,
-    /// The rule's event breaks a check of its type.
-    #[error("the rule's event could not be drafted")]
-    Draft(#[from] SessionEventDraftError),
-    /// The event log did not keep the rule's event.
-    #[error("the rule's event was not recorded")]
-    Append(#[from] SessionEventAppendError),
-    /// The reading of the ask's command line did not finish.
-    #[error("the ask's command line was not read")]
-    LineReading(#[from] JoinError),
-    /// The rule's record failed, beside the failure of taking it back out of its provider.
-    #[error(transparent)]
-    NotRecorded(Box<CleanupFailures<ApprovalRuleError>>),
-}
-
-impl From<ApprovalRuleError> for HandlerError {
-    /// A refusal answers by its code, the session's refusal of a rule's event among them; the rest
-    /// are faults in the daemon.
-    fn from(error: ApprovalRuleError) -> Self {
-        match error {
-            ApprovalRuleError::Refused(refusal) => Self::Refused(refusal),
-            ApprovalRuleError::Append(SessionEventAppendError::Append(
-                EventAppendError::SessionWriteRefused(refusal),
-            )) => Self::Refused(refusal.into()),
-            fault @ (ApprovalRuleError::Database(_)
-            | ApprovalRuleError::Pool(_)
-            | ApprovalRuleError::Provider(_)
-            | ApprovalRuleError::EmptySubject
-            | ApprovalRuleError::Draft(_)
-            | ApprovalRuleError::Append(_)
-            | ApprovalRuleError::LineReading(_)
-            | ApprovalRuleError::NotRecorded(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
-/// The project rules a purged session made, taken out of the project's files, and the other
-/// sessions of the project whose providers read their rules again once the purge has run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WithdrawnProjectRules {
-    rules: Vec<ProviderAskRule>,
-    other_sessions: Vec<SessionId>,
-}
-
-/// One rule in force as the log holds it, with the action kind its ask's row names and whether the
-/// daemon keeps it alone, made on a card no provider raised.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RuleRow {
-    session_id: SessionId,
-    rule_id: RememberedRuleId,
-    remembered_scope: RememberedScope,
-    action: ToolCallActionKind,
-    category: ApprovalCategory,
-    scope: ApprovalScope,
-    granted_at: WireInstant,
-    is_daemon_kept: bool,
-    // The tool server's tool a step's card named apart, on which its rule keys beside its words.
-    tool_server_tool: Option<ToolServerTool>,
-}
 
 // The rule a row selected with `RULE_SELECT_LIST_SQL` names.
 const RULE_SELECT_LIST_SQL: &str = "remembered.session_id,
@@ -285,6 +202,68 @@ static SELECT_PROJECT_FOLDERS_SQL: LazyLock<String> = LazyLock::new(|| {
         <&'static str>::from(WorkspaceState::Archived)
     )
 });
+
+/// Takes a revoked rule out of force at the provider of one session, through its driver's
+/// `revoke_rule`; the daemon's start supplies it. Fails with the driver's own error.
+pub type RevokeAtProvider =
+    Box<dyn Fn(RevokeRuleParams) -> BoxFuture<'static, Result<(), DriverError>> + Send + Sync>;
+
+/// Why a rule could not be read, recorded or revoked.
+#[derive(Debug, thiserror::Error)]
+pub enum ApprovalRuleError {
+    /// `session.notFound`, `approval.rule.notFound`, `approval.rule.alreadyRevoked`, or
+    /// `approval.rule.notKept` for a revoke whose rule stayed in a project's rule file.
+    #[error(transparent)]
+    Refused(#[from] DomainError),
+    /// SQLite refused a read, or a stored column does not read as its type.
+    #[error("a read of the approval rules failed")]
+    Database(#[from] rusqlite::Error),
+    /// The read pool is closed, a connection did not open, or the read's task did not finish.
+    #[error(transparent)]
+    Pool(#[from] DatabaseReadError),
+    /// A provider could not take the rule out of force, or put a session's rules back.
+    #[error("a provider could not take the rule out of force")]
+    Provider(#[source] DriverError),
+    /// The rule names no subject, so no record can name it.
+    #[error("the rule names an empty subject")]
+    EmptySubject,
+    /// The rule's event breaks a check of its type.
+    #[error("the rule's event could not be drafted")]
+    Draft(#[from] SessionEventDraftError),
+    /// The event log did not keep the rule's event.
+    #[error("the rule's event was not recorded")]
+    Append(#[from] SessionEventAppendError),
+    /// The reading of the ask's command line did not finish.
+    #[error("the ask's command line was not read")]
+    LineReading(#[from] JoinError),
+    /// The rule's record failed, beside the failure of taking it back out of its provider.
+    #[error(transparent)]
+    NotRecorded(Box<CleanupFailures<ApprovalRuleError>>),
+}
+
+/// The project rules a purged session made, taken out of the project's files, and the other
+/// sessions of the project whose providers read their rules again once the purge has run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithdrawnProjectRules {
+    rules: Vec<ProviderAskRule>,
+    other_sessions: Vec<SessionId>,
+}
+
+/// One rule in force as the log holds it, with the action kind its ask's row names and whether the
+/// daemon keeps it alone, made on a card no provider raised.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RuleRow {
+    session_id: SessionId,
+    rule_id: RememberedRuleId,
+    remembered_scope: RememberedScope,
+    action: ToolCallActionKind,
+    category: ApprovalCategory,
+    scope: ApprovalScope,
+    granted_at: WireInstant,
+    is_daemon_kept: bool,
+    // The tool server's tool a step's card named apart, on which its rule keys beside its words.
+    tool_server_tool: Option<ToolServerTool>,
+}
 
 // The one key every rule write is made under.
 type RuleWriteHold<'lock> = KeyHold<'lock, ()>;
@@ -732,6 +711,27 @@ impl ApprovalRules {
                 Ok::<_, ApprovalRuleError>(read(connection)?)
             })
             .await
+    }
+}
+
+impl From<ApprovalRuleError> for HandlerError {
+    /// A refusal answers by its code, the session's refusal of a rule's event among them; the rest
+    /// are faults in the daemon.
+    fn from(error: ApprovalRuleError) -> Self {
+        match error {
+            ApprovalRuleError::Refused(refusal) => Self::Refused(refusal),
+            ApprovalRuleError::Append(SessionEventAppendError::Append(
+                EventAppendError::SessionWriteRefused(refusal),
+            )) => Self::Refused(refusal.into()),
+            fault @ (ApprovalRuleError::Database(_)
+            | ApprovalRuleError::Pool(_)
+            | ApprovalRuleError::Provider(_)
+            | ApprovalRuleError::EmptySubject
+            | ApprovalRuleError::Draft(_)
+            | ApprovalRuleError::Append(_)
+            | ApprovalRuleError::LineReading(_)
+            | ApprovalRuleError::NotRecorded(_)) => Self::Internal(Box::new(fault)),
+        }
     }
 }
 

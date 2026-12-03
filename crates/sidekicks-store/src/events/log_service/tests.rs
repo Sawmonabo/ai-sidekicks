@@ -36,48 +36,6 @@ use crate::events::test_log::SessionTestLog;
 /// Bounds an append the test expects to answer, so one that waits on a lock fails the test.
 const APPEND_WAIT: Duration = Duration::from_secs(5);
 
-/// An `agent.toolCall.invoked` event of `session_id` in the run `run_id`.
-fn tool_invoked(session_id: &SessionId, run_id: &str) -> UnsequencedEventEnvelope {
-    let event = serde_json::from_value(json!({
-        "type": "agent.toolCall.invoked",
-        "payload": { "sessionId": session_id, "runId": run_id, "toolName": "Read" },
-    }))
-    .expect("the test writes a agent.toolCall.invoked event");
-    test_envelope(*session_id, &event)
-}
-
-/// A completed `agent.toolCall.completed` call of `session_id` in the run `run_id` naming two
-/// patched files, with its file list as its body.
-fn patch_bearing_completion(
-    session_id: &SessionId,
-    run_id: &str,
-    second_file: serde_json::Value,
-) -> (UnsequencedEventEnvelope, EventLogAppendOptions) {
-    let event = serde_json::from_value(json!({
-        "type": "agent.toolCall.completed",
-        "payload": {
-            "sessionId": session_id,
-            "runId": run_id,
-            "toolName": "edit",
-            "toolCallId": "call-1",
-            "omittedPatches": [
-                { "path": "/repo/a.rs", "size": 2 },
-                { "path": "/repo/b.rs", "size": 0 },
-            ],
-        },
-    }))
-    .expect("the test writes a tool completion");
-    let body = json!({ "files": [
-        { "path": "/repo/a.rs", "patch": "@@", "additions": 0, "deletions": 0 },
-        second_file,
-    ] });
-    let options = EventLogAppendOptions {
-        content_body: Some(body.to_string()),
-        ..EventLogAppendOptions::default()
-    };
-    (test_envelope(*session_id, &event), options)
-}
-
 #[tokio::test]
 async fn a_malformed_second_file_leaves_no_completion_or_patch_in_the_log() {
     let database = TestDatabase::new(crate::database::schema::schema_parts());
@@ -374,25 +332,6 @@ async fn a_command_ending_is_stored_with_a_summary_only_when_it_failed() {
     assert_eq!(writer.close(None).await.expect("the writer closes"), 0);
 }
 
-/// A statement that changes no row, refusing its write when `is_guarded` sets the one row it
-/// expects, and passing otherwise.
-fn statement_on_no_row(is_guarded: bool) -> WriteStatement {
-    WriteStatement {
-        sql: "UPDATE session_events SET type = type WHERE 0".into(),
-        bindings: StatementBindings::None,
-        expected_row_count: is_guarded.then_some(1),
-    }
-}
-
-/// A statement that reads `text` back as its one row.
-fn statement_reading(text: &str) -> WriteStatement {
-    WriteStatement {
-        sql: format!("SELECT '{text}'").into(),
-        bindings: StatementBindings::None,
-        expected_row_count: None,
-    }
-}
-
 // Killed by the holds taken in the given order (the two writes deadlock), by one session's rows
 // kept when the other's statement refuses, by sequences counted across sessions, by a refused
 // index counted within its own append, and by a prelude's results taken from another append's
@@ -674,4 +613,65 @@ async fn a_stream_distance_counts_its_readable_events_and_their_stored_bytes() {
         .expect("the log reads");
     assert_eq!(before_damage, 2);
     assert_eq!(writer.close(None).await.expect("the writer closes"), 0);
+}
+
+/// An `agent.toolCall.invoked` event of `session_id` in the run `run_id`.
+fn tool_invoked(session_id: &SessionId, run_id: &str) -> UnsequencedEventEnvelope {
+    let event = serde_json::from_value(json!({
+        "type": "agent.toolCall.invoked",
+        "payload": { "sessionId": session_id, "runId": run_id, "toolName": "Read" },
+    }))
+    .expect("the test writes a agent.toolCall.invoked event");
+    test_envelope(*session_id, &event)
+}
+
+/// A completed `agent.toolCall.completed` call of `session_id` in the run `run_id` naming two
+/// patched files, with its file list as its body.
+fn patch_bearing_completion(
+    session_id: &SessionId,
+    run_id: &str,
+    second_file: serde_json::Value,
+) -> (UnsequencedEventEnvelope, EventLogAppendOptions) {
+    let event = serde_json::from_value(json!({
+        "type": "agent.toolCall.completed",
+        "payload": {
+            "sessionId": session_id,
+            "runId": run_id,
+            "toolName": "edit",
+            "toolCallId": "call-1",
+            "omittedPatches": [
+                { "path": "/repo/a.rs", "size": 2 },
+                { "path": "/repo/b.rs", "size": 0 },
+            ],
+        },
+    }))
+    .expect("the test writes a tool completion");
+    let body = json!({ "files": [
+        { "path": "/repo/a.rs", "patch": "@@", "additions": 0, "deletions": 0 },
+        second_file,
+    ] });
+    let options = EventLogAppendOptions {
+        content_body: Some(body.to_string()),
+        ..EventLogAppendOptions::default()
+    };
+    (test_envelope(*session_id, &event), options)
+}
+
+/// A statement that changes no row, refusing its write when `is_guarded` sets the one row it
+/// expects, and passing otherwise.
+fn statement_on_no_row(is_guarded: bool) -> WriteStatement {
+    WriteStatement {
+        sql: "UPDATE session_events SET type = type WHERE 0".into(),
+        bindings: StatementBindings::None,
+        expected_row_count: is_guarded.then_some(1),
+    }
+}
+
+/// A statement that reads `text` back as its one row.
+fn statement_reading(text: &str) -> WriteStatement {
+    WriteStatement {
+        sql: format!("SELECT '{text}'").into(),
+        bindings: StatementBindings::None,
+        expected_row_count: None,
+    }
 }

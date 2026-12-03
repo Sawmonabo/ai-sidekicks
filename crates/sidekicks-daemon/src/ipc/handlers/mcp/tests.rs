@@ -70,116 +70,6 @@ const QUIET: Duration = Duration::from_millis(250);
 /// How long a read the test expects waits before the test fails instead of hanging.
 const READ_BOUND: Duration = Duration::from_secs(10);
 
-/// Appends a finished sign-in to `server_name` to the sentinel session's log.
-async fn sign_in_completed(log: &EventLogService, server_name: &str) {
-    let completed = serde_json::from_value(json!({
-        "type": "mcp.server.signIn.completed",
-        "payload": {
-            "provider": "provider-a",
-            "scope": "user",
-            "serverName": server_name,
-            "outcome": "success",
-        },
-    }))
-    .expect("the test writes an mcp.server.signIn.completed event");
-    log.append(
-        test_envelope(*DAEMON_SCOPE_SENTINEL_SESSION_ID, &completed),
-        EventLogAppendOptions::default(),
-    )
-    .await
-    .expect("the append commits");
-}
-
-/// The `mcp.*` methods over `log`, `board`, and an inventory and the sign-ins the daemon's start
-/// builds for `providers` on `database`, their keychains in memory; no test here calls a mutation,
-/// a sign-in or a sign-out.
-async fn mcp_methods_over(
-    database: &TestDatabase,
-    log: &TestLog,
-    board: &Arc<McpNoticeBoard>,
-    providers: ProviderRegistry,
-) -> MethodRegistryBuilder {
-    let reads = Arc::new(DatabaseReadPool::new(
-        database.path(),
-        MCP_METHODS_READ_STATEMENT_CAPACITY,
-    ));
-    let store = McpBindingStore::new(Arc::clone(&log.writer), Arc::clone(&reads));
-    let (first_observations, drain) = open_first_observation_drain(store.clone()).await;
-    // The drain records each binding the tracker observes; it ends when the tracker drops.
-    tokio::spawn(drain);
-    let providers = Arc::new(providers);
-    let projects = Arc::new(ProjectRecords::new(
-        Arc::clone(&reads),
-        Arc::new(ProjectSessionActivityReader::new(&StoredPlanHolds)),
-    ));
-    let inventory = Arc::new(McpInventoryService::new(McpInventorySources {
-        providers: Arc::clone(&providers),
-        reads: Arc::clone(&reads),
-        projects: Arc::clone(&projects),
-        store,
-        tracker: Arc::new(McpServerStatusTracker::new(
-            Arc::clone(board),
-            first_observations,
-        )),
-        attribution: Arc::new(McpAttributionTable::default()),
-        probe_gate: Arc::new(McpMachineProbeGate::default()),
-    }));
-    let secret_items = SecretItems::new(SecretItemsStart {
-        data_folder: database
-            .path()
-            .parent()
-            .expect("the test database sits in a folder")
-            .to_path_buf(),
-        runs_while_logged_out: false,
-        access: TestStoreAccess::new(CredentialStore::in_memory()) as _,
-        call_timeout: READ_BOUND,
-    })
-    .expect("the system gives random bytes");
-    let accounts = Arc::new(PortRegistration::new("provider accounts"));
-    let settings: Arc<dyn MachineSettingsReader> =
-        Arc::new(FixedMachineSettings(MachineSettings::default()));
-    let appender = Arc::new(SessionEventAppender::new(
-        Arc::clone(&log.service),
-        SESSION_EVENT_VERSION.clone(),
-    ));
-    let sign_ins = build_sign_ins(&McpSignInStart {
-        providers: &providers,
-        inventory: &inventory,
-        board,
-        provider_accounts: &accounts,
-        settings: &settings,
-        projects: &projects,
-        secret_items: &secret_items,
-        writer: &log.writer,
-        reads: &reads,
-        appender: &appender,
-    })
-    .expect("the sign-ins' pools build");
-    let mut builder = MethodRegistryBuilder::new();
-    register_mcp_methods(
-        &mut builder,
-        McpMethodSources {
-            log: Arc::clone(&log.service),
-            board: Arc::clone(board),
-            inventory,
-            mutations: sign_ins.mutations,
-            sign_ins: sign_ins.commands,
-        },
-    )
-    .expect("the methods register");
-    builder
-}
-
-/// The next emission, as JSON; fails the test when none comes within `READ_BOUND`.
-async fn next_json(feed: &mut Box<dyn EncodedFeed>, gate: &CreditGate) -> Value {
-    let value = tokio::time::timeout(READ_BOUND, feed.next(gate))
-        .await
-        .expect("an emission comes in time")
-        .expect("the stream reads")
-        .expect("the stream goes on");
-    serde_json::from_slice(&value.json).expect("the emission is JSON")
-}
-
 // A notice sent the moment the acknowledgment is in hand, before any read of the stream, is read,
 // so nothing falls between the subscribe call and a first list; the log is followed from its head.
 #[tokio::test]
@@ -239,43 +129,6 @@ async fn the_stream_reads_what_is_sent_after_the_acknowledgment_and_nothing_stor
         tokio::time::timeout(QUIET, feed.next(&gate)).await.is_err(),
         "the event stored before the call is not read"
     );
-}
-
-/// A declaration the driver reads of `binding`, switched off by the provider's own list at
-/// `switched_off_at`, its switch kept in the store.
-fn declaration_of(
-    binding: McpServerBindingRef,
-    switched_off_at: &PlacedPath,
-) -> McpServerDeclaration {
-    McpServerDeclaration {
-        binding,
-        config: McpServerConfigView::Stdio {
-            command: "server".to_owned(),
-            args: None,
-            env_var_names: None,
-            enabled: None,
-            required: None,
-            startup_timeout_sec: None,
-            tool_timeout_sec: None,
-        },
-        superseded_in: Vec::new(),
-        disabled_in: vec![McpOverrideOrigin::Placed(switched_off_at.clone())],
-        is_read_only: false,
-        sign_in_settings: None,
-        is_switch_kept_by_daemon: true,
-        tool_defaults: McpServerToolDefaults::with_approval_mode(McpApprovalMode::Prompt),
-        organization_managed: None,
-    }
-}
-
-/// The binding of `scope` named `server_name` under `scope_ref` for `provider`.
-fn binding_of(provider: &ProviderId, scope: &str, scope_ref: &str, server_name: &str) -> Value {
-    json!({
-        "provider": provider.as_str(),
-        "scope": scope,
-        "scopeRef": scope_ref,
-        "serverName": server_name,
-    })
 }
 
 // With the binding store failing, every row reads the store-unavailable arm: no tools and no
@@ -388,4 +241,151 @@ async fn a_failing_store_leaves_its_rows_out_of_the_list_and_an_unknown_binding_
         panic!("mcp.server.read of an unknown binding is refused");
     };
     assert_eq!(refusal.code, RefusalCode::McpServerNotFound);
+}
+
+/// Appends a finished sign-in to `server_name` to the sentinel session's log.
+async fn sign_in_completed(log: &EventLogService, server_name: &str) {
+    let completed = serde_json::from_value(json!({
+        "type": "mcp.server.signIn.completed",
+        "payload": {
+            "provider": "provider-a",
+            "scope": "user",
+            "serverName": server_name,
+            "outcome": "success",
+        },
+    }))
+    .expect("the test writes an mcp.server.signIn.completed event");
+    log.append(
+        test_envelope(*DAEMON_SCOPE_SENTINEL_SESSION_ID, &completed),
+        EventLogAppendOptions::default(),
+    )
+    .await
+    .expect("the append commits");
+}
+
+/// The `mcp.*` methods over `log`, `board`, and an inventory and the sign-ins the daemon's start
+/// builds for `providers` on `database`, their keychains in memory; no test here calls a mutation,
+/// a sign-in or a sign-out.
+async fn mcp_methods_over(
+    database: &TestDatabase,
+    log: &TestLog,
+    board: &Arc<McpNoticeBoard>,
+    providers: ProviderRegistry,
+) -> MethodRegistryBuilder {
+    let reads = Arc::new(DatabaseReadPool::new(
+        database.path(),
+        MCP_METHODS_READ_STATEMENT_CAPACITY,
+    ));
+    let store = McpBindingStore::new(Arc::clone(&log.writer), Arc::clone(&reads));
+    let (first_observations, drain) = open_first_observation_drain(store.clone()).await;
+    // The drain records each binding the tracker observes; it ends when the tracker drops.
+    tokio::spawn(drain);
+    let providers = Arc::new(providers);
+    let projects = Arc::new(ProjectRecords::new(
+        Arc::clone(&reads),
+        Arc::new(ProjectSessionActivityReader::new(&StoredPlanHolds)),
+    ));
+    let inventory = Arc::new(McpInventoryService::new(McpInventorySources {
+        providers: Arc::clone(&providers),
+        reads: Arc::clone(&reads),
+        projects: Arc::clone(&projects),
+        store,
+        tracker: Arc::new(McpServerStatusTracker::new(
+            Arc::clone(board),
+            first_observations,
+        )),
+        attribution: Arc::new(McpAttributionTable::default()),
+        probe_gate: Arc::new(McpMachineProbeGate::default()),
+    }));
+    let secret_items = SecretItems::new(SecretItemsStart {
+        data_folder: database
+            .path()
+            .parent()
+            .expect("the test database sits in a folder")
+            .to_path_buf(),
+        runs_while_logged_out: false,
+        access: TestStoreAccess::new(CredentialStore::in_memory()) as _,
+        call_timeout: READ_BOUND,
+    })
+    .expect("the system gives random bytes");
+    let accounts = Arc::new(PortRegistration::new("provider accounts"));
+    let settings: Arc<dyn MachineSettingsReader> =
+        Arc::new(FixedMachineSettings(MachineSettings::default()));
+    let appender = Arc::new(SessionEventAppender::new(
+        Arc::clone(&log.service),
+        SESSION_EVENT_VERSION.clone(),
+    ));
+    let sign_ins = build_sign_ins(&McpSignInStart {
+        providers: &providers,
+        inventory: &inventory,
+        board,
+        provider_accounts: &accounts,
+        settings: &settings,
+        projects: &projects,
+        secret_items: &secret_items,
+        writer: &log.writer,
+        reads: &reads,
+        appender: &appender,
+    })
+    .expect("the sign-ins' pools build");
+    let mut builder = MethodRegistryBuilder::new();
+    register_mcp_methods(
+        &mut builder,
+        McpMethodSources {
+            log: Arc::clone(&log.service),
+            board: Arc::clone(board),
+            inventory,
+            mutations: sign_ins.mutations,
+            sign_ins: sign_ins.commands,
+        },
+    )
+    .expect("the methods register");
+    builder
+}
+
+/// The next emission, as JSON; fails the test when none comes within `READ_BOUND`.
+async fn next_json(feed: &mut Box<dyn EncodedFeed>, gate: &CreditGate) -> Value {
+    let value = tokio::time::timeout(READ_BOUND, feed.next(gate))
+        .await
+        .expect("an emission comes in time")
+        .expect("the stream reads")
+        .expect("the stream goes on");
+    serde_json::from_slice(&value.json).expect("the emission is JSON")
+}
+
+/// A declaration the driver reads of `binding`, switched off by the provider's own list at
+/// `switched_off_at`, its switch kept in the store.
+fn declaration_of(
+    binding: McpServerBindingRef,
+    switched_off_at: &PlacedPath,
+) -> McpServerDeclaration {
+    McpServerDeclaration {
+        binding,
+        config: McpServerConfigView::Stdio {
+            command: "server".to_owned(),
+            args: None,
+            env_var_names: None,
+            enabled: None,
+            required: None,
+            startup_timeout_sec: None,
+            tool_timeout_sec: None,
+        },
+        superseded_in: Vec::new(),
+        disabled_in: vec![McpOverrideOrigin::Placed(switched_off_at.clone())],
+        is_read_only: false,
+        sign_in_settings: None,
+        is_switch_kept_by_daemon: true,
+        tool_defaults: McpServerToolDefaults::with_approval_mode(McpApprovalMode::Prompt),
+        organization_managed: None,
+    }
+}
+
+/// The binding of `scope` named `server_name` under `scope_ref` for `provider`.
+fn binding_of(provider: &ProviderId, scope: &str, scope_ref: &str, server_name: &str) -> Value {
+    json!({
+        "provider": provider.as_str(),
+        "scope": scope,
+        "scopeRef": scope_ref,
+        "serverName": server_name,
+    })
 }

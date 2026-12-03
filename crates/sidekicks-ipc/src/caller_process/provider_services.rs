@@ -31,6 +31,17 @@ pub struct ProviderServiceProcesses {
     holds: HoldCounts,
 }
 
+/// One held connection's serving process, counted until this drops.
+#[must_use = "the process is held only while the hold lives"]
+pub struct ProviderServiceHold {
+    /// The counts this hold is one of.
+    holds: HoldCounts,
+    /// The process this hold counts.
+    process_id: u32,
+    /// The serving process's record, `None` where the system could not read it.
+    serving_process: Option<ProcessRecord>,
+}
+
 impl ProviderServiceProcesses {
     /// Holds the process serving the dialed `stream` until the returned hold drops, handing the
     /// stream back beside it, with the process's record where the system reads one. The system
@@ -83,17 +94,6 @@ impl ProviderServiceProcesses {
     pub(crate) fn is_holding_any(&self) -> bool {
         !lock(&self.holds).is_empty()
     }
-}
-
-/// One held connection's serving process, counted until this drops.
-#[must_use = "the process is held only while the hold lives"]
-pub struct ProviderServiceHold {
-    /// The counts this hold is one of.
-    holds: HoldCounts,
-    /// The process this hold counts.
-    process_id: u32,
-    /// The serving process's record, `None` where the system could not read it.
-    serving_process: Option<ProcessRecord>,
 }
 
 impl ProviderServiceHold {

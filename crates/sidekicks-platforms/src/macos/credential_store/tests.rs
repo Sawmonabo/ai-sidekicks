@@ -11,16 +11,6 @@ const SERVICE: &str = "ai-sidekicks-workflow-secrets-1a2b3c4d";
 // The test whose body is the keychain tool's stand-in.
 const STAND_IN_TEST: &str = "the_keychain_tool_stand_in";
 
-// A stand-in keychain answering as `switches` say, and the store over it.
-fn stand_in_store(switches: &[&str]) -> (StandInKeychain, CredentialStore) {
-    let keychain =
-        StandInKeychain::new(&harness_test_name(module_path!(), STAND_IN_TEST), switches);
-    let store = keychain
-        .credential_store()
-        .expect("macOS keeps the store in the keychain");
-    (keychain, store)
-}
-
 /// Every write sends its value only on the tool's standard input, one `security -i` line, a value
 /// larger than one entry as pieces: no call's words hold the value or its hex. An item already
 /// there is updated in place, and each value reads back whole. Mutations: the value as an
@@ -94,4 +84,14 @@ fn a_locked_keychain_reads_locked() {
 #[ignore = "run only as the keychain tool's stand-in, through the script a store test writes"]
 fn the_keychain_tool_stand_in() {
     run_keychain_tool_stand_in();
+}
+
+// A stand-in keychain answering as `switches` say, and the store over it.
+fn stand_in_store(switches: &[&str]) -> (StandInKeychain, CredentialStore) {
+    let keychain =
+        StandInKeychain::new(&harness_test_name(module_path!(), STAND_IN_TEST), switches);
+    let store = keychain
+        .credential_store()
+        .expect("macOS keeps the store in the keychain");
+    (keychain, store)
 }

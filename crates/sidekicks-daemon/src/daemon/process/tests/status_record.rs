@@ -8,15 +8,6 @@ use tokio_util::sync::CancellationToken;
 use super::TestHome;
 use crate::daemon::process::stop::{DaemonStopFailure, DaemonStopReason};
 
-// The status file `home`'s daemon wrote, `None` where there is none.
-fn read_status(home: &TestHome) -> Option<ServiceStatusFile> {
-    match std::fs::read(&home.run_folder.status_path) {
-        Ok(bytes) => Some(serde_json::from_slice(&bytes).expect("the status file parses")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => panic!("the status file could not be read: {error}"),
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_stop_leaves_its_refusal_for_the_next_status_read() {
     if !CAN_BIND_A_SOCKET_LISTENER {
@@ -49,4 +40,13 @@ async fn a_failed_stop_leaves_its_refusal_for_the_next_status_read() {
             DaemonCannotStop::StopIntent {}
         ))
     );
+}
+
+// The status file `home`'s daemon wrote, `None` where there is none.
+fn read_status(home: &TestHome) -> Option<ServiceStatusFile> {
+    match std::fs::read(&home.run_folder.status_path) {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes).expect("the status file parses")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => panic!("the status file could not be read: {error}"),
+    }
 }

@@ -243,6 +243,15 @@ enum EventKindDisposition {
     Discard,
 }
 
+/// The session event a normalizer row emits: its category and its registered type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdoptedEventTarget {
+    /// The event's category, the one its type belongs to.
+    pub(crate) category: EventCategory,
+    /// The event's type.
+    pub(crate) event_type: SessionEventType,
+}
+
 impl NormalizedEventKind {
     #[expect(
         clippy::match_same_arms,
@@ -307,15 +316,6 @@ impl NormalizedEventKind {
             Self::Thinking => Adopt(SessionEventType::AgentThinkingUpdated),
         }
     }
-}
-
-/// The session event a normalizer row emits: its category and its registered type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AdoptedEventTarget {
-    /// The event's category, the one its type belongs to.
-    pub(crate) category: EventCategory,
-    /// The event's type.
-    pub(crate) event_type: SessionEventType,
 }
 
 /// The target the table adopts `kind` onto, for a normalizer row that names that kind; `None` for

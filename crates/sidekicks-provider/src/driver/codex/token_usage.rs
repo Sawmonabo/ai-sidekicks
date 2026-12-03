@@ -39,19 +39,6 @@ struct TokenCounts {
     total_tokens: Option<u64>,
 }
 
-impl From<TokenCounts> for UsageAxisCounts {
-    fn from(counts: TokenCounts) -> Self {
-        Self {
-            input: counts.input_tokens,
-            cached_input: counts.cached_input_tokens,
-            cache_write_input: counts.cache_write_input_tokens,
-            output: counts.output_tokens,
-            reasoning_output: counts.reasoning_output_tokens,
-            total: counts.total_tokens,
-        }
-    }
-}
-
 /// The cumulative reading a `thread/tokenUsage/updated` frame's `params` carry, or `None` when it
 /// names no conversation or carries no cumulative counts.
 pub(crate) fn read_codex_token_usage(params: &RawValue) -> Option<CumulativeUsageReading> {
@@ -65,4 +52,17 @@ pub(crate) fn read_codex_token_usage(params: &RawValue) -> Option<CumulativeUsag
         declared_per_turn: usage.last.map(UsageAxisCounts::from),
         request: UsageRequestFacts::default(),
     })
+}
+
+impl From<TokenCounts> for UsageAxisCounts {
+    fn from(counts: TokenCounts) -> Self {
+        Self {
+            input: counts.input_tokens,
+            cached_input: counts.cached_input_tokens,
+            cache_write_input: counts.cache_write_input_tokens,
+            output: counts.output_tokens,
+            reasoning_output: counts.reasoning_output_tokens,
+            total: counts.total_tokens,
+        }
+    }
 }

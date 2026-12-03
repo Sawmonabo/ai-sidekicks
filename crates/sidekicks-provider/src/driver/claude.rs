@@ -142,18 +142,6 @@ mod written_names;
 
 pub(super) use self::descriptor::DESCRIPTOR;
 
-/// Builds the Claude Code driver over the shared services; it stores handles and does no I/O.
-pub(super) fn build(services: &DriverServices) -> Arc<dyn ProviderDriver> {
-    Arc::new(ClaudeDriver::new(services))
-}
-
-/// Builds Claude Code's helper-mode account legs over `services`; they hold handles and do no I/O.
-pub(super) fn helper_mode_account_legs(
-    services: &HelperModeServices,
-) -> Arc<dyn HelperModeAccountLegs> {
-    Arc::new(account::helper_mode::ClaudeHelperModeLegs::new(services))
-}
-
 /// Claude Code takes a message at once into its own queue, reads a priority one at its turn's next
 /// step, can give back one it has not read, and keeps one past the run for a turn of its own.
 const CLAUDE_MESSAGE_HANDING: MessageHanding = MessageHanding {
@@ -168,6 +156,18 @@ const CLAUDE_TOOL_USE_ID_META_KEY: &str = "claudecode/toolUseId";
 
 /// What a retry on a faster model answers on Claude Code, which holds no turn for a safety check.
 const NO_HELD_TURN_REASON: &str = "Claude Code holds no turn for a safety check.";
+
+/// Builds the Claude Code driver over the shared services; it stores handles and does no I/O.
+pub(super) fn build(services: &DriverServices) -> Arc<dyn ProviderDriver> {
+    Arc::new(ClaudeDriver::new(services))
+}
+
+/// Builds Claude Code's helper-mode account legs over `services`; they hold handles and do no I/O.
+pub(super) fn helper_mode_account_legs(
+    services: &HelperModeServices,
+) -> Arc<dyn HelperModeAccountLegs> {
+    Arc::new(account::helper_mode::ClaudeHelperModeLegs::new(services))
+}
 
 impl ProviderDriver for ClaudeDriver {
     fn request_pricer(&self) -> Option<Arc<dyn RequestPricer>> {

@@ -53,47 +53,6 @@ pub(crate) enum ExitCode {
     BrokenPipe,
 }
 
-impl ExitCode {
-    /// The code's number.
-    pub(crate) const fn code(self) -> u8 {
-        match self {
-            Self::Success => 0,
-            Self::Unhealthy => 1,
-            Self::Usage => 64,
-            Self::DataError => 65,
-            Self::NoInput => 66,
-            Self::Unavailable => 69,
-            Self::Software => 70,
-            Self::CannotCreate => 73,
-            Self::TemporaryFailure => 75,
-            Self::NoPermission => 77,
-            Self::Configuration => 78,
-            Self::BrokenPipe => 141,
-        }
-    }
-
-    /// How a run of this program as another account ended, from its `status`: its own exit code,
-    /// [`ExitCode::Software`] for a number this program never exits with or another signal's end.
-    /// Fails with `ClientError::Canceled` for a run a Ctrl-C ended, so this run ends the same way.
-    pub(crate) fn of_program_run(status: ExitStatus) -> anyhow::Result<Self> {
-        let exit = read_child_exit(&status, None);
-        if exit.signal_name.as_deref() == Some("SIGINT") {
-            return Err(ClientError::Canceled.into());
-        }
-        Ok(Self::VARIANTS
-            .iter()
-            .copied()
-            .find(|code| exit.signal_name.is_none() && i64::from(code.code()) == exit.exit_code)
-            .unwrap_or(Self::Software))
-    }
-}
-
-impl From<ExitCode> for std::process::ExitCode {
-    fn from(code: ExitCode) -> Self {
-        Self::from(code.code())
-    }
-}
-
 /// How a run of the command line ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProcessEnding {
@@ -303,6 +262,47 @@ pub(crate) enum CommandFailure {
     },
 }
 
+impl ExitCode {
+    /// The code's number.
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Success => 0,
+            Self::Unhealthy => 1,
+            Self::Usage => 64,
+            Self::DataError => 65,
+            Self::NoInput => 66,
+            Self::Unavailable => 69,
+            Self::Software => 70,
+            Self::CannotCreate => 73,
+            Self::TemporaryFailure => 75,
+            Self::NoPermission => 77,
+            Self::Configuration => 78,
+            Self::BrokenPipe => 141,
+        }
+    }
+
+    /// How a run of this program as another account ended, from its `status`: its own exit code,
+    /// [`ExitCode::Software`] for a number this program never exits with or another signal's end.
+    /// Fails with `ClientError::Canceled` for a run a Ctrl-C ended, so this run ends the same way.
+    pub(crate) fn of_program_run(status: ExitStatus) -> anyhow::Result<Self> {
+        let exit = read_child_exit(&status, None);
+        if exit.signal_name.as_deref() == Some("SIGINT") {
+            return Err(ClientError::Canceled.into());
+        }
+        Ok(Self::VARIANTS
+            .iter()
+            .copied()
+            .find(|code| exit.signal_name.is_none() && i64::from(code.code()) == exit.exit_code)
+            .unwrap_or(Self::Software))
+    }
+}
+
+impl From<ExitCode> for std::process::ExitCode {
+    fn from(code: ExitCode) -> Self {
+        Self::from(code.code())
+    }
+}
+
 impl CommandFailure {
     /// The exit code the failure ends the run with.
     const fn exit_code(&self) -> ExitCode {
@@ -332,18 +332,6 @@ impl CommandFailure {
             | Self::SystemServiceRestartNeedsRoot => ExitCode::NoPermission,
             Self::SystemServiceKept(cause) => cause.exit_code(),
         }
-    }
-}
-
-/// The started daemon's exit, then the status file's title and line under it where it has them.
-fn describe_daemon_exit(exit: &ChildExit, cannot_start: Option<&DaemonCannotStart>) -> String {
-    let line = format!(
-        "The background service ended as it started, {}",
-        describe_child_ending(exit)
-    );
-    match cannot_start {
-        Some(cannot_start) => format!("{line}\n{}", describe_cannot_start(cannot_start).trim_end()),
-        None => line,
     }
 }
 
@@ -381,6 +369,17 @@ pub(crate) fn exit_code_for_failure(
         }
     }
     Ok(ProcessEnding::Exit(ExitCode::Software))
+}
+/// The started daemon's exit, then the status file's title and line under it where it has them.
+fn describe_daemon_exit(exit: &ChildExit, cannot_start: Option<&DaemonCannotStart>) -> String {
+    let line = format!(
+        "The background service ended as it started, {}",
+        describe_child_ending(exit)
+    );
+    match cannot_start {
+        Some(cannot_start) => format!("{line}\n{}", describe_cannot_start(cannot_start).trim_end()),
+        None => line,
+    }
 }
 
 fn exit_code_for_client_error(error: &ClientError) -> Result<ProcessEnding, UnmappedExitCodeError> {

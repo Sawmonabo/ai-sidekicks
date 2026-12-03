@@ -92,6 +92,9 @@ pub(crate) struct RepairingSocketDeps<'a> {
     pub(crate) stop: &'a CancellationToken,
 }
 
+// Logs the listener's and each connection's failures; a connection's end needs nothing more.
+struct RepairingSocketHooks;
+
 /// Finishes a replacement a crash cut short and, when a run recorded damage, repairs the file
 /// while the run folder's socket answers that the daemon is repairing. Logs each file the repair
 /// could not remove, and a repair that failed with only what the repair has not logged already.
@@ -125,6 +128,22 @@ pub(crate) async fn repair_database_file_while_answering(
     // Read once the socket is gone, so no stop asked over it comes after.
     let asked = *lock(&asked_stop);
     repair_end(repaired, repair_stop.is_cancelled(), asked)
+}
+
+impl SupervisionHooks for RepairingSocketHooks {
+    fn on_disconnect(&self, _transport: TransportId, _reason: SupervisionDisconnectReason) {}
+
+    fn on_error(&self, transport: TransportId, error: &(dyn Error + 'static)) {
+        tracing::warn!(
+            transport = transport.0,
+            error,
+            "a connection to the repairing socket failed"
+        );
+    }
+
+    fn on_listener_error(&self, error: &(dyn Error + 'static)) {
+        tracing::warn!(error, "the repairing socket's listener failed");
+    }
 }
 
 // How the repair ended, once its socket is gone: a stop asked over the socket at any point, after
@@ -244,25 +263,6 @@ fn log_leftovers(leftovers: &[LeftoverFile]) {
 
 fn log_leftover_failures<Failure>(failures: &CleanupFailures<Failure, LeftoverFile>) {
     log_leftovers(failures.cleanup_failures());
-}
-
-// Logs the listener's and each connection's failures; a connection's end needs nothing more.
-struct RepairingSocketHooks;
-
-impl SupervisionHooks for RepairingSocketHooks {
-    fn on_disconnect(&self, _transport: TransportId, _reason: SupervisionDisconnectReason) {}
-
-    fn on_error(&self, transport: TransportId, error: &(dyn Error + 'static)) {
-        tracing::warn!(
-            transport = transport.0,
-            error,
-            "a connection to the repairing socket failed"
-        );
-    }
-
-    fn on_listener_error(&self, error: &(dyn Error + 'static)) {
-        tracing::warn!(error, "the repairing socket's listener failed");
-    }
 }
 
 #[cfg(test)]

@@ -37,16 +37,6 @@ impl GroupMembership {
         GroupMembership::from_members(members)
     }
 
-    fn from_members(members: HashMap<u64, Vec<u64>>) -> GroupMembership {
-        let mut groups: HashMap<u64, Vec<u64>> = HashMap::new();
-        for (group, sessions) in &members {
-            for session in sessions {
-                groups.entry(*session).or_default().push(*group);
-            }
-        }
-        GroupMembership { members, groups }
-    }
-
     /// The group's member sessions in order; none for a group the membership does not hold.
     pub(crate) fn members_of(&self, group: u64) -> &[u64] {
         self.members.get(&group).map_or(&[], Vec::as_slice)
@@ -55,5 +45,15 @@ impl GroupMembership {
     /// The groups a session belongs to.
     pub(crate) fn groups_of(&self, session: u64) -> &[u64] {
         self.groups.get(&session).map_or(&[], Vec::as_slice)
+    }
+
+    fn from_members(members: HashMap<u64, Vec<u64>>) -> GroupMembership {
+        let mut groups: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (group, sessions) in &members {
+            for session in sessions {
+                groups.entry(*session).or_default().push(*group);
+            }
+        }
+        GroupMembership { members, groups }
     }
 }

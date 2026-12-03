@@ -84,6 +84,69 @@ pub(crate) struct ScriptedAccounts {
     accounts: Mutex<HashMap<ProviderAccountId, (ProviderAccountFolders, Option<ProviderAuthMode>)>>,
 }
 
+// Every session runs in one folder, and every account on its registered folders, else on the
+// folders given, and is the current one.
+struct FolderContexts {
+    work: PathBuf,
+    account_folders: ProviderAccountFolders,
+    accounts: Arc<ScriptedAccounts>,
+}
+
+/// Each relaunch the driver reported, with the binding it resumed on, `None` for one that failed,
+/// each binding it had opened before its resume and each it asked legs alone for, answered with
+/// the status sink a test sets; every opening is refused once a test sets `is_open_refused`, and
+/// every report once it sets `is_relaunch_refused`.
+#[derive(Default)]
+pub(crate) struct RecordedRelaunches {
+    taken: Mutex<Vec<(SessionId, Option<RuntimeBindingId>)>>,
+    opened: Mutex<Vec<(SessionId, RuntimeBindingId)>>,
+    legs_opened: Mutex<Vec<(SessionId, RuntimeBindingId)>>,
+    reported: Notify,
+    /// The status sink each opening answers in its function legs; none until a test sets one.
+    pub(crate) status_sink: Mutex<Option<McpServerStatusProducer>>,
+    /// Whether each opening is refused.
+    pub(crate) is_open_refused: AtomicBool,
+    /// Whether each report is refused, after it is kept.
+    pub(crate) is_relaunch_refused: AtomicBool,
+}
+
+/// The Claude driver over the daemon's shared services, every process scripted, its session pieces
+/// composed over a recording run engine, in a home and a working folder of its own. Built inside a
+/// Tokio runtime, since the spawner thread starts on it.
+pub(crate) struct ScriptedDriver {
+    /// The driver.
+    pub(crate) driver: Arc<ClaudeDriver>,
+    /// Every process start it makes.
+    pub(crate) starts: Arc<ScriptedStarts>,
+    /// The run engine.
+    pub(crate) engine: Arc<RecordingRunEngine>,
+    /// The approval ports and the queue's intake of taken messages.
+    pub(crate) ports: Arc<RecordingPorts>,
+    /// The usage record.
+    pub(crate) usage: Arc<RecordingUsage>,
+    /// The staged files.
+    pub(crate) attachments: Arc<ScriptedAttachments>,
+    /// The relaunches it reported.
+    pub(crate) relaunches: Arc<RecordedRelaunches>,
+    /// The accounts its sessions run on.
+    pub(crate) accounts: Arc<ScriptedAccounts>,
+    /// The binding writes the driver made.
+    pub(crate) bindings: Arc<TakenBindingWrites>,
+    /// The shared services it was built over.
+    pub(crate) services: DriverServices,
+    /// The wall clock its scheduler runs on, set to the present at the build; a job set for an
+    /// instant falls due only once a test moves it there.
+    pub(crate) wall_clock: Arc<TestWallClock>,
+    /// The person's home.
+    pub(crate) home: PathBuf,
+    /// The folder every session runs in.
+    pub(crate) work: PathBuf,
+    /// The folder holding the home, the working folder and the data folder.
+    pub(crate) folder: TempDir,
+    /// The daemon's database.
+    pub(crate) database: TestDatabase,
+}
+
 impl ScriptedAccounts {
     /// Registers `provider_account_id` on `folders`, signing in as `auth_mode` reports.
     pub(crate) fn register(
@@ -94,14 +157,6 @@ impl ScriptedAccounts {
     ) {
         lock(&self.accounts).insert(provider_account_id, (folders, auth_mode));
     }
-}
-
-// Every session runs in one folder, and every account on its registered folders, else on the
-// folders given, and is the current one.
-struct FolderContexts {
-    work: PathBuf,
-    account_folders: ProviderAccountFolders,
-    accounts: Arc<ScriptedAccounts>,
 }
 
 impl SessionSpawnContextResolver for FolderContexts {
@@ -191,24 +246,6 @@ impl FolderContexts {
     }
 }
 
-/// Each relaunch the driver reported, with the binding it resumed on, `None` for one that failed,
-/// each binding it had opened before its resume and each it asked legs alone for, answered with
-/// the status sink a test sets; every opening is refused once a test sets `is_open_refused`, and
-/// every report once it sets `is_relaunch_refused`.
-#[derive(Default)]
-pub(crate) struct RecordedRelaunches {
-    taken: Mutex<Vec<(SessionId, Option<RuntimeBindingId>)>>,
-    opened: Mutex<Vec<(SessionId, RuntimeBindingId)>>,
-    legs_opened: Mutex<Vec<(SessionId, RuntimeBindingId)>>,
-    reported: Notify,
-    /// The status sink each opening answers in its function legs; none until a test sets one.
-    pub(crate) status_sink: Mutex<Option<McpServerStatusProducer>>,
-    /// Whether each opening is refused.
-    pub(crate) is_open_refused: AtomicBool,
-    /// Whether each report is refused, after it is kept.
-    pub(crate) is_relaunch_refused: AtomicBool,
-}
-
 impl RecordedRelaunches {
     /// The bindings opened so far, in the order the driver opened them.
     pub(crate) fn opened(&self) -> Vec<(SessionId, RuntimeBindingId)> {
@@ -286,43 +323,6 @@ impl SessionRelaunchListener for RecordedRelaunches {
     }
 }
 
-/// The Claude driver over the daemon's shared services, every process scripted, its session pieces
-/// composed over a recording run engine, in a home and a working folder of its own. Built inside a
-/// Tokio runtime, since the spawner thread starts on it.
-pub(crate) struct ScriptedDriver {
-    /// The driver.
-    pub(crate) driver: Arc<ClaudeDriver>,
-    /// Every process start it makes.
-    pub(crate) starts: Arc<ScriptedStarts>,
-    /// The run engine.
-    pub(crate) engine: Arc<RecordingRunEngine>,
-    /// The approval ports and the queue's intake of taken messages.
-    pub(crate) ports: Arc<RecordingPorts>,
-    /// The usage record.
-    pub(crate) usage: Arc<RecordingUsage>,
-    /// The staged files.
-    pub(crate) attachments: Arc<ScriptedAttachments>,
-    /// The relaunches it reported.
-    pub(crate) relaunches: Arc<RecordedRelaunches>,
-    /// The accounts its sessions run on.
-    pub(crate) accounts: Arc<ScriptedAccounts>,
-    /// The binding writes the driver made.
-    pub(crate) bindings: Arc<TakenBindingWrites>,
-    /// The shared services it was built over.
-    pub(crate) services: DriverServices,
-    /// The wall clock its scheduler runs on, set to the present at the build; a job set for an
-    /// instant falls due only once a test moves it there.
-    pub(crate) wall_clock: Arc<TestWallClock>,
-    /// The person's home.
-    pub(crate) home: PathBuf,
-    /// The folder every session runs in.
-    pub(crate) work: PathBuf,
-    /// The folder holding the home, the working folder and the data folder.
-    pub(crate) folder: TempDir,
-    /// The daemon's database.
-    pub(crate) database: TestDatabase,
-}
-
 /// A command sandbox check that answers the sandbox cannot start, on every system.
 #[expect(
     clippy::unnecessary_wraps,
@@ -344,7 +344,8 @@ impl ScriptedDriver {
         Self::with_account_folders_and_sandbox_check(None, sandbox_cannot_run)
     }
 
-    /// Records running commands and installs the real helper links where Claude Code uses a channel.
+    /// Records running commands and installs the real helper links where Claude Code uses
+    /// a channel.
     pub(crate) fn register_running_commands(&self) {
         if RUNS_COMMAND_WRAPPER {
             drop(link_command_helpers(&program_link_folder(

@@ -41,8 +41,6 @@ const FISH_SCRIPT: &str = include_str!(concat!(
     "sidekicks-shell-marks.fish"
 ));
 
-/// Sixteen random bytes, written as hex so the nonce is a plain option value in a mark.
-const NONCE_BYTE_COUNT: usize = 16;
 /// The folder of the startup folder each shell's nonce file is written in.
 const NONCE_FOLDER_NAME: &str = "shell-nonces";
 
@@ -117,6 +115,9 @@ pub fn prepare_shell_startup_folders(
 pub(crate) async fn mint_mark_nonce(
     folders: &ShellStartupFolders,
 ) -> Result<ShellMarkNonce, ShellStartupError> {
+    // Sixteen random bytes, written as hex so the nonce is a plain option value in a mark.
+    const NONCE_BYTE_COUNT: usize = 16;
+
     let nonce = random_hex(NONCE_BYTE_COUNT).map_err(ShellStartupError::Nonce)?;
     // A random name, so no file another start wrote is opened; the make refuses one that exists.
     let file_name = random_hex(NONCE_BYTE_COUNT).map_err(ShellStartupError::Nonce)?;
@@ -243,16 +244,6 @@ pub(crate) async fn prepare_shell_launch(
     })
 }
 
-// Writes one script, its folder made private first, unless it already holds the app's contents.
-async fn write_script(script_path: &Path, contents: &'static str) -> Result<(), ShellStartupError> {
-    if let Some(folder) = script_path.parent() {
-        create_startup_folder(folder).await?;
-    }
-    write_file_atomically_if_changed(script_path, contents.as_bytes(), RUN_FOLDER_FILE_MODE)
-        .await?;
-    Ok(())
-}
-
 /// Makes `folder` and any missing folder above it private to this account, off the runtime's
 /// workers. Fails with [`ShellStartupError::Folder`] when a folder cannot be made.
 pub(crate) async fn create_startup_folder(folder: &Path) -> Result<(), ShellStartupError> {
@@ -261,6 +252,16 @@ pub(crate) async fn create_startup_folder(folder: &Path) -> Result<(), ShellStar
         .await
         .map_err(ShellStartupError::Interrupted)?
         .map_err(ShellStartupError::Folder)
+}
+
+// Writes one script, its folder made private first, unless it already holds the app's contents.
+async fn write_script(script_path: &Path, contents: &'static str) -> Result<(), ShellStartupError> {
+    if let Some(folder) = script_path.parent() {
+        create_startup_folder(folder).await?;
+    }
+    write_file_atomically_if_changed(script_path, contents.as_bytes(), RUN_FOLDER_FILE_MODE)
+        .await?;
+    Ok(())
 }
 
 // `environment` with each pair replacing every pair its name names under the system's matching.

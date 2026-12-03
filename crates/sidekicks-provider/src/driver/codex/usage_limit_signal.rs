@@ -120,51 +120,6 @@ pub(crate) fn is_codex_hard_stop(update: &Value) -> bool {
             == Some(true)
 }
 
-/// A snapshot's `limitId`, or Codex's own `codex` when it names none.
-fn read_codex_limit_id(snapshot: &Map<String, Value>) -> String {
-    read_present_member(snapshot, "limitId")
-        .and_then(Value::as_str)
-        .unwrap_or(CODEX_DEFAULT_LIMIT_ID)
-        .to_owned()
-}
-
-/// Lays a snapshot over its limit's windows and the mark: a `null` or absent member leaves what
-/// was there.
-fn merge_codex_rate_limit_snapshot(
-    observation: &mut CodexRateLimitObservation,
-    limit_id: String,
-    snapshot: &Map<String, Value>,
-) {
-    let windows = observation
-        .windows_by_limit_id
-        .entry(limit_id.clone())
-        .or_default();
-    if let Some(primary) = read_present_member(snapshot, "primary") {
-        windows.primary = Some(primary.clone());
-    }
-    if let Some(secondary) = read_present_member(snapshot, "secondary") {
-        windows.secondary = Some(secondary.clone());
-    }
-    if let Some(reached_type) = read_present_member(snapshot, "rateLimitReachedType") {
-        observation.reached = Some(CodexRateLimitReached {
-            reached_type: reached_type.clone(),
-            limit_id,
-        });
-    }
-}
-
-/// The window's reset instant in seconds since the epoch, only when the provider marks the window
-/// spent (`usedPercent` at least 100). Any number is read, since `usedPercent` is a float in one
-/// of Codex's types and an integer in another.
-fn read_codex_spent_window_reset_epoch_seconds(window: Option<&Value>) -> Option<f64> {
-    let window = window?.as_object()?;
-    let used_percent = window.get("usedPercent")?.as_f64()?;
-    if used_percent < 100.0 {
-        return None;
-    }
-    window.get("resetsAt")?.as_f64()
-}
-
 /// `resetsAt` read as seconds since the epoch, as Codex documents it (read as milliseconds, every
 /// boundary would land decades early), cut to whole milliseconds. `None` outside the range a
 /// timestamp holds.
@@ -245,4 +200,49 @@ pub(crate) fn classify_codex_usage_limit_signal(
             .and_then(codex_epoch_seconds_to_wire_instant)
             .map(|resets_at| ProviderUsageLimitResetBoundary { resets_at }),
     })
+}
+
+/// A snapshot's `limitId`, or Codex's own `codex` when it names none.
+fn read_codex_limit_id(snapshot: &Map<String, Value>) -> String {
+    read_present_member(snapshot, "limitId")
+        .and_then(Value::as_str)
+        .unwrap_or(CODEX_DEFAULT_LIMIT_ID)
+        .to_owned()
+}
+
+/// Lays a snapshot over its limit's windows and the mark: a `null` or absent member leaves what
+/// was there.
+fn merge_codex_rate_limit_snapshot(
+    observation: &mut CodexRateLimitObservation,
+    limit_id: String,
+    snapshot: &Map<String, Value>,
+) {
+    let windows = observation
+        .windows_by_limit_id
+        .entry(limit_id.clone())
+        .or_default();
+    if let Some(primary) = read_present_member(snapshot, "primary") {
+        windows.primary = Some(primary.clone());
+    }
+    if let Some(secondary) = read_present_member(snapshot, "secondary") {
+        windows.secondary = Some(secondary.clone());
+    }
+    if let Some(reached_type) = read_present_member(snapshot, "rateLimitReachedType") {
+        observation.reached = Some(CodexRateLimitReached {
+            reached_type: reached_type.clone(),
+            limit_id,
+        });
+    }
+}
+
+/// The window's reset instant in seconds since the epoch, only when the provider marks the window
+/// spent (`usedPercent` at least 100). Any number is read, since `usedPercent` is a float in one
+/// of Codex's types and an integer in another.
+fn read_codex_spent_window_reset_epoch_seconds(window: Option<&Value>) -> Option<f64> {
+    let window = window?.as_object()?;
+    let used_percent = window.get("usedPercent")?.as_f64()?;
+    if used_percent < 100.0 {
+        return None;
+    }
+    window.get("resetsAt")?.as_f64()
 }

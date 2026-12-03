@@ -16,6 +16,13 @@ use crate::run::engine::RunEngine;
 use crate::run::engine::errors::RunEngineError;
 use crate::run::engine::live::LiveRuns;
 
+// One waiter's share of its run's wake; the last to leave takes the run's entry out of the map.
+struct RunningWaiter<'engine> {
+    live: &'engine Mutex<LiveRuns>,
+    run_id: RunId,
+    wake: Arc<Notify>,
+}
+
 impl RunEngine {
     /// Waits until `run_id` reads `running` or has ended, or until its waiters are woken for a
     /// question waiting for it that settled; the caller reads again what it waits on. Fails with
@@ -53,13 +60,6 @@ impl RunEngine {
             wake.notify_waiters();
         }
     }
-}
-
-// One waiter's share of its run's wake; the last to leave takes the run's entry out of the map.
-struct RunningWaiter<'engine> {
-    live: &'engine Mutex<LiveRuns>,
-    run_id: RunId,
-    wake: Arc<Notify>,
 }
 
 impl<'engine> RunningWaiter<'engine> {

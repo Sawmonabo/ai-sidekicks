@@ -50,13 +50,6 @@ use crate::test_inventory::open_test_inventory;
 const FAIL_COMMITS_SQL: &str = "CREATE TRIGGER fail_commits BEFORE UPDATE ON mcp_mutation_receipts
      BEGIN SELECT RAISE(ABORT, 'the test fails this commit'); END";
 
-/// The one entry every server's declaration holds in the scripted config.
-fn entry() -> McpServerEntry {
-    McpServerEntry::from_members(
-        serde_json::from_value(json!({ "command": "npx" })).expect("the entry is an object"),
-    )
-}
-
 /// What every server a scripted config declares is.
 pub(crate) enum ScriptedServer {
     /// A program the provider starts.
@@ -76,6 +69,17 @@ pub(crate) enum ScriptedServer {
 
 /// What a scripted write awaits before it is applied.
 pub(crate) type WriteHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// A mutation service over a fresh database and keychain, the table's first providers answered by
+/// a test's drivers in order, with the real inventory, binding store and receipts under it, and a
+/// feed reading the board its tracker and the service send on.
+pub(super) struct Fixture {
+    database: TestDatabase,
+    pub(super) service: McpMutationService,
+    notices: Box<dyn Feed<Emission = McpSubscribeEmission>>,
+    _data_folder: TempDir,
+    _platform_store: PlatformCredentialStore,
+}
 
 /// A driver over a config holding the `user` servers `declared`, each declared as `server` is,
 /// each write of which is answered `outcome` and is expected `writes` times; a write that is not
@@ -169,125 +173,6 @@ pub(crate) fn scripted_driver(
     driver
 }
 
-/// Answers `driver`'s every declarations read with the `user` servers `config` holds, each
-/// declared as `server` with its own switch, kept by the daemon where `is_switch_kept_by_daemon` is
-/// set.
-fn expect_declarations_read(
-    driver: &mut MockProviderDriver,
-    provider: &ProviderId,
-    config: Arc<Mutex<HashMap<String, Option<bool>>>>,
-    is_switch_kept_by_daemon: bool,
-    server: Arc<ScriptedServer>,
-) {
-    let provider = provider.clone();
-    driver.expect_read_mcp_servers().returning(move |_request| {
-        let declarations = lock(&config)
-            .iter()
-            .map(|(name, enabled)| {
-                declaration(&provider, name, *enabled, is_switch_kept_by_daemon, &server)
-            })
-            .collect();
-        Box::pin(ready(Ok(ProviderMcpServersReading {
-            declarations,
-            roots: Vec::new(),
-            is_machine_managed: false,
-            server_policy: McpServerPolicy::default(),
-            account_servers: Vec::new(),
-            probe_readings: Vec::new(),
-            failed_roots: Vec::new(),
-        })))
-    });
-}
-
-// Applies `write` to `config` unless `outcome` refuses it.
-fn apply_write(
-    config: &Mutex<HashMap<String, Option<bool>>>,
-    write: &McpServerWrite,
-    outcome: &McpServerWriteOutcome,
-) {
-    if !matches!(outcome, McpServerWriteOutcome::Refused(_)) {
-        let mut config = lock(config);
-        match write {
-            McpServerWrite::Upsert { binding, .. } => {
-                let binding = binding.binding();
-                let enabled = matches!(binding, McpServerBindingRef::Local { .. }).then_some(false);
-                config.insert(binding.server_name().as_str().to_owned(), enabled);
-            }
-            McpServerWrite::Remove { binding } => {
-                config.remove(binding.binding().server_name().as_str());
-            }
-            McpServerWrite::SetEnabled { binding, .. } => {
-                config
-                    .entry(binding.server_name().as_str().to_owned())
-                    .or_insert(None);
-            }
-        }
-    }
-}
-
-/// The `user` server `name`'s declaration as `server`, a program with the entry's command, with
-/// its own switch `enabled`, its switch kept by the daemon where `is_switch_kept_by_daemon` is set.
-fn declaration(
-    provider: &ProviderId,
-    name: &str,
-    enabled: Option<bool>,
-    is_switch_kept_by_daemon: bool,
-    server: &ScriptedServer,
-) -> McpServerDeclaration {
-    let config = match server {
-        ScriptedServer::Program => McpServerConfigView::Stdio {
-            command: "npx".to_owned(),
-            args: None,
-            env_var_names: None,
-            enabled,
-            required: None,
-            startup_timeout_sec: None,
-            tool_timeout_sec: None,
-        },
-        ScriptedServer::Remote { url, .. } => McpServerConfigView::Http {
-            url: url.clone(),
-            url_query_param_names: None,
-            header_names: None,
-            bearer_token_env_var: None,
-            env_http_headers: None,
-            oauth_scopes: None,
-            oauth_resource: None,
-            enabled,
-            required: None,
-            startup_timeout_sec: None,
-            tool_timeout_sec: None,
-        },
-    };
-    McpServerDeclaration {
-        binding: serde_json::from_value(user_binding(provider, name)).expect("a binding"),
-        config,
-        superseded_in: Vec::new(),
-        disabled_in: Vec::new(),
-        is_read_only: false,
-        sign_in_settings: None,
-        is_switch_kept_by_daemon,
-        tool_defaults: McpServerToolDefaults::with_approval_mode(McpApprovalMode::Auto),
-        organization_managed: None,
-    }
-}
-
-fn user_binding(provider: &ProviderId, name: &str) -> Value {
-    json!({ "scope": "user", "provider": provider.as_str(), "serverName": name })
-}
-
-/// An upsert of the `user` server `name` under `key`, declaring `command`.
-fn upsert(
-    provider: &ProviderId,
-    key: &ClientUuid,
-    name: &str,
-    command: &str,
-) -> McpServerUpsertRequest {
-    let mut request = user_binding(provider, name);
-    request["clientIdempotencyKey"] = json!(key.as_str());
-    request["config"] = json!({ "transport": "stdio", "command": command });
-    serde_json::from_value(request).expect("an upsert request")
-}
-
 /// A removal of the `user` server `name` under `key`.
 pub(crate) fn delete(
     provider: &ProviderId,
@@ -297,34 +182,6 @@ pub(crate) fn delete(
     let mut request = user_binding(provider, name);
     request["clientIdempotencyKey"] = json!(key.as_str());
     serde_json::from_value(request).expect("a delete request")
-}
-
-/// A switch-off of the `user` server `name` under `key`.
-fn switch_off(
-    provider: &ProviderId,
-    key: &ClientUuid,
-    name: &str,
-) -> McpServerEnabledUpdateRequest {
-    let mut request = user_binding(provider, name);
-    request["clientIdempotencyKey"] = json!(key.as_str());
-    request["enabled"] = json!(false);
-    serde_json::from_value(request).expect("a switch request")
-}
-
-/// The code a refused call answered, `None` where it was served.
-fn code<Response>(answer: &Result<Response, DomainError>) -> Option<RefusalCode> {
-    answer.as_ref().err().map(|refusal| refusal.code)
-}
-
-/// A mutation service over a fresh database and keychain, the table's first providers answered by
-/// a test's drivers in order, with the real inventory, binding store and receipts under it, and a
-/// feed reading the board its tracker and the service send on.
-pub(super) struct Fixture {
-    database: TestDatabase,
-    pub(super) service: McpMutationService,
-    notices: Box<dyn Feed<Emission = McpSubscribeEmission>>,
-    _data_folder: TempDir,
-    _platform_store: PlatformCredentialStore,
 }
 
 impl Fixture {
@@ -570,4 +427,147 @@ async fn a_removal_settled_at_the_start_commits_the_ports_rows() {
 
     assert_eq!(fixture.receipt_status(&key).as_deref(), Some("committed"));
     assert_eq!(fixture.count(markers), 1);
+}
+
+/// The one entry every server's declaration holds in the scripted config.
+fn entry() -> McpServerEntry {
+    McpServerEntry::from_members(
+        serde_json::from_value(json!({ "command": "npx" })).expect("the entry is an object"),
+    )
+}
+
+/// A switch-off of the `user` server `name` under `key`.
+fn switch_off(
+    provider: &ProviderId,
+    key: &ClientUuid,
+    name: &str,
+) -> McpServerEnabledUpdateRequest {
+    let mut request = user_binding(provider, name);
+    request["clientIdempotencyKey"] = json!(key.as_str());
+    request["enabled"] = json!(false);
+    serde_json::from_value(request).expect("a switch request")
+}
+
+/// The code a refused call answered, `None` where it was served.
+fn code<Response>(answer: &Result<Response, DomainError>) -> Option<RefusalCode> {
+    answer.as_ref().err().map(|refusal| refusal.code)
+}
+
+/// Answers `driver`'s every declarations read with the `user` servers `config` holds, each
+/// declared as `server` with its own switch, kept by the daemon where `is_switch_kept_by_daemon` is
+/// set.
+fn expect_declarations_read(
+    driver: &mut MockProviderDriver,
+    provider: &ProviderId,
+    config: Arc<Mutex<HashMap<String, Option<bool>>>>,
+    is_switch_kept_by_daemon: bool,
+    server: Arc<ScriptedServer>,
+) {
+    let provider = provider.clone();
+    driver.expect_read_mcp_servers().returning(move |_request| {
+        let declarations = lock(&config)
+            .iter()
+            .map(|(name, enabled)| {
+                declaration(&provider, name, *enabled, is_switch_kept_by_daemon, &server)
+            })
+            .collect();
+        Box::pin(ready(Ok(ProviderMcpServersReading {
+            declarations,
+            roots: Vec::new(),
+            is_machine_managed: false,
+            server_policy: McpServerPolicy::default(),
+            account_servers: Vec::new(),
+            probe_readings: Vec::new(),
+            failed_roots: Vec::new(),
+        })))
+    });
+}
+
+// Applies `write` to `config` unless `outcome` refuses it.
+fn apply_write(
+    config: &Mutex<HashMap<String, Option<bool>>>,
+    write: &McpServerWrite,
+    outcome: &McpServerWriteOutcome,
+) {
+    if !matches!(outcome, McpServerWriteOutcome::Refused(_)) {
+        let mut config = lock(config);
+        match write {
+            McpServerWrite::Upsert { binding, .. } => {
+                let binding = binding.binding();
+                let enabled = matches!(binding, McpServerBindingRef::Local { .. }).then_some(false);
+                config.insert(binding.server_name().as_str().to_owned(), enabled);
+            }
+            McpServerWrite::Remove { binding } => {
+                config.remove(binding.binding().server_name().as_str());
+            }
+            McpServerWrite::SetEnabled { binding, .. } => {
+                config
+                    .entry(binding.server_name().as_str().to_owned())
+                    .or_insert(None);
+            }
+        }
+    }
+}
+
+/// The `user` server `name`'s declaration as `server`, a program with the entry's command, with
+/// its own switch `enabled`, its switch kept by the daemon where `is_switch_kept_by_daemon` is set.
+fn declaration(
+    provider: &ProviderId,
+    name: &str,
+    enabled: Option<bool>,
+    is_switch_kept_by_daemon: bool,
+    server: &ScriptedServer,
+) -> McpServerDeclaration {
+    let config = match server {
+        ScriptedServer::Program => McpServerConfigView::Stdio {
+            command: "npx".to_owned(),
+            args: None,
+            env_var_names: None,
+            enabled,
+            required: None,
+            startup_timeout_sec: None,
+            tool_timeout_sec: None,
+        },
+        ScriptedServer::Remote { url, .. } => McpServerConfigView::Http {
+            url: url.clone(),
+            url_query_param_names: None,
+            header_names: None,
+            bearer_token_env_var: None,
+            env_http_headers: None,
+            oauth_scopes: None,
+            oauth_resource: None,
+            enabled,
+            required: None,
+            startup_timeout_sec: None,
+            tool_timeout_sec: None,
+        },
+    };
+    McpServerDeclaration {
+        binding: serde_json::from_value(user_binding(provider, name)).expect("a binding"),
+        config,
+        superseded_in: Vec::new(),
+        disabled_in: Vec::new(),
+        is_read_only: false,
+        sign_in_settings: None,
+        is_switch_kept_by_daemon,
+        tool_defaults: McpServerToolDefaults::with_approval_mode(McpApprovalMode::Auto),
+        organization_managed: None,
+    }
+}
+
+fn user_binding(provider: &ProviderId, name: &str) -> Value {
+    json!({ "scope": "user", "provider": provider.as_str(), "serverName": name })
+}
+
+/// An upsert of the `user` server `name` under `key`, declaring `command`.
+fn upsert(
+    provider: &ProviderId,
+    key: &ClientUuid,
+    name: &str,
+    command: &str,
+) -> McpServerUpsertRequest {
+    let mut request = user_binding(provider, name);
+    request["clientIdempotencyKey"] = json!(key.as_str());
+    request["config"] = json!({ "transport": "stdio", "command": command });
+    serde_json::from_value(request).expect("an upsert request")
 }

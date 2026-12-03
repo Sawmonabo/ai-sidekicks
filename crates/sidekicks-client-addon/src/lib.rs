@@ -252,70 +252,6 @@ pub async fn wait_for_daemon(
     }
 }
 
-/// A connect's outcome for `connection`, whose state changes go to `on_state` from now on, until
-/// the helper no longer takes them.
-fn connected(
-    connection: DaemonConnection,
-    on_state: ThreadsafeFunction<String, (), String, napi::Status, false>,
-) -> ConnectOutcome {
-    let mut states = connection.state_changes();
-    tokio::spawn(async move {
-        while states.changed().await.is_ok() {
-            let state = match *states.borrow_and_update() {
-                ConnectionState::Open => "open",
-                ConnectionState::Quiet => "quiet",
-                ConnectionState::Reconnecting { was_silent: false } => "reconnecting",
-                ConnectionState::Reconnecting { was_silent: true } => "silent",
-                ConnectionState::Down => "down",
-            };
-            let status = on_state.call(state.to_owned(), ThreadsafeFunctionCallMode::NonBlocking);
-            if status != napi::Status::Ok {
-                break;
-            }
-        }
-    });
-    let initialize_response = serde_json::to_value(connection.initialize_response())
-        .expect("a handshake's answer writes as JSON");
-    ConnectOutcome {
-        client: Some(DaemonClient {
-            client: connection.client().clone(),
-            connection: tokio::sync::Mutex::new(Some(connection)),
-            calls: Arc::new(Mutex::new(HashMap::new())),
-            streams: Arc::new(Mutex::new(HashMap::new())),
-            next_stream_id: AtomicU32::new(0),
-        }),
-        initialize_response: Some(initialize_response),
-        error: None,
-        cannot_start: None,
-    }
-}
-
-/// A connect's outcome for `error`, in the wire's shape.
-fn connect_refused(error: Value) -> ConnectOutcome {
-    ConnectOutcome {
-        client: None,
-        initialize_response: None,
-        error: Some(error),
-        cannot_start: None,
-    }
-}
-
-/// A connect's outcome for the client's `error`: a token file still missing once the wait is over
-/// means the service cannot start.
-fn connect_failed(error: &ClientError) -> ConnectOutcome {
-    let is_token_missing = matches!(
-        error,
-        ClientError::Token { source, .. } if source.kind() == io::ErrorKind::NotFound
-    );
-    ConnectOutcome {
-        cannot_start: is_token_missing.then(|| {
-            serde_json::to_value(DaemonCannotStart::TokenFileMissing {})
-                .expect("a reason the service cannot start writes as JSON")
-        }),
-        ..connect_refused(wire_error(error))
-    }
-}
-
 #[expect(
     clippy::needless_pass_by_value,
     reason = "Node-API hands a JavaScript string to the addon as an owned String"
@@ -576,39 +512,6 @@ impl ShellInputHandle {
     }
 }
 
-/// A write the client's queue handed back, as JavaScript holds it.
-fn unsent_shell_write(write: PaneWrite) -> UnsentShellWrite {
-    match write {
-        PaneWrite::Keys(data) => UnsentShellWrite { data, paste: None },
-        PaneWrite::PastePart {
-            data,
-            paste_id,
-            is_last_part,
-        } => UnsentShellWrite {
-            data,
-            paste: Some(UnsentPastePart {
-                paste_id: paste_id.as_str().to_owned(),
-                is_last_part,
-            }),
-        },
-    }
-}
-
-/// A handed-back write as the client's queue takes it again; fails when a paste's id is not a
-/// UUID.
-fn pane_write(write: UnsentShellWrite) -> napi::Result<PaneWrite> {
-    let Some(paste) = write.paste else {
-        return Ok(PaneWrite::Keys(write.data));
-    };
-    let paste_id = ClientUuid::new(paste.paste_id)
-        .map_err(|error| napi::Error::from_reason(format!("paste id: {error}")))?;
-    Ok(PaneWrite::PastePart {
-        data: write.data,
-        paste_id,
-        is_last_part: paste.is_last_part,
-    })
-}
-
 /// Ends the daemon on this machine through the client's one ending: a flush, then `request`, then
 /// the daemon's own drain bound, then the terminate signal, and the kill once its grace passes;
 /// the handshake presents the token as `connect` does. Answers which end took effect, or the
@@ -678,6 +581,103 @@ pub fn daemon_status_file_path() -> napi::Result<String> {
         ))
     })?;
     Ok(run_folder.status_path.to_string_lossy().into_owned())
+}
+
+/// A write the client's queue handed back, as JavaScript holds it.
+fn unsent_shell_write(write: PaneWrite) -> UnsentShellWrite {
+    match write {
+        PaneWrite::Keys(data) => UnsentShellWrite { data, paste: None },
+        PaneWrite::PastePart {
+            data,
+            paste_id,
+            is_last_part,
+        } => UnsentShellWrite {
+            data,
+            paste: Some(UnsentPastePart {
+                paste_id: paste_id.as_str().to_owned(),
+                is_last_part,
+            }),
+        },
+    }
+}
+
+/// A handed-back write as the client's queue takes it again; fails when a paste's id is not a
+/// UUID.
+fn pane_write(write: UnsentShellWrite) -> napi::Result<PaneWrite> {
+    let Some(paste) = write.paste else {
+        return Ok(PaneWrite::Keys(write.data));
+    };
+    let paste_id = ClientUuid::new(paste.paste_id)
+        .map_err(|error| napi::Error::from_reason(format!("paste id: {error}")))?;
+    Ok(PaneWrite::PastePart {
+        data: write.data,
+        paste_id,
+        is_last_part: paste.is_last_part,
+    })
+}
+
+/// A connect's outcome for `connection`, whose state changes go to `on_state` from now on, until
+/// the helper no longer takes them.
+fn connected(
+    connection: DaemonConnection,
+    on_state: ThreadsafeFunction<String, (), String, napi::Status, false>,
+) -> ConnectOutcome {
+    let mut states = connection.state_changes();
+    tokio::spawn(async move {
+        while states.changed().await.is_ok() {
+            let state = match *states.borrow_and_update() {
+                ConnectionState::Open => "open",
+                ConnectionState::Quiet => "quiet",
+                ConnectionState::Reconnecting { was_silent: false } => "reconnecting",
+                ConnectionState::Reconnecting { was_silent: true } => "silent",
+                ConnectionState::Down => "down",
+            };
+            let status = on_state.call(state.to_owned(), ThreadsafeFunctionCallMode::NonBlocking);
+            if status != napi::Status::Ok {
+                break;
+            }
+        }
+    });
+    let initialize_response = serde_json::to_value(connection.initialize_response())
+        .expect("a handshake's answer writes as JSON");
+    ConnectOutcome {
+        client: Some(DaemonClient {
+            client: connection.client().clone(),
+            connection: tokio::sync::Mutex::new(Some(connection)),
+            calls: Arc::new(Mutex::new(HashMap::new())),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            next_stream_id: AtomicU32::new(0),
+        }),
+        initialize_response: Some(initialize_response),
+        error: None,
+        cannot_start: None,
+    }
+}
+
+/// A connect's outcome for `error`, in the wire's shape.
+fn connect_refused(error: Value) -> ConnectOutcome {
+    ConnectOutcome {
+        client: None,
+        initialize_response: None,
+        error: Some(error),
+        cannot_start: None,
+    }
+}
+
+/// A connect's outcome for the client's `error`: a token file still missing once the wait is over
+/// means the service cannot start.
+fn connect_failed(error: &ClientError) -> ConnectOutcome {
+    let is_token_missing = matches!(
+        error,
+        ClientError::Token { source, .. } if source.kind() == io::ErrorKind::NotFound
+    );
+    ConnectOutcome {
+        cannot_start: is_token_missing.then(|| {
+            serde_json::to_value(DaemonCannotStart::TokenFileMissing {})
+                .expect("a reason the service cannot start writes as JSON")
+        }),
+        ..connect_refused(wire_error(error))
+    }
 }
 
 /// The endpoint of the daemon on this machine, presenting the token when `presents_token` holds,

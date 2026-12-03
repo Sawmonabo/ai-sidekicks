@@ -36,23 +36,6 @@ const APP_SERVER_STAND_IN: &str =
 /// How long a test waits on a crash, a recovery or a process's end to be heard.
 pub(super) const CRASH_WAIT: Duration = Duration::from_secs(10);
 
-// Listens as Codex does, answering the daemon's start. Skips unless a test's script started it.
-#[tokio::test]
-#[ignore = "run only as a registry test's Codex service"]
-async fn an_app_server_stand_in() {
-    serve_as_codex_service_stand_in().await;
-}
-
-// The home on the person's own Codex folder, under `folder`.
-fn terminal_home(folder: &Path) -> CodexServiceHome {
-    let codex_home = folder.join("home");
-    std::fs::create_dir_all(&codex_home).expect("the home is made");
-    CodexServiceHome {
-        codex_home,
-        kind: CodexHomeKind::PersonalFolder,
-    }
-}
-
 /// What the services of one test run on: the stand-in as Codex, resolved through `program` when
 /// one is given, its recoveries told on the receiver; every stand-in the test
 /// launched that still runs is ended when it drops.
@@ -68,6 +51,13 @@ pub(super) struct StandInServices {
     /// The folder the data, logs and home sit in; declared after the script, so its launches are
     /// read before the folder is removed.
     pub(super) folder: TempDir,
+}
+
+// Listens as Codex does, answering the daemon's start. Skips unless a test's script started it.
+#[tokio::test]
+#[ignore = "run only as a registry test's Codex service"]
+async fn an_app_server_stand_in() {
+    serve_as_codex_service_stand_in().await;
 }
 
 impl StandInServices {
@@ -218,20 +208,6 @@ pub(super) async fn wait_until_gone(process_id: u32) -> bool {
     wait_for_end_within(process_id, CRASH_WAIT).await
 }
 
-// Answers once the process `process_id` ended, waiting on the system's exit notice, or `false`
-// once `bound` passed first; a process already gone has ended.
-async fn wait_for_end_within(process_id: u32, bound: Duration) -> bool {
-    let Some(process) = pin_running_process(process_id).expect("the process table reads") else {
-        return true;
-    };
-    tokio::time::timeout(bound, process.wait_for_end())
-        .await
-        .is_ok_and(|ended| {
-            ended.expect("the process's end is watched");
-            true
-        })
-}
-
 /// The record file of the service on the home's own socket.
 pub(super) fn home_record_file(services: &StandInServices) -> LastingServiceRecordFile {
     LastingServiceRecordFile::of_socket(
@@ -295,4 +271,28 @@ pub(super) async fn cut_short_planned_restart(
         .shutdown(DaemonStopIntent::Restart, daemon_stop_deadline())
         .await;
     (first_process, second_process, first.physical_socket())
+}
+
+// The home on the person's own Codex folder, under `folder`.
+fn terminal_home(folder: &Path) -> CodexServiceHome {
+    let codex_home = folder.join("home");
+    std::fs::create_dir_all(&codex_home).expect("the home is made");
+    CodexServiceHome {
+        codex_home,
+        kind: CodexHomeKind::PersonalFolder,
+    }
+}
+
+// Answers once the process `process_id` ended, waiting on the system's exit notice, or `false`
+// once `bound` passed first; a process already gone has ended.
+async fn wait_for_end_within(process_id: u32, bound: Duration) -> bool {
+    let Some(process) = pin_running_process(process_id).expect("the process table reads") else {
+        return true;
+    };
+    tokio::time::timeout(bound, process.wait_for_end())
+        .await
+        .is_ok_and(|ended| {
+            ended.expect("the process's end is watched");
+            true
+        })
 }

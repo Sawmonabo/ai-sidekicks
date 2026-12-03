@@ -34,6 +34,13 @@ use crate::driver::codex::thread::view::{TURN_START_METHOD, read_steered_turn_id
 use crate::driver::codex::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::driver::codex::turn_evidence::CodexTurnStatus;
 
+// The cause of a turn the terminal service's stop cut off, which Codex lists as interrupted with
+// no end time once the service is back; a wait reads `<name> failed · <cause>`.
+const CODEX_TURN_CUT_OFF_NOTICE: &str = "Codex's service stopped before it answered";
+
+// The cause of a turn Codex lists as failed with no message of its own.
+const CODEX_TURN_FAILED_UNNAMED_NOTICE: &str = "Codex gave no reason";
+
 /// An agent's message to a Codex session typed in a terminal.
 pub(crate) struct CodexTerminalMessage {
     /// The id the text goes to Codex under, which its echo carries back.
@@ -76,12 +83,90 @@ pub(crate) enum CodexTerminalTurnEnd {
     },
 }
 
-// The cause of a turn the terminal service's stop cut off, which Codex lists as interrupted with
-// no end time once the service is back; a wait reads `<name> failed · <cause>`.
-const CODEX_TURN_CUT_OFF_NOTICE: &str = "Codex's service stopped before it answered";
+/// Delivers `message` into `thread_id`, a conversation a person typed in a terminal inside
+/// `service`, which is up, on a seat the service's tasks hold until the exchange is over. Fails
+/// with `GivenUp` when no terminal holds the conversation, and as the seat's connection, its
+/// resume or the message's request fails.
+pub(super) async fn deliver_to_terminal_session(
+    service: &CodexService,
+    thread_id: &str,
+    message: &CodexTerminalMessage,
+) -> Result<CodexTerminalDelivery, CodexTerminalExchangeError> {
+    require_terminal_session(service, thread_id).await?;
+    let conversations = service.terminal_conversations();
+    // A seat the conversation's turn end took keeps holding it beside this one.
+    let claim = conversations.claim_seat(thread_id);
+    let seat = TerminalSeat::open(service, thread_id, claim).await?;
+    // Held from the resume to the write, so two sends never both read the conversation idle and
+    // both open a turn: the second reads the first's turn running and steers into it.
+    let _writing = conversations.write_turn(thread_id).await;
+    let tasks = &service.dependencies().tasks;
+    Ok(deliver_on_seat(seat, message, tasks).await?)
+}
 
-// The cause of a turn Codex lists as failed with no message of its own.
-const CODEX_TURN_FAILED_UNNAMED_NOTICE: &str = "Codex gave no reason";
+/// How the turn `turn_id` of `thread_id` on `service`, which is up, ended, read again once a
+/// seat's connection ended before it did: from the conversation's stored turn list on the
+/// daemon's own connection where the turn ended, whether or not a terminal still holds the
+/// conversation, its reply read from its items only where it answered, else on a new seat until
+/// it ends; a turn the seat's resume shows ended is answered from that and the seat let go. A
+/// turn the list does not hold, which the service's stop lost from its record, failed as one that
+/// stop cut off. `None` where that seat's connection ended first too. Fails as the reads fail.
+pub(super) async fn reread_turn_end(
+    service: &CodexService,
+    thread_id: &str,
+    turn_id: &str,
+) -> Result<Option<CodexTerminalTurnEnd>, CodexError> {
+    let connection = service.connection()?;
+    if let Some(end) = read_stored_turn_end(&connection, thread_id, turn_id).await? {
+        return Ok(Some(end));
+    }
+    let claim = service.terminal_conversations().claim_seat(thread_id);
+    let mut seat = TerminalSeat::open(service, thread_id, claim).await?;
+    let resumed = request_bare_thread_resume(&seat.connection, thread_id, None).await?;
+    match read_codex_resumed_newest_turn(&resumed).filter(|newest| newest.id == turn_id) {
+        Some(newest) if is_codex_turn_in_progress(&newest.turn) => {
+            Ok(read_turn_end(&mut seat, turn_id).await)
+        }
+        // The turn ended between the list and the seat's subscription, so no end reaches the seat.
+        Some(newest) => {
+            let_go(seat).await;
+            read_ended_turn(&connection, thread_id, turn_id, &newest.turn)
+                .await
+                .map(Some)
+        }
+        None => {
+            let_go(seat).await;
+            read_stored_turn_end(&connection, thread_id, turn_id).await
+        }
+    }
+}
+
+/// How the turn `turn_id` of `thread_id` ended, read from the conversation's stored turn list on
+/// `connection`, a service that does not hold the conversation, which lists a turn still running
+/// elsewhere as interrupted with no end time: answered only for a turn that completed, failed, or
+/// was interrupted with an end time, its reply read from its items only where it answered; `None`
+/// for any other, a turn the list does not hold among them. Fails as the reads fail.
+pub(crate) async fn read_settled_turn_end(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    turn_id: &str,
+) -> Result<Option<CodexTerminalTurnEnd>, CodexError> {
+    let Some(listed) = read_codex_turn(connection, thread_id, turn_id).await? else {
+        return Ok(None);
+    };
+    let state = read_codex_listed_turn(&listed.turn);
+    let is_settled = match state.status {
+        Some(CodexTurnStatus::Completed | CodexTurnStatus::Failed) => true,
+        Some(CodexTurnStatus::Interrupted) => state.has_completed_at,
+        Some(CodexTurnStatus::InProgress) | None => false,
+    };
+    if !is_settled {
+        return Ok(None);
+    }
+    read_ended_turn(connection, thread_id, turn_id, &listed.turn)
+        .await
+        .map(Some)
+}
 
 impl CodexTerminalTurnEnd {
     // The end of the turn `turn`, as a `turn/completed` frame or `thread/turns/list` writes it,
@@ -113,27 +198,6 @@ impl CodexTerminalTurnEnd {
             (None, _) => Self::Answered { reply },
         }
     }
-}
-
-/// Delivers `message` into `thread_id`, a conversation a person typed in a terminal inside
-/// `service`, which is up, on a seat the service's tasks hold until the exchange is over. Fails
-/// with `GivenUp` when no terminal holds the conversation, and as the seat's connection, its
-/// resume or the message's request fails.
-pub(super) async fn deliver_to_terminal_session(
-    service: &CodexService,
-    thread_id: &str,
-    message: &CodexTerminalMessage,
-) -> Result<CodexTerminalDelivery, CodexTerminalExchangeError> {
-    require_terminal_session(service, thread_id).await?;
-    let conversations = service.terminal_conversations();
-    // A seat the conversation's turn end took keeps holding it beside this one.
-    let claim = conversations.claim_seat(thread_id);
-    let seat = TerminalSeat::open(service, thread_id, claim).await?;
-    // Held from the resume to the write, so two sends never both read the conversation idle and
-    // both open a turn: the second reads the first's turn running and steers into it.
-    let _writing = conversations.write_turn(thread_id).await;
-    let tasks = &service.dependencies().tasks;
-    Ok(deliver_on_seat(seat, message, tasks).await?)
 }
 
 // Resumes the seat's conversation, which subscribes the seat to it, and writes `message` once the
@@ -231,43 +295,6 @@ fn compose_message_input(message: &CodexTerminalMessage, moment: CodexArrivalMom
     ))
 }
 
-/// How the turn `turn_id` of `thread_id` on `service`, which is up, ended, read again once a
-/// seat's connection ended before it did: from the conversation's stored turn list on the
-/// daemon's own connection where the turn ended, whether or not a terminal still holds the
-/// conversation, its reply read from its items only where it answered, else on a new seat until
-/// it ends; a turn the seat's resume shows ended is answered from that and the seat let go. A
-/// turn the list does not hold, which the service's stop lost from its record, failed as one that
-/// stop cut off. `None` where that seat's connection ended first too. Fails as the reads fail.
-pub(super) async fn reread_turn_end(
-    service: &CodexService,
-    thread_id: &str,
-    turn_id: &str,
-) -> Result<Option<CodexTerminalTurnEnd>, CodexError> {
-    let connection = service.connection()?;
-    if let Some(end) = read_stored_turn_end(&connection, thread_id, turn_id).await? {
-        return Ok(Some(end));
-    }
-    let claim = service.terminal_conversations().claim_seat(thread_id);
-    let mut seat = TerminalSeat::open(service, thread_id, claim).await?;
-    let resumed = request_bare_thread_resume(&seat.connection, thread_id, None).await?;
-    match read_codex_resumed_newest_turn(&resumed).filter(|newest| newest.id == turn_id) {
-        Some(newest) if is_codex_turn_in_progress(&newest.turn) => {
-            Ok(read_turn_end(&mut seat, turn_id).await)
-        }
-        // The turn ended between the list and the seat's subscription, so no end reaches the seat.
-        Some(newest) => {
-            let_go(seat).await;
-            read_ended_turn(&connection, thread_id, turn_id, &newest.turn)
-                .await
-                .map(Some)
-        }
-        None => {
-            let_go(seat).await;
-            read_stored_turn_end(&connection, thread_id, turn_id).await
-        }
-    }
-}
-
 // The end of the turn `turn_id` of `thread_id` as the conversation's stored turn list holds it:
 // failed as cut off where the list lacks it, `None` while it is still in progress.
 async fn read_stored_turn_end(
@@ -281,33 +308,6 @@ async fn read_stored_turn_end(
         }));
     };
     if is_codex_turn_in_progress(&listed.turn) {
-        return Ok(None);
-    }
-    read_ended_turn(connection, thread_id, turn_id, &listed.turn)
-        .await
-        .map(Some)
-}
-
-/// How the turn `turn_id` of `thread_id` ended, read from the conversation's stored turn list on
-/// `connection`, a service that does not hold the conversation, which lists a turn still running
-/// elsewhere as interrupted with no end time: answered only for a turn that completed, failed, or
-/// was interrupted with an end time, its reply read from its items only where it answered; `None`
-/// for any other, a turn the list does not hold among them. Fails as the reads fail.
-pub(crate) async fn read_settled_turn_end(
-    connection: &CodexAppServerConnection,
-    thread_id: &str,
-    turn_id: &str,
-) -> Result<Option<CodexTerminalTurnEnd>, CodexError> {
-    let Some(listed) = read_codex_turn(connection, thread_id, turn_id).await? else {
-        return Ok(None);
-    };
-    let state = read_codex_listed_turn(&listed.turn);
-    let is_settled = match state.status {
-        Some(CodexTurnStatus::Completed | CodexTurnStatus::Failed) => true,
-        Some(CodexTurnStatus::Interrupted) => state.has_completed_at,
-        Some(CodexTurnStatus::InProgress) | None => false,
-    };
-    if !is_settled {
         return Ok(None);
     }
     read_ended_turn(connection, thread_id, turn_id, &listed.turn)

@@ -42,6 +42,17 @@ use crate::daemon::schema::schema_parts;
 // The provider turn the seeded run was running when the daemon stopped.
 const SEEDED_TURN_ID: &str = "turn-1";
 
+// A Codex run the last daemon left running, seeded in a home's store before any start: the
+// provider's current account, whose home stands in its own folder; a chat session in a git
+// repository whose lead runs on Codex; its run, running its seeded turn; and the run's binding,
+// holding the conversation a resume brings back.
+pub(super) struct SeededCodexRun {
+    session_id: SessionId,
+    pub(super) run_id: RunId,
+    account_home: PathBuf,
+    _folders: [TempDir; 2],
+}
+
 // The Codex service the daemons in these tests launch: this test binary, run through the
 // stand-in's script as `codex`, serving as a lasting terminal service. Run only that way.
 #[tokio::test]
@@ -59,17 +70,6 @@ pub(super) fn stand_in_test() -> String {
             .map(|(_crate, path)| path)
             .expect("the module path names its crate")
     )
-}
-
-// A Codex run the last daemon left running, seeded in a home's store before any start: the
-// provider's current account, whose home stands in its own folder; a chat session in a git
-// repository whose lead runs on Codex; its run, running its seeded turn; and the run's binding,
-// holding the conversation a resume brings back.
-pub(super) struct SeededCodexRun {
-    session_id: SessionId,
-    pub(super) run_id: RunId,
-    account_home: PathBuf,
-    _folders: [TempDir; 2],
 }
 
 impl SeededCodexRun {

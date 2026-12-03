@@ -28,113 +28,6 @@ const MACHINE_DEVICE: &str = "device-machine";
 // Long enough for a write and a read on a loaded machine; a missed wake fails at it.
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The machine's settings as a test sets them, switchable between decisions.
-struct TestSettings(Mutex<MachineSettings>);
-
-impl MachineSettingsReader for TestSettings {
-    fn read_machine_settings(
-        &self,
-    ) -> BoxFuture<'_, Result<MachineSettings, Box<dyn Error + Send + Sync>>> {
-        let settings = lock(&self.0).clone();
-        async move { Ok(settings) }.boxed()
-    }
-}
-
-struct Fixture {
-    log: AttentionTestLog,
-    service: Arc<AttentionService>,
-    settings: Arc<TestSettings>,
-    starter: Arc<CountingStarter>,
-    scheduler: Arc<Scheduler>,
-}
-
-impl Fixture {
-    async fn new() -> Self {
-        Self::with_wall_clock(Arc::new(
-            WallClockTimer::new().expect("the wall-clock timer is made"),
-        ))
-        .await
-    }
-
-    /// A fixture whose scheduler arms `wall_clock`'s timer.
-    async fn with_wall_clock(wall_clock: Arc<dyn WallClock>) -> Self {
-        let log = AttentionTestLog::new().await;
-        let mut settings = MachineSettings::default();
-        settings.notifications.web_address.enabled = true;
-        let settings = Arc::new(TestSettings(Mutex::new(settings)));
-        // A started app never exits, so no timer runs behind a start.
-        let starter = Arc::new(CountingStarter::never_exiting());
-        let scheduler = Arc::new(Scheduler::start(wall_clock, None, watch::channel(0).1));
-        let service = Arc::new(AttentionService::new(AttentionServiceDependencies {
-            writer: Arc::clone(&log.writer),
-            pool: Arc::clone(&log.pool),
-            changes: log.changes.clone(),
-            settings: Arc::clone(&settings) as Arc<dyn MachineSettingsReader>,
-            presence: Arc::new(PresenceRegister::default()),
-            launcher: Arc::new(BannerLauncher::new(
-                Arc::clone(&starter) as Arc<dyn WindowlessAppStarter>
-            )),
-            machine_device_id: device(MACHINE_DEVICE),
-            scheduler: Arc::clone(&scheduler),
-        }));
-        Self {
-            log,
-            service,
-            settings,
-            starter,
-            scheduler,
-        }
-    }
-
-    fn task(&self) -> DecisionTask {
-        DecisionTask::new(Arc::clone(&self.service))
-    }
-
-    /// The decision task's pass, which must not fail.
-    async fn pass(task: &mut DecisionTask) {
-        task.pass()
-            .await
-            .expect("the decision pass reads and writes");
-    }
-
-    /// `entry_id`'s banner state, the entry it merged into and its web-address state, `None`
-    /// while it has no delivery row.
-    fn delivery(&self, entry_id: &str) -> Option<(Option<String>, Option<String>, Option<String>)> {
-        self.log
-            .database
-            .reader()
-            .query_row(
-                "SELECT banner_state, merged_into, web_address_state FROM attention_deliveries
-                  WHERE entry_id = ?1",
-                [entry_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .expect("the delivery read runs")
-    }
-
-    fn banner(&self, entry_id: &str) -> (Option<String>, Option<String>) {
-        let (banner_state, merged_into, _) = self.delivery(entry_id).expect("the entry is decided");
-        (banner_state, merged_into)
-    }
-
-    fn launches(&self) -> usize {
-        self.starter.starts()
-    }
-}
-
-fn device(id: &str) -> DeviceId {
-    DeviceId::new(id.to_owned()).expect("a test device id")
-}
-
-/// Steps the decision task's clock past one merge window; the store's writes run on threads of
-/// their own, so the clock is paused only for the step.
-async fn pass_the_window() {
-    tokio::time::pause();
-    tokio::time::advance(MERGE_WINDOW).await;
-    tokio::time::resume();
-}
-
 // A wait outranks a newer end in its session; when the wait resolves, the wait merged into it is
 // decided afresh, and the waits' switch turned off in between withholds it, while the end merged
 // into it stays withheld. Killed by newest-wins ranking, by a re-decision that reuses the first
@@ -283,37 +176,6 @@ async fn the_start_sweep_gates_an_open_wait_and_withholds_only_an_ends_banner() 
     assert_eq!(fixture.launches(), 1);
 }
 
-/// Records `provider`'s build `version` at `recorded_at`, moved to from `from_version` when given,
-/// with no write that wakes anyone.
-fn insert_build(
-    log: &AttentionTestLog,
-    provider: &str,
-    version: &str,
-    from_version: Option<&str>,
-    recorded_at: Timestamp,
-) {
-    let recorded_at = WireInstant::from_timestamp(recorded_at).expect("a test instant");
-    log.database
-        .reader()
-        .execute(
-            "INSERT INTO provider_builds (provider_name, version, from_version, recorded_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![provider, version, from_version, recorded_at.as_str()],
-        )
-        .expect("the test records a build");
-}
-
-/// Waits until the service holds the provider build retirement armed for `instant`.
-async fn wait_until_armed_at(service: &AttentionService, instant: SystemTime) {
-    timeout(WAIT, async {
-        while service.retirement.instant() != Some(instant) {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the retirement is armed for its instant");
-}
-
 // A retirement whose wall-clock timer the system refuses leaves the slot empty for a minute on the
 // monotonic clock, then the retry arms it. Killed by the retry dropped.
 #[tokio::test]
@@ -353,4 +215,142 @@ async fn a_refused_retirement_is_armed_again_by_its_retry_a_minute_later() {
         fixture.scheduler.waiting_job_names(),
         [PROVIDER_BUILD_RETIREMENT_JOB]
     );
+}
+
+/// Records `provider`'s build `version` at `recorded_at`, moved to from `from_version` when given,
+/// with no write that wakes anyone.
+fn insert_build(
+    log: &AttentionTestLog,
+    provider: &str,
+    version: &str,
+    from_version: Option<&str>,
+    recorded_at: Timestamp,
+) {
+    let recorded_at = WireInstant::from_timestamp(recorded_at).expect("a test instant");
+    log.database
+        .reader()
+        .execute(
+            "INSERT INTO provider_builds (provider_name, version, from_version, recorded_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![provider, version, from_version, recorded_at.as_str()],
+        )
+        .expect("the test records a build");
+}
+
+/// Waits until the service holds the provider build retirement armed for `instant`.
+async fn wait_until_armed_at(service: &AttentionService, instant: SystemTime) {
+    timeout(WAIT, async {
+        while service.retirement.instant() != Some(instant) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the retirement is armed for its instant");
+}
+
+/// The machine's settings as a test sets them, switchable between decisions.
+struct TestSettings(Mutex<MachineSettings>);
+
+impl MachineSettingsReader for TestSettings {
+    fn read_machine_settings(
+        &self,
+    ) -> BoxFuture<'_, Result<MachineSettings, Box<dyn Error + Send + Sync>>> {
+        let settings = lock(&self.0).clone();
+        async move { Ok(settings) }.boxed()
+    }
+}
+
+struct Fixture {
+    log: AttentionTestLog,
+    service: Arc<AttentionService>,
+    settings: Arc<TestSettings>,
+    starter: Arc<CountingStarter>,
+    scheduler: Arc<Scheduler>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::with_wall_clock(Arc::new(
+            WallClockTimer::new().expect("the wall-clock timer is made"),
+        ))
+        .await
+    }
+
+    /// A fixture whose scheduler arms `wall_clock`'s timer.
+    async fn with_wall_clock(wall_clock: Arc<dyn WallClock>) -> Self {
+        let log = AttentionTestLog::new().await;
+        let mut settings = MachineSettings::default();
+        settings.notifications.web_address.enabled = true;
+        let settings = Arc::new(TestSettings(Mutex::new(settings)));
+        // A started app never exits, so no timer runs behind a start.
+        let starter = Arc::new(CountingStarter::never_exiting());
+        let scheduler = Arc::new(Scheduler::start(wall_clock, None, watch::channel(0).1));
+        let service = Arc::new(AttentionService::new(AttentionServiceDependencies {
+            writer: Arc::clone(&log.writer),
+            pool: Arc::clone(&log.pool),
+            changes: log.changes.clone(),
+            settings: Arc::clone(&settings) as Arc<dyn MachineSettingsReader>,
+            presence: Arc::new(PresenceRegister::default()),
+            launcher: Arc::new(BannerLauncher::new(
+                Arc::clone(&starter) as Arc<dyn WindowlessAppStarter>
+            )),
+            machine_device_id: device(MACHINE_DEVICE),
+            scheduler: Arc::clone(&scheduler),
+        }));
+        Self {
+            log,
+            service,
+            settings,
+            starter,
+            scheduler,
+        }
+    }
+
+    fn task(&self) -> DecisionTask {
+        DecisionTask::new(Arc::clone(&self.service))
+    }
+
+    /// The decision task's pass, which must not fail.
+    async fn pass(task: &mut DecisionTask) {
+        task.pass()
+            .await
+            .expect("the decision pass reads and writes");
+    }
+
+    /// `entry_id`'s banner state, the entry it merged into and its web-address state, `None`
+    /// while it has no delivery row.
+    fn delivery(&self, entry_id: &str) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        self.log
+            .database
+            .reader()
+            .query_row(
+                "SELECT banner_state, merged_into, web_address_state FROM attention_deliveries
+                  WHERE entry_id = ?1",
+                [entry_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .expect("the delivery read runs")
+    }
+
+    fn banner(&self, entry_id: &str) -> (Option<String>, Option<String>) {
+        let (banner_state, merged_into, _) = self.delivery(entry_id).expect("the entry is decided");
+        (banner_state, merged_into)
+    }
+
+    fn launches(&self) -> usize {
+        self.starter.starts()
+    }
+}
+
+fn device(id: &str) -> DeviceId {
+    DeviceId::new(id.to_owned()).expect("a test device id")
+}
+
+/// Steps the decision task's clock past one merge window; the store's writes run on threads of
+/// their own, so the clock is paused only for the step.
+async fn pass_the_window() {
+    tokio::time::pause();
+    tokio::time::advance(MERGE_WINDOW).await;
+    tokio::time::resume();
 }

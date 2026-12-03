@@ -35,6 +35,21 @@ use crate::account_store::SharedAccountStore;
 use crate::server::received_json::ReceivedJson;
 use crate::server::router::{AuthenticationFault, ControlPlaneRefusal, RequestId};
 
+/// The parts of a request its `DPoP` proof is checked against.
+#[derive(Clone, Copy)]
+struct ProofRequest<'a> {
+    method: &'a Method,
+    uri: &'a Uri,
+    headers: &'a HeaderMap,
+}
+
+/// The passkey a sign-in names and the user holding it, read before the assertion is checked.
+struct PasskeyHolder {
+    credential: StoredCredential,
+    user_id: UserId,
+    identity_ref: String,
+}
+
 /// Records a sign-in challenge and answers its options with the control plane's origin and, for
 /// a statement a passkey is to sign, the nonce the challenge was made from.
 pub(crate) async fn issue_authentication_options<S, V, L>(
@@ -49,6 +64,36 @@ where
     let settings = routes.read_settings(request_id.as_ref())?;
     let outcome = compose_authentication_options(&routes, &settings, request).await;
     settle(request_id.as_ref(), outcome).map(Json)
+}
+
+/// Verifies a sign-in under its challenge and answers the account with a token pair bound to the
+/// key of the request's `DPoP` proof, the token-request form, which carries no `ath`.
+pub(crate) async fn verify_authentication<S, V, L>(
+    State(routes): State<AccountRoutes<S, V, L>>,
+    request_id: Option<Extension<RequestId>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    ReceivedJson(request): ReceivedJson<WebAuthnAuthenticationVerifyRequest>,
+) -> Result<Json<WebAuthnAuthenticationVerifyResponse>, ControlPlaneRefusal>
+where
+    S: SharedAccountStore,
+    V: PasskeyVerifier,
+{
+    let request_id = request_id.map(|Extension(request_id)| request_id);
+    let settings = routes.read_settings(request_id.as_ref())?;
+    let proof_request = ProofRequest {
+        method: &method,
+        uri: &uri,
+        headers: &headers,
+    };
+    let outcome = sign_in(&routes, settings, proof_request, request).await;
+    let (user_id, pair) = settle(request_id.as_ref(), outcome)?;
+    Ok(Json(WebAuthnAuthenticationVerifyResponse {
+        user_id,
+        access_token: pair.access_token,
+        refresh_token: pair.refresh_token,
+    }))
 }
 
 async fn compose_authentication_options<S, V, L>(
@@ -84,51 +129,6 @@ where
         },
         challenge_nonce: issued.nonce,
     }))
-}
-
-/// Verifies a sign-in under its challenge and answers the account with a token pair bound to the
-/// key of the request's `DPoP` proof, the token-request form, which carries no `ath`.
-pub(crate) async fn verify_authentication<S, V, L>(
-    State(routes): State<AccountRoutes<S, V, L>>,
-    request_id: Option<Extension<RequestId>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    ReceivedJson(request): ReceivedJson<WebAuthnAuthenticationVerifyRequest>,
-) -> Result<Json<WebAuthnAuthenticationVerifyResponse>, ControlPlaneRefusal>
-where
-    S: SharedAccountStore,
-    V: PasskeyVerifier,
-{
-    let request_id = request_id.map(|Extension(request_id)| request_id);
-    let settings = routes.read_settings(request_id.as_ref())?;
-    let proof_request = ProofRequest {
-        method: &method,
-        uri: &uri,
-        headers: &headers,
-    };
-    let outcome = sign_in(&routes, settings, proof_request, request).await;
-    let (user_id, pair) = settle(request_id.as_ref(), outcome)?;
-    Ok(Json(WebAuthnAuthenticationVerifyResponse {
-        user_id,
-        access_token: pair.access_token,
-        refresh_token: pair.refresh_token,
-    }))
-}
-
-/// The parts of a request its `DPoP` proof is checked against.
-#[derive(Clone, Copy)]
-struct ProofRequest<'a> {
-    method: &'a Method,
-    uri: &'a Uri,
-    headers: &'a HeaderMap,
-}
-
-/// The passkey a sign-in names and the user holding it, read before the assertion is checked.
-struct PasskeyHolder {
-    credential: StoredCredential,
-    user_id: UserId,
-    identity_ref: String,
 }
 
 async fn sign_in<S, V, L>(

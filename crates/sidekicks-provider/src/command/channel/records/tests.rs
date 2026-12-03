@@ -47,6 +47,20 @@ const SESSION: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d0e";
 /// Endings handed to the test as they are appended.
 struct SentEndings(tokio::sync::mpsc::UnboundedSender<AgentCommandEndedPayload>);
 
+/// Noted calls that answer `paired` for every start and keep each line they are asked, in order.
+struct RecordedNotes {
+    paired: Option<ToolCallId>,
+    asked: Mutex<Vec<String>>,
+}
+
+/// A row `id` paired to the wrapper `party`, whose output the tail reads from a new file.
+struct TailedRow {
+    file: std::fs::File,
+    exited: watch::Sender<bool>,
+    tail: tokio::task::JoinHandle<()>,
+    _folder: tempfile::TempDir,
+}
+
 impl CommandEndingAppender for SentEndings {
     fn append(
         &self,
@@ -116,12 +130,6 @@ fn unnoted(capture: Arc<PortRegistration<Arc<dyn CommandCapture>>>) -> LineCaptu
     }
 }
 
-/// Noted calls that answer `paired` for every start and keep each line they are asked, in order.
-struct RecordedNotes {
-    paired: Option<ToolCallId>,
-    asked: Mutex<Vec<String>>,
-}
-
 impl RecordedNotes {
     fn pairing(paired: Option<&str>) -> Arc<Self> {
         Arc::new(Self {
@@ -154,14 +162,6 @@ fn row_start(id: &str) -> CommandStart {
         can_move_to_background: false,
         accepts_input: false,
     }
-}
-
-/// A row `id` paired to the wrapper `party`, whose output the tail reads from a new file.
-struct TailedRow {
-    file: std::fs::File,
-    exited: watch::Sender<bool>,
-    tail: tokio::task::JoinHandle<()>,
-    _folder: tempfile::TempDir,
 }
 
 fn tailed_row(sets: &Arc<RunningCommandSets>, id: &str, party: PartyId) -> TailedRow {

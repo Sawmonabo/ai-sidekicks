@@ -2,8 +2,6 @@
 //! and on each change, and the edits on one project's own row, each answering the project as the
 //! list now draws it.
 
-pub(crate) mod clone;
-
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -22,6 +20,8 @@ use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::service::ProjectService;
+
+pub(crate) mod clone;
 
 /// Registers the live projects list and the six project edits. A list that cannot be read fails
 /// the subscribe with nothing left open; an edit of an unknown project is refused

@@ -1,19 +1,6 @@
 //! The Claude Code driver's account legs: Claude Code's own acts on one account's home, each run
 //! on the folders the caller names, and where its memory import reads and lands.
 
-pub(super) mod credentials;
-pub(super) mod helper_mode;
-mod limits;
-mod sign_in;
-mod sign_in_move;
-mod sign_out;
-mod switch;
-mod token_resupply;
-mod token_status;
-mod window_start;
-
-mod memory;
-
 use std::io;
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -51,50 +38,23 @@ use crate::runtime_binding::writer::RuntimeBindingWriter;
 use crate::spawn_environment::SessionEnvironment;
 use crate::spawned_version::ResolvedProviderExecutable;
 
+pub(super) mod credentials;
+pub(super) mod helper_mode;
+mod limits;
+mod memory;
+mod sign_in;
+mod sign_in_move;
+mod sign_out;
+mod switch;
+mod token_resupply;
+mod token_status;
+mod window_start;
+
 /// What every Claude Code process on an account's home starts from, which the running daemon's
 /// account legs and a helper mode's both hold: a helper mode's bundle, which a driver's services
 /// also build, with the spawner, the installed build's search, found as a session's is, and what
 /// the process's environment is composed over.
 struct ClaudeAccountProcessSources(HelperModeServices);
-
-impl ClaudeAccountProcessSources {
-    // The environment a process on `home` starts with, `deny_env_vars` removed, and the build it
-    // names. Fails as the environment cannot be composed or the build resolved.
-    async fn resolve_build_on(
-        &self,
-        home: ClaudeProcessHome<'_>,
-        deny_env_vars: &[&str],
-    ) -> Result<ResolvedProviderExecutable, DriverError> {
-        let environment = self.compose_environment_on(home, deny_env_vars)?;
-        resolve_claude_build(&self.0.command_search, &self.0.home_folder, environment).await
-    }
-
-    // The environment a process on `home` starts with over the base environment, with no
-    // environment row, `deny_env_vars` removed. Fails as it cannot be composed.
-    fn compose_environment_on(
-        &self,
-        home: ClaudeProcessHome<'_>,
-        deny_env_vars: &[&str],
-    ) -> Result<Vec<(String, String)>, DriverError> {
-        let data_folder = self.0.data_folder.to_string_lossy();
-        compose_claude_process_environment(
-            ClaudeProcessEnvironmentRequest {
-                session: SessionEnvironment {
-                    base: &self.0.base_environment,
-                    every_project_rows: &[],
-                    project_rows: &[],
-                    reserved_names: &self.0.reserved_names,
-                    rules: PathRules::NATIVE,
-                },
-                deny_env_vars,
-                home,
-                data_folder: &data_folder,
-            },
-            &[],
-        )
-        .map_err(|error| DriverError::Internal(Box::new(error)))
-    }
-}
 
 /// What Claude Code's account legs start their processes from: the sources every Claude Code
 /// process on an account's home starts from, and the driver's launcher, which every Claude Code
@@ -246,6 +206,45 @@ impl ProviderSwitchLegs for ClaudeAccountLegs {
         accepted: SwitchMovesAccepted,
     ) -> BoxFuture<'_, Vec<Result<SessionAccountMove, (SessionId, DriverError)>>> {
         switch::move_claude_sessions(self, from, to, sessions, accepted).boxed()
+    }
+}
+
+impl ClaudeAccountProcessSources {
+    // The environment a process on `home` starts with, `deny_env_vars` removed, and the build it
+    // names. Fails as the environment cannot be composed or the build resolved.
+    async fn resolve_build_on(
+        &self,
+        home: ClaudeProcessHome<'_>,
+        deny_env_vars: &[&str],
+    ) -> Result<ResolvedProviderExecutable, DriverError> {
+        let environment = self.compose_environment_on(home, deny_env_vars)?;
+        resolve_claude_build(&self.0.command_search, &self.0.home_folder, environment).await
+    }
+
+    // The environment a process on `home` starts with over the base environment, with no
+    // environment row, `deny_env_vars` removed. Fails as it cannot be composed.
+    fn compose_environment_on(
+        &self,
+        home: ClaudeProcessHome<'_>,
+        deny_env_vars: &[&str],
+    ) -> Result<Vec<(String, String)>, DriverError> {
+        let data_folder = self.0.data_folder.to_string_lossy();
+        compose_claude_process_environment(
+            ClaudeProcessEnvironmentRequest {
+                session: SessionEnvironment {
+                    base: &self.0.base_environment,
+                    every_project_rows: &[],
+                    project_rows: &[],
+                    reserved_names: &self.0.reserved_names,
+                    rules: PathRules::NATIVE,
+                },
+                deny_env_vars,
+                home,
+                data_folder: &data_folder,
+            },
+            &[],
+        )
+        .map_err(|error| DriverError::Internal(Box::new(error)))
     }
 }
 

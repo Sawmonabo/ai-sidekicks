@@ -2,9 +2,6 @@
 //! the engine queue of the service's test fixture; the limit's tests share it. A reused key's
 //! answers and the hand of a person's interrupt pending at a restart are in the modules below.
 
-mod restart_hand;
-mod reused_keys;
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -48,6 +45,9 @@ use crate::questions::schema::schema_parts;
 use crate::run::engine::RunEngine;
 use crate::run::engine::test_fixture::{insert_run, stored_run_state, test_engine};
 
+mod restart_hand;
+mod reused_keys;
+
 /// A service over a test database holding one running run, at version 1, bound to the table's
 /// first provider, whose driver is `driver`.
 pub(crate) struct Harness {
@@ -76,180 +76,8 @@ pub(crate) async fn harness(driver: MockProviderDriver) -> Harness {
     harness_reading_priority(driver, false).await
 }
 
-/// The harness of a service whose driver is `driver`, which takes messages at once and reads a
-/// priority message when `reads_priority_message` holds, the run queue then sending it now.
-async fn harness_reading_priority(
-    mut driver: MockProviderDriver,
-    reads_priority_message: bool,
-) -> Harness {
-    driver
-        .expect_message_handing()
-        .return_const(MessageHanding {
-            hands_at: HandMoment::AtOnce,
-            can_withdraw: true,
-            kept_by_process: false,
-            reads_priority_message,
-        });
-    let database = TestDatabase::new(
-        schema_parts()
-            .with_parts(crate::agent_tree::schema::schema_parts())
-            .with_parts(crate::agents::schema::schema_parts()),
-    );
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let session_id = test_session_id();
-    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    insert_run(&database, session_id, run_id, "running");
-    bind_run_to_first_provider(&database, run_id);
-    let engine = test_engine(&database, Arc::clone(&log.service), home.path());
-    let providers = registry_of_first_provider(Arc::new(driver));
-    let queue = EngineQueue::new(
-        Arc::clone(&engine),
-        reads_priority_message.then(|| Arc::clone(&log.writer)),
-    );
-    let holds_taken = Arc::clone(&queue.holds_taken);
-    let releases = Arc::clone(&queue.releases);
-    let queue: Arc<dyn InterruptQueue> = Arc::new(queue);
-    engine
-        .set_interrupt_queue(Arc::downgrade(&queue) as Weak<dyn InterruptQueue>)
-        .unwrap_or_else(|_| panic!("the engine is handed the queue once"));
-    let service = Arc::new(InterventionService::new(InterventionServiceDeps {
-        pool: Arc::new(DatabaseReadPool::new(
-            database.path(),
-            INTERVENTION_SERVICE_STATEMENT_CAPACITY,
-        )),
-        engine: Arc::clone(&engine),
-        providers: Arc::new(providers),
-        queue,
-    }));
-    Harness {
-        database,
-        engine,
-        service,
-        event_log: log.service,
-        session_id,
-        run_id,
-        holds_taken,
-        releases,
-        _home: home,
-    }
-}
-
-impl Harness {
-    /// Each intervention row of the run, oldest first: its state, payload and device.
-    pub(crate) fn stored_rows(&self) -> Vec<(String, String, Option<String>)> {
-        self.database
-            .reader()
-            .prepare(
-                "SELECT state, payload, device_id FROM interventions WHERE target_run_id = ?1
-                 ORDER BY created_at, id",
-            )
-            .expect("the test reads the run's interventions")
-            .query_map([self.run_id.text().as_str()], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .expect("the interventions read")
-            .collect::<Result<_, _>>()
-            .expect("each intervention reads")
-    }
-
-    /// The type of every intervention event of the session, in order.
-    pub(crate) fn stored_event_types(&self) -> Vec<String> {
-        self.database
-            .reader()
-            .prepare(
-                "SELECT type FROM session_events
-                 WHERE session_id = ?1 AND type LIKE 'agent.intervention.%' ORDER BY sequence",
-            )
-            .expect("the test reads the session's events")
-            .query_map([self.session_id.text().as_str()], |row| row.get(0))
-            .expect("the events read")
-            .collect::<Result<_, _>>()
-            .expect("each event reads")
-    }
-
-    /// The choice of each hold the run queue let go, in order.
-    fn released_choices(&self) -> Vec<InterruptPendingChoice> {
-        self.releases
-            .lock()
-            .expect("the test's releases are readable")
-            .clone()
-    }
-
-    /// The type of every event of the session from the first intervention's on, in order.
-    fn stored_events_from_the_first_intervention(&self) -> Vec<String> {
-        self.database
-            .reader()
-            .prepare(
-                "SELECT type FROM session_events WHERE session_id = ?1 AND sequence >= (
-                   SELECT MIN(sequence) FROM session_events
-                   WHERE session_id = ?1 AND type LIKE 'agent.intervention.%'
-                 ) ORDER BY sequence",
-            )
-            .expect("the test reads the session's events")
-            .query_map([self.session_id.text().as_str()], |row| row.get(0))
-            .expect("the events read")
-            .collect::<Result<_, _>>()
-            .expect("each event reads")
-    }
-
-    /// Puts the run in `state` at `version`.
-    pub(crate) fn set_run(&self, state: &str, version: i64) {
-        self.database
-            .reader()
-            .execute(
-                "UPDATE runs SET state = ?2, run_version = ?3 WHERE run_id = ?1",
-                params![self.run_id.text().as_str(), state, version],
-            )
-            .expect("the test moves the run");
-    }
-}
-
-fn device() -> InterventionActor {
-    InterventionActor::Device(
-        InterventionDeviceActor::new(
-            DeviceId::new("device-1".to_owned()).expect("a test device id"),
-        )
-        .expect("a device that is not the daemon"),
-    )
-}
-
-fn key(text: &str) -> ClientUuid {
-    ClientUuid::new(text.to_owned()).expect("a test key is a UUID")
-}
-
 const KEY: &str = "0b7f3c1e-9a52-4d6b-8e21-5f4c7d9a1b30";
 const OTHER_KEY: &str = "4e2a9d61-7c3b-4f85-9a10-2b6d8e5c7f41";
-
-fn interrupt(run_id: RunId, version: u64, reason: &str) -> AgentRunInterveneRequest {
-    AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::NextTurn {
-        target_run_id: run_id,
-        expected_run_version: SafeInt::new(version).expect("a test version"),
-        client_idempotency_key: key(KEY),
-        reason: Some(FreeFormText::new(reason.to_owned()).expect("a test reason")),
-        deliver_first: None,
-    })
-}
-
-fn return_to_draft(run_id: RunId, key_text: &str) -> AgentRunInterveneRequest {
-    AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::ReturnToDraft {
-        target_run_id: run_id,
-        expected_run_version: SafeInt::new(1).expect("a test version"),
-        client_idempotency_key: key(key_text),
-        reason: None,
-        deliver_first: None,
-    })
-}
-
-fn retry(run_id: RunId, version: u64) -> AgentRunInterveneRequest {
-    AgentRunInterveneRequest::FasterModelRetry {
-        target_run_id: run_id,
-        expected_run_version: SafeInt::new(version).expect("a test version"),
-        client_idempotency_key: key(KEY),
-        expected_turn_id: ProviderTurnId::new("turn-1".to_owned()).expect("a test turn"),
-        model: FreeFormText::new("fast".to_owned()).expect("a test model"),
-    }
-}
 
 /// An `applied` answer from a driver's interrupt.
 pub(crate) fn applied() -> ApplyInterventionResponse {
@@ -386,4 +214,176 @@ async fn a_second_interrupts_verdict_settles_the_unanswered_first_in_the_runs_en
             InterruptPendingChoice::NextTurn
         ]
     );
+}
+
+fn interrupt(run_id: RunId, version: u64, reason: &str) -> AgentRunInterveneRequest {
+    AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::NextTurn {
+        target_run_id: run_id,
+        expected_run_version: SafeInt::new(version).expect("a test version"),
+        client_idempotency_key: key(KEY),
+        reason: Some(FreeFormText::new(reason.to_owned()).expect("a test reason")),
+        deliver_first: None,
+    })
+}
+
+fn return_to_draft(run_id: RunId, key_text: &str) -> AgentRunInterveneRequest {
+    AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::ReturnToDraft {
+        target_run_id: run_id,
+        expected_run_version: SafeInt::new(1).expect("a test version"),
+        client_idempotency_key: key(key_text),
+        reason: None,
+        deliver_first: None,
+    })
+}
+
+fn retry(run_id: RunId, version: u64) -> AgentRunInterveneRequest {
+    AgentRunInterveneRequest::FasterModelRetry {
+        target_run_id: run_id,
+        expected_run_version: SafeInt::new(version).expect("a test version"),
+        client_idempotency_key: key(KEY),
+        expected_turn_id: ProviderTurnId::new("turn-1".to_owned()).expect("a test turn"),
+        model: FreeFormText::new("fast".to_owned()).expect("a test model"),
+    }
+}
+
+fn device() -> InterventionActor {
+    InterventionActor::Device(
+        InterventionDeviceActor::new(
+            DeviceId::new("device-1".to_owned()).expect("a test device id"),
+        )
+        .expect("a device that is not the daemon"),
+    )
+}
+
+fn key(text: &str) -> ClientUuid {
+    ClientUuid::new(text.to_owned()).expect("a test key is a UUID")
+}
+
+/// The harness of a service whose driver is `driver`, which takes messages at once and reads a
+/// priority message when `reads_priority_message` holds, the run queue then sending it now.
+async fn harness_reading_priority(
+    mut driver: MockProviderDriver,
+    reads_priority_message: bool,
+) -> Harness {
+    driver
+        .expect_message_handing()
+        .return_const(MessageHanding {
+            hands_at: HandMoment::AtOnce,
+            can_withdraw: true,
+            kept_by_process: false,
+            reads_priority_message,
+        });
+    let database = TestDatabase::new(
+        schema_parts()
+            .with_parts(crate::agent_tree::schema::schema_parts())
+            .with_parts(crate::agents::schema::schema_parts()),
+    );
+    let log = open_log(&database, None).await;
+    let home = tempfile::tempdir().expect("the test makes a home folder");
+    let session_id = test_session_id();
+    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+    insert_run(&database, session_id, run_id, "running");
+    bind_run_to_first_provider(&database, run_id);
+    let engine = test_engine(&database, Arc::clone(&log.service), home.path());
+    let providers = registry_of_first_provider(Arc::new(driver));
+    let queue = EngineQueue::new(
+        Arc::clone(&engine),
+        reads_priority_message.then(|| Arc::clone(&log.writer)),
+    );
+    let holds_taken = Arc::clone(&queue.holds_taken);
+    let releases = Arc::clone(&queue.releases);
+    let queue: Arc<dyn InterruptQueue> = Arc::new(queue);
+    engine
+        .set_interrupt_queue(Arc::downgrade(&queue) as Weak<dyn InterruptQueue>)
+        .unwrap_or_else(|_| panic!("the engine is handed the queue once"));
+    let service = Arc::new(InterventionService::new(InterventionServiceDeps {
+        pool: Arc::new(DatabaseReadPool::new(
+            database.path(),
+            INTERVENTION_SERVICE_STATEMENT_CAPACITY,
+        )),
+        engine: Arc::clone(&engine),
+        providers: Arc::new(providers),
+        queue,
+    }));
+    Harness {
+        database,
+        engine,
+        service,
+        event_log: log.service,
+        session_id,
+        run_id,
+        holds_taken,
+        releases,
+        _home: home,
+    }
+}
+
+impl Harness {
+    /// Each intervention row of the run, oldest first: its state, payload and device.
+    pub(crate) fn stored_rows(&self) -> Vec<(String, String, Option<String>)> {
+        self.database
+            .reader()
+            .prepare(
+                "SELECT state, payload, device_id FROM interventions WHERE target_run_id = ?1
+                 ORDER BY created_at, id",
+            )
+            .expect("the test reads the run's interventions")
+            .query_map([self.run_id.text().as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .expect("the interventions read")
+            .collect::<Result<_, _>>()
+            .expect("each intervention reads")
+    }
+
+    /// The type of every intervention event of the session, in order.
+    pub(crate) fn stored_event_types(&self) -> Vec<String> {
+        self.database
+            .reader()
+            .prepare(
+                "SELECT type FROM session_events
+                 WHERE session_id = ?1 AND type LIKE 'agent.intervention.%' ORDER BY sequence",
+            )
+            .expect("the test reads the session's events")
+            .query_map([self.session_id.text().as_str()], |row| row.get(0))
+            .expect("the events read")
+            .collect::<Result<_, _>>()
+            .expect("each event reads")
+    }
+
+    /// The choice of each hold the run queue let go, in order.
+    fn released_choices(&self) -> Vec<InterruptPendingChoice> {
+        self.releases
+            .lock()
+            .expect("the test's releases are readable")
+            .clone()
+    }
+
+    /// The type of every event of the session from the first intervention's on, in order.
+    fn stored_events_from_the_first_intervention(&self) -> Vec<String> {
+        self.database
+            .reader()
+            .prepare(
+                "SELECT type FROM session_events WHERE session_id = ?1 AND sequence >= (
+                   SELECT MIN(sequence) FROM session_events
+                   WHERE session_id = ?1 AND type LIKE 'agent.intervention.%'
+                 ) ORDER BY sequence",
+            )
+            .expect("the test reads the session's events")
+            .query_map([self.session_id.text().as_str()], |row| row.get(0))
+            .expect("the events read")
+            .collect::<Result<_, _>>()
+            .expect("each event reads")
+    }
+
+    /// Puts the run in `state` at `version`.
+    pub(crate) fn set_run(&self, state: &str, version: i64) {
+        self.database
+            .reader()
+            .execute(
+                "UPDATE runs SET state = ?2, run_version = ?3 WHERE run_id = ?1",
+                params![self.run_id.text().as_str(), state, version],
+            )
+            .expect("the test moves the run");
+    }
 }

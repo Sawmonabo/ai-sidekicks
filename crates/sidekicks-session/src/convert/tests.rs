@@ -43,6 +43,166 @@ const MANAGED_MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4ec0";
 const FIRST_KEY: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4ec1";
 const SECOND_KEY: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4ec2";
 
+// Kills a rename in place of the publish that never replaces: the repository's own `a.txt` would
+// take the chat's bytes.
+#[tokio::test]
+async fn a_convert_copies_the_chats_files_and_leaves_its_repository_untouched() {
+    let fixture = Fixture::new().await;
+    write(&fixture.workspace.join("a.txt"), "chat a");
+    write(&fixture.workspace.join("nested/b.txt"), "chat b");
+    write(
+        &fixture.workspace.join(".git/config"),
+        "the chat's own history",
+    );
+    write(&fixture.roots.repository.join("a.txt"), "repository a");
+
+    let converted = fixture
+        .convert(&fixture.roots.repository, FIRST_KEY)
+        .await
+        .expect("the chat converts");
+
+    assert_eq!(converted, counts(1, 1));
+    assert_eq!(
+        read(&fixture.roots.repository.join("a.txt")),
+        "repository a"
+    );
+    assert_eq!(
+        read(&fixture.roots.repository.join("nested/b.txt")),
+        "chat b"
+    );
+    let converted_events = fixture.roots.count(&format!(
+        "SELECT count(*) FROM session_events WHERE session_id = '{SESSION_ID}' \
+         AND type = 'session.converted'"
+    ));
+    assert_eq!(
+        converted_events, 1,
+        "the session kept its id and became a project"
+    );
+    assert_eq!(
+        fixture.read_every_skipped_file().await.0,
+        vec![skipped(
+            "a.txt",
+            SessionConvertSkipReason::RepositoryHasFile
+        )]
+    );
+    // The same key answers the conversion again, copying nothing.
+    assert_eq!(
+        fixture
+            .convert(&fixture.roots.repository, FIRST_KEY)
+            .await
+            .expect("the repeat answers"),
+        counts(1, 1)
+    );
+}
+
+// Kills dropping the no-follow open: the workspace's link would be followed and its target's bytes
+// copied into the repository.
+#[tokio::test]
+async fn no_link_is_followed_out_of_the_workspace_or_the_repository() {
+    let mut fixture = Fixture::new().await;
+    let secret = fixture.outside.join("secret.txt");
+    write(&secret, "outside the workspace");
+    let workspace = fixture.workspace.clone();
+    let repository = fixture.roots.repository.clone();
+    fixture.write_link(&workspace, "outside.txt", &secret).await;
+    let piped = std::process::Command::new("mkfifo")
+        .arg(workspace.join("pipe"))
+        .status()
+        .expect("mkfifo runs");
+    assert!(piped.success(), "the named pipe is made");
+    write(&workspace.join("linked/c.txt"), "chat c");
+    write(&workspace.join("d.txt"), "chat d");
+    let outside = fixture.outside.clone();
+    fixture.write_link(&repository, "linked", &outside).await;
+    fixture
+        .write_link(&repository, "d.txt", &outside.join("d-target.txt"))
+        .await;
+
+    let converted = fixture
+        .convert(&repository, FIRST_KEY)
+        .await
+        .expect("the chat converts");
+
+    assert_eq!(converted, counts(0, 4));
+    assert_eq!(
+        fixture.read_every_skipped_file().await.0,
+        vec![
+            skipped("d.txt", SessionConvertSkipReason::RepositoryHasFile),
+            skipped(
+                "linked/c.txt",
+                SessionConvertSkipReason::RepositoryPathNotAFolder
+            ),
+            skipped("outside.txt", SessionConvertSkipReason::Link),
+            skipped("pipe", SessionConvertSkipReason::SpecialFile),
+        ]
+    );
+    let mut reached: Vec<_> = fs::read_dir(&outside)
+        .expect("the outside folder is listed")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    reached.sort();
+    assert_eq!(reached, vec!["secret.txt"], "nothing was written outside");
+    assert!(
+        fs::symlink_metadata(repository.join("outside.txt")).is_err(),
+        "the link's target was not copied in"
+    );
+}
+
+// Kills skipping the leftover removal: the copy a stop cut short would stay in the repository, and
+// the resumed copy of its file could not be written beside it.
+#[tokio::test]
+async fn a_copy_cut_short_is_removed_at_start_and_on_resume() {
+    let fixture = Fixture::new().await;
+    fixture.record_stopped_conversion().await;
+    write(&fixture.workspace.join("sub/b.txt"), "chat b");
+    let leftover = fixture.roots.repository.join("sub").join(copy_name());
+    write(&leftover, "chat");
+
+    fixture
+        .conversion
+        .remove_stopped_copies()
+        .await
+        .expect("the stopped copies are removed");
+
+    assert!(!leftover.exists(), "the start removed the copy cut short");
+    assert!(!fixture.roots.repository.join("sub/b.txt").exists());
+
+    write(&leftover, "chat");
+    fixture
+        .convert(&fixture.roots.repository, SECOND_KEY)
+        .await
+        .expect("the conversion resumes");
+
+    assert!(!leftover.exists(), "the resume removed the copy cut short");
+    assert_eq!(read(&fixture.roots.repository.join("sub/b.txt")), "chat b");
+}
+
+// Kills the cursor's `>` written `>=`: each page would carry the previous page's last file again.
+// Kills the page's more-follows check written `>=`: a full last page would say more follows.
+#[tokio::test]
+async fn every_skipped_file_is_read_back_once_in_path_key_order_over_pages_cut_at_the_budget() {
+    let fixture = Fixture::new().await;
+    // Each path near the longest, so a page fills its byte budget long before its file limit.
+    let paths: Vec<String> = (0..900)
+        .map(|index| format!("{index:04}-{}", "x".repeat(3_900)))
+        .collect();
+    for (index, path) in paths.iter().enumerate() {
+        let outcome = if index % 3 == 0 { "copied" } else { "link" };
+        record_file(&fixture.roots.rows, path, outcome);
+    }
+    let expected: Vec<_> = paths
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| index % 3 != 0)
+        .map(|(_, path)| skipped(path, SessionConvertSkipReason::Link))
+        .collect();
+
+    let (files, pages) = fixture.read_every_skipped_file().await;
+
+    assert_eq!(files, expected);
+    assert!(pages >= 3, "the byte budget cut the pages, {pages} read");
+}
+
 /// The conversion over the execution roots' fixture: its session is a chat whose managed
 /// workspace is `workspace`, and its attached mount is the repository `app`.
 struct Fixture {
@@ -285,164 +445,4 @@ fn skipped(path: &str, reason: SessionConvertSkipReason) -> SessionConvertSkippe
 
 fn copy_name() -> String {
     format!(".ai-sidekicks-copy-{SESSION_ID}")
-}
-
-// Kills a rename in place of the publish that never replaces: the repository's own `a.txt` would
-// take the chat's bytes.
-#[tokio::test]
-async fn a_convert_copies_the_chats_files_and_leaves_its_repository_untouched() {
-    let fixture = Fixture::new().await;
-    write(&fixture.workspace.join("a.txt"), "chat a");
-    write(&fixture.workspace.join("nested/b.txt"), "chat b");
-    write(
-        &fixture.workspace.join(".git/config"),
-        "the chat's own history",
-    );
-    write(&fixture.roots.repository.join("a.txt"), "repository a");
-
-    let converted = fixture
-        .convert(&fixture.roots.repository, FIRST_KEY)
-        .await
-        .expect("the chat converts");
-
-    assert_eq!(converted, counts(1, 1));
-    assert_eq!(
-        read(&fixture.roots.repository.join("a.txt")),
-        "repository a"
-    );
-    assert_eq!(
-        read(&fixture.roots.repository.join("nested/b.txt")),
-        "chat b"
-    );
-    let converted_events = fixture.roots.count(&format!(
-        "SELECT count(*) FROM session_events WHERE session_id = '{SESSION_ID}' \
-         AND type = 'session.converted'"
-    ));
-    assert_eq!(
-        converted_events, 1,
-        "the session kept its id and became a project"
-    );
-    assert_eq!(
-        fixture.read_every_skipped_file().await.0,
-        vec![skipped(
-            "a.txt",
-            SessionConvertSkipReason::RepositoryHasFile
-        )]
-    );
-    // The same key answers the conversion again, copying nothing.
-    assert_eq!(
-        fixture
-            .convert(&fixture.roots.repository, FIRST_KEY)
-            .await
-            .expect("the repeat answers"),
-        counts(1, 1)
-    );
-}
-
-// Kills dropping the no-follow open: the workspace's link would be followed and its target's bytes
-// copied into the repository.
-#[tokio::test]
-async fn no_link_is_followed_out_of_the_workspace_or_the_repository() {
-    let mut fixture = Fixture::new().await;
-    let secret = fixture.outside.join("secret.txt");
-    write(&secret, "outside the workspace");
-    let workspace = fixture.workspace.clone();
-    let repository = fixture.roots.repository.clone();
-    fixture.write_link(&workspace, "outside.txt", &secret).await;
-    let piped = std::process::Command::new("mkfifo")
-        .arg(workspace.join("pipe"))
-        .status()
-        .expect("mkfifo runs");
-    assert!(piped.success(), "the named pipe is made");
-    write(&workspace.join("linked/c.txt"), "chat c");
-    write(&workspace.join("d.txt"), "chat d");
-    let outside = fixture.outside.clone();
-    fixture.write_link(&repository, "linked", &outside).await;
-    fixture
-        .write_link(&repository, "d.txt", &outside.join("d-target.txt"))
-        .await;
-
-    let converted = fixture
-        .convert(&repository, FIRST_KEY)
-        .await
-        .expect("the chat converts");
-
-    assert_eq!(converted, counts(0, 4));
-    assert_eq!(
-        fixture.read_every_skipped_file().await.0,
-        vec![
-            skipped("d.txt", SessionConvertSkipReason::RepositoryHasFile),
-            skipped(
-                "linked/c.txt",
-                SessionConvertSkipReason::RepositoryPathNotAFolder
-            ),
-            skipped("outside.txt", SessionConvertSkipReason::Link),
-            skipped("pipe", SessionConvertSkipReason::SpecialFile),
-        ]
-    );
-    let mut reached: Vec<_> = fs::read_dir(&outside)
-        .expect("the outside folder is listed")
-        .map(|entry| entry.expect("an entry").file_name())
-        .collect();
-    reached.sort();
-    assert_eq!(reached, vec!["secret.txt"], "nothing was written outside");
-    assert!(
-        fs::symlink_metadata(repository.join("outside.txt")).is_err(),
-        "the link's target was not copied in"
-    );
-}
-
-// Kills skipping the leftover removal: the copy a stop cut short would stay in the repository, and
-// the resumed copy of its file could not be written beside it.
-#[tokio::test]
-async fn a_copy_cut_short_is_removed_at_start_and_on_resume() {
-    let fixture = Fixture::new().await;
-    fixture.record_stopped_conversion().await;
-    write(&fixture.workspace.join("sub/b.txt"), "chat b");
-    let leftover = fixture.roots.repository.join("sub").join(copy_name());
-    write(&leftover, "chat");
-
-    fixture
-        .conversion
-        .remove_stopped_copies()
-        .await
-        .expect("the stopped copies are removed");
-
-    assert!(!leftover.exists(), "the start removed the copy cut short");
-    assert!(!fixture.roots.repository.join("sub/b.txt").exists());
-
-    write(&leftover, "chat");
-    fixture
-        .convert(&fixture.roots.repository, SECOND_KEY)
-        .await
-        .expect("the conversion resumes");
-
-    assert!(!leftover.exists(), "the resume removed the copy cut short");
-    assert_eq!(read(&fixture.roots.repository.join("sub/b.txt")), "chat b");
-}
-
-// Kills the cursor's `>` written `>=`: each page would carry the previous page's last file again.
-// Kills the page's more-follows check written `>=`: a full last page would say more follows.
-#[tokio::test]
-async fn every_skipped_file_is_read_back_once_in_path_key_order_over_pages_cut_at_the_budget() {
-    let fixture = Fixture::new().await;
-    // Each path near the longest, so a page fills its byte budget long before its file limit.
-    let paths: Vec<String> = (0..900)
-        .map(|index| format!("{index:04}-{}", "x".repeat(3_900)))
-        .collect();
-    for (index, path) in paths.iter().enumerate() {
-        let outcome = if index % 3 == 0 { "copied" } else { "link" };
-        record_file(&fixture.roots.rows, path, outcome);
-    }
-    let expected: Vec<_> = paths
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| index % 3 != 0)
-        .map(|(_, path)| skipped(path, SessionConvertSkipReason::Link))
-        .collect();
-
-    let (files, pages) = fixture.read_every_skipped_file().await;
-
-    assert_eq!(files, expected);
-    assert!(pages >= 3, "the byte budget cut the pages, {pages} read");
 }

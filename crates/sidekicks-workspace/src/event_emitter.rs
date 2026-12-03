@@ -43,6 +43,15 @@ pub struct WorkspaceEventEmitter {
     appender: SessionEventAppender,
 }
 
+/// The workspace lifecycle events, each naming the one state its workspace is in after it.
+#[derive(Clone, Copy, Debug)]
+enum WorkspaceTransition {
+    Preparing,
+    Prepared,
+    RootLost,
+    Archived,
+}
+
 impl WorkspaceEventEmitter {
     /// An emitter appending to `event_log` at the session events' envelope version.
     pub fn new(event_log: Arc<EventLogService>) -> Self {
@@ -146,15 +155,6 @@ impl WorkspaceEventEmitter {
             None => self.appender.append(draft, linkage).await?,
         })
     }
-}
-
-/// The workspace lifecycle events, each naming the one state its workspace is in after it.
-#[derive(Clone, Copy, Debug)]
-enum WorkspaceTransition {
-    Preparing,
-    Prepared,
-    RootLost,
-    Archived,
 }
 
 impl WorkspaceTransition {

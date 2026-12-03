@@ -3,12 +3,6 @@
 //! what reaches them, and one live session on the driver's own composition, reached through its
 //! routing, queue, session task, stream, requests and interventions.
 
-pub(crate) mod channel;
-pub(crate) mod daemon_services;
-pub(crate) mod driver;
-pub(crate) mod held_calls;
-pub(crate) mod starts;
-
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -78,16 +72,62 @@ use crate::process_identity::ProviderProcessIdentity;
 use crate::run::posture::compose_execution_posture;
 use crate::runtime_binding::test_store::{spawned_build, test_provider_account_id};
 
-/// Staged-change worktrees under a scratch folder of their own, on a spawner of their own.
-fn scripted_staged_changes() -> StagedChangesWorktrees {
-    StagedChangesWorktrees::new(
-        &std::env::temp_dir().join("sidekicks-scripted-worktrees"),
-        test_git_runner(),
-    )
-}
+pub(crate) mod channel;
+pub(crate) mod daemon_services;
+pub(crate) mod driver;
+pub(crate) mod held_calls;
+pub(crate) mod starts;
 
 /// The provider session every scripted process runs under.
 pub(crate) const SCRIPTED_PROVIDER_SESSION_ID: &str = "provider-session";
+
+/// One live session on a scripted process, opened through the driver's own create over a
+/// recording run engine: frames and requests go through the process listener, the session's queue
+/// and its task, as the reader hands them over. Built inside a Tokio runtime, since the session's
+/// task is spawned.
+pub(crate) struct ScriptedSession {
+    /// The driver the session was opened on.
+    pub(crate) driver: Arc<ClaudeDriver>,
+    /// The person's home the driver reads the person's own config in.
+    pub(crate) home: PathBuf,
+    /// The session.
+    pub(crate) session_id: SessionId,
+    /// Its process.
+    pub(crate) channel: Arc<ScriptedChannel>,
+    /// The run engine.
+    pub(crate) engine: Arc<RecordingRunEngine>,
+    /// The approval ports and the queue's intake of taken messages.
+    pub(crate) ports: Arc<RecordingPorts>,
+    /// The staged files.
+    pub(crate) attachments: Arc<ScriptedAttachments>,
+    /// The usage record.
+    pub(crate) usage: Arc<RecordingUsage>,
+    /// The live session.
+    pub(crate) live: Arc<LiveClaudeSession>,
+    /// Its stream.
+    pub(crate) stream: Arc<ClaudeSessionStream>,
+    /// The driver's session pieces.
+    pub(crate) parts: Arc<ClaudeSessionParts>,
+    /// The run start.
+    pub(crate) start: ClaudeRunStart,
+    /// The requests.
+    pub(crate) requests: Arc<ClaudeInboundRequests>,
+    /// The interventions.
+    pub(crate) interventions: Arc<ClaudeInterventions>,
+    /// The wall clock the driver's scheduler runs on, which a test moves.
+    pub(crate) wall_clock: Arc<TestWallClock>,
+    /// Where a test registers the price list the driver's pricing reads.
+    pub(crate) price_list: Arc<PortRegistration<Arc<HeldPriceList>>>,
+    /// The daemon's data folder the driver runs over.
+    pub(crate) data_folder: PathBuf,
+    listener: Arc<dyn ClaudeProcessListener>,
+    control_frames: Mutex<ClaudeControlFrameReader>,
+    // How many control requests the session's start wrote.
+    start_requests: usize,
+    // The home, working folder and database the session's start read from.
+    _folder: TempDir,
+    _database: TestDatabase,
+}
 
 /// A runtime binding id spelled from `name`.
 pub(crate) fn binding_id(name: &str) -> RuntimeBindingId {
@@ -171,54 +211,6 @@ pub(crate) fn scripted_live_session(
         messaging_socket: None,
         mcp_server_readings: Mutex::default(),
     }
-}
-
-/// One live session on a scripted process, opened through the driver's own create over a
-/// recording run engine: frames and requests go through the process listener, the session's queue
-/// and its task, as the reader hands them over. Built inside a Tokio runtime, since the session's
-/// task is spawned.
-pub(crate) struct ScriptedSession {
-    /// The driver the session was opened on.
-    pub(crate) driver: Arc<ClaudeDriver>,
-    /// The person's home the driver reads the person's own config in.
-    pub(crate) home: PathBuf,
-    /// The session.
-    pub(crate) session_id: SessionId,
-    /// Its process.
-    pub(crate) channel: Arc<ScriptedChannel>,
-    /// The run engine.
-    pub(crate) engine: Arc<RecordingRunEngine>,
-    /// The approval ports and the queue's intake of taken messages.
-    pub(crate) ports: Arc<RecordingPorts>,
-    /// The staged files.
-    pub(crate) attachments: Arc<ScriptedAttachments>,
-    /// The usage record.
-    pub(crate) usage: Arc<RecordingUsage>,
-    /// The live session.
-    pub(crate) live: Arc<LiveClaudeSession>,
-    /// Its stream.
-    pub(crate) stream: Arc<ClaudeSessionStream>,
-    /// The driver's session pieces.
-    pub(crate) parts: Arc<ClaudeSessionParts>,
-    /// The run start.
-    pub(crate) start: ClaudeRunStart,
-    /// The requests.
-    pub(crate) requests: Arc<ClaudeInboundRequests>,
-    /// The interventions.
-    pub(crate) interventions: Arc<ClaudeInterventions>,
-    /// The wall clock the driver's scheduler runs on, which a test moves.
-    pub(crate) wall_clock: Arc<TestWallClock>,
-    /// Where a test registers the price list the driver's pricing reads.
-    pub(crate) price_list: Arc<PortRegistration<Arc<HeldPriceList>>>,
-    /// The daemon's data folder the driver runs over.
-    pub(crate) data_folder: PathBuf,
-    listener: Arc<dyn ClaudeProcessListener>,
-    control_frames: Mutex<ClaudeControlFrameReader>,
-    // How many control requests the session's start wrote.
-    start_requests: usize,
-    // The home, working folder and database the session's start read from.
-    _folder: TempDir,
-    _database: TestDatabase,
 }
 
 impl ScriptedSession {
@@ -414,6 +406,14 @@ impl ScriptedSession {
         );
         run_id
     }
+}
+
+/// Staged-change worktrees under a scratch folder of their own, on a spawner of their own.
+fn scripted_staged_changes() -> StagedChangesWorktrees {
+    StagedChangesWorktrees::new(
+        &std::env::temp_dir().join("sidekicks-scripted-worktrees"),
+        test_git_runner(),
+    )
 }
 
 /// Hands `listener` one stream frame as the reader would: the turn's hold on `session_id` is

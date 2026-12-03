@@ -181,11 +181,6 @@ impl JsonRpcError {
     }
 }
 
-// The error's framing number as the wire carries it.
-fn framing_code(code: JsonRpcErrorCode) -> SafeSignedInt {
-    SafeSignedInt::new(i64::from(code.code())).expect("a JSON-RPC error code is a safe integer")
-}
-
 /// One JSON-RPC 2.0 message.
 #[derive(Debug)]
 pub enum JsonRpcMessage {
@@ -253,6 +248,25 @@ pub enum MessageError {
     /// (`-32600`).
     #[error("the JSON is not a JSON-RPC 2.0 message")]
     NotAMessage,
+}
+
+/// The members of a message being written, borrowed from it.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OutgoingEnvelope<'a> {
+    jsonrpc: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a JsonRpcId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    method: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a JsonRpcError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol_version: Option<&'a Value>,
 }
 
 impl JsonRpcMessage {
@@ -343,25 +357,6 @@ impl JsonRpcMessage {
         }
         serde_json::to_vec(&envelope)
     }
-}
-
-/// The members of a message being written, borrowed from it.
-#[derive(Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OutgoingEnvelope<'a> {
-    jsonrpc: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<&'a JsonRpcId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    method: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    params: Option<&'a RawValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<&'a RawValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<&'a JsonRpcError>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    protocol_version: Option<&'a Value>,
 }
 
 /// Declares the JSON Schema of each kind of message, for TypeScript's types; each type is only
@@ -545,6 +540,16 @@ pub enum ConnectionUnavailableReason {
     Unreachable,
 }
 
+/// The params of [`CANCEL_REQUEST_METHOD`]: the id of the call to stop, read with
+/// [`crate::wire::attachment::parse_received`] like every other received message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CancelRequestParams {
+    /// The id of the request to stop.
+    #[garde(skip)]
+    pub id: JsonRpcId,
+}
+
 /// The TypeScript module of the message and its error.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "jsonrpc/message",
@@ -571,14 +576,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     method_tables: &[],
 };
 
-/// The params of [`CANCEL_REQUEST_METHOD`]: the id of the call to stop, read with
-/// [`crate::wire::attachment::parse_received`] like every other received message.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CancelRequestParams {
-    /// The id of the request to stop.
-    #[garde(skip)]
-    pub id: JsonRpcId,
+// The error's framing number as the wire carries it.
+fn framing_code(code: JsonRpcErrorCode) -> SafeSignedInt {
+    SafeSignedInt::new(i64::from(code.code())).expect("a JSON-RPC error code is a safe integer")
 }
 
 #[cfg(test)]

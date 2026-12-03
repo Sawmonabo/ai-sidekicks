@@ -32,6 +32,70 @@ use crate::driver::ports::DriverPorts;
 use crate::pricing::receiver::{TelemetryExport, TelemetryExportReader as _};
 use crate::usage_delta_accountant::UsageAxisCounts;
 
+// Two launches on one register whose drain runs: A on its own account, and B with a session on
+// `TEST_THREAD` attached and a request turn settled, so B's export check is armed.
+struct TwoLaunches {
+    scheduler: Arc<Scheduler>,
+    exports: Arc<CodexExports>,
+    _a: ScriptedCodexService,
+    tag_a: CodexExportTag,
+    tag_b: CodexExportTag,
+    b_session: TestCodexSession,
+}
+
+/// What names another launch in a record read under launch A's token.
+enum ForeignRecord {
+    /// The resource carries B's tag.
+    OtherLaunchTag,
+    /// The resource carries A's tag, the response B's thread, which A never streamed.
+    OtherLaunchThread,
+}
+
+// A foreign record reaches no session: a forged tag is refused and counted once, and a response
+// on a thread B streams that A never streamed is charged to A's account outside any session,
+// refused nowhere; a response B's own token posts next is the first B's session takes, which the
+// drain routes after A's. Killed by the launch found by the resource's tag alone, by a forged tag
+// only logged, and by a thread of another launch's service filed on that launch's session (the
+// foreign response reaches B's session first).
+#[rstest]
+#[case::other_launch_tag(ForeignRecord::OtherLaunchTag, 1)]
+#[case::other_launch_thread(ForeignRecord::OtherLaunchThread, 0)]
+#[tokio::test]
+async fn a_record_under_one_launch_s_token_naming_another_launch_reaches_no_session(
+    #[case] foreign: ForeignRecord,
+    #[case] expected_refused: usize,
+) {
+    let recorded = RecordedEvents::default();
+    let _recording = recorded.record_until_dropped();
+    let mut two = TwoLaunches::start().await;
+    let tag = match foreign {
+        ForeignRecord::OtherLaunchTag => &two.tag_b,
+        ForeignRecord::OtherLaunchThread => &two.tag_a,
+    };
+    two.exports
+        .read_telemetry_export(
+            two.tag_a.holder(),
+            export_tagged(tag, vec![response_on(TEST_THREAD, 111)]),
+        )
+        .await;
+    poll_until(|| refused(&recorded), |count| *count >= expected_refused).await;
+    assert_eq!(
+        export_checks(&two.scheduler),
+        1,
+        "B's export check is armed"
+    );
+
+    two.exports
+        .read_telemetry_export(
+            two.tag_b.holder(),
+            export_tagged(&two.tag_b, vec![response_on(TEST_THREAD, 222)]),
+        )
+        .await;
+    let first = two.next_exported().await;
+    assert_eq!(first.response.counts.input, Some(222));
+    assert_eq!(refused(&recorded), expected_refused);
+}
+
 /// How many export checks `scheduler` holds.
 pub(crate) fn export_checks(scheduler: &Scheduler) -> usize {
     scheduler
@@ -97,17 +161,6 @@ fn launch_a_account() -> ProviderAccountId {
     ProviderAccountId::new("account-a".to_owned()).expect("the test's account id is valid")
 }
 
-// Two launches on one register whose drain runs: A on its own account, and B with a session on
-// `TEST_THREAD` attached and a request turn settled, so B's export check is armed.
-struct TwoLaunches {
-    scheduler: Arc<Scheduler>,
-    exports: Arc<CodexExports>,
-    _a: ScriptedCodexService,
-    tag_a: CodexExportTag,
-    tag_b: CodexExportTag,
-    b_session: TestCodexSession,
-}
-
 impl TwoLaunches {
     async fn start() -> Self {
         let scheduler = Arc::new(Scheduler::start(
@@ -162,57 +215,4 @@ impl TwoLaunches {
         .await
         .expect("a completed response reaches the session")
     }
-}
-
-/// What names another launch in a record read under launch A's token.
-enum ForeignRecord {
-    /// The resource carries B's tag.
-    OtherLaunchTag,
-    /// The resource carries A's tag, the response B's thread, which A never streamed.
-    OtherLaunchThread,
-}
-
-// A foreign record reaches no session: a forged tag is refused and counted once, and a response
-// on a thread B streams that A never streamed is charged to A's account outside any session,
-// refused nowhere; a response B's own token posts next is the first B's session takes, which the
-// drain routes after A's. Killed by the launch found by the resource's tag alone, by a forged tag
-// only logged, and by a thread of another launch's service filed on that launch's session (the
-// foreign response reaches B's session first).
-#[rstest]
-#[case::other_launch_tag(ForeignRecord::OtherLaunchTag, 1)]
-#[case::other_launch_thread(ForeignRecord::OtherLaunchThread, 0)]
-#[tokio::test]
-async fn a_record_under_one_launch_s_token_naming_another_launch_reaches_no_session(
-    #[case] foreign: ForeignRecord,
-    #[case] expected_refused: usize,
-) {
-    let recorded = RecordedEvents::default();
-    let _recording = recorded.record_until_dropped();
-    let mut two = TwoLaunches::start().await;
-    let tag = match foreign {
-        ForeignRecord::OtherLaunchTag => &two.tag_b,
-        ForeignRecord::OtherLaunchThread => &two.tag_a,
-    };
-    two.exports
-        .read_telemetry_export(
-            two.tag_a.holder(),
-            export_tagged(tag, vec![response_on(TEST_THREAD, 111)]),
-        )
-        .await;
-    poll_until(|| refused(&recorded), |count| *count >= expected_refused).await;
-    assert_eq!(
-        export_checks(&two.scheduler),
-        1,
-        "B's export check is armed"
-    );
-
-    two.exports
-        .read_telemetry_export(
-            two.tag_b.holder(),
-            export_tagged(&two.tag_b, vec![response_on(TEST_THREAD, 222)]),
-        )
-        .await;
-    let first = two.next_exported().await;
-    assert_eq!(first.response.counts.input, Some(222));
-    assert_eq!(refused(&recorded), expected_refused);
 }

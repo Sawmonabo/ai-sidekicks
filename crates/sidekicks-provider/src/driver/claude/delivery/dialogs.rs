@@ -65,35 +65,6 @@ const CLAUDE_CONSENT_UNANSWERED_ERROR: &str = "consent_unanswered";
 
 type WireHandle = FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>;
 
-/// What the dialogs deliver through and report a run the daemon ended to.
-#[cfg_attr(test, mockall::automock)]
-pub(crate) trait ClaudeDialogPorts: Send + Sync {
-    /// Hands one delivery for `session_id` over in the session's order, before the returned future
-    /// is first polled, and answers its outcome, `None` once a refusal is logged.
-    fn deliver(
-        &self,
-        session_id: SessionId,
-        delivery: InboundDelivery<'static>,
-    ) -> BoxFuture<'_, Option<InboundOutcome>>;
-
-    /// The ids of the events the open turn's messages with these wire uuids were written as.
-    fn event_ids_for_messages(
-        &self,
-        session_id: SessionId,
-        message_uuids: Vec<String>,
-    ) -> BoxFuture<'_, Vec<String>>;
-
-    /// Marks the run's end as the daemon's, so the turn end Claude Code then sends is no second
-    /// end; `is_confirmed` when nothing will confirm or release it.
-    fn mark_daemon_ended(&self, run_id: RunId, is_confirmed: bool);
-
-    /// Confirms the daemon's end of the run: the engine took it.
-    fn confirm_daemon_end(&self, run_id: RunId);
-
-    /// Releases the daemon's end of the run: the engine did not take it.
-    fn release_daemon_end(&self, run_id: RunId);
-}
-
 /// The live session a dialog belongs to, as the dialogs read it.
 pub(crate) struct ClaudeDialogSession<'a> {
     /// The session.
@@ -156,6 +127,43 @@ pub(crate) struct ClaudeProviderDialogs<P: ClaudeDialogPorts> {
     // Every dialog id each session's process has asked, held or settled, so one Claude Code sends
     // again, live or replayed, is shown once.
     seen_by_session: Mutex<HashMap<SessionId, HashSet<String>>>,
+}
+
+// How a dialog answer's write failed.
+enum DialogWriteFailure {
+    // No byte reached Claude Code.
+    Unsent(io::Error),
+    // Some bytes may have reached it.
+    Indeterminate(io::Error),
+}
+
+/// What the dialogs deliver through and report a run the daemon ended to.
+#[cfg_attr(test, mockall::automock)]
+pub(crate) trait ClaudeDialogPorts: Send + Sync {
+    /// Hands one delivery for `session_id` over in the session's order, before the returned future
+    /// is first polled, and answers its outcome, `None` once a refusal is logged.
+    fn deliver(
+        &self,
+        session_id: SessionId,
+        delivery: InboundDelivery<'static>,
+    ) -> BoxFuture<'_, Option<InboundOutcome>>;
+
+    /// The ids of the events the open turn's messages with these wire uuids were written as.
+    fn event_ids_for_messages(
+        &self,
+        session_id: SessionId,
+        message_uuids: Vec<String>,
+    ) -> BoxFuture<'_, Vec<String>>;
+
+    /// Marks the run's end as the daemon's, so the turn end Claude Code then sends is no second
+    /// end; `is_confirmed` when nothing will confirm or release it.
+    fn mark_daemon_ended(&self, run_id: RunId, is_confirmed: bool);
+
+    /// Confirms the daemon's end of the run: the engine took it.
+    fn confirm_daemon_end(&self, run_id: RunId);
+
+    /// Releases the daemon's end of the run: the engine did not take it.
+    fn release_daemon_end(&self, run_id: RunId);
 }
 
 impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
@@ -723,14 +731,6 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
             self.ports.release_daemon_end(run_id);
         }
     }
-}
-
-// How a dialog answer's write failed.
-enum DialogWriteFailure {
-    // No byte reached Claude Code.
-    Unsent(io::Error),
-    // Some bytes may have reached it.
-    Indeterminate(io::Error),
 }
 
 // The ids of the dialogs the process still waits on, read from a re-sent `initialize` that carries

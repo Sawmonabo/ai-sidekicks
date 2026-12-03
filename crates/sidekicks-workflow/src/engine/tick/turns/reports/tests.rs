@@ -11,20 +11,6 @@ use crate::engine::tick::turns::tests::harness::{
 };
 use crate::test_rows::assert_rebuild_rewrites_session_rows;
 
-/// The record lines of each wave on `node_id`, as its reason and count.
-fn waves_recorded(harness: &Harness, node_id: &str) -> Vec<(Value, Value)> {
-    harness
-        .records
-        .lines()
-        .into_iter()
-        .filter(|line| {
-            line.get("report") == Some(&json!("branchesCanceled"))
-                && line.get("nodeId") == Some(&json!(node_id))
-        })
-        .map(|line| (line["reason"].clone(), line["count"].clone()))
-        .collect()
-}
-
 /// M takes A's items first while B still runs: A settles only once B runs, so the cancel lands on
 /// a running step; a rebuild from the log writes the run's rows byte-identical. Mutations: the
 /// wave written before B settles; B's own completion written; a `siblingFailure` on a merge loser;
@@ -171,6 +157,47 @@ async fn a_step_on_a_losing_branch_readied_with_the_win_never_runs() {
     );
 }
 
+/// A person's cancel of the run while A's resume is armed cancels A, stops its kept run, empties
+/// its resume and disarms the clock. Kills: the account wait's clear skipped when A leaves it.
+#[tokio::test]
+async fn a_cancel_while_the_resume_is_armed_disarms_it() {
+    let mut harness = Harness::new(None).await;
+    let resets_at = park_until_a_minute_from_now(&mut harness).await;
+
+    let replied = harness.cancel("not now").await;
+    timeout(WAIT, replied)
+        .await
+        .expect("the loop replies in time")
+        .expect("the reply is sent")
+        .expect("the cancel is taken");
+    timeout(WAIT, harness.agents.wait_for_cancel())
+        .await
+        .expect("A's kept run is stopped");
+    harness.wait_for_earlier_turns().await;
+
+    assert_eq!(harness.status("A").as_deref(), Some("canceled"));
+    assert_eq!(step_column(&harness.rows, "A", "resume_at"), None);
+    let cleared = resume_lines(&harness, "deadlineCleared");
+    assert_eq!(cleared.len(), 1, "the cancel clears the resume");
+    assert_eq!(cleared[0]["at"], json!(resets_at));
+    assert_eq!(harness.armed(), None, "the clock is disarmed");
+    assert_eq!(harness.agents.resumes(), 0);
+}
+
+/// The record lines of each wave on `node_id`, as its reason and count.
+fn waves_recorded(harness: &Harness, node_id: &str) -> Vec<(Value, Value)> {
+    harness
+        .records
+        .lines()
+        .into_iter()
+        .filter(|line| {
+            line.get("report") == Some(&json!("branchesCanceled"))
+                && line.get("nodeId") == Some(&json!(node_id))
+        })
+        .map(|line| (line["reason"].clone(), line["count"].clone()))
+        .collect()
+}
+
 /// `at` moved on by `milliseconds`, as a stored instant.
 fn instant_after(at: Timestamp, milliseconds: i64) -> WireInstant {
     let later = at
@@ -231,31 +258,4 @@ async fn park_until_a_minute_from_now(harness: &mut Harness) -> WireInstant {
     harness.wait_for_earlier_turns().await;
     assert_eq!(harness.armed(), Some(wall_instant(&resets_at)));
     resets_at
-}
-
-/// A person's cancel of the run while A's resume is armed cancels A, stops its kept run, empties
-/// its resume and disarms the clock. Kills: the account wait's clear skipped when A leaves it.
-#[tokio::test]
-async fn a_cancel_while_the_resume_is_armed_disarms_it() {
-    let mut harness = Harness::new(None).await;
-    let resets_at = park_until_a_minute_from_now(&mut harness).await;
-
-    let replied = harness.cancel("not now").await;
-    timeout(WAIT, replied)
-        .await
-        .expect("the loop replies in time")
-        .expect("the reply is sent")
-        .expect("the cancel is taken");
-    timeout(WAIT, harness.agents.wait_for_cancel())
-        .await
-        .expect("A's kept run is stopped");
-    harness.wait_for_earlier_turns().await;
-
-    assert_eq!(harness.status("A").as_deref(), Some("canceled"));
-    assert_eq!(step_column(&harness.rows, "A", "resume_at"), None);
-    let cleared = resume_lines(&harness, "deadlineCleared");
-    assert_eq!(cleared.len(), 1, "the cancel clears the resume");
-    assert_eq!(cleared[0]["at"], json!(resets_at));
-    assert_eq!(harness.armed(), None, "the clock is disarmed");
-    assert_eq!(harness.agents.resumes(), 0);
 }

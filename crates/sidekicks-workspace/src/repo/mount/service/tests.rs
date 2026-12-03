@@ -24,56 +24,6 @@ const WORKSPACE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e61";
 const SESSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e62";
 const RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e63";
 
-/// The service over a test database holding an attached mount with one workspace on it, and a
-/// connection the test writes rows through.
-async fn open_service(database: &TestDatabase) -> (Arc<RepoMountService>, Connection) {
-    open_service_resolving(database, RepoRootResolver::new(test_git_runner())).await
-}
-
-/// [`open_service`] with its picks resolved by `resolver`.
-async fn open_service_resolving(
-    database: &TestDatabase,
-    resolver: RepoRootResolver,
-) -> (Arc<RepoMountService>, Connection) {
-    let service = RepoMountService::for_test(database, resolver).await;
-    let rows = database.reader();
-    let bound_root = <&'static str>::from(ExecutionMode::BoundRoot);
-    let workspace = format!(
-        "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, created_at, \
-         updated_at) VALUES ('{WORKSPACE_ID}', '{SESSION_ID}', '{MOUNT_ID}', '{bound_root}', \
-         '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}')"
-    );
-    for row in project_and_mount_rows(MOUNT_ID, None)
-        .iter()
-        .chain([&workspace])
-    {
-        rows.execute_batch(row).expect("a parent row is admitted");
-    }
-    (service, rows)
-}
-
-fn detach_request() -> DetachRepoMount {
-    DetachRepoMount {
-        repo_mount_id: RepoMountId::new(MOUNT_ID).expect("the id is a UUID"),
-        actor: None,
-        correlation_id: None,
-    }
-}
-
-/// Stores a run of the mount's session in its workspace, unreleased, as an agent running there.
-fn insert_running_run(rows: &Connection) {
-    rows.execute_batch(&format!(
-        "INSERT INTO branch_contexts (id, workspace_id, base_branch, head_branch, created_at, \
-         updated_at) VALUES ('branch-context', '{WORKSPACE_ID}', 'main', 'main', \
-         '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}');
-         INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, execution_mode, \
-         execution_root, checkout_root, git_common_dir, branch_context_id, created_at) VALUES \
-         ('{RUN_ID}', '{SESSION_ID}', '{WORKSPACE_ID}', 'boundRoot', '/repos/app', '/repos/app', \
-         '/repos/app/.git', 'branch-context', '{PARENT_ROWS_AT}')"
-    ))
-    .expect("the running run's rows are admitted");
-}
-
 #[tokio::test]
 async fn a_detach_while_an_agent_runs_in_the_project_names_its_session() {
     // Catches a refused running check read as a plain write failure instead of the conflict.
@@ -169,4 +119,54 @@ async fn an_attach_whose_root_resolves_past_the_path_cap_is_refused_before_any_w
         refusal.detail.expect("the refusal names its reason")["reason"],
         "pathTooLong"
     );
+}
+
+/// The service over a test database holding an attached mount with one workspace on it, and a
+/// connection the test writes rows through.
+async fn open_service(database: &TestDatabase) -> (Arc<RepoMountService>, Connection) {
+    open_service_resolving(database, RepoRootResolver::new(test_git_runner())).await
+}
+
+/// [`open_service`] with its picks resolved by `resolver`.
+async fn open_service_resolving(
+    database: &TestDatabase,
+    resolver: RepoRootResolver,
+) -> (Arc<RepoMountService>, Connection) {
+    let service = RepoMountService::for_test(database, resolver).await;
+    let rows = database.reader();
+    let bound_root = <&'static str>::from(ExecutionMode::BoundRoot);
+    let workspace = format!(
+        "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, created_at, \
+         updated_at) VALUES ('{WORKSPACE_ID}', '{SESSION_ID}', '{MOUNT_ID}', '{bound_root}', \
+         '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}')"
+    );
+    for row in project_and_mount_rows(MOUNT_ID, None)
+        .iter()
+        .chain([&workspace])
+    {
+        rows.execute_batch(row).expect("a parent row is admitted");
+    }
+    (service, rows)
+}
+
+fn detach_request() -> DetachRepoMount {
+    DetachRepoMount {
+        repo_mount_id: RepoMountId::new(MOUNT_ID).expect("the id is a UUID"),
+        actor: None,
+        correlation_id: None,
+    }
+}
+
+/// Stores a run of the mount's session in its workspace, unreleased, as an agent running there.
+fn insert_running_run(rows: &Connection) {
+    rows.execute_batch(&format!(
+        "INSERT INTO branch_contexts (id, workspace_id, base_branch, head_branch, created_at, \
+         updated_at) VALUES ('branch-context', '{WORKSPACE_ID}', 'main', 'main', \
+         '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}');
+         INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, execution_mode, \
+         execution_root, checkout_root, git_common_dir, branch_context_id, created_at) VALUES \
+         ('{RUN_ID}', '{SESSION_ID}', '{WORKSPACE_ID}', 'boundRoot', '/repos/app', '/repos/app', \
+         '/repos/app/.git', 'branch-context', '{PARENT_ROWS_AT}')"
+    ))
+    .expect("the running run's rows are admitted");
 }

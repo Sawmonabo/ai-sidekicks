@@ -163,6 +163,36 @@ pub(crate) enum RepoServiceStartError {
     AlreadyRunning(#[from] DaemonAlreadyRunningError),
 }
 
+// What asks the mounts' health to be probed again.
+enum ReprobeTrigger {
+    Every,
+    Containing(PathBuf),
+}
+
+/// Why the repository services' background work could not begin.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RepoAttachmentStartError {
+    /// The live sessions' folders could not be read.
+    #[error(transparent)]
+    LiveFolders(#[from] LiveFolderError),
+    /// The scheduler had stopped, so the health re-probe's tick could not be scheduled.
+    #[error(transparent)]
+    Schedule(#[from] ScheduleError),
+}
+
+/// The repository services' background work, held for the stop.
+pub(crate) struct RepoAttachments {
+    health_tick: ScheduledJobHandle,
+    health_triggers: JoinHandle<()>,
+}
+
+/// The record at `path`, [`managed_writes_watermark_path`] under the daemon's home, that keeps the
+/// instant the next start's walk of the chats' writes begins at.
+pub(crate) struct ManagedWritesWatermarkFile {
+    /// The record's path.
+    pub(crate) path: PathBuf,
+}
+
 /// Builds the repository services from `start`. Fails only when another daemon binds the askpass
 /// program's socket in the run folder; any other broker failure leaves clones unavailable and the
 /// start going on. Runs inside the daemon's runtime.
@@ -332,55 +362,6 @@ pub(crate) async fn read_managed_writes_watermark(path: &Path) -> SystemTime {
     }
 }
 
-/// The record at `path`, [`managed_writes_watermark_path`] under the daemon's home, that keeps the
-/// instant the next start's walk of the chats' writes begins at.
-pub(crate) struct ManagedWritesWatermarkFile {
-    /// The record's path.
-    pub(crate) path: PathBuf,
-}
-
-impl ManagedWritesWatermark for ManagedWritesWatermarkFile {
-    fn store(&self, instant: SystemTime) -> BoxFuture<'_, ()> {
-        async move {
-            // An instant before the epoch is stored as the epoch.
-            let nanoseconds = instant.duration_since(UNIX_EPOCH).map_or(0, |since| {
-                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-            });
-            if let Err(error) = write_file_atomically(
-                &self.path,
-                nanoseconds.to_string(),
-                MANAGED_WRITES_WATERMARK_MODE,
-            )
-            .await
-            {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "the chats' write watermark could not be stored, so the next start walks from \
-                     an earlier instant"
-                );
-            }
-        }
-        .boxed()
-    }
-}
-
-/// Why the repository services' background work could not begin.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum RepoAttachmentStartError {
-    /// The live sessions' folders could not be read.
-    #[error(transparent)]
-    LiveFolders(#[from] LiveFolderError),
-    /// The scheduler had stopped, so the health re-probe's tick could not be scheduled.
-    #[error(transparent)]
-    Schedule(#[from] ScheduleError),
-}
-
-/// The repository services' background work, held for the stop.
-pub(crate) struct RepoAttachments {
-    health_tick: ScheduledJobHandle,
-    health_triggers: JoinHandle<()>,
-}
-
 /// Begins the repository services' background work: the live sessions' folders following
 /// `followers`, and the mounts' health probed now, then re-probed on the slow tick, on a wake and
 /// on a repository's change. Called once the start's recovery pass has settled the runs, inside
@@ -421,6 +402,31 @@ pub(crate) async fn start_repo_attachments(
     })
 }
 
+impl ManagedWritesWatermark for ManagedWritesWatermarkFile {
+    fn store(&self, instant: SystemTime) -> BoxFuture<'_, ()> {
+        async move {
+            // An instant before the epoch is stored as the epoch.
+            let nanoseconds = instant.duration_since(UNIX_EPOCH).map_or(0, |since| {
+                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+            });
+            if let Err(error) = write_file_atomically(
+                &self.path,
+                nanoseconds.to_string(),
+                MANAGED_WRITES_WATERMARK_MODE,
+            )
+            .await
+            {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "the chats' write watermark could not be stored, so the next start walks from \
+                     an earlier instant"
+                );
+            }
+        }
+        .boxed()
+    }
+}
+
 impl RepoAttachments {
     /// Ends the background work: the health re-probe's tick and triggers, the live sessions'
     /// folders and the fetches, waiting for the work under way. Run after the daemon's stop was
@@ -438,12 +444,6 @@ impl RepoAttachments {
             error,
         })
     }
-}
-
-// What asks the mounts' health to be probed again.
-enum ReprobeTrigger {
-    Every,
-    Containing(PathBuf),
 }
 
 // Probes every mount's health, then re-probes on each trigger until `stop`: every mount on a

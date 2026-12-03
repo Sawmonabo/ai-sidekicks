@@ -43,6 +43,10 @@ const READ_STATEMENT_CAPACITY: usize = 8;
 /// How long a wait the test expects to end lasts before the test fails instead of hanging.
 const WAIT_BOUND: Duration = Duration::from_secs(10);
 
+const REFRESH: McpServerListRequest = McpServerListRequest {
+    refresh: Some(true),
+};
+
 /// What a test's driver answers a read with, given the registry's provider and the request.
 type DriverAnswer = Box<
     dyn FnMut(
@@ -62,6 +66,54 @@ struct TestInventory {
     gate: Arc<McpMachineProbeGate>,
     /// The probe scope of each read the driver was asked, in order.
     probes: Arc<Mutex<Vec<McpProbeScope>>>,
+}
+
+/// Two refreshes of one provider start one probe: the second waits for the first's and reads
+/// what it recorded, so both answer the probe's reading. Killed by the gate dropped, which sends
+/// a second probe and never leaves the second refresh waiting.
+#[tokio::test]
+async fn two_refreshes_of_one_provider_start_one_probe_and_both_answer_its_reading() {
+    let (release, released) = oneshot::channel::<()>();
+    let released = Mutex::new(Some(released));
+    let inventory = open_inventory(Box::new(move |provider, request| {
+        // The first read the driver is asked holds until the test lets it go.
+        let hold = lock(&released).take();
+        async move {
+            if let Some(hold) = hold {
+                hold.await.expect("the test lets the probe go");
+            }
+            Ok(reading_of(&provider, &request))
+        }
+        .boxed()
+    }))
+    .await;
+    let let_the_probe_go = async {
+        tokio::time::timeout(WAIT_BOUND, async {
+            while inventory.gate.waiting_reads(&inventory.provider) != Some(1) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the second refresh waits for the running probe");
+        release.send(()).expect("the probe is held");
+    };
+
+    let (first, second, ()) = tokio::join!(
+        inventory.service.list(&REFRESH),
+        inventory.service.list(&REFRESH),
+        let_the_probe_go
+    );
+
+    assert_eq!(
+        *lock(&inventory.probes),
+        [McpProbeScope::EveryBinding, McpProbeScope::None]
+    );
+    for entries in [first, second] {
+        let (status, tools) =
+            docs_entry(entries.expect("the inventory lists on a refresh").servers);
+        assert_eq!(status, McpServerStatus::Connected);
+        assert_eq!(tools, [server_tool("search"), server_tool("delete")]);
+    }
 }
 
 async fn open_inventory(answer: DriverAnswer) -> TestInventory {
@@ -193,10 +245,6 @@ fn reading_of(provider: &ProviderId, request: &McpServersReadRequest) -> Provide
     }
 }
 
-const REFRESH: McpServerListRequest = McpServerListRequest {
-    refresh: Some(true),
-};
-
 /// The one entry of a list, as the answered `user` entry's status and tools.
 fn docs_entry(entries: Vec<McpServerInventoryEntry>) -> (McpServerStatus, Vec<McpToolReading>) {
     let [entry] = <[_; 1]>::try_from(entries).expect("one entry");
@@ -226,53 +274,5 @@ fn server_tool(tool_name: &str) -> McpToolReading {
         idempotency_class: McpToolSetting::Server {
             value: McpServerIdempotencyClass::Value,
         },
-    }
-}
-
-/// Two refreshes of one provider start one probe: the second waits for the first's and reads
-/// what it recorded, so both answer the probe's reading. Killed by the gate dropped, which sends
-/// a second probe and never leaves the second refresh waiting.
-#[tokio::test]
-async fn two_refreshes_of_one_provider_start_one_probe_and_both_answer_its_reading() {
-    let (release, released) = oneshot::channel::<()>();
-    let released = Mutex::new(Some(released));
-    let inventory = open_inventory(Box::new(move |provider, request| {
-        // The first read the driver is asked holds until the test lets it go.
-        let hold = lock(&released).take();
-        async move {
-            if let Some(hold) = hold {
-                hold.await.expect("the test lets the probe go");
-            }
-            Ok(reading_of(&provider, &request))
-        }
-        .boxed()
-    }))
-    .await;
-    let let_the_probe_go = async {
-        tokio::time::timeout(WAIT_BOUND, async {
-            while inventory.gate.waiting_reads(&inventory.provider) != Some(1) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the second refresh waits for the running probe");
-        release.send(()).expect("the probe is held");
-    };
-
-    let (first, second, ()) = tokio::join!(
-        inventory.service.list(&REFRESH),
-        inventory.service.list(&REFRESH),
-        let_the_probe_go
-    );
-
-    assert_eq!(
-        *lock(&inventory.probes),
-        [McpProbeScope::EveryBinding, McpProbeScope::None]
-    );
-    for entries in [first, second] {
-        let (status, tools) =
-            docs_entry(entries.expect("the inventory lists on a refresh").servers);
-        assert_eq!(status, McpServerStatus::Connected);
-        assert_eq!(tools, [server_tool("search"), server_tool("delete")]);
     }
 }

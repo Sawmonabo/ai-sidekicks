@@ -40,77 +40,6 @@ struct SharedFolder {
     folder: PathBuf,
 }
 
-fn new_session_id() -> SessionId {
-    SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id")
-}
-
-// Stores the archived planning and fresh chats, the folder made for the planning chat with a file
-// in it, both chats' holds on it and a workspace of each on its mount.
-fn shared_folder(fixture: &PurgeFixture) -> SharedFolder {
-    let reader = fixture.database.reader();
-    let (planning, fresh) = (new_session_id(), new_session_id());
-    let mount_id = mint_uuid_v7().to_string();
-    let folder = managed_workspaces_folder(fixture.home.path()).join(planning.to_string());
-    std::fs::create_dir_all(&folder).expect("the chat's folder is made");
-    std::fs::write(folder.join("notes.md"), "the plan's notes").expect("the file is written");
-    insert_held_managed_mount(&reader, &mount_id, &folder, planning.text().as_str());
-    hold(&reader, &mount_id, fresh);
-    for session_id in [planning, fresh] {
-        store_session(&reader, session_id, SessionState::Archived);
-        reader
-            .execute(
-                "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, \
-                 created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![
-                    mint_uuid_v7().to_string(),
-                    session_id.text().as_str(),
-                    mount_id,
-                    <&'static str>::from(ExecutionMode::BoundRoot),
-                    PARENT_ROWS_AT
-                ],
-            )
-            .expect("the chat's workspace is admitted");
-    }
-    SharedFolder {
-        planning,
-        fresh,
-        mount_id,
-        folder,
-    }
-}
-
-fn hold(connection: &Connection, mount_id: &str, session_id: SessionId) {
-    connection
-        .execute(
-            "INSERT INTO managed_folder_holds (repo_mount_id, session_id) VALUES (?1, ?2)",
-            params![mount_id, session_id.text().as_str()],
-        )
-        .expect("the hold is admitted");
-}
-
-// The mount's own row, its holds and its workspaces.
-fn rows_on_mount(connection: &Connection, mount_id: &str) -> [i64; 3] {
-    [
-        "SELECT COUNT(*) FROM repo_mounts WHERE id = ?1",
-        "SELECT COUNT(*) FROM managed_folder_holds WHERE repo_mount_id = ?1",
-        "SELECT COUNT(*) FROM workspaces WHERE repo_mount_id = ?1",
-    ]
-    .map(|sql| {
-        connection
-            .query_row(sql, [mount_id], |row| row.get(0))
-            .expect("the test counts rows")
-    })
-}
-
-async fn purge_one(fixture: &PurgeFixture, session_id: SessionId) -> SessionPurgeOutcome {
-    only_outcome(
-        fixture
-            .purge
-            .purge(&[session_id], PurgeCaller::Retention)
-            .await,
-    )
-}
-
 // Kills: the folder removed while another chat holds it, the mount deleted by the purge of the
 // chat it is made for while another chat holds it, the purge going by the folder's namesake in
 // place of its holds (the fresh chat's purge last leaves the folder), and the last holder's purge
@@ -265,6 +194,71 @@ async fn a_hold_taken_after_the_last_holders_files_stage_refuses_its_write() {
     assert_eq!(count(&reader, HOLDS_OF_SESSION, late), 1);
 }
 
+// Both holders list the folder's two versions, one recorded on each; the planning chat's purge
+// hands its version to the fresh chat with its payload kept, and the fresh chat's purge takes every
+// version and payload. Kills: the history purged with its namesake, a payload unlinked under a
+// kept version, the list read by the session in place of its folder, and the last holder's purge
+// leaving the folder's versions or their payloads.
+#[tokio::test]
+async fn a_shared_folders_versions_stay_with_a_holder_and_go_with_the_last() {
+    let fixture = purge_fixture().await;
+    let reader = fixture.database.reader();
+    let shared = shared_folder(&fixture);
+    let reads = DatabaseReadPool::new(fixture.database.path(), ARTIFACT_STATEMENT_CAPACITY);
+    let (first_id, first_payload) = store_version(
+        &fixture,
+        &shared,
+        shared.planning,
+        1,
+        b"the planning chat's notes",
+    )
+    .await;
+    let (_, second_payload) = store_version(
+        &fixture,
+        &shared,
+        shared.fresh,
+        2,
+        b"the fresh chat's notes",
+    )
+    .await;
+    assert_eq!(listed_count(&reads, shared.planning).await, [2]);
+    assert_eq!(listed_count(&reads, shared.fresh).await, [2]);
+
+    let outcome = purge_one(&fixture, shared.planning).await;
+
+    assert!(
+        matches!(outcome, SessionPurgeOutcome::Removed),
+        "the planning chat is removed, got {outcome:?}"
+    );
+    assert_eq!(listed_count(&reads, shared.fresh).await, [2]);
+    assert_eq!(
+        read_version(&fixture, &reads, &first_id, 1).await,
+        (shared.fresh, b"the planning chat's notes".to_vec())
+    );
+    assert!(first_payload.exists() && second_payload.exists());
+
+    let outcome = purge_one(&fixture, shared.fresh).await;
+
+    assert!(
+        matches!(outcome, SessionPurgeOutcome::Removed),
+        "the fresh chat is removed, got {outcome:?}"
+    );
+    let versions_on_mount: i64 = reader
+        .query_row(
+            "SELECT COUNT(*) FROM artifact_manifests WHERE repo_mount_id = ?1",
+            [&shared.mount_id],
+            |row| row.get(0),
+        )
+        .expect("the test counts the versions");
+    let references: i64 = reader
+        .query_row("SELECT COUNT(*) FROM artifact_payload_refs", [], |row| {
+            row.get(0)
+        })
+        .expect("the test counts the references");
+    assert_eq!((versions_on_mount, references), (0, 0));
+    assert!(!first_payload.exists() && !second_payload.exists());
+}
+
 // One version of the folder's `notes.md` holding `bytes`, recorded on `session_id`, its payload in
 // the store the purge reclaims from; answers the manifest's id and where its payload is stored.
 async fn store_version(
@@ -360,67 +354,73 @@ async fn read_version(
     )
 }
 
-// Both holders list the folder's two versions, one recorded on each; the planning chat's purge
-// hands its version to the fresh chat with its payload kept, and the fresh chat's purge takes every
-// version and payload. Kills: the history purged with its namesake, a payload unlinked under a
-// kept version, the list read by the session in place of its folder, and the last holder's purge
-// leaving the folder's versions or their payloads.
-#[tokio::test]
-async fn a_shared_folders_versions_stay_with_a_holder_and_go_with_the_last() {
-    let fixture = purge_fixture().await;
+fn new_session_id() -> SessionId {
+    SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id")
+}
+
+// Stores the archived planning and fresh chats, the folder made for the planning chat with a file
+// in it, both chats' holds on it and a workspace of each on its mount.
+fn shared_folder(fixture: &PurgeFixture) -> SharedFolder {
     let reader = fixture.database.reader();
-    let shared = shared_folder(&fixture);
-    let reads = DatabaseReadPool::new(fixture.database.path(), ARTIFACT_STATEMENT_CAPACITY);
-    let (first_id, first_payload) = store_version(
-        &fixture,
-        &shared,
-        shared.planning,
-        1,
-        b"the planning chat's notes",
-    )
-    .await;
-    let (_, second_payload) = store_version(
-        &fixture,
-        &shared,
-        shared.fresh,
-        2,
-        b"the fresh chat's notes",
-    )
-    .await;
-    assert_eq!(listed_count(&reads, shared.planning).await, [2]);
-    assert_eq!(listed_count(&reads, shared.fresh).await, [2]);
+    let (planning, fresh) = (new_session_id(), new_session_id());
+    let mount_id = mint_uuid_v7().to_string();
+    let folder = managed_workspaces_folder(fixture.home.path()).join(planning.to_string());
+    std::fs::create_dir_all(&folder).expect("the chat's folder is made");
+    std::fs::write(folder.join("notes.md"), "the plan's notes").expect("the file is written");
+    insert_held_managed_mount(&reader, &mount_id, &folder, planning.text().as_str());
+    hold(&reader, &mount_id, fresh);
+    for session_id in [planning, fresh] {
+        store_session(&reader, session_id, SessionState::Archived);
+        reader
+            .execute(
+                "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, \
+                 created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![
+                    mint_uuid_v7().to_string(),
+                    session_id.text().as_str(),
+                    mount_id,
+                    <&'static str>::from(ExecutionMode::BoundRoot),
+                    PARENT_ROWS_AT
+                ],
+            )
+            .expect("the chat's workspace is admitted");
+    }
+    SharedFolder {
+        planning,
+        fresh,
+        mount_id,
+        folder,
+    }
+}
 
-    let outcome = purge_one(&fixture, shared.planning).await;
-
-    assert!(
-        matches!(outcome, SessionPurgeOutcome::Removed),
-        "the planning chat is removed, got {outcome:?}"
-    );
-    assert_eq!(listed_count(&reads, shared.fresh).await, [2]);
-    assert_eq!(
-        read_version(&fixture, &reads, &first_id, 1).await,
-        (shared.fresh, b"the planning chat's notes".to_vec())
-    );
-    assert!(first_payload.exists() && second_payload.exists());
-
-    let outcome = purge_one(&fixture, shared.fresh).await;
-
-    assert!(
-        matches!(outcome, SessionPurgeOutcome::Removed),
-        "the fresh chat is removed, got {outcome:?}"
-    );
-    let versions_on_mount: i64 = reader
-        .query_row(
-            "SELECT COUNT(*) FROM artifact_manifests WHERE repo_mount_id = ?1",
-            [&shared.mount_id],
-            |row| row.get(0),
+fn hold(connection: &Connection, mount_id: &str, session_id: SessionId) {
+    connection
+        .execute(
+            "INSERT INTO managed_folder_holds (repo_mount_id, session_id) VALUES (?1, ?2)",
+            params![mount_id, session_id.text().as_str()],
         )
-        .expect("the test counts the versions");
-    let references: i64 = reader
-        .query_row("SELECT COUNT(*) FROM artifact_payload_refs", [], |row| {
-            row.get(0)
-        })
-        .expect("the test counts the references");
-    assert_eq!((versions_on_mount, references), (0, 0));
-    assert!(!first_payload.exists() && !second_payload.exists());
+        .expect("the hold is admitted");
+}
+
+// The mount's own row, its holds and its workspaces.
+fn rows_on_mount(connection: &Connection, mount_id: &str) -> [i64; 3] {
+    [
+        "SELECT COUNT(*) FROM repo_mounts WHERE id = ?1",
+        "SELECT COUNT(*) FROM managed_folder_holds WHERE repo_mount_id = ?1",
+        "SELECT COUNT(*) FROM workspaces WHERE repo_mount_id = ?1",
+    ]
+    .map(|sql| {
+        connection
+            .query_row(sql, [mount_id], |row| row.get(0))
+            .expect("the test counts rows")
+    })
+}
+
+async fn purge_one(fixture: &PurgeFixture, session_id: SessionId) -> SessionPurgeOutcome {
+    only_outcome(
+        fixture
+            .purge
+            .purge(&[session_id], PurgeCaller::Retention)
+            .await,
+    )
 }

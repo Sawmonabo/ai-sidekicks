@@ -109,6 +109,14 @@ pub(crate) struct ClaudeHandshakeRegister {
     resting_reads: Arc<Mutex<HashMap<ClaudeRestingReadKey, Vec<ClaudeRestingListingFlight>>>>,
 }
 
+// Which kind of entry a listed name becomes; a prompt names the server that publishes it.
+#[derive(Clone, Copy)]
+enum ClaudeCommandKind<'a> {
+    Command,
+    Skill,
+    Prompt { server: &'a str },
+}
+
 impl ClaudeHandshakeRegister {
     /// Records one `system/init` declaration; the last wins, since the surface can change mid-run.
     /// A declaration reporting a fast-mode state replaces the held one; one reporting none keeps
@@ -552,14 +560,6 @@ fn compose_command_entry(
             }
         }
     })
-}
-
-// Which kind of entry a listed name becomes; a prompt names the server that publishes it.
-#[derive(Clone, Copy)]
-enum ClaudeCommandKind<'a> {
-    Command,
-    Skill,
-    Prompt { server: &'a str },
 }
 
 // Records a field the entry's bounds refuse, and whether the entry was dropped for it: the field

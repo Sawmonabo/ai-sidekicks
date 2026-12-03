@@ -49,27 +49,6 @@ pub(super) enum CodexTurnStatus {
     InProgress,
 }
 
-impl CodexTurnStatus {
-    /// The status `status` names, `None` for a word Codex does not send.
-    pub(super) fn read(status: &str) -> Option<Self> {
-        match status {
-            "completed" => Some(Self::Completed),
-            "interrupted" => Some(Self::Interrupted),
-            "failed" => Some(Self::Failed),
-            "inProgress" => Some(Self::InProgress),
-            _ => None,
-        }
-    }
-
-    /// Whether the status ends its turn: every one but `inProgress`.
-    pub(super) fn is_terminal(self) -> bool {
-        match self {
-            Self::Completed | Self::Interrupted | Self::Failed => true,
-            Self::InProgress => false,
-        }
-    }
-}
-
 /// The members of `turn/completed`'s params the reading uses.
 #[derive(Deserialize)]
 struct TurnCompletedParams {
@@ -82,40 +61,6 @@ struct CompletedTurn {
     status: String,
     #[serde(default)]
     error: Option<Value>,
-}
-
-impl CompletedTurn {
-    // The error's message where it carries one as text, any credential it quotes masked.
-    fn error_message(&self) -> Option<String> {
-        Some(scrub_credentials(
-            self.error.as_ref()?.get("message")?.as_str()?,
-        ))
-    }
-
-    // The turn's status, a word Codex does not send reported once on the connection as unmapped.
-    fn read_status(&self, diagnostics: &mut OnceReportedDiagnostics) -> Option<CodexTurnStatus> {
-        let status = CodexTurnStatus::read(&self.status);
-        if status.is_none() {
-            diagnostics.report(&DriverDiagnosticRecord {
-                provider: super::DESCRIPTOR.provider_id(),
-                provider_account_id: None,
-                kind: DriverDiagnosticKind::UnmappedWireKind,
-                raw_wire_type: Some(format!("{CODEX_TURN_COMPLETED_METHOD}:{}", self.status)),
-                disposition_reason: "a settled turn's status is not one Codex sends, so its run \
-                                     fails as a turn that failed"
-                    .to_owned(),
-                details: Map::new(),
-            });
-        }
-        status
-    }
-}
-
-// The settled turn in `turn/completed`'s params text; `None` when the params cannot be read.
-fn read_completed_turn(params: &str) -> Option<CompletedTurn> {
-    serde_json::from_str::<TurnCompletedParams>(&decode_inbound_json(params.as_bytes()))
-        .ok()
-        .map(|params| params.turn)
 }
 
 /// What a session turn's end is composed from: the frame, its run, the turn and its epoch, the
@@ -144,6 +89,34 @@ pub(crate) struct CodexTurnTerminal {
     pub(crate) change: RunStateReport,
     /// The turn's end written with it.
     pub(crate) turn_end: ProviderTurnEnd,
+}
+
+// How a run's end was reached beyond the turn's own status.
+struct RunEnd {
+    is_intended_close: bool,
+    failure_cause: Option<RunFailureCause>,
+    fallback_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+}
+
+impl CodexTurnStatus {
+    /// The status `status` names, `None` for a word Codex does not send.
+    pub(super) fn read(status: &str) -> Option<Self> {
+        match status {
+            "completed" => Some(Self::Completed),
+            "interrupted" => Some(Self::Interrupted),
+            "failed" => Some(Self::Failed),
+            "inProgress" => Some(Self::InProgress),
+            _ => None,
+        }
+    }
+
+    /// Whether the status ends its turn: every one but `inProgress`.
+    pub(super) fn is_terminal(self) -> bool {
+        match self {
+            Self::Completed | Self::Interrupted | Self::Failed => true,
+            Self::InProgress => false,
+        }
+    }
 }
 
 /// The run's end and the turn's end a settling `turn/completed` reports, admitted through the
@@ -224,11 +197,38 @@ pub(crate) fn compose_codex_child_terminal(
     change
 }
 
-// How a run's end was reached beyond the turn's own status.
-struct RunEnd {
-    is_intended_close: bool,
-    failure_cause: Option<RunFailureCause>,
-    fallback_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+impl CompletedTurn {
+    // The error's message where it carries one as text, any credential it quotes masked.
+    fn error_message(&self) -> Option<String> {
+        Some(scrub_credentials(
+            self.error.as_ref()?.get("message")?.as_str()?,
+        ))
+    }
+
+    // The turn's status, a word Codex does not send reported once on the connection as unmapped.
+    fn read_status(&self, diagnostics: &mut OnceReportedDiagnostics) -> Option<CodexTurnStatus> {
+        let status = CodexTurnStatus::read(&self.status);
+        if status.is_none() {
+            diagnostics.report(&DriverDiagnosticRecord {
+                provider: super::DESCRIPTOR.provider_id(),
+                provider_account_id: None,
+                kind: DriverDiagnosticKind::UnmappedWireKind,
+                raw_wire_type: Some(format!("{CODEX_TURN_COMPLETED_METHOD}:{}", self.status)),
+                disposition_reason: "a settled turn's status is not one Codex sends, so its run \
+                                     fails as a turn that failed"
+                    .to_owned(),
+                details: Map::new(),
+            });
+        }
+        status
+    }
+}
+
+// The settled turn in `turn/completed`'s params text; `None` when the params cannot be read.
+fn read_completed_turn(params: &str) -> Option<CompletedTurn> {
+    serde_json::from_str::<TurnCompletedParams>(&decode_inbound_json(params.as_bytes()))
+        .ok()
+        .map(|params| params.turn)
 }
 
 // A turn's status as its run's change and its turn's end; any status but completed or

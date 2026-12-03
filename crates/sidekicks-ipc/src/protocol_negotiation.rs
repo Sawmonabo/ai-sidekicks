@@ -48,39 +48,6 @@ use crate::registry::{
     RegistrationError, Reply, Request, TransportId,
 };
 
-/// How a handshake's caller is admitted, read once per connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CallerAdmission {
-    /// The caller is an agent's, or nothing vouches for it: refused whatever the handshake carries.
-    Refused,
-    /// The caller is the desktop's signed client, admitted by its signature without the session
-    /// token.
-    Signature,
-    /// The caller is admitted only with this start's session token.
-    TokenRequired,
-    /// The caller is the daemon's own program run by a provider's hook: admitted with no token,
-    /// any token its handshake carries ignored, for the hook method alone.
-    ProviderHook,
-}
-
-/// Answers how a handshake from this pinned process is admitted; the flag says whether the
-/// handshake carried no token, the only handshake whose caller's signature is read. A failed read
-/// answers the handshake `-32603`.
-pub type CallerAdmissionCheck = Arc<
-    dyn Fn(
-            PinnedProcess,
-            bool,
-        ) -> BoxFuture<'static, Result<CallerAdmission, Arc<dyn Error + Send + Sync>>>
-        + Send
-        + Sync,
->;
-
-/// Reads how far a database file's repair has come; `None` while the step it is on gives no count.
-pub(crate) type RepairProgressReader = Arc<dyn Fn() -> Option<DaemonRepairProgress> + Send + Sync>;
-
-/// A connection's caller read, shared by every handshake on it.
-type CallerRead = Shared<BoxFuture<'static, Result<CallerAdmission, Arc<dyn Error + Send + Sync>>>>;
-
 /// The daemon's own versions, read once from the contract's list, as the incompatible ack lists
 /// them.
 static DAEMON_VERSIONS: LazyLock<BoundedVec<ProtocolVersion, 0, SUPPORTED_PROTOCOLS_MAX_LEN>> =
@@ -122,6 +89,39 @@ const VERSION_MISMATCH_MESSAGE: &str =
 const REPAIRING_MESSAGE: &str =
     "The service is repairing its database file and answers once the repair has ended";
 
+/// How a handshake's caller is admitted, read once per connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallerAdmission {
+    /// The caller is an agent's, or nothing vouches for it: refused whatever the handshake carries.
+    Refused,
+    /// The caller is the desktop's signed client, admitted by its signature without the session
+    /// token.
+    Signature,
+    /// The caller is admitted only with this start's session token.
+    TokenRequired,
+    /// The caller is the daemon's own program run by a provider's hook: admitted with no token,
+    /// any token its handshake carries ignored, for the hook method alone.
+    ProviderHook,
+}
+
+/// Answers how a handshake from this pinned process is admitted; the flag says whether the
+/// handshake carried no token, the only handshake whose caller's signature is read. A failed read
+/// answers the handshake `-32603`.
+pub type CallerAdmissionCheck = Arc<
+    dyn Fn(
+            PinnedProcess,
+            bool,
+        ) -> BoxFuture<'static, Result<CallerAdmission, Arc<dyn Error + Send + Sync>>>
+        + Send
+        + Sync,
+>;
+
+/// Reads how far a database file's repair has come; `None` while the step it is on gives no count.
+pub(crate) type RepairProgressReader = Arc<dyn Fn() -> Option<DaemonRepairProgress> + Send + Sync>;
+
+/// A connection's caller read, shared by every handshake on it.
+type CallerRead = Shared<BoxFuture<'static, Result<CallerAdmission, Arc<dyn Error + Send + Sync>>>>;
+
 /// Why a connection is latched refused.
 #[derive(Clone, Copy)]
 enum ConnectionRefusal {
@@ -130,19 +130,6 @@ enum ConnectionRefusal {
     TokenInvalid,
     /// Its handshake came from an agent's process, or one the system could not name.
     CallerRefused,
-}
-
-impl ConnectionRefusal {
-    fn error(self) -> DomainError {
-        match self {
-            Self::TokenInvalid => {
-                DomainError::new(TOKEN_INVALID_MESSAGE, RefusalCode::AuthTokenInvalid)
-            }
-            Self::CallerRefused => {
-                DomainError::new(CALLER_REFUSED_MESSAGE, RefusalCode::AuthCallerRefused)
-            }
-        }
-    }
 }
 
 /// A connection's latched handshake.
@@ -180,30 +167,6 @@ struct FirstHandshake {
     is_tokenless: bool,
 }
 
-impl FirstHandshake {
-    /// How the connection is decided once its caller reads `caller_admission`.
-    fn outcome(
-        &self,
-        caller_admission: CallerAdmission,
-    ) -> Result<(LatchedHandshake, Admission), ConnectionRefusal> {
-        let admission = match caller_admission {
-            CallerAdmission::Refused => return Err(ConnectionRefusal::CallerRefused),
-            // The client a hook runs reads the token file as every client does; the token grants
-            // such a caller nothing more.
-            CallerAdmission::ProviderHook => Admission::ProviderHook,
-            // A handshake that carries a token is admitted by that token alone.
-            CallerAdmission::Signature if self.is_tokenless => Admission::Signature,
-            CallerAdmission::Signature | CallerAdmission::TokenRequired => {
-                if !self.has_session_token {
-                    return Err(ConnectionRefusal::TokenInvalid);
-                }
-                Admission::Token
-            }
-        };
-        Ok((self.handshake.clone(), admission))
-    }
-}
-
 /// One connection's negotiation; a connection with no entry is before its handshake.
 enum ConnectionNegotiation {
     /// The first handshake is reading its caller; nothing is latched yet.
@@ -236,6 +199,53 @@ pub struct ProtocolNegotiator {
     admit_caller: CallerAdmissionCheck,
     /// Each connection's negotiation.
     connections: Mutex<HashMap<TransportId, ConnectionNegotiation>>,
+}
+
+/// The negotiation gate: refuses every call on a refused connection, every call but
+/// `connection.initialize` before a handshake completed, every call but the hook method on a
+/// connection a provider's hook opened, and every mutating call after an incompatible handshake,
+/// each `-31000` with a fixed message; anything else goes to the next dispatch.
+pub struct NegotiationGate {
+    negotiator: Arc<ProtocolNegotiator>,
+    next: Arc<dyn Dispatch>,
+    registry: Arc<MethodRegistry>,
+}
+
+impl FirstHandshake {
+    /// How the connection is decided once its caller reads `caller_admission`.
+    fn outcome(
+        &self,
+        caller_admission: CallerAdmission,
+    ) -> Result<(LatchedHandshake, Admission), ConnectionRefusal> {
+        let admission = match caller_admission {
+            CallerAdmission::Refused => return Err(ConnectionRefusal::CallerRefused),
+            // The client a hook runs reads the token file as every client does; the token grants
+            // such a caller nothing more.
+            CallerAdmission::ProviderHook => Admission::ProviderHook,
+            // A handshake that carries a token is admitted by that token alone.
+            CallerAdmission::Signature if self.is_tokenless => Admission::Signature,
+            CallerAdmission::Signature | CallerAdmission::TokenRequired => {
+                if !self.has_session_token {
+                    return Err(ConnectionRefusal::TokenInvalid);
+                }
+                Admission::Token
+            }
+        };
+        Ok((self.handshake.clone(), admission))
+    }
+}
+
+impl ConnectionRefusal {
+    fn error(self) -> DomainError {
+        match self {
+            Self::TokenInvalid => {
+                DomainError::new(TOKEN_INVALID_MESSAGE, RefusalCode::AuthTokenInvalid)
+            }
+            Self::CallerRefused => {
+                DomainError::new(CALLER_REFUSED_MESSAGE, RefusalCode::AuthCallerRefused)
+            }
+        }
+    }
 }
 
 impl ProtocolNegotiator {
@@ -516,16 +526,6 @@ impl ProtocolNegotiator {
     fn connections(&self) -> MutexGuard<'_, HashMap<TransportId, ConnectionNegotiation>> {
         lock(&self.connections)
     }
-}
-
-/// The negotiation gate: refuses every call on a refused connection, every call but
-/// `connection.initialize` before a handshake completed, every call but the hook method on a
-/// connection a provider's hook opened, and every mutating call after an incompatible handshake,
-/// each `-31000` with a fixed message; anything else goes to the next dispatch.
-pub struct NegotiationGate {
-    negotiator: Arc<ProtocolNegotiator>,
-    next: Arc<dyn Dispatch>,
-    registry: Arc<MethodRegistry>,
 }
 
 impl Dispatch for NegotiationGate {

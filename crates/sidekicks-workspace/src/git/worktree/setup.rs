@@ -14,9 +14,6 @@
 //!   and a dropped card runs no further step. No step starts in a tree while its removal is under
 //!   way, and a retry there is refused as one of a retired tree.
 
-mod closing_folders;
-mod steps;
-
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::io;
@@ -43,7 +40,6 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
 use self::closing_folders::tree_key_of;
-pub use self::steps::SetupCommandEndError;
 use self::steps::{
     CardStep, RunningCommand, SetupCommand, StepAction, StepOutcome, copy_setup_file,
     keep_succeeded_steps, output_text, project_steps_of, run_command, step_error,
@@ -52,6 +48,13 @@ use crate::git::process::{GitCall, GitRunner, SHUTDOWN_STOP_GRACE, in_folder};
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::path_holds::PathHolds;
 use crate::git::worktree::watch::{WatchHold, WatchTarget, WorkingFolderWatcher};
+
+mod closing_folders;
+mod steps;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_runner;
+
+pub use self::steps::SetupCommandEndError;
 
 /// How long a command ended because its tree is being removed has after it is asked to stop
 /// before every process it started is ended: the grace terminal programs give a process they close.
@@ -105,20 +108,6 @@ pub enum WorktreeSetupError {
     /// The run of the steps ended without finishing, the runtime stopping under it.
     #[error("the setup's run ended before it finished")]
     RunEnded(#[source] JoinError),
-}
-
-impl From<WorktreeSetupError> for HandlerError {
-    /// A refusal is answered with its code; every other failure is a fault.
-    fn from(error: WorktreeSetupError) -> Self {
-        match error {
-            WorktreeSetupError::Refused(refusal) => Self::Refused(refusal.into()),
-            fault @ (WorktreeSetupError::TreeNeverMade
-            | WorktreeSetupError::Read(_)
-            | WorktreeSetupError::Folder(_)
-            | WorktreeSetupError::CommandsNotEnded(_)
-            | WorktreeSetupError::RunEnded(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
 }
 
 /// Where the setup reads what other owners keep: the worktree's rows, its project's setup steps
@@ -844,6 +833,20 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
     }
 }
 
+impl From<WorktreeSetupError> for HandlerError {
+    /// A refusal is answered with its code; every other failure is a fault.
+    fn from(error: WorktreeSetupError) -> Self {
+        match error {
+            WorktreeSetupError::Refused(refusal) => Self::Refused(refusal.into()),
+            fault @ (WorktreeSetupError::TreeNeverMade
+            | WorktreeSetupError::Read(_)
+            | WorktreeSetupError::Folder(_)
+            | WorktreeSetupError::CommandsNotEnded(_)
+            | WorktreeSetupError::RunEnded(_)) => Self::Internal(Box::new(fault)),
+        }
+    }
+}
+
 impl Drop for WorktreeSetupSubscription {
     fn drop(&mut self) {
         let Some(attached) = &self.attached else {
@@ -883,7 +886,5 @@ async fn end_all(
         .map_err(WorktreeSetupError::CommandsNotEnded)
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_runner;
 #[cfg(test)]
 mod tests;

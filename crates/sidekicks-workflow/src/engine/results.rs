@@ -46,6 +46,37 @@ static FINISHED_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
         finished_run_condition("run")
     )
 });
+/// Why a run's results were not posted; nothing was appended.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WorkflowResultsPostError {
+    /// No run has the id (`workflow.run.notFound`).
+    #[error(transparent)]
+    NotFound(#[from] WorkflowNotFound),
+    /// The run is still going or parked on its failed step (`workflow.invalidTransition`).
+    #[error("Workflow run {workflow_run_id} has not finished, so it has no results to post.")]
+    Unfinished {
+        /// The run asked for.
+        workflow_run_id: WorkflowRunId,
+    },
+    /// The results event broke one of its type's checks.
+    #[error("the run's results event could not be drafted")]
+    Draft(#[from] SessionEventDraftError),
+    /// The event log did not keep the post's write.
+    #[error("the run's results were not posted")]
+    Append(#[from] SessionEventAppendError),
+}
+
+/// Posts finished runs' results into the sessions that ask, appending through the event log.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the results post handler, which posts a finished run's results"
+    )
+)]
+pub(crate) struct WorkflowResultsPoster {
+    appender: SessionEventAppender,
+}
 
 /// Whether the ending of a run started in `mode` posts its results into the session that asked:
 /// a chat's and an agent's runs do, a retry does as the run it retries would by `retried_mode`,
@@ -77,57 +108,6 @@ pub(crate) fn results_posted_event(
         workflow_run_id,
         summary,
     })
-}
-
-/// Why a run's results were not posted; nothing was appended.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum WorkflowResultsPostError {
-    /// No run has the id (`workflow.run.notFound`).
-    #[error(transparent)]
-    NotFound(#[from] WorkflowNotFound),
-    /// The run is still going or parked on its failed step (`workflow.invalidTransition`).
-    #[error("Workflow run {workflow_run_id} has not finished, so it has no results to post.")]
-    Unfinished {
-        /// The run asked for.
-        workflow_run_id: WorkflowRunId,
-    },
-    /// The results event broke one of its type's checks.
-    #[error("the run's results event could not be drafted")]
-    Draft(#[from] SessionEventDraftError),
-    /// The event log did not keep the post's write.
-    #[error("the run's results were not posted")]
-    Append(#[from] SessionEventAppendError),
-}
-
-impl From<WorkflowResultsPostError> for HandlerError {
-    /// A run not found or unfinished answers its refusal; any other failure is a fault in the
-    /// daemon.
-    fn from(error: WorkflowResultsPostError) -> Self {
-        match error {
-            WorkflowResultsPostError::NotFound(not_found) => Self::Refused(not_found.into()),
-            unfinished @ WorkflowResultsPostError::Unfinished { .. } => {
-                Self::Refused(DomainError::new(
-                    unfinished.to_string(),
-                    RefusalCode::WorkflowInvalidTransition,
-                ))
-            }
-            fault @ (WorkflowResultsPostError::Draft(_) | WorkflowResultsPostError::Append(_)) => {
-                Self::Internal(Box::new(fault))
-            }
-        }
-    }
-}
-
-/// Posts finished runs' results into the sessions that ask, appending through the event log.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the results post handler, which posts a finished run's results"
-    )
-)]
-pub(crate) struct WorkflowResultsPoster {
-    appender: SessionEventAppender,
 }
 
 impl WorkflowResultsPoster {
@@ -197,6 +177,25 @@ impl WorkflowResultsPoster {
     }
 }
 
+impl From<WorkflowResultsPostError> for HandlerError {
+    /// A run not found or unfinished answers its refusal; any other failure is a fault in the
+    /// daemon.
+    fn from(error: WorkflowResultsPostError) -> Self {
+        match error {
+            WorkflowResultsPostError::NotFound(not_found) => Self::Refused(not_found.into()),
+            unfinished @ WorkflowResultsPostError::Unfinished { .. } => {
+                Self::Refused(DomainError::new(
+                    unfinished.to_string(),
+                    RefusalCode::WorkflowInvalidTransition,
+                ))
+            }
+            fault @ (WorkflowResultsPostError::Draft(_) | WorkflowResultsPostError::Append(_)) => {
+                Self::Internal(Box::new(fault))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -215,7 +214,8 @@ mod tests {
     };
     use sidekicks_store::events::session::followers::SessionEventFollowers;
 
-    use super::{WorkflowResultsPostError, WorkflowResultsPoster};
+    use super::WorkflowResultsPostError::Unfinished;
+    use super::WorkflowResultsPoster;
     use crate::test_rows::{insert_run, insert_workflow_version};
 
     const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e50";
@@ -295,7 +295,7 @@ mod tests {
         let refused = poster.post(run_id(), asking_session_id(), None).await;
         assert!(matches!(
             refused,
-            Err(WorkflowResultsPostError::Unfinished { workflow_run_id }) if workflow_run_id == run_id()
+            Err(Unfinished { workflow_run_id }) if workflow_run_id == run_id()
         ));
         assert!(posted_events(&rows).is_empty());
 

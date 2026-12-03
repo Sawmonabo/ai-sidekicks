@@ -8,83 +8,6 @@ use sidekicks_std::file::atomic_write::write_file_atomically;
 use super::environment::git_environment;
 use super::{GitCall, GitError, GitLimits, GitRunner, in_folder, strip_line_end, test_git_runner};
 
-// The person's git with `limits`.
-fn test_runner(limits: GitLimits) -> GitRunner {
-    GitRunner {
-        limits,
-        ..test_git_runner()
-    }
-}
-
-// A new repository in a temporary folder, with one commit of the empty tree: the temporary
-// folder, the repository's folder, the empty tree's id and the commit's.
-async fn repository_with_a_commit(git: &GitRunner) -> (tempfile::TempDir, PathBuf, String, String) {
-    let root = tempfile::tempdir().expect("the temporary folder is made");
-    let repository = root.path().join("repository");
-    git.run(
-        None,
-        GitCall::write([OsString::from("init"), repository.clone().into()]),
-    )
-    .await
-    .expect("the repository is made");
-    let tree = git
-        .run(None, GitCall::read(in_folder(&repository, &["write-tree"])))
-        .await
-        .expect("the empty tree is written");
-    let tree = String::from_utf8(strip_line_end(tree.stdout)).expect("an id is ASCII");
-    let commit = git
-        .run(
-            None,
-            committing(&repository, &tree).with_input(b"first\n".to_vec()),
-        )
-        .await
-        .expect("the commit is written");
-    let commit = String::from_utf8(strip_line_end(commit.stdout)).expect("an id is ASCII");
-    (root, repository, tree, commit)
-}
-
-// `commit-tree` of `tree` with a fixed identity and no signing, whatever the person's config.
-fn committing(repository: &Path, tree: &str) -> GitCall {
-    let mut arguments = vec![OsString::from("-c"), "commit.gpgSign=false".into()];
-    arguments.extend(in_folder(repository, &["commit-tree", tree, "-F", "-"]));
-    GitCall::write(arguments)
-        .with_environment("GIT_AUTHOR_NAME", "Test")
-        .with_environment("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .with_environment("GIT_COMMITTER_NAME", "Test")
-        .with_environment("GIT_COMMITTER_EMAIL", "test@example.invalid")
-}
-
-// An `update-ref` of a new branch through a `reference-transaction` hook whose body is
-// `hook`, from a hooks folder the call names over the person's config.
-async fn update_ref_through_hook(
-    git: &GitRunner,
-    root: &Path,
-    repository: &Path,
-    commit: &str,
-    hook: &str,
-) -> Result<(), GitError> {
-    let hooks = root.join("hooks");
-    tokio::fs::create_dir_all(&hooks)
-        .await
-        .expect("the hooks folder is made");
-    write_file_atomically(
-        &hooks.join("reference-transaction"),
-        format!("#!/bin/sh\n{hook}\n"),
-        0o755,
-    )
-    .await
-    .expect("the hook is written");
-    let mut arguments = vec![
-        OsString::from("-c"),
-        OsString::from(format!("core.hooksPath={}", hooks.display())),
-    ];
-    arguments.extend(in_folder(
-        repository,
-        &["update-ref", "refs/heads/hooked", commit],
-    ));
-    git.run(None, GitCall::write(arguments)).await.map(drop)
-}
-
 // Fails when the `\r` a macOS or Linux folder's name ends with is read as part of the line end,
 // which names another folder, or when a Windows line end keeps its `\r`.
 #[test]
@@ -313,4 +236,81 @@ async fn the_call_returns_at_git_exit_while_a_hook_child_holds_its_output() {
     update.expect("the update succeeds");
     assert!(elapsed < Duration::from_secs(10));
     assert!(ended.success(), "the sleeper was still running");
+}
+
+// The person's git with `limits`.
+fn test_runner(limits: GitLimits) -> GitRunner {
+    GitRunner {
+        limits,
+        ..test_git_runner()
+    }
+}
+
+// A new repository in a temporary folder, with one commit of the empty tree: the temporary
+// folder, the repository's folder, the empty tree's id and the commit's.
+async fn repository_with_a_commit(git: &GitRunner) -> (tempfile::TempDir, PathBuf, String, String) {
+    let root = tempfile::tempdir().expect("the temporary folder is made");
+    let repository = root.path().join("repository");
+    git.run(
+        None,
+        GitCall::write([OsString::from("init"), repository.clone().into()]),
+    )
+    .await
+    .expect("the repository is made");
+    let tree = git
+        .run(None, GitCall::read(in_folder(&repository, &["write-tree"])))
+        .await
+        .expect("the empty tree is written");
+    let tree = String::from_utf8(strip_line_end(tree.stdout)).expect("an id is ASCII");
+    let commit = git
+        .run(
+            None,
+            committing(&repository, &tree).with_input(b"first\n".to_vec()),
+        )
+        .await
+        .expect("the commit is written");
+    let commit = String::from_utf8(strip_line_end(commit.stdout)).expect("an id is ASCII");
+    (root, repository, tree, commit)
+}
+
+// `commit-tree` of `tree` with a fixed identity and no signing, whatever the person's config.
+fn committing(repository: &Path, tree: &str) -> GitCall {
+    let mut arguments = vec![OsString::from("-c"), "commit.gpgSign=false".into()];
+    arguments.extend(in_folder(repository, &["commit-tree", tree, "-F", "-"]));
+    GitCall::write(arguments)
+        .with_environment("GIT_AUTHOR_NAME", "Test")
+        .with_environment("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .with_environment("GIT_COMMITTER_NAME", "Test")
+        .with_environment("GIT_COMMITTER_EMAIL", "test@example.invalid")
+}
+
+// An `update-ref` of a new branch through a `reference-transaction` hook whose body is
+// `hook`, from a hooks folder the call names over the person's config.
+async fn update_ref_through_hook(
+    git: &GitRunner,
+    root: &Path,
+    repository: &Path,
+    commit: &str,
+    hook: &str,
+) -> Result<(), GitError> {
+    let hooks = root.join("hooks");
+    tokio::fs::create_dir_all(&hooks)
+        .await
+        .expect("the hooks folder is made");
+    write_file_atomically(
+        &hooks.join("reference-transaction"),
+        format!("#!/bin/sh\n{hook}\n"),
+        0o755,
+    )
+    .await
+    .expect("the hook is written");
+    let mut arguments = vec![
+        OsString::from("-c"),
+        OsString::from(format!("core.hooksPath={}", hooks.display())),
+    ];
+    arguments.extend(in_folder(
+        repository,
+        &["update-ref", "refs/heads/hooked", commit],
+    ));
+    git.run(None, GitCall::write(arguments)).await.map(drop)
 }

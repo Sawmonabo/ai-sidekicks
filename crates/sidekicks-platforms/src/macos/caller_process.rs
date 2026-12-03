@@ -20,6 +20,10 @@ use crate::macos::pinned_process::{
 use crate::macos::responsibility::{read_responsible_id, read_responsible_unique_id};
 use crate::posix::process::id::system_process_id;
 
+/// How many times a responsible read starts over when the responsible process ended between its
+/// reads; the next read finds the process responsible for itself.
+const RESPONSIBLE_READ_ATTEMPTS: usize = 4;
+
 /// The process that last used the other end of `stream` (the connecting one until it hands the
 /// socket on), pinned. `None` once that end has closed or that process has ended; fails with the
 /// system's error otherwise.
@@ -55,25 +59,6 @@ pub fn read_peer_process(stream: &Stream) -> io::Result<Option<PinnedProcess>> {
         )));
     }
     pin_token(&token)
-}
-
-/// The process `token` names, pinned by a read the kernel answers only while the token's id
-/// version still names it; `None` once that process has ended.
-fn pin_token(token: &AuditToken) -> io::Result<Option<PinnedProcess>> {
-    let id = token.val[TOKEN_PROCESS_ID];
-    let Some(identifiers) = read_unique_identifiers(
-        id,
-        COMPARE_ID_VERSION,
-        u64::from(token.val[TOKEN_ID_VERSION]),
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(PinnedProcess {
-        id,
-        unique_id: identifiers.unique_id,
-        audit_token: Some(*token),
-    }))
 }
 
 /// `process`'s parent, pinned: its id is read, the parent's unique id read, then the process's
@@ -148,22 +133,6 @@ pub fn read_responsible_process(process: &PinnedProcess) -> io::Result<Responsib
     ))
 }
 
-/// How many times a responsible read starts over when the responsible process ended between its
-/// reads; the next read finds the process responsible for itself.
-const RESPONSIBLE_READ_ATTEMPTS: usize = 4;
-
-/// This process's unique id, which never changes and an exec keeps: read once, at the start's
-/// first responsible read, then held.
-fn own_unique_id() -> io::Result<u64> {
-    static OWN_UNIQUE_ID: OnceLock<u64> = OnceLock::new();
-    if let Some(&unique_id) = OWN_UNIQUE_ID.get() {
-        return Ok(unique_id);
-    }
-    let identifiers = read_unique_identifiers(std::process::id(), COMPARE_NOTHING, 0)?
-        .ok_or_else(|| io::Error::other("this process has no record of its own"))?;
-    Ok(*OWN_UNIQUE_ID.get_or_init(|| identifiers.unique_id))
-}
-
 /// The path of the program `process` runs, as the system names it with every link resolved, taken
 /// only once `process` is read still running after it, since a reused id would name another
 /// process's program; `None` once `process` has ended. Fails with the system's error, on macOS
@@ -189,6 +158,37 @@ pub fn read_program_path(process: &PinnedProcess) -> io::Result<Option<PathBuf>>
         return Ok(None);
     }
     Ok(Some(PathBuf::from(OsString::from_vec(path))))
+}
+
+/// This process's unique id, which never changes and an exec keeps: read once, at the start's
+/// first responsible read, then held.
+fn own_unique_id() -> io::Result<u64> {
+    static OWN_UNIQUE_ID: OnceLock<u64> = OnceLock::new();
+    if let Some(&unique_id) = OWN_UNIQUE_ID.get() {
+        return Ok(unique_id);
+    }
+    let identifiers = read_unique_identifiers(std::process::id(), COMPARE_NOTHING, 0)?
+        .ok_or_else(|| io::Error::other("this process has no record of its own"))?;
+    Ok(*OWN_UNIQUE_ID.get_or_init(|| identifiers.unique_id))
+}
+
+/// The process `token` names, pinned by a read the kernel answers only while the token's id
+/// version still names it; `None` once that process has ended.
+fn pin_token(token: &AuditToken) -> io::Result<Option<PinnedProcess>> {
+    let id = token.val[TOKEN_PROCESS_ID];
+    let Some(identifiers) = read_unique_identifiers(
+        id,
+        COMPARE_ID_VERSION,
+        u64::from(token.val[TOKEN_ID_VERSION]),
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PinnedProcess {
+        id,
+        unique_id: identifiers.unique_id,
+        audit_token: Some(*token),
+    }))
 }
 
 /// What a program-path read that failed means: `None` when the process is gone, the system's

@@ -116,25 +116,6 @@ pub(crate) trait McpRequestAuthorizer: Send + Sync {
 /// The authorizer of a server that takes requests without one: it adds no header.
 pub(crate) struct NoAuthorization;
 
-impl McpRequestAuthorizer for NoAuthorization {
-    fn authorize(
-        &self,
-        _method: &Method,
-        _uri: &str,
-        _dpop_nonce: Option<&str>,
-    ) -> BoxFuture<'_, AuthorizationResult> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn answer_refusal<'call>(
-        &'call self,
-        _sent_authorization: Option<&'call HeaderValue>,
-        _challenge_error: Option<&'call str>,
-    ) -> BoxFuture<'call, RefusalAnswer> {
-        Box::pin(async { Ok(false) })
-    }
-}
-
 /// Why an HTTP request to a tool server failed below the transport.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum McpHttpError {
@@ -169,6 +150,47 @@ pub(super) struct McpHttpClient {
     cut_streams: Arc<Mutex<HashSet<CutStream>>>,
     /// The last `DPoP` nonce the server at the connection's one address sent.
     dpop_nonce: Arc<Mutex<Option<String>>>,
+}
+
+/// The SSE event type rmcp's transport reads, which rmcp does not re-export; named through the
+/// item of its public event stream.
+pub(super) type RmcpSse = <<BoxedSseResponse as Stream>::Item as SseItem>::Event;
+
+/// The event of one SSE stream item.
+pub(super) trait SseItem {
+    type Event;
+}
+
+/// Why a bounded SSE body ended.
+#[derive(Debug, thiserror::Error)]
+enum SseBodyError {
+    /// The body failed.
+    #[error("the tool server's event stream failed")]
+    Body(#[source] reqwest::Error),
+    /// One event ran past the bound.
+    #[error("a tool server event ran past {max_event_size} bytes")]
+    TooLarge {
+        /// The bound, in bytes.
+        max_event_size: usize,
+    },
+}
+
+/// What one event holds as the SSE parser keeps it, counted as rmcp's own bound counts it: a line
+/// ends at a line feed, a carriage return or both, a comment line is not kept, a blank line ends
+/// the event, and each kept line adds the newline the parser joins data lines with.
+struct SseEventSizeLimiter {
+    max_size: usize,
+    retained_size: usize,
+    line_size: usize,
+    is_comment_line: bool,
+    was_carriage_return: bool,
+}
+
+/// A response body that fails once one event runs past its bound, and ends after that.
+struct BoundedEventBytes {
+    inner: BoxStream<'static, Result<Bytes, reqwest::Error>>,
+    limiter: SseEventSizeLimiter,
+    is_cut: bool,
 }
 
 impl McpServerConnection {
@@ -331,131 +353,6 @@ impl McpHttpClient {
         );
         lock(&self.cut_streams).contains(&key)
     }
-}
-
-/// Whether `error` is the bound's cut of an event past its size.
-fn is_cut_past_bound(error: &sse_stream::Error) -> bool {
-    let sse_stream::Error::Body(source) = error else {
-        return false;
-    };
-    matches!(
-        source.downcast_ref::<SseBodyError>(),
-        Some(SseBodyError::TooLarge { .. })
-    )
-}
-
-/// An HTTP error for the transport.
-fn http_error(error: reqwest::Error) -> StreamableHttpError<McpHttpError> {
-    StreamableHttpError::Client(McpHttpError::Http(error))
-}
-
-/// A reply body's failed or overlong read as the transport's error.
-fn body_error(error: CappedBodyError) -> StreamableHttpError<McpHttpError> {
-    StreamableHttpError::Client(McpHttpError::Body(error))
-}
-
-/// Whether `response` is a 401 asking for a `DPoP` proof bound to the server's nonce, as RFC 9449
-/// §8 asks for it.
-fn asks_for_dpop_nonce(response: &reqwest::Response) -> bool {
-    response.status() == StatusCode::UNAUTHORIZED
-        && response
-            .headers()
-            .get_all(WWW_AUTHENTICATE)
-            .iter()
-            .filter_map(|challenge| challenge.to_str().ok())
-            .any(is_dpop_nonce_challenge)
-}
-
-/// Whether `challenge` holds a `DPoP` challenge whose `error` is `use_dpop_nonce`, the scheme and
-/// the parameter's name matched without case.
-fn is_dpop_nonce_challenge(challenge: &str) -> bool {
-    read_auth_param(challenge, DPOP_AUTHORIZATION_SCHEME, "error").as_deref()
-        == Some("use_dpop_nonce")
-}
-
-/// The `error` a `Bearer` or `DPoP` challenge of `response` names (RFC 6750 §3, RFC 9449 §7.1).
-fn challenge_error(response: &reqwest::Response) -> Option<String> {
-    response
-        .headers()
-        .get_all(WWW_AUTHENTICATE)
-        .iter()
-        .filter_map(|challenge| challenge.to_str().ok())
-        .find_map(|challenge| {
-            read_auth_param(challenge, BEARER_AUTHORIZATION_SCHEME, "error")
-                .or_else(|| read_auth_param(challenge, DPOP_AUTHORIZATION_SCHEME, "error"))
-        })
-}
-
-/// The challenge of a 401 or 403 the server sent with one, as rmcp's own client reads it: a 401
-/// starts a sign-in, a 403 asks for a wider scope.
-fn auth_challenge(response: &reqwest::Response) -> Option<StreamableHttpError<McpHttpError>> {
-    let status = response.status();
-    if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-        return None;
-    }
-    let challenge = response.headers().get(WWW_AUTHENTICATE)?.to_str().ok()?;
-    Some(if status == StatusCode::UNAUTHORIZED {
-        StreamableHttpError::AuthRequired(AuthRequiredError::new(challenge.to_owned()))
-    } else {
-        StreamableHttpError::InsufficientScope(InsufficientScopeError::new(
-            challenge.to_owned(),
-            required_scope(challenge),
-        ))
-    })
-}
-
-/// The `scope` a `Bearer` challenge names, quoted or bare.
-fn required_scope(challenge: &str) -> Option<String> {
-    read_auth_param(challenge, BEARER_AUTHORIZATION_SCHEME, "scope")
-}
-
-/// The value of the parameter `name` of the `scheme` challenge in `challenge`, a header value that
-/// may hold several, as RFC 9110 §11.2 writes one: the scheme and the name matched without case,
-/// the value a token or a quoted string with its escapes undone. `None` when no such challenge has
-/// such a parameter.
-fn read_auth_param(challenge: &str, scheme: &str, name: &str) -> Option<String> {
-    let mut rest = challenge;
-    let mut current_scheme = "";
-    while !rest.is_empty() {
-        let name_end = rest.find(['=', ',', ' ', '\t']).unwrap_or(rest.len());
-        let candidate = &rest[..name_end];
-        let after_name = rest[name_end..].trim_start_matches([' ', '\t']);
-        rest = if let Some(value) = after_name.strip_prefix('=') {
-            let (read, after_value) = read_param_value(value.trim_start_matches([' ', '\t']));
-            if current_scheme.eq_ignore_ascii_case(scheme) && candidate.eq_ignore_ascii_case(name) {
-                return read;
-            }
-            after_value
-        } else {
-            // A scheme, or a token68 credential, has no `=` after it, and starts a challenge.
-            current_scheme = candidate;
-            &rest[name_end..]
-        };
-        rest = rest.trim_start_matches([',', ' ', '\t']);
-    }
-    None
-}
-
-/// One parameter's value at the start of `value`, a quoted string or a token, and what follows
-/// it; `None` for an empty token or an unclosed quoted string.
-fn read_param_value(value: &str) -> (Option<String>, &str) {
-    if let Some(quoted) = value.strip_prefix('"') {
-        let mut text = String::new();
-        let mut characters = quoted.char_indices();
-        while let Some((offset, character)) = characters.next() {
-            match character {
-                '"' => return (Some(text), &quoted[offset + 1..]),
-                '\\' => match characters.next() {
-                    Some((_, escaped)) => text.push(escaped),
-                    None => break,
-                },
-                _ => text.push(character),
-            }
-        }
-        return (None, "");
-    }
-    let end = value.find([',', ' ', '\t']).unwrap_or(value.len());
-    ((end > 0).then(|| value[..end].to_owned()), &value[end..])
 }
 
 impl StreamableHttpClient for McpHttpClient {
@@ -691,6 +588,150 @@ impl StreamableHttpClient for McpHttpClient {
     }
 }
 
+impl McpRequestAuthorizer for NoAuthorization {
+    fn authorize(
+        &self,
+        _method: &Method,
+        _uri: &str,
+        _dpop_nonce: Option<&str>,
+    ) -> BoxFuture<'_, AuthorizationResult> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn answer_refusal<'call>(
+        &'call self,
+        _sent_authorization: Option<&'call HeaderValue>,
+        _challenge_error: Option<&'call str>,
+    ) -> BoxFuture<'call, RefusalAnswer> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+/// Whether `error` is the bound's cut of an event past its size.
+fn is_cut_past_bound(error: &sse_stream::Error) -> bool {
+    let sse_stream::Error::Body(source) = error else {
+        return false;
+    };
+    matches!(
+        source.downcast_ref::<SseBodyError>(),
+        Some(SseBodyError::TooLarge { .. })
+    )
+}
+
+/// An HTTP error for the transport.
+fn http_error(error: reqwest::Error) -> StreamableHttpError<McpHttpError> {
+    StreamableHttpError::Client(McpHttpError::Http(error))
+}
+
+/// A reply body's failed or overlong read as the transport's error.
+fn body_error(error: CappedBodyError) -> StreamableHttpError<McpHttpError> {
+    StreamableHttpError::Client(McpHttpError::Body(error))
+}
+
+/// Whether `response` is a 401 asking for a `DPoP` proof bound to the server's nonce, as RFC 9449
+/// §8 asks for it.
+fn asks_for_dpop_nonce(response: &reqwest::Response) -> bool {
+    response.status() == StatusCode::UNAUTHORIZED
+        && response
+            .headers()
+            .get_all(WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|challenge| challenge.to_str().ok())
+            .any(is_dpop_nonce_challenge)
+}
+
+/// Whether `challenge` holds a `DPoP` challenge whose `error` is `use_dpop_nonce`, the scheme and
+/// the parameter's name matched without case.
+fn is_dpop_nonce_challenge(challenge: &str) -> bool {
+    read_auth_param(challenge, DPOP_AUTHORIZATION_SCHEME, "error").as_deref()
+        == Some("use_dpop_nonce")
+}
+
+/// The `error` a `Bearer` or `DPoP` challenge of `response` names (RFC 6750 §3, RFC 9449 §7.1).
+fn challenge_error(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get_all(WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|challenge| challenge.to_str().ok())
+        .find_map(|challenge| {
+            read_auth_param(challenge, BEARER_AUTHORIZATION_SCHEME, "error")
+                .or_else(|| read_auth_param(challenge, DPOP_AUTHORIZATION_SCHEME, "error"))
+        })
+}
+
+/// The challenge of a 401 or 403 the server sent with one, as rmcp's own client reads it: a 401
+/// starts a sign-in, a 403 asks for a wider scope.
+fn auth_challenge(response: &reqwest::Response) -> Option<StreamableHttpError<McpHttpError>> {
+    let status = response.status();
+    if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return None;
+    }
+    let challenge = response.headers().get(WWW_AUTHENTICATE)?.to_str().ok()?;
+    Some(if status == StatusCode::UNAUTHORIZED {
+        StreamableHttpError::AuthRequired(AuthRequiredError::new(challenge.to_owned()))
+    } else {
+        StreamableHttpError::InsufficientScope(InsufficientScopeError::new(
+            challenge.to_owned(),
+            required_scope(challenge),
+        ))
+    })
+}
+
+/// The `scope` a `Bearer` challenge names, quoted or bare.
+fn required_scope(challenge: &str) -> Option<String> {
+    read_auth_param(challenge, BEARER_AUTHORIZATION_SCHEME, "scope")
+}
+
+/// The value of the parameter `name` of the `scheme` challenge in `challenge`, a header value that
+/// may hold several, as RFC 9110 §11.2 writes one: the scheme and the name matched without case,
+/// the value a token or a quoted string with its escapes undone. `None` when no such challenge has
+/// such a parameter.
+fn read_auth_param(challenge: &str, scheme: &str, name: &str) -> Option<String> {
+    let mut rest = challenge;
+    let mut current_scheme = "";
+    while !rest.is_empty() {
+        let name_end = rest.find(['=', ',', ' ', '\t']).unwrap_or(rest.len());
+        let candidate = &rest[..name_end];
+        let after_name = rest[name_end..].trim_start_matches([' ', '\t']);
+        rest = if let Some(value) = after_name.strip_prefix('=') {
+            let (read, after_value) = read_param_value(value.trim_start_matches([' ', '\t']));
+            if current_scheme.eq_ignore_ascii_case(scheme) && candidate.eq_ignore_ascii_case(name) {
+                return read;
+            }
+            after_value
+        } else {
+            // A scheme, or a token68 credential, has no `=` after it, and starts a challenge.
+            current_scheme = candidate;
+            &rest[name_end..]
+        };
+        rest = rest.trim_start_matches([',', ' ', '\t']);
+    }
+    None
+}
+
+/// One parameter's value at the start of `value`, a quoted string or a token, and what follows
+/// it; `None` for an empty token or an unclosed quoted string.
+fn read_param_value(value: &str) -> (Option<String>, &str) {
+    if let Some(quoted) = value.strip_prefix('"') {
+        let mut text = String::new();
+        let mut characters = quoted.char_indices();
+        while let Some((offset, character)) = characters.next() {
+            match character {
+                '"' => return (Some(text), &quoted[offset + 1..]),
+                '\\' => match characters.next() {
+                    Some((_, escaped)) => text.push(escaped),
+                    None => break,
+                },
+                _ => text.push(character),
+            }
+        }
+        return (None, "");
+    }
+    let end = value.find([',', ' ', '\t']).unwrap_or(value.len());
+    ((end > 0).then(|| value[..end].to_owned()), &value[end..])
+}
+
 /// The typed failure of a 429 or 5xx answer: its status and its first `Retry-After` value read as
 /// UTF-8, which `HttpStatusError::new` drops past 128 bytes; `None` for any other status.
 fn http_status_error(status: StatusCode, headers: &HeaderMap) -> Option<HttpStatusError> {
@@ -736,15 +777,6 @@ fn discover_rejection(
     Some(ServerJsonRpcMessage::error(error, Some(request.id.clone())))
 }
 
-/// The SSE event type rmcp's transport reads, which rmcp does not re-export; named through the
-/// item of its public event stream.
-pub(super) type RmcpSse = <<BoxedSseResponse as Stream>::Item as SseItem>::Event;
-
-/// The event of one SSE stream item.
-pub(super) trait SseItem {
-    type Event;
-}
-
 impl<Event, ItemError> SseItem for Result<Event, ItemError> {
     type Event = Event;
 }
@@ -757,31 +789,6 @@ fn rmcp_event(event: sse_stream::Sse) -> RmcpSse {
         id: event.id,
         retry: event.retry,
     }
-}
-
-/// Why a bounded SSE body ended.
-#[derive(Debug, thiserror::Error)]
-enum SseBodyError {
-    /// The body failed.
-    #[error("the tool server's event stream failed")]
-    Body(#[source] reqwest::Error),
-    /// One event ran past the bound.
-    #[error("a tool server event ran past {max_event_size} bytes")]
-    TooLarge {
-        /// The bound, in bytes.
-        max_event_size: usize,
-    },
-}
-
-/// What one event holds as the SSE parser keeps it, counted as rmcp's own bound counts it: a line
-/// ends at a line feed, a carriage return or both, a comment line is not kept, a blank line ends
-/// the event, and each kept line adds the newline the parser joins data lines with.
-struct SseEventSizeLimiter {
-    max_size: usize,
-    retained_size: usize,
-    line_size: usize,
-    is_comment_line: bool,
-    was_carriage_return: bool,
 }
 
 impl SseEventSizeLimiter {
@@ -836,13 +843,6 @@ impl SseEventSizeLimiter {
         self.line_size = 0;
         self.is_comment_line = false;
     }
-}
-
-/// A response body that fails once one event runs past its bound, and ends after that.
-struct BoundedEventBytes {
-    inner: BoxStream<'static, Result<Bytes, reqwest::Error>>,
-    limiter: SseEventSizeLimiter,
-    is_cut: bool,
 }
 
 impl Stream for BoundedEventBytes {

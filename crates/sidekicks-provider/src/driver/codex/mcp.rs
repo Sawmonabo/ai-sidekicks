@@ -5,17 +5,6 @@
 //! of servers each start, resume and fork sends, against what that call's own read loads; the
 //! resources one of a session's servers offers; and a session's own switch of its servers.
 
-pub(super) mod config;
-pub(super) mod live_switch;
-pub(super) mod machine_probe;
-pub(super) mod requirements;
-mod resources;
-pub(super) mod sandbox_wrap;
-pub(super) mod server_name;
-pub(super) mod session_table;
-pub(super) mod sign_in;
-pub(super) mod status_list;
-
 use std::path::{Path, PathBuf};
 
 use sidekicks_store::data_folder::plugin_home;
@@ -33,6 +22,17 @@ use crate::driver::codex::service::registry::CodexServiceRegistry;
 use crate::driver::codex::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::driver::codex::session::errors::CodexError;
 use crate::driver::mcp_server::read::{McpServersReadRequest, ProviderMcpServersReading};
+
+pub(super) mod config;
+pub(super) mod live_switch;
+pub(super) mod machine_probe;
+pub(super) mod requirements;
+mod resources;
+pub(super) mod sandbox_wrap;
+pub(super) mod server_name;
+pub(super) mod session_table;
+pub(super) mod sign_in;
+pub(super) mod status_list;
 
 pub(super) use config::compose::compose_codex_mcp_entry;
 pub(super) use config::observe::{

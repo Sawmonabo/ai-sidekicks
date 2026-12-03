@@ -3,17 +3,6 @@
 //! under a `HOME` other than the account's own. Under `sudo`, root starts this account's system
 //! service, and every other command that reaches the service runs again as the account.
 
-mod ending;
-pub(crate) mod install;
-pub(crate) mod registration;
-mod restart;
-mod secrets_place;
-pub(crate) mod service_status;
-pub(crate) mod start;
-pub(crate) mod status;
-mod stop;
-pub(crate) mod uninstall;
-
 use std::io::Write;
 use std::process::Stdio;
 
@@ -31,6 +20,17 @@ use crate::commands::daemon::status::{StatusArgs, show_status};
 use crate::commands::daemon::stop::{StopArgs, stop};
 use crate::commands::daemon::uninstall::uninstall;
 use crate::exit_codes::ExitCode;
+
+mod ending;
+pub(crate) mod install;
+pub(crate) mod registration;
+mod restart;
+mod secrets_place;
+pub(crate) mod service_status;
+pub(crate) mod start;
+pub(crate) mod status;
+mod stop;
+pub(crate) mod uninstall;
 
 /// The `daemon` commands.
 #[derive(Debug, Subcommand)]

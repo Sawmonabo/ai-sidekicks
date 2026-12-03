@@ -51,6 +51,17 @@ pub enum ArtifactError {
     WithCleanup(Box<CleanupFailures<ArtifactError, io::Error>>),
 }
 
+/// The failures of cleaning up after a refusal, kept for the service log beneath the refusal, with
+/// the failure the refusal already carried underneath.
+#[derive(Debug, thiserror::Error)]
+#[error("cleaning up after {operation} failed too: {}", DescribeEach(.cleanup_failures))]
+struct RefusalCleanupFailures {
+    operation: &'static str,
+    cleanup_failures: Vec<io::Error>,
+    #[source]
+    underneath: Option<Box<dyn Error + Send + Sync>>,
+}
+
 impl ArtifactError {
     /// `self` carrying `cleanup_failures`, or `self` alone when there are none. `operation` names
     /// what failed, as a log line says it.
@@ -89,49 +100,6 @@ impl From<ArtifactError> for HandlerError {
             Err(fault) => Self::Internal(Box::new(fault)),
         }
     }
-}
-
-/// The refusal `error` is, carrying beneath it the failures of every cleanup after it, or `error`
-/// itself when it is a fault.
-fn into_refusal(error: ArtifactError) -> Result<DomainError, ArtifactError> {
-    match error {
-        ArtifactError::Refused(refusal) => Ok(refusal),
-        ArtifactError::WithCleanup(failures) => {
-            let (original, cleanup_failures, operation) = failures.into_parts();
-            match into_refusal(original) {
-                Ok(mut refusal) => {
-                    let underneath = refusal.source.take();
-                    Ok(refusal.with_source(RefusalCleanupFailures {
-                        operation,
-                        cleanup_failures,
-                        underneath,
-                    }))
-                }
-                Err(fault) => Err(ArtifactError::WithCleanup(Box::new(CleanupFailures::new(
-                    fault,
-                    cleanup_failures,
-                    operation,
-                )))),
-            }
-        }
-        fault @ (ArtifactError::Disk(_)
-        | ArtifactError::Interrupted(_)
-        | ArtifactError::StreamWriteDropped
-        | ArtifactError::Append(_)
-        | ArtifactError::Read(_)
-        | ArtifactError::Database(_)) => Err(fault),
-    }
-}
-
-/// The failures of cleaning up after a refusal, kept for the service log beneath the refusal, with
-/// the failure the refusal already carried underneath.
-#[derive(Debug, thiserror::Error)]
-#[error("cleaning up after {operation} failed too: {}", DescribeEach(.cleanup_failures))]
-struct RefusalCleanupFailures {
-    operation: &'static str,
-    cleanup_failures: Vec<io::Error>,
-    #[source]
-    underneath: Option<Box<dyn Error + Send + Sync>>,
 }
 
 /// `artifact.ingest.streamInvalid`: the call on `ingest_id` cannot proceed and cannot be retried
@@ -242,6 +210,38 @@ pub(crate) fn ingest_start_idempotency_conflict(ingest_id: &str) -> DomainError 
         RefusalCode::ArtifactIdempotencyConflict,
     )
     .with_detail(json!({ "ingestId": ingest_id }))
+}
+
+/// The refusal `error` is, carrying beneath it the failures of every cleanup after it, or `error`
+/// itself when it is a fault.
+fn into_refusal(error: ArtifactError) -> Result<DomainError, ArtifactError> {
+    match error {
+        ArtifactError::Refused(refusal) => Ok(refusal),
+        ArtifactError::WithCleanup(failures) => {
+            let (original, cleanup_failures, operation) = failures.into_parts();
+            match into_refusal(original) {
+                Ok(mut refusal) => {
+                    let underneath = refusal.source.take();
+                    Ok(refusal.with_source(RefusalCleanupFailures {
+                        operation,
+                        cleanup_failures,
+                        underneath,
+                    }))
+                }
+                Err(fault) => Err(ArtifactError::WithCleanup(Box::new(CleanupFailures::new(
+                    fault,
+                    cleanup_failures,
+                    operation,
+                )))),
+            }
+        }
+        fault @ (ArtifactError::Disk(_)
+        | ArtifactError::Interrupted(_)
+        | ArtifactError::StreamWriteDropped
+        | ArtifactError::Append(_)
+        | ArtifactError::Read(_)
+        | ArtifactError::Database(_)) => Err(fault),
+    }
 }
 
 #[cfg(test)]

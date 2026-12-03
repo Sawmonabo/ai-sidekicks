@@ -141,12 +141,6 @@ const CANCELLED_OTEL_SETTINGS: [&str; 28] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NoOtelHeadersHelper;
 
-impl Serialize for NoOtelHeadersHelper {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str("")
-    }
-}
-
 /// The `env` pairs of a process's settings document: the logs and traces exported to the target's
 /// receiver with the process's own bearer where `export` names both, every exporter off where it
 /// is `None`, and in both every other exporter setting cancelled, each content switch `0` and each
@@ -200,6 +194,12 @@ pub(crate) fn compose_claude_telemetry_switches(
     );
     set(&mut switches, &[BASE_ENDPOINT], &base);
     switches
+}
+
+impl Serialize for NoOtelHeadersHelper {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("")
+    }
 }
 
 #[cfg(test)]

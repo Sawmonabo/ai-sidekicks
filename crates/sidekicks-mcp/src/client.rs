@@ -4,21 +4,6 @@
 //! offers to attach, read over a connection made for the read; and the questions a server's task
 //! asks, on the session's questions card.
 
-mod calls;
-mod connection;
-pub mod dispatch;
-pub(crate) mod http;
-mod idle_window;
-mod poll;
-mod prompts;
-mod raw_copy;
-mod requests;
-pub mod resources;
-mod stdio;
-pub(crate) mod tasks;
-#[cfg(test)]
-mod test_server;
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +25,21 @@ use crate::client::connection::McpServerConnection;
 use crate::client::connection::standing::{McpStandingConnection, McpStandingConnectionFeed};
 use crate::client::prompts::PromptWatchers;
 use crate::client::tasks::watches::TaskWatches;
+
+mod calls;
+mod connection;
+pub mod dispatch;
+pub(crate) mod http;
+mod idle_window;
+mod poll;
+mod prompts;
+mod raw_copy;
+mod requests;
+pub mod resources;
+mod stdio;
+pub(crate) mod tasks;
+#[cfg(test)]
+mod test_server;
 
 /// The idle connections the HTTP client keeps per host: a server's standing event stream and one
 /// request.
@@ -87,6 +87,11 @@ pub struct McpClient {
     /// The program servers whose copy a resource read runs now, so each runs one copy at a time.
     resource_copies: KeyedLock<McpBindingKey>,
 }
+
+/// A test's view of one standing connection: a hold that keeps its close waiting, as a call under
+/// way does, and its closed and stopping marks.
+#[cfg(any(test, feature = "test-support"))]
+pub struct McpStandingConnectionProbe(McpStandingConnection);
 
 impl McpClient {
     /// A client asking its tasks' questions through `questions`, the drivers' questions card
@@ -256,11 +261,6 @@ impl McpClient {
         )
     }
 }
-
-/// A test's view of one standing connection: a hold that keeps its close waiting, as a call under
-/// way does, and its closed and stopping marks.
-#[cfg(any(test, feature = "test-support"))]
-pub struct McpStandingConnectionProbe(McpStandingConnection);
 
 #[cfg(any(test, feature = "test-support"))]
 impl McpStandingConnectionProbe {

@@ -26,6 +26,8 @@ use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::mutex_lock::lock;
 use zeroize::Zeroizing;
 
+use self::files::{parse_record_name, read_record, write_record};
+
 mod files;
 pub(crate) mod follower;
 pub(crate) mod party;
@@ -33,8 +35,6 @@ pub(crate) mod records;
 pub mod stop;
 #[cfg(test)]
 pub(crate) mod test_support;
-
-use files::{parse_record_name, read_record, write_record};
 
 pub(crate) use files::record_name;
 
@@ -66,11 +66,6 @@ const ENCAPSULATED_KEY_BYTES: usize = 32;
 type ChannelKem = X25519HkdfSha256;
 type ChannelPrivateKey = <ChannelKem as hpke::Kem>::PrivateKey;
 type ChannelPublicKey = <ChannelKem as hpke::Kem>::PublicKey;
-
-/// The folder every conversation's command channel opens under, in the daemon's data folder.
-pub(crate) fn command_channel_root(data_folder: &Path) -> PathBuf {
-    data_folder.join("command-channels")
-}
 
 /// A party: the process id of the wrapper or askpass that writes records.
 pub type PartyId = u32;
@@ -167,73 +162,6 @@ enum Direction {
     ToParty = 2,
 }
 
-/// The context a record's seal binds as its setup's info, after [`SEALING_INFO`]: its direction,
-/// its party and its sequence number.
-fn record_context(direction: Direction, party: PartyId, sequence: u64) -> Vec<u8> {
-    let mut context = SEALING_INFO.to_vec();
-    context.push(direction as u8);
-    context.extend_from_slice(&party.to_be_bytes());
-    context.extend_from_slice(&sequence.to_be_bytes());
-    context
-}
-
-/// Seals `plaintext` from the holder of `sender` to `recipient` under `context`: the encapsulated
-/// key, then the ciphertext. Fails with the system's error when no random bytes can be read.
-fn seal(
-    sender: &(ChannelPrivateKey, ChannelPublicKey),
-    recipient: &ChannelPublicKey,
-    context: &[u8],
-    plaintext: &[u8],
-) -> io::Result<Vec<u8>> {
-    let mode = OpModeS::Auth((sender.0.clone(), sender.1.clone()));
-    let (encapsulated, ciphertext) = hpke::single_shot_seal::<
-        ChaCha20Poly1305,
-        HkdfSha256,
-        ChannelKem,
-    >(&mode, recipient, context, plaintext, &[])
-    .map_err(io::Error::other)?;
-    let mut sealed = encapsulated.to_bytes().to_vec();
-    sealed.extend_from_slice(&ciphertext);
-    Ok(sealed)
-}
-
-/// Opens what `sender` sealed to the holder of `recipient` under `context`; `None` when it does not
-/// open, as a forged, cut or misdirected record does not.
-fn open(
-    recipient: &ChannelPrivateKey,
-    sender: &ChannelPublicKey,
-    context: &[u8],
-    sealed: &[u8],
-) -> Option<Zeroizing<Vec<u8>>> {
-    let (encapsulated, ciphertext) = sealed.split_at_checked(ENCAPSULATED_KEY_BYTES)?;
-    let encapsulated = <ChannelKem as hpke::Kem>::EncappedKey::from_bytes(encapsulated).ok()?;
-    hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, ChannelKem>(
-        &OpModeR::Auth(sender.clone()),
-        recipient,
-        &encapsulated,
-        context,
-        ciphertext,
-        &[],
-    )
-    .ok()
-    .map(Zeroizing::new)
-}
-
-fn public_key_hex(key: &ChannelPublicKey) -> String {
-    base16ct::lower::encode_string(&key.to_bytes())
-}
-
-// The public key in hexadecimal a restarted party's key argument holds; `None` for any other
-// argument.
-fn party_key_of(argument: &str) -> Option<&str> {
-    argument.strip_prefix(PARTY_KEY_ARGUMENT_PREFIX)
-}
-
-fn parse_public_key(hex: &str) -> Option<ChannelPublicKey> {
-    let bytes = base16ct::mixed::decode_vec(hex).ok()?;
-    ChannelPublicKey::from_bytes(&bytes).ok()
-}
-
 /// A party the daemon admitted: the key its arguments hold and the last sequence number opened.
 struct AdmittedParty {
     public_key: ChannelPublicKey,
@@ -257,76 +185,6 @@ struct AdmittedParty {
     /// The party's process, pinned at its admission, whose end releases what the daemon holds of
     /// it.
     process: PinnedProcess,
-}
-
-impl AdmittedParty {
-    /// Opens the record `party` sealed under `sequence` to `daemon`; `None`, the record dropped,
-    /// when it does not open under this party's context, opens but does not parse, which is logged,
-    /// its number is not past the last one opened, or the party is nested and the record is neither
-    /// `starting` nor `asking`. A number past the next one skips those between.
-    fn open_record(
-        &mut self,
-        daemon: &ChannelPrivateKey,
-        party: PartyId,
-        sequence: u64,
-        sealed: &[u8],
-    ) -> Option<PartyRecord> {
-        if sequence <= self.last_sequence {
-            return None;
-        }
-        let context = record_context(Direction::ToDaemon, party, sequence);
-        let plaintext = open(daemon, &self.public_key, &context, sealed)?;
-        let record = match serde_json::from_slice(&plaintext) {
-            Ok(record) => record,
-            Err(error) => {
-                tracing::warn!(
-                    record = record_name(party, sequence),
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "a command channel's record opened but did not parse"
-                );
-                return None;
-            }
-        };
-        let is_asking = matches!(record, PartyRecord::Asking {});
-        if (is_asking && !self.can_ask) || (!is_asking && !self.can_wrap_command) {
-            return None;
-        }
-        self.last_sequence = sequence;
-        if self.is_nested
-            && !matches!(
-                record,
-                PartyRecord::Starting { .. } | PartyRecord::Asking {}
-            )
-        {
-            tracing::debug!(party, "a nested command party's record was dropped");
-            return None;
-        }
-        // A nested wrapper speaks for no command, so an askpass under it reaches the one above.
-        if !self.is_nested && matches!(record, PartyRecord::Starting { .. }) {
-            self.is_wrapper = true;
-        }
-        if is_asking {
-            self.is_asking = true;
-        }
-        Some(record)
-    }
-
-    fn receive_record(
-        &mut self,
-        daemon: &ChannelPrivateKey,
-        party: PartyId,
-        sequence: u64,
-        sealed: &[u8],
-    ) -> Option<ReceivedRecord> {
-        let record = self.open_record(daemon, party, sequence, sealed)?;
-        Some(ReceivedRecord {
-            party,
-            is_nested: self.is_nested,
-            wrapper: self.wrapper,
-            record,
-            first_argument: self.first_argument.clone(),
-        })
-    }
 }
 
 /// What a party's first record makes of it: admitted, or refused with the key its arguments hold
@@ -366,6 +224,47 @@ pub(crate) struct CommandChannel {
     provider: Mutex<Option<PinnedProcess>>,
     reader: Arc<dyn CallerProcessReader>,
     parties: Mutex<HashMap<PartyId, AdmittedParty>>,
+}
+
+#[derive(Default)]
+struct PartyAncestry {
+    wrapper: Option<PartyId>,
+    parent: Option<PartyId>,
+    is_nested: bool,
+}
+
+#[derive(Clone)]
+struct PartyProgram {
+    image: EntryIdentity,
+    name: OsString,
+}
+
+struct InspectedParty {
+    public_key: ChannelPublicKey,
+    can_wrap_command: bool,
+    can_ask: bool,
+    first_argument: Option<String>,
+}
+
+/// Removes every conversation's channel folder a previous run left in `data_folder`, at the
+/// daemon's start, before any opens. Fails with the system's error when one cannot be removed.
+pub async fn remove_channel_folders(data_folder: &Path) -> io::Result<()> {
+    let mut entries = match tokio::fs::read_dir(command_channel_root(data_folder)).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.file_type().await?.is_dir() {
+            tokio::fs::remove_dir_all(entry.path()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The folder every conversation's command channel opens under, in the daemon's data folder.
+pub(crate) fn command_channel_root(data_folder: &Path) -> PathBuf {
+    data_folder.join("command-channels")
 }
 
 impl CommandChannel {
@@ -750,13 +649,6 @@ impl CommandChannel {
     }
 }
 
-#[derive(Default)]
-struct PartyAncestry {
-    wrapper: Option<PartyId>,
-    parent: Option<PartyId>,
-    is_nested: bool,
-}
-
 // A process the system will not let us inspect cannot establish an admission fact.
 fn visible_process_read<T>(read: io::Result<Option<T>>) -> io::Result<Option<T>> {
     match read {
@@ -765,10 +657,74 @@ fn visible_process_read<T>(read: io::Result<Option<T>>) -> io::Result<Option<T>>
     }
 }
 
-#[derive(Clone)]
-struct PartyProgram {
-    image: EntryIdentity,
-    name: OsString,
+impl AdmittedParty {
+    /// Opens the record `party` sealed under `sequence` to `daemon`; `None`, the record dropped,
+    /// when it does not open under this party's context, opens but does not parse, which is logged,
+    /// its number is not past the last one opened, or the party is nested and the record is neither
+    /// `starting` nor `asking`. A number past the next one skips those between.
+    fn open_record(
+        &mut self,
+        daemon: &ChannelPrivateKey,
+        party: PartyId,
+        sequence: u64,
+        sealed: &[u8],
+    ) -> Option<PartyRecord> {
+        if sequence <= self.last_sequence {
+            return None;
+        }
+        let context = record_context(Direction::ToDaemon, party, sequence);
+        let plaintext = open(daemon, &self.public_key, &context, sealed)?;
+        let record = match serde_json::from_slice(&plaintext) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(
+                    record = record_name(party, sequence),
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "a command channel's record opened but did not parse"
+                );
+                return None;
+            }
+        };
+        let is_asking = matches!(record, PartyRecord::Asking {});
+        if (is_asking && !self.can_ask) || (!is_asking && !self.can_wrap_command) {
+            return None;
+        }
+        self.last_sequence = sequence;
+        if self.is_nested
+            && !matches!(
+                record,
+                PartyRecord::Starting { .. } | PartyRecord::Asking {}
+            )
+        {
+            tracing::debug!(party, "a nested command party's record was dropped");
+            return None;
+        }
+        // A nested wrapper speaks for no command, so an askpass under it reaches the one above.
+        if !self.is_nested && matches!(record, PartyRecord::Starting { .. }) {
+            self.is_wrapper = true;
+        }
+        if is_asking {
+            self.is_asking = true;
+        }
+        Some(record)
+    }
+
+    fn receive_record(
+        &mut self,
+        daemon: &ChannelPrivateKey,
+        party: PartyId,
+        sequence: u64,
+        sealed: &[u8],
+    ) -> Option<ReceivedRecord> {
+        let record = self.open_record(daemon, party, sequence, sealed)?;
+        Some(ReceivedRecord {
+            party,
+            is_nested: self.is_nested,
+            wrapper: self.wrapper,
+            record,
+            first_argument: self.first_argument.clone(),
+        })
+    }
 }
 
 impl PartyProgram {
@@ -791,11 +747,71 @@ impl PartyProgram {
     }
 }
 
-struct InspectedParty {
-    public_key: ChannelPublicKey,
-    can_wrap_command: bool,
-    can_ask: bool,
-    first_argument: Option<String>,
+/// The context a record's seal binds as its setup's info, after [`SEALING_INFO`]: its direction,
+/// its party and its sequence number.
+fn record_context(direction: Direction, party: PartyId, sequence: u64) -> Vec<u8> {
+    let mut context = SEALING_INFO.to_vec();
+    context.push(direction as u8);
+    context.extend_from_slice(&party.to_be_bytes());
+    context.extend_from_slice(&sequence.to_be_bytes());
+    context
+}
+
+/// Seals `plaintext` from the holder of `sender` to `recipient` under `context`: the encapsulated
+/// key, then the ciphertext. Fails with the system's error when no random bytes can be read.
+fn seal(
+    sender: &(ChannelPrivateKey, ChannelPublicKey),
+    recipient: &ChannelPublicKey,
+    context: &[u8],
+    plaintext: &[u8],
+) -> io::Result<Vec<u8>> {
+    let mode = OpModeS::Auth((sender.0.clone(), sender.1.clone()));
+    let (encapsulated, ciphertext) = hpke::single_shot_seal::<
+        ChaCha20Poly1305,
+        HkdfSha256,
+        ChannelKem,
+    >(&mode, recipient, context, plaintext, &[])
+    .map_err(io::Error::other)?;
+    let mut sealed = encapsulated.to_bytes().to_vec();
+    sealed.extend_from_slice(&ciphertext);
+    Ok(sealed)
+}
+
+/// Opens what `sender` sealed to the holder of `recipient` under `context`; `None` when it does not
+/// open, as a forged, cut or misdirected record does not.
+fn open(
+    recipient: &ChannelPrivateKey,
+    sender: &ChannelPublicKey,
+    context: &[u8],
+    sealed: &[u8],
+) -> Option<Zeroizing<Vec<u8>>> {
+    let (encapsulated, ciphertext) = sealed.split_at_checked(ENCAPSULATED_KEY_BYTES)?;
+    let encapsulated = <ChannelKem as hpke::Kem>::EncappedKey::from_bytes(encapsulated).ok()?;
+    hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, ChannelKem>(
+        &OpModeR::Auth(sender.clone()),
+        recipient,
+        &encapsulated,
+        context,
+        ciphertext,
+        &[],
+    )
+    .ok()
+    .map(Zeroizing::new)
+}
+
+fn public_key_hex(key: &ChannelPublicKey) -> String {
+    base16ct::lower::encode_string(&key.to_bytes())
+}
+
+// The public key in hexadecimal a restarted party's key argument holds; `None` for any other
+// argument.
+fn party_key_of(argument: &str) -> Option<&str> {
+    argument.strip_prefix(PARTY_KEY_ARGUMENT_PREFIX)
+}
+
+fn parse_public_key(hex: &str) -> Option<ChannelPublicKey> {
+    let bytes = base16ct::mixed::decode_vec(hex).ok()?;
+    ChannelPublicKey::from_bytes(&bytes).ok()
 }
 
 // The image is shared by its links. The verified program's invocation name selects its mode.
@@ -846,22 +862,6 @@ fn remove_party_requests(requests: &Path, party: PartyId) -> io::Result<()> {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-        }
-    }
-    Ok(())
-}
-
-/// Removes every conversation's channel folder a previous run left in `data_folder`, at the
-/// daemon's start, before any opens. Fails with the system's error when one cannot be removed.
-pub async fn remove_channel_folders(data_folder: &Path) -> io::Result<()> {
-    let mut entries = match tokio::fs::read_dir(command_channel_root(data_folder)).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    while let Some(entry) = entries.next_entry().await? {
-        if entry.file_type().await?.is_dir() {
-            tokio::fs::remove_dir_all(entry.path()).await?;
         }
     }
     Ok(())

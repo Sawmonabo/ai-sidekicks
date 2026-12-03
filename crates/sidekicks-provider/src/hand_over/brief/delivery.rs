@@ -21,13 +21,6 @@ use crate::outbound_text::{OutboundText, OutboundTextOrigin};
 #[derive(Clone, Debug)]
 pub(crate) struct EstablishedBriefTarget(Arc<str>);
 
-impl EstablishedBriefTarget {
-    /// The target's provider session id.
-    pub(crate) fn provider_session_id(&self) -> &str {
-        &self.0
-    }
-}
-
 /// A delivery addressed to a target this coordinator did not establish, refused before anything
 /// is sent.
 #[derive(Debug, thiserror::Error)]
@@ -186,6 +179,13 @@ impl BriefDeliveryCoordinator {
                 .clone()
         };
         Ok(delivery.await)
+    }
+}
+
+impl EstablishedBriefTarget {
+    /// The target's provider session id.
+    pub(crate) fn provider_session_id(&self) -> &str {
+        &self.0
     }
 }
 

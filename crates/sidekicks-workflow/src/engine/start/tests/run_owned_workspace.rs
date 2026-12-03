@@ -8,9 +8,6 @@ use crate::engine::start::{WorkflowStartArrival, WorkflowStartOutcome};
 use serde_json::json;
 use sidekicks_contracts::daemon::config::WorkflowChainAskAfterRuns;
 use sidekicks_contracts::project::ProjectId;
-fn project_id() -> ProjectId {
-    ProjectId::new(REPOSITORY_MOUNT_ID).expect("the project's id")
-}
 
 /// A chat start naming a project that is held on its chain is held before it binds a workspace, so
 /// it leaves no workspace, no branch context and no workspace event behind. Mutations: the held
@@ -41,4 +38,7 @@ async fn a_held_start_naming_a_project_leaves_no_workspace() {
         0
     );
     assert_eq!(runs_folders(&fixture.data_folder()), Vec::<PathBuf>::new());
+}
+fn project_id() -> ProjectId {
+    ProjectId::new(REPOSITORY_MOUNT_ID).expect("the project's id")
 }

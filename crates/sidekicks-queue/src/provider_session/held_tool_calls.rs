@@ -16,8 +16,8 @@ use crate::provider_session::errors::ProviderSessionError;
 
 impl ProviderSessions {
     /// Hands the driver of `session_id`'s stored leg the calls the session held in the background
-    /// when the daemon restarted, or stopped at the person's Stop when `is_under_stop`, on the leg's
-    /// account and conversation, under the session's transition lock, so a resume and the settle
+    /// when the daemon restarted, or stopped at the person's Stop when `is_under_stop`, on the
+    /// leg's account and conversation, under the session's transition lock. A resume and the settle
     /// never overlap; a closed session's calls settle as closed either way. Answers at once for a
     /// session this daemon already opened, whose process's resume rebuilt its calls, for one being
     /// deleted, and for one with no conversation. Fails as the reads fail, with

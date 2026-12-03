@@ -17,18 +17,6 @@
 //! of a session's messages runs on one chain per session, so they reach the driver in the order
 //! the queue decided them.
 
-mod chain;
-mod continued;
-mod interrupt;
-pub mod run_end;
-mod state;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_fixture;
-#[cfg(test)]
-mod tests;
-mod undo_hold;
-mod withdraw;
-
 use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -58,8 +46,6 @@ use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 
-pub(crate) use self::interrupt::InterruptHoldRelease;
-pub(crate) use self::state::UndoHoldId;
 use crate::delivery::chain::{ChainJob, SessionChain};
 use crate::delivery::run_end::FAILED_DELIVERY;
 use crate::delivery::state::{DeliveryState, HandRoute, is_kept_by_process};
@@ -67,6 +53,19 @@ use crate::provider_session::ProviderSessions;
 use crate::recorder::{QueueRecordError, QueueRecorder};
 use crate::refusals::UnreturnedReason;
 use crate::session_lock::QueueSessionLock;
+
+mod chain;
+mod continued;
+mod interrupt;
+pub mod run_end;
+mod state;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixture;
+mod undo_hold;
+mod withdraw;
+
+pub(crate) use self::interrupt::InterruptHoldRelease;
+pub(crate) use self::state::UndoHoldId;
 
 /// How long a change waits for a provider to give its handed messages back.
 pub(crate) const WITHDRAW_DEADLINE: Duration = Duration::from_secs(10);
@@ -763,3 +762,6 @@ fn steer_of(
         },
     }
 }
+
+#[cfg(test)]
+mod tests;

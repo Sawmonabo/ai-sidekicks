@@ -52,18 +52,6 @@ struct ReadReturn {
     fate: Arc<ReadFate>,
 }
 
-impl Drop for ReadReturn {
-    fn drop(&mut self) {
-        let mut abandoned = lock_abandoned_paths();
-        self.fate.has_returned.store(true, Ordering::Relaxed);
-        if self.fate.is_abandoned.load(Ordering::Relaxed)
-            && let Some(index) = abandoned.iter().position(|held| *held == self.path)
-        {
-            abandoned.swap_remove(index);
-        }
-    }
-}
-
 /// Runs `read` of `path` on a thread of its own and returns its answer, or fails with `TimedOut`
 /// once `FILE_READ_CEILING` of wall-clock time passes without one, the read left to finish on its
 /// thread; a read of a path at or beneath one whose read is still abandoned fails with `TimedOut`
@@ -127,17 +115,6 @@ pub async fn read_within_ceiling<Output: Send + 'static>(
     }
 }
 
-// The answer to a read past its ceiling.
-fn timed_out() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        format!(
-            "the file system gave no answer within {} s",
-            FILE_READ_CEILING.as_secs()
-        ),
-    )
-}
-
 /// Runs `work` on a thread of its own, never on tokio's blocking pool, whose stop waits for every
 /// task on it, and answers with what `work` returns. Fails with the thread's start failure, or
 /// `Other` when `work` panics.
@@ -153,6 +130,29 @@ pub async fn run_on_own_thread<Output: Send + 'static>(
             drop(answer.send(work()));
         })?;
     answer_received.await.map_err(io::Error::other)
+}
+
+impl Drop for ReadReturn {
+    fn drop(&mut self) {
+        let mut abandoned = lock_abandoned_paths();
+        self.fate.has_returned.store(true, Ordering::Relaxed);
+        if self.fate.is_abandoned.load(Ordering::Relaxed)
+            && let Some(index) = abandoned.iter().position(|held| *held == self.path)
+        {
+            abandoned.swap_remove(index);
+        }
+    }
+}
+
+// The answer to a read past its ceiling.
+fn timed_out() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "the file system gave no answer within {} s",
+            FILE_READ_CEILING.as_secs()
+        ),
+    )
 }
 
 fn lock_abandoned_paths() -> MutexGuard<'static, Vec<PathBuf>> {
@@ -172,9 +172,6 @@ fn read_ceiling(path: &Path) -> Duration {
     }
     FILE_READ_CEILING
 }
-
-#[cfg(any(test, feature = "test-support"))]
-pub use stalled_reads::{hold_reads_of, stall_reads_of};
 
 /// Reads a test holds: stalled ones never answer while the test runs, held ones answer once
 /// released.
@@ -294,6 +291,9 @@ mod stalled_reads {
         }
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub use stalled_reads::{hold_reads_of, stall_reads_of};
 
 #[cfg(test)]
 mod tests {

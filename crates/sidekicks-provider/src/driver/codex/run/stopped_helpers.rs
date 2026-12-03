@@ -145,28 +145,6 @@ impl CodexStoppedHelpers {
     }
 }
 
-impl CodexHookAnswerer for CodexStoppedHelpers {
-    /// Denies a stopped helper's pre-tool call with its stop's sentence; any other call is left to
-    /// the next answerer. Never fails.
-    fn answer<'a>(
-        &'a self,
-        input: &'a CodexHookInput,
-        _token: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<Option<CodexHookAnswer>, CodexError>> {
-        let answer = match input.event {
-            CodexHookEvent::PreToolUse => {
-                lock(&self.helpers)
-                    .get(&input.thread_id)
-                    .map(|stopped| CodexHookAnswer::Deny {
-                        reason: stopped.reason.sentence(),
-                    })
-            }
-            CodexHookEvent::PostToolUse => None,
-        };
-        Box::pin(std::future::ready(Ok(answer)))
-    }
-}
-
 impl CodexDriver {
     /// Stops the helper `params.subagent_id` names, whose id is its own conversation's, by
     /// interrupting that conversation's running turn, and marks it so each turn it starts later is
@@ -195,6 +173,28 @@ impl CodexDriver {
     }
 }
 
+impl CodexHookAnswerer for CodexStoppedHelpers {
+    /// Denies a stopped helper's pre-tool call with its stop's sentence; any other call is left to
+    /// the next answerer. Never fails.
+    fn answer<'a>(
+        &'a self,
+        input: &'a CodexHookInput,
+        _token: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Option<CodexHookAnswer>, CodexError>> {
+        let answer = match input.event {
+            CodexHookEvent::PreToolUse => {
+                lock(&self.helpers)
+                    .get(&input.thread_id)
+                    .map(|stopped| CodexHookAnswer::Deny {
+                        reason: stopped.reason.sentence(),
+                    })
+            }
+            CodexHookEvent::PostToolUse => None,
+        };
+        Box::pin(std::future::ready(Ok(answer)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -217,39 +217,6 @@ mod tests {
 
     /// The lead's own conversation.
     const LEAD_THREAD: &str = "lead-thread";
-
-    // One hook call of `event` on `thread_id`, through a dispatch point whose only answerer is
-    // the stopped helpers; the arguments name the lead's conversation as the session, so only
-    // `_meta` tells a helper's call.
-    async fn hook_call(
-        stopped: &Arc<CodexStoppedHelpers>,
-        event: CodexHookEvent,
-        thread_id: &str,
-    ) -> Option<CodexHookAnswer> {
-        let event_name = match event {
-            CodexHookEvent::PreToolUse => "PreToolUse",
-            CodexHookEvent::PostToolUse => "PostToolUse",
-        };
-        let call = CodexHookCall {
-            arguments: Map::from_iter([
-                ("hook_event_name".to_owned(), Value::from(event_name)),
-                ("session_id".to_owned(), Value::from(LEAD_THREAD)),
-            ]),
-            meta: Map::from_iter([("threadId".to_owned(), Value::from(thread_id))]),
-        };
-        CodexHookDispatch::new(vec![Arc::clone(stopped) as _])
-            .answer(event, call, &CancellationToken::new())
-            .await
-    }
-
-    fn setup_refused(is_posture_rejection: bool) -> HelperStopReason {
-        HelperStopReason::SetupRefused {
-            refusal: RunSetupRefusal {
-                cause: "the writable root '/gone/repo.git' could not be resolved".to_owned(),
-                is_posture_rejection,
-            },
-        }
-    }
 
     // A stopped helper's every pre-tool call is denied with its stop's sentence, which names the
     // session's level only for a posture rejection, while the lead's calls and the helper's
@@ -293,5 +260,38 @@ mod tests {
             hook_call(&stopped, CodexHookEvent::PreToolUse, HELPER_THREAD).await,
             Some(CodexHookAnswer::Pass)
         );
+    }
+
+    // One hook call of `event` on `thread_id`, through a dispatch point whose only answerer is
+    // the stopped helpers; the arguments name the lead's conversation as the session, so only
+    // `_meta` tells a helper's call.
+    async fn hook_call(
+        stopped: &Arc<CodexStoppedHelpers>,
+        event: CodexHookEvent,
+        thread_id: &str,
+    ) -> Option<CodexHookAnswer> {
+        let event_name = match event {
+            CodexHookEvent::PreToolUse => "PreToolUse",
+            CodexHookEvent::PostToolUse => "PostToolUse",
+        };
+        let call = CodexHookCall {
+            arguments: Map::from_iter([
+                ("hook_event_name".to_owned(), Value::from(event_name)),
+                ("session_id".to_owned(), Value::from(LEAD_THREAD)),
+            ]),
+            meta: Map::from_iter([("threadId".to_owned(), Value::from(thread_id))]),
+        };
+        CodexHookDispatch::new(vec![Arc::clone(stopped) as _])
+            .answer(event, call, &CancellationToken::new())
+            .await
+    }
+
+    fn setup_refused(is_posture_rejection: bool) -> HelperStopReason {
+        HelperStopReason::SetupRefused {
+            refusal: RunSetupRefusal {
+                cause: "the writable root '/gone/repo.git' could not be resolved".to_owned(),
+                is_posture_rejection,
+            },
+        }
     }
 }

@@ -42,6 +42,35 @@ static SELECT_PROVIDER_ACCOUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
 static SELECT_ACCOUNT_SQL: LazyLock<String> =
     LazyLock::new(|| format!("{ACCOUNT_COLUMNS_SQL} AND account_id = ?"));
 
+/// Every registered account, or `provider`'s alone, oldest first.
+pub(super) fn query_accounts(
+    connection: &Connection,
+    provider: Option<&ProviderId>,
+) -> Result<Vec<RegisteredAccount>, ProviderAccountRegistryError> {
+    let accounts = match provider {
+        Some(provider) => connection
+            .prepare_cached(&SELECT_PROVIDER_ACCOUNTS_SQL)?
+            .query_map([provider.as_str()], read_account)?
+            .collect::<Result<_, _>>()?,
+        None => connection
+            .prepare_cached(&SELECT_ACCOUNTS_SQL)?
+            .query_map([], read_account)?
+            .collect::<Result<_, _>>()?,
+    };
+    Ok(accounts)
+}
+
+/// The registered account `account_id`, `None` for one not registered or being removed.
+pub(crate) fn query_registered_account(
+    connection: &Connection,
+    account_id: &ProviderAccountId,
+) -> rusqlite::Result<Option<RegisteredAccount>> {
+    connection
+        .prepare_cached(&SELECT_ACCOUNT_SQL)?
+        .query_row([account_id.as_str()], read_account)
+        .optional()
+}
+
 impl RegisteredAccount {
     /// The account as `provider.account.*` sends it: an observed health state with its time, or
     /// `indeterminate` with the time where one was observed. No rule of the provider's sign-in
@@ -99,35 +128,6 @@ impl RegisteredAccount {
             })),
         }
     }
-}
-
-/// Every registered account, or `provider`'s alone, oldest first.
-pub(super) fn query_accounts(
-    connection: &Connection,
-    provider: Option<&ProviderId>,
-) -> Result<Vec<RegisteredAccount>, ProviderAccountRegistryError> {
-    let accounts = match provider {
-        Some(provider) => connection
-            .prepare_cached(&SELECT_PROVIDER_ACCOUNTS_SQL)?
-            .query_map([provider.as_str()], read_account)?
-            .collect::<Result<_, _>>()?,
-        None => connection
-            .prepare_cached(&SELECT_ACCOUNTS_SQL)?
-            .query_map([], read_account)?
-            .collect::<Result<_, _>>()?,
-    };
-    Ok(accounts)
-}
-
-/// The registered account `account_id`, `None` for one not registered or being removed.
-pub(crate) fn query_registered_account(
-    connection: &Connection,
-    account_id: &ProviderAccountId,
-) -> rusqlite::Result<Option<RegisteredAccount>> {
-    connection
-        .prepare_cached(&SELECT_ACCOUNT_SQL)?
-        .query_row([account_id.as_str()], read_account)
-        .optional()
 }
 
 fn read_account(row: &Row<'_>) -> rusqlite::Result<RegisteredAccount> {

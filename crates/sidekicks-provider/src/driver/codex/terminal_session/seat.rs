@@ -97,40 +97,6 @@ impl CodexService {
     }
 }
 
-// Reads the commands `thread_id` runs and, while one does, holds a seat on it until none runs and
-// lets it go. A read that fails takes the seat too, since the conversation may still run one.
-async fn hold_left_commands(service: &CodexService, thread_id: &str, claim: TerminalSeatClaim) {
-    let Ok(connection) = service.connection() else {
-        // A service away holds no conversation for the seat to keep.
-        return;
-    };
-    match list_codex_running_commands(&connection, thread_id).await {
-        Ok(process_ids) if process_ids.is_empty() => return,
-        Ok(_running) => {}
-        Err(error) => CodexTeardownStep::BackgroundTerminalList.report_failed(error),
-    }
-    drop(connection);
-    let resumed = async {
-        let seat = TerminalSeat::open(service, thread_id, Some(claim)).await?;
-        request_bare_thread_resume(&seat.connection, thread_id, None).await?;
-        Ok::<_, CodexError>(seat)
-    };
-    let mut seat = match resumed.await {
-        Ok(seat) => seat,
-        Err(error) => {
-            CodexTransportDiagnostic::ConversationResumeFailed {
-                thread_id: thread_id.to_owned(),
-                error: Box::new(error),
-            }
-            .report();
-            return;
-        }
-    };
-    if hold_while_commands_run(&mut seat).await {
-        let_go(seat).await;
-    }
-}
-
 /// Holds the seat while a command of its conversation runs: reads the running commands now, again
 /// at each command's end and each turn's end, and at the next frame after a read that failed,
 /// since letting go would end a command that may still run. `true` once none runs, `false` once
@@ -172,5 +138,39 @@ pub(super) async fn let_go(seat: TerminalSeat) {
         .await;
     if let Err(error) = unsubscribed {
         CodexTeardownStep::ThreadUnsubscribe.report_failed(error);
+    }
+}
+
+// Reads the commands `thread_id` runs and, while one does, holds a seat on it until none runs and
+// lets it go. A read that fails takes the seat too, since the conversation may still run one.
+async fn hold_left_commands(service: &CodexService, thread_id: &str, claim: TerminalSeatClaim) {
+    let Ok(connection) = service.connection() else {
+        // A service away holds no conversation for the seat to keep.
+        return;
+    };
+    match list_codex_running_commands(&connection, thread_id).await {
+        Ok(process_ids) if process_ids.is_empty() => return,
+        Ok(_running) => {}
+        Err(error) => CodexTeardownStep::BackgroundTerminalList.report_failed(error),
+    }
+    drop(connection);
+    let resumed = async {
+        let seat = TerminalSeat::open(service, thread_id, Some(claim)).await?;
+        request_bare_thread_resume(&seat.connection, thread_id, None).await?;
+        Ok::<_, CodexError>(seat)
+    };
+    let mut seat = match resumed.await {
+        Ok(seat) => seat,
+        Err(error) => {
+            CodexTransportDiagnostic::ConversationResumeFailed {
+                thread_id: thread_id.to_owned(),
+                error: Box::new(error),
+            }
+            .report();
+            return;
+        }
+    };
+    if hold_while_commands_run(&mut seat).await {
+        let_go(seat).await;
     }
 }

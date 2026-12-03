@@ -17,52 +17,6 @@ const STOPPED: ClaudeToolCallOutcome = ClaudeToolCallOutcome::Failed {
     end_cause: Some(ToolCallEndCause::Stopped),
 };
 
-fn frame(value: &serde_json::Value) -> ClaudeTaskFrame {
-    ClaudeTaskFrame::read(&value.to_string()).expect("a task frame")
-}
-
-fn bound_run() -> ClaudeBoundRun {
-    ClaudeBoundRun {
-        run_id: RunId::new("0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b5e").expect("a valid run id"),
-        binding_id: RuntimeBindingId::new("binding".to_owned()).expect("a valid binding id"),
-    }
-}
-
-// The lead's open calls `call_ids`, each a tool server's call on `run`.
-fn openings(run: &ClaudeBoundRun, call_ids: &[&str]) -> HashMap<String, ClaudeOpenToolCall> {
-    call_ids
-        .iter()
-        .map(|call_id| {
-            let tool_name = FreeFormText::new("mcp__files__export".to_owned()).expect("a name");
-            let opened = ClaudeOpenToolCall::new(tool_name, run.clone(), Timestamp::now());
-            ((*call_id).to_owned(), opened)
-        })
-        .collect()
-}
-
-// A tool server's task `task_id` starting for `call_id`, on the task run `run_id` where given.
-fn start(task_id: &str, call_id: &str, run_id: Option<&str>) -> ClaudeTaskFrame {
-    let mut value = json!({"task_id": task_id, "task_type": "mcp_task", "tool_use_id": call_id});
-    if let Some(run_id) = run_id {
-        value["run_id"] = json!(run_id);
-    }
-    frame(&value)
-}
-
-// The notification ending `task_id` with `status` and `summary`, on `run_id` where given.
-fn notification(
-    task_id: &str,
-    status: &str,
-    summary: &str,
-    run_id: Option<&str>,
-) -> ClaudeTaskFrame {
-    let mut value = json!({"task_id": task_id, "status": status, "summary": summary});
-    if let Some(run_id) = run_id {
-        value["run_id"] = json!(run_id);
-    }
-    frame(&value)
-}
-
 // Fails when a background list that leaves a held call out does not settle it stopped, when the
 // settled call is not kept for its later ending, when a listed call is settled, or when the
 // opening stays among the open calls. Mutations: `settle_unlisted` returning nothing; its
@@ -143,4 +97,50 @@ fn a_frame_of_an_earlier_task_run_is_ignored() {
         .release(&notification("task-2", "completed", "Exported", None))
         .expect("a frame naming no run is never late");
     assert_eq!(end.tool_use_id, "call-2");
+}
+
+fn frame(value: &serde_json::Value) -> ClaudeTaskFrame {
+    ClaudeTaskFrame::read(&value.to_string()).expect("a task frame")
+}
+
+fn bound_run() -> ClaudeBoundRun {
+    ClaudeBoundRun {
+        run_id: RunId::new("0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b5e").expect("a valid run id"),
+        binding_id: RuntimeBindingId::new("binding".to_owned()).expect("a valid binding id"),
+    }
+}
+
+// The lead's open calls `call_ids`, each a tool server's call on `run`.
+fn openings(run: &ClaudeBoundRun, call_ids: &[&str]) -> HashMap<String, ClaudeOpenToolCall> {
+    call_ids
+        .iter()
+        .map(|call_id| {
+            let tool_name = FreeFormText::new("mcp__files__export".to_owned()).expect("a name");
+            let opened = ClaudeOpenToolCall::new(tool_name, run.clone(), Timestamp::now());
+            ((*call_id).to_owned(), opened)
+        })
+        .collect()
+}
+
+// A tool server's task `task_id` starting for `call_id`, on the task run `run_id` where given.
+fn start(task_id: &str, call_id: &str, run_id: Option<&str>) -> ClaudeTaskFrame {
+    let mut value = json!({"task_id": task_id, "task_type": "mcp_task", "tool_use_id": call_id});
+    if let Some(run_id) = run_id {
+        value["run_id"] = json!(run_id);
+    }
+    frame(&value)
+}
+
+// The notification ending `task_id` with `status` and `summary`, on `run_id` where given.
+fn notification(
+    task_id: &str,
+    status: &str,
+    summary: &str,
+    run_id: Option<&str>,
+) -> ClaudeTaskFrame {
+    let mut value = json!({"task_id": task_id, "status": status, "summary": summary});
+    if let Some(run_id) = run_id {
+        value["run_id"] = json!(run_id);
+    }
+    frame(&value)
 }

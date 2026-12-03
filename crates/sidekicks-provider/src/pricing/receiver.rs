@@ -7,9 +7,6 @@
 //! refusals since the last line. Also the target a provider's exporter is set to, and what every
 //! reader reads off an export's records.
 
-pub mod bearers;
-pub(crate) mod records;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
@@ -38,6 +35,9 @@ use tokio::time::Instant;
 use crate::port::raw_provider_messages::RawProviderMessages;
 use crate::pricing::receiver::bearers::{TelemetryBearers, TelemetryHolderId};
 
+pub mod bearers;
+pub(crate) mod records;
+
 /// What every provider's telemetry path starts with.
 const TELEMETRY_PATH_PREFIX: &str = "/telemetry";
 
@@ -54,58 +54,17 @@ const EXPORT_BODY_LIMIT: usize = 4 * 1024 * 1024;
 /// permit before its body is read.
 const BODIES_READ_AT_ONCE: usize = 4;
 
-/// The shortest time between two lines logged for exports refused their token; a stale exporter
-/// retries every second, so the refusals between are counted into the next line.
-const REFUSED_TOKEN_LOG_INTERVAL: Duration = Duration::from_mins(1);
-
 /// The media type OTLP/HTTP's binary encoding is sent and answered in.
 const PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
 
-/// The one `Content-Encoding` read as no encoding.
-const IDENTITY_ENCODING: &[u8] = b"identity";
-
 /// What a path under [`TELEMETRY_PATH_PREFIX`] that no provider takes is answered with.
 const NO_TELEMETRY_HERE: &str = "No provider here takes telemetry at this path.";
-
-/// The path `provider`'s exports go under, `/telemetry/<provider id>`, which an exporter extends
-/// with [`LOGS_PATH_SUFFIX`] or [`TRACES_PATH_SUFFIX`].
-pub fn telemetry_base_path(provider: &ProviderId) -> String {
-    format!("{TELEMETRY_PATH_PREFIX}/{}", provider.as_str())
-}
 
 /// Where every provider process exports its telemetry: the receiver on the loopback listener's
 /// port, and the registry each process or launch mints the token its exports present from.
 pub struct TelemetryTarget {
     port: u16,
     bearers: Arc<TelemetryBearers>,
-}
-
-impl TelemetryTarget {
-    /// The receiver on `port` of `127.0.0.1`, admitting exports that present a live bearer of
-    /// `bearers`.
-    pub fn new(port: u16, bearers: Arc<TelemetryBearers>) -> Self {
-        Self { port, bearers }
-    }
-
-    /// The loopback port the receiver listens on, which a launch's record keeps.
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
-    /// The registry a driver mints each process's or launch's bearer from.
-    pub fn bearers(&self) -> &Arc<TelemetryBearers> {
-        &self.bearers
-    }
-
-    /// The address `provider`'s exporter is set to, `http://127.0.0.1:<port>/telemetry/<id>`,
-    /// which it extends with [`LOGS_PATH_SUFFIX`] or [`TRACES_PATH_SUFFIX`].
-    pub fn base_endpoint(&self, provider: &ProviderId) -> String {
-        format!(
-            "http://127.0.0.1:{}{}",
-            self.port,
-            telemetry_base_path(provider)
-        )
-    }
 }
 
 /// One decoded export, as the receiver hands it to its provider's reader.
@@ -117,54 +76,11 @@ pub enum TelemetryExport {
     Traces(ExportTraceServiceRequest),
 }
 
-impl TelemetryExport {
-    fn to_json(&self) -> serde_json::Result<String> {
-        match self {
-            Self::Logs(request) => serde_json::to_string(request),
-            Self::Traces(request) => serde_json::to_string(request),
-        }
-    }
-}
-
-/// A provider's reader of its telemetry, registered with the receiver under the provider's id.
-pub trait TelemetryExportReader: Send + Sync {
-    /// Takes `export`, presented under the token minted for `holder`; answers once the reader has
-    /// taken it, and the receiver answers the exporter after that.
-    fn read_telemetry_export(
-        &self,
-        holder: TelemetryHolderId,
-        export: TelemetryExport,
-    ) -> BoxFuture<'_, ()>;
-}
-
 /// The two kinds of export a path names.
 #[derive(Clone, Copy)]
 enum TelemetrySignal {
     Logs,
     Traces,
-}
-
-impl TelemetrySignal {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Logs => "logs",
-            Self::Traces => "traces",
-        }
-    }
-
-    fn decode(self, body: Bytes) -> Result<TelemetryExport, prost::DecodeError> {
-        match self {
-            Self::Logs => ExportLogsServiceRequest::decode(body).map(TelemetryExport::Logs),
-            Self::Traces => ExportTraceServiceRequest::decode(body).map(TelemetryExport::Traces),
-        }
-    }
-
-    fn success_body(self) -> Vec<u8> {
-        match self {
-            Self::Logs => ExportLogsServiceResponse::default().encode_to_vec(),
-            Self::Traces => ExportTraceServiceResponse::default().encode_to_vec(),
-        }
-    }
 }
 
 /// `google.rpc.Status` as OTLP/HTTP answers a failure in, carrying its code and its
@@ -197,20 +113,49 @@ struct RefusedTokenLog {
     held_back: u64,
 }
 
-impl RefusedTokenLog {
-    // Notes one refusal at `now`: answers how many refusals were held back since the last line
-    // where this one is to be logged, `None` where it is held back.
-    fn note(&mut self, now: Instant) -> Option<u64> {
-        let is_due = self
-            .last_logged_at
-            .is_none_or(|logged_at| now.duration_since(logged_at) >= REFUSED_TOKEN_LOG_INTERVAL);
-        if !is_due {
-            self.held_back += 1;
-            return None;
-        }
-        self.last_logged_at = Some(now);
-        Some(std::mem::take(&mut self.held_back))
+/// A provider's reader of its telemetry, registered with the receiver under the provider's id.
+pub trait TelemetryExportReader: Send + Sync {
+    /// Takes `export`, presented under the token minted for `holder`; answers once the reader has
+    /// taken it, and the receiver answers the exporter after that.
+    fn read_telemetry_export(
+        &self,
+        holder: TelemetryHolderId,
+        export: TelemetryExport,
+    ) -> BoxFuture<'_, ()>;
+}
+
+impl TelemetryTarget {
+    /// The receiver on `port` of `127.0.0.1`, admitting exports that present a live bearer of
+    /// `bearers`.
+    pub fn new(port: u16, bearers: Arc<TelemetryBearers>) -> Self {
+        Self { port, bearers }
     }
+
+    /// The loopback port the receiver listens on, which a launch's record keeps.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The registry a driver mints each process's or launch's bearer from.
+    pub fn bearers(&self) -> &Arc<TelemetryBearers> {
+        &self.bearers
+    }
+
+    /// The address `provider`'s exporter is set to, `http://127.0.0.1:<port>/telemetry/<id>`,
+    /// which it extends with [`LOGS_PATH_SUFFIX`] or [`TRACES_PATH_SUFFIX`].
+    pub fn base_endpoint(&self, provider: &ProviderId) -> String {
+        format!(
+            "http://127.0.0.1:{}{}",
+            self.port,
+            telemetry_base_path(provider)
+        )
+    }
+}
+
+/// The path `provider`'s exports go under, `/telemetry/<provider id>`, which an exporter extends
+/// with [`LOGS_PATH_SUFFIX`] or [`TRACES_PATH_SUFFIX`].
+pub fn telemetry_base_path(provider: &ProviderId) -> String {
+    format!("{TELEMETRY_PATH_PREFIX}/{}", provider.as_str())
 }
 
 impl TelemetryReceiver {
@@ -365,6 +310,9 @@ async fn receive(
 // The refusal an admitted export's headers earn, checked in order: a protobuf `Content-Type`,
 // then no `Content-Encoding` but `identity`.
 fn refuse_headers(headers: &HeaderMap) -> Option<Response> {
+    // The one `Content-Encoding` read as no encoding.
+    const IDENTITY_ENCODING: &[u8] = b"identity";
+
     let is_protobuf = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -434,6 +382,57 @@ fn rpc_code(status: StatusCode) -> i32 {
     }
 }
 
+impl TelemetryExport {
+    fn to_json(&self) -> serde_json::Result<String> {
+        match self {
+            Self::Logs(request) => serde_json::to_string(request),
+            Self::Traces(request) => serde_json::to_string(request),
+        }
+    }
+}
+
+impl TelemetrySignal {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Logs => "logs",
+            Self::Traces => "traces",
+        }
+    }
+
+    fn decode(self, body: Bytes) -> Result<TelemetryExport, prost::DecodeError> {
+        match self {
+            Self::Logs => ExportLogsServiceRequest::decode(body).map(TelemetryExport::Logs),
+            Self::Traces => ExportTraceServiceRequest::decode(body).map(TelemetryExport::Traces),
+        }
+    }
+
+    fn success_body(self) -> Vec<u8> {
+        match self {
+            Self::Logs => ExportLogsServiceResponse::default().encode_to_vec(),
+            Self::Traces => ExportTraceServiceResponse::default().encode_to_vec(),
+        }
+    }
+}
+
+impl RefusedTokenLog {
+    // Notes one refusal at `now`: answers how many refusals were held back since the last line
+    // where this one is to be logged, `None` where it is held back.
+    fn note(&mut self, now: Instant) -> Option<u64> {
+        // A stale exporter retries every second, so count refusals between log lines.
+        const REFUSED_TOKEN_LOG_INTERVAL: Duration = Duration::from_mins(1);
+
+        let is_due = self
+            .last_logged_at
+            .is_none_or(|logged_at| now.duration_since(logged_at) >= REFUSED_TOKEN_LOG_INTERVAL);
+        if !is_due {
+            self.held_back += 1;
+            return None;
+        }
+        self.last_logged_at = Some(now);
+        Some(std::mem::take(&mut self.held_back))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -465,17 +464,6 @@ mod tests {
     #[derive(Default)]
     struct KeptExports(Mutex<Vec<(TelemetryHolderId, TelemetryExport)>>);
 
-    impl TelemetryExportReader for KeptExports {
-        fn read_telemetry_export(
-            &self,
-            holder: TelemetryHolderId,
-            export: TelemetryExport,
-        ) -> BoxFuture<'_, ()> {
-            lock(&self.0).push((holder, export));
-            Box::pin(std::future::ready(()))
-        }
-    }
-
     // A receiver for `codex` alone, with the fakes it hands to, its registry, and one live codex
     // bearer with its token.
     struct Fixture {
@@ -485,6 +473,18 @@ mod tests {
         bearers: Arc<TelemetryBearers>,
         bearer: TelemetryBearer,
         token: String,
+    }
+
+    // The fixture's receiver served on a loopback port, with its base address.
+    struct Served {
+        base: String,
+        exports: Arc<KeptExports>,
+        raw_messages: Arc<KeptRawMessages>,
+        bearers: Arc<TelemetryBearers>,
+        // Held so the token stays live while the receiver is served.
+        _bearer: TelemetryBearer,
+        token: String,
+        client: reqwest::Client,
     }
 
     fn codex() -> ProviderId {
@@ -525,18 +525,6 @@ mod tests {
         }
     }
 
-    // The fixture's receiver served on a loopback port, with its base address.
-    struct Served {
-        base: String,
-        exports: Arc<KeptExports>,
-        raw_messages: Arc<KeptRawMessages>,
-        bearers: Arc<TelemetryBearers>,
-        // Held so the token stays live while the receiver is served.
-        _bearer: TelemetryBearer,
-        token: String,
-        client: reqwest::Client,
-    }
-
     impl Served {
         // A `POST` to `path` presenting the right token and the protobuf `Content-Type`.
         fn export(&self, path: &str) -> reqwest::RequestBuilder {
@@ -544,6 +532,17 @@ mod tests {
                 .post(format!("{}{path}", self.base))
                 .bearer_auth(&self.token)
                 .header(header::CONTENT_TYPE, "application/x-protobuf")
+        }
+    }
+
+    impl TelemetryExportReader for KeptExports {
+        fn read_telemetry_export(
+            &self,
+            holder: TelemetryHolderId,
+            export: TelemetryExport,
+        ) -> BoxFuture<'_, ()> {
+            lock(&self.0).push((holder, export));
+            Box::pin(std::future::ready(()))
         }
     }
 

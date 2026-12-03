@@ -77,18 +77,6 @@ pub(crate) struct SealedItem {
     pub(crate) blob: SecretString,
 }
 
-impl SealedItem {
-    /// The name the item is sealed under.
-    pub(crate) fn name(&self) -> String {
-        credential_name(&self.service, &self.account)
-    }
-
-    /// What the blob's header says, or `None` when it names no key the daemon knows.
-    pub(crate) fn header(&self) -> Option<SealHeader> {
-        SealHeader::read(self.blob.expose_secret())
-    }
-}
-
 /// The items file as the status read takes it, no value kept.
 pub(crate) struct ItemsSnapshot {
     /// The form the file names.
@@ -130,14 +118,6 @@ pub(crate) enum ItemsReadFailure {
     Refused(KeychainRefusal),
 }
 
-impl From<ItemsReadFailure> for KeychainRefusal {
-    fn from(failure: ItemsReadFailure) -> Self {
-        match failure {
-            ItemsReadFailure::Unreadable(refusal) | ItemsReadFailure::Refused(refusal) => refusal,
-        }
-    }
-}
-
 // The file's text as read.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -166,6 +146,17 @@ pub(crate) struct SecretItemsFile {
     /// Held by each write and removal on an item, by service and account, from its seal through
     /// its file write.
     items: Arc<KeyedLock<(String, String)>>,
+}
+
+/// One keychain service's items in the daemon's items file, in one form; see the module doc.
+/// Every failure of the file or the seal refuses the call as the keychain being `unavailable`.
+pub(crate) struct FileSecretKeychain {
+    /// The items file, shared with every other service's keychain on it.
+    items_file: Arc<SecretItemsFile>,
+    /// The keychain service the items are filed under.
+    service: String,
+    /// The seal each value goes through in the sealed form, or `None` for the plain form.
+    seal: Option<Arc<dyn SecretSeal>>,
 }
 
 impl SecretItemsFile {
@@ -549,21 +540,30 @@ impl SecretItemsFile {
     }
 }
 
-/// One keychain service's items in the daemon's items file, in one form; see the module doc.
-/// Every failure of the file or the seal refuses the call as the keychain being `unavailable`.
-pub(crate) struct FileSecretKeychain {
-    /// The items file, shared with every other service's keychain on it.
-    items_file: Arc<SecretItemsFile>,
-    /// The keychain service the items are filed under.
-    service: String,
-    /// The seal each value goes through in the sealed form, or `None` for the plain form.
-    seal: Option<Arc<dyn SecretSeal>>,
-}
-
 impl FileSecretKeychain {
     // The form this keychain keeps the file in.
     fn form(&self) -> ItemsForm {
         form_of(self.seal.as_deref())
+    }
+}
+
+impl From<ItemsReadFailure> for KeychainRefusal {
+    fn from(failure: ItemsReadFailure) -> Self {
+        match failure {
+            ItemsReadFailure::Unreadable(refusal) | ItemsReadFailure::Refused(refusal) => refusal,
+        }
+    }
+}
+
+impl SealedItem {
+    /// The name the item is sealed under.
+    pub(crate) fn name(&self) -> String {
+        credential_name(&self.service, &self.account)
+    }
+
+    /// What the blob's header says, or `None` when it names no key the daemon knows.
+    pub(crate) fn header(&self) -> Option<SealHeader> {
+        SealHeader::read(self.blob.expose_secret())
     }
 }
 

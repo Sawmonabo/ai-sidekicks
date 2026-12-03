@@ -119,23 +119,6 @@ pub(crate) async fn record_claude_resolved_advisor(
     }
 }
 
-fn read_stored_output_style(
-    reader: &Connection,
-    session_id: &SessionId,
-) -> Result<Option<String>, ClaudeStoredReadError> {
-    Ok(reader
-        .prepare_cached(SELECT_OUTPUT_STYLE_SQL)?
-        .query_row(
-            [
-                session_id.text().as_str(),
-                SessionEventType::SessionOutputStyleChanged.as_str(),
-            ],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten())
-}
-
 /// The choice the app keeps for new sessions on the Settings row `row_id`, where one is chosen.
 pub(crate) fn read_claude_row_text(row_values: &ProviderRowValues, row_id: &str) -> Option<String> {
     read_claude_row_choice(row_values, row_id).flatten()
@@ -156,4 +139,21 @@ pub(crate) fn read_claude_row_choice(
         ProviderRowValue::Value(value) => Some(value.as_ref().map(|text| text.as_str().to_owned())),
         ProviderRowValue::Places(_) => None,
     }
+}
+
+fn read_stored_output_style(
+    reader: &Connection,
+    session_id: &SessionId,
+) -> Result<Option<String>, ClaudeStoredReadError> {
+    Ok(reader
+        .prepare_cached(SELECT_OUTPUT_STYLE_SQL)?
+        .query_row(
+            [
+                session_id.text().as_str(),
+                SessionEventType::SessionOutputStyleChanged.as_str(),
+            ],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
 }

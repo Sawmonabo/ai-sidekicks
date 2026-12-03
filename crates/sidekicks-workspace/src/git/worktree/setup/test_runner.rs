@@ -19,8 +19,8 @@ use crate::git::worktree::watch::{WorkingFolderWatcher, WorkingFolderWatcherDeps
 // The watch's slow tick, far beyond any test.
 const SLOW_TICK_INTERVAL: Duration = Duration::from_secs(180);
 
-/// A runner over `git`, `reads`, `writer` and `events` reading its steps from `sources`. Panics when the
-/// spawner thread or the timer cannot be had.
+/// A runner over `git`, `reads`, `writer` and `events` reading its steps from `sources`.
+/// Panics when the spawner thread or the timer cannot be had.
 pub fn test_setup_runner(
     git: GitRunner,
     reads: Arc<DatabaseReadPool>,

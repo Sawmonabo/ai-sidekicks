@@ -64,35 +64,6 @@ pub(crate) fn claude_tool_metadata() -> Vec<ProviderToolMetadata> {
         .collect()
 }
 
-// The reading of one status Claude Code sent for a server, the one map the `system/init` list and
-// the `mcp_status` answer share: `disabled` is the server switched off for the project, not a
-// status, and a status that is none of the five words (`None`) reads as `unknown`.
-fn claude_mcp_server_reading(status: Option<ClaudeMcpServerStatus>) -> McpServerReading {
-    match status {
-        Some(ClaudeMcpServerStatus::Connected) => {
-            McpServerReading::Observed(McpServerStatus::Connected)
-        }
-        Some(ClaudeMcpServerStatus::Failed) => McpServerReading::Observed(McpServerStatus::Failed),
-        Some(ClaudeMcpServerStatus::NeedsAuth) => {
-            McpServerReading::Observed(McpServerStatus::NeedsAuth)
-        }
-        Some(ClaudeMcpServerStatus::Pending) => {
-            McpServerReading::Observed(McpServerStatus::Starting)
-        }
-        Some(ClaudeMcpServerStatus::Disabled) => McpServerReading::SwitchedOff,
-        None => McpServerReading::Observed(McpServerStatus::Unknown),
-    }
-}
-
-// A raw status word's reading; a value that is not text reads as `unknown`.
-fn map_claude_status_token(raw_token: &Value) -> McpServerReading {
-    claude_mcp_server_reading(
-        raw_token
-            .as_str()
-            .and_then(ClaudeMcpServerStatus::from_word),
-    )
-}
-
 /// Reads the `system/init` frame's `mcp_servers` list as one reading per server, each with the
 /// row's `error` text where it has one. A list that is not an array is one rejection with no
 /// emissions, and a row that is not an object, or whose name fails the wire bound, is one
@@ -154,4 +125,32 @@ pub(crate) fn normalize_claude_mcp_status_reply(
         }
     }
     Some(result)
+}
+// The reading of one status Claude Code sent for a server, the one map the `system/init` list and
+// the `mcp_status` answer share: `disabled` is the server switched off for the project, not a
+// status, and a status that is none of the five words (`None`) reads as `unknown`.
+fn claude_mcp_server_reading(status: Option<ClaudeMcpServerStatus>) -> McpServerReading {
+    match status {
+        Some(ClaudeMcpServerStatus::Connected) => {
+            McpServerReading::Observed(McpServerStatus::Connected)
+        }
+        Some(ClaudeMcpServerStatus::Failed) => McpServerReading::Observed(McpServerStatus::Failed),
+        Some(ClaudeMcpServerStatus::NeedsAuth) => {
+            McpServerReading::Observed(McpServerStatus::NeedsAuth)
+        }
+        Some(ClaudeMcpServerStatus::Pending) => {
+            McpServerReading::Observed(McpServerStatus::Starting)
+        }
+        Some(ClaudeMcpServerStatus::Disabled) => McpServerReading::SwitchedOff,
+        None => McpServerReading::Observed(McpServerStatus::Unknown),
+    }
+}
+
+// A raw status word's reading; a value that is not text reads as `unknown`.
+fn map_claude_status_token(raw_token: &Value) -> McpServerReading {
+    claude_mcp_server_reading(
+        raw_token
+            .as_str()
+            .and_then(ClaudeMcpServerStatus::from_word),
+    )
 }

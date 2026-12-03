@@ -28,23 +28,6 @@ enum Ending {
     Stop,
 }
 
-/// The refusal the negotiation gate answers a read on `transport` with, the gate's view of what
-/// the negotiator holds for it.
-async fn gate_refusal(harness: &Harness, transport: TransportId) -> RefusalCode {
-    let gate = harness.negotiator.gate(
-        harness.services.dispatch.clone(),
-        harness.services.registry.clone(),
-    );
-    match gate
-        .dispatch(request("test.read", Some(&json!({}))), context(transport.0))
-        .await
-    {
-        Err(DispatchError::Refused(refusal)) => refusal.code,
-        Err(error) => panic!("expected a refusal, got {error:?}"),
-        Ok(Reply::Result(_) | Reply::Subscription { .. }) => panic!("expected a refusal"),
-    }
-}
-
 #[rstest]
 #[case::client_close(Ending::ClientClose, SupervisionDisconnectReason::ClientClose, 0)]
 #[case::malformed_frame(Ending::MalformedFrame, SupervisionDisconnectReason::MalformedFrame, 1)]
@@ -238,4 +221,21 @@ async fn a_stop_sends_what_lane_0_holds_and_cuts_a_client_that_stopped_reading()
         .await
         .expect("the connection's task ends");
     assert!(stopped_at.elapsed() >= CONNECTION_CLOSE_WAIT);
+}
+
+/// The refusal the negotiation gate answers a read on `transport` with, the gate's view of what
+/// the negotiator holds for it.
+async fn gate_refusal(harness: &Harness, transport: TransportId) -> RefusalCode {
+    let gate = harness.negotiator.gate(
+        harness.services.dispatch.clone(),
+        harness.services.registry.clone(),
+    );
+    match gate
+        .dispatch(request("test.read", Some(&json!({}))), context(transport.0))
+        .await
+    {
+        Err(DispatchError::Refused(refusal)) => refusal.code,
+        Err(error) => panic!("expected a refusal, got {error:?}"),
+        Ok(Reply::Result(_) | Reply::Subscription { .. }) => panic!("expected a refusal"),
+    }
 }

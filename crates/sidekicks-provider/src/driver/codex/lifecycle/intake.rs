@@ -755,6 +755,34 @@ impl CodexSessionInboundHandler for CodexSessionIntake {
     }
 }
 
+/// Reads into `record` what a frame of its conversation says of the session before the frame is
+/// routed: a turn's end remembered as settled, a settings change's reasoning effort and permission
+/// profile.
+pub(crate) fn observe_codex_session_frame(
+    record: &mut CodexSessionRecord,
+    method: &str,
+    params: &RawValue,
+) {
+    match method {
+        CODEX_TURN_COMPLETED_METHOD => {
+            if let Some(turn_id) = read_ended_turn_id(record, params) {
+                record.remember_settled_turn(turn_id);
+            }
+        }
+        CODEX_THREAD_SETTINGS_UPDATED_METHOD => {
+            observe_codex_reasoning_effort(record, method, params);
+            permission_profiles::correct_codex_permission_profile_drift(
+                &mut record.permission_profiles,
+                &record.service,
+                &record.thread_id,
+                &record.thread_settings,
+                params,
+            );
+        }
+        _ => {}
+    }
+}
+
 // Every run the record still holds a turn of, live, starting or ending, each once.
 fn read_held_runs(record: &CodexSessionRecord) -> Vec<RunId> {
     let mut runs: Vec<RunId> = Vec::new();
@@ -788,34 +816,6 @@ fn read_held_runs(record: &CodexSessionRecord) -> Vec<RunId> {
         }
     }
     runs
-}
-
-/// Reads into `record` what a frame of its conversation says of the session before the frame is
-/// routed: a turn's end remembered as settled, a settings change's reasoning effort and permission
-/// profile.
-pub(crate) fn observe_codex_session_frame(
-    record: &mut CodexSessionRecord,
-    method: &str,
-    params: &RawValue,
-) {
-    match method {
-        CODEX_TURN_COMPLETED_METHOD => {
-            if let Some(turn_id) = read_ended_turn_id(record, params) {
-                record.remember_settled_turn(turn_id);
-            }
-        }
-        CODEX_THREAD_SETTINGS_UPDATED_METHOD => {
-            observe_codex_reasoning_effort(record, method, params);
-            permission_profiles::correct_codex_permission_profile_drift(
-                &mut record.permission_profiles,
-                &record.service,
-                &record.thread_id,
-                &record.thread_settings,
-                params,
-            );
-        }
-        _ => {}
-    }
 }
 
 // The turn a `turn/completed` of the session's own conversation ended.

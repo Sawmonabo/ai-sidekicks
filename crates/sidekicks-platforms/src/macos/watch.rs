@@ -42,10 +42,11 @@ pub(crate) struct ChangeWake {
 // A kqueue the reactor can wait on.
 struct WatchQueue(Kqueue);
 
-impl AsRawFd for WatchQueue {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0.as_fd().as_raw_fd()
-    }
+/// Raises a wake each time the watched folder's entries change, waited for on the calling thread.
+pub(crate) struct BlockingChangeWake {
+    queue: Kqueue,
+    // The folder's descriptor the filter watches, open as long as the watch.
+    _watched_folder: File,
 }
 
 impl ChangeWake {
@@ -111,13 +112,6 @@ impl ChangeWake {
     }
 }
 
-/// Raises a wake each time the watched folder's entries change, waited for on the calling thread.
-pub(crate) struct BlockingChangeWake {
-    queue: Kqueue,
-    // The folder's descriptor the filter watches, open as long as the watch.
-    _watched_folder: File,
-}
-
 impl BlockingChangeWake {
     /// Wakes when `folder`'s entries change, as a rename into it changes them. Fails with the
     /// system's error when the folder cannot be opened or watched.
@@ -149,6 +143,12 @@ impl BlockingChangeWake {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(true),
             Err(error) => Err(error),
         }
+    }
+}
+
+impl AsRawFd for WatchQueue {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_fd().as_raw_fd()
     }
 }
 

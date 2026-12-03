@@ -50,6 +50,36 @@ pub(super) struct ThreadCommits {
     after_commits: Vec<CommitRead>,
 }
 
+// How one write of a batch ended, as the batch sees it.
+enum JobEnd {
+    /// The write committed into the batch's transaction, or rolled back alone.
+    Settled(WriteJobOutcome),
+    /// The writer is stopping: the batch rolls back whole.
+    Stopped,
+    /// SQLite ended the batch's transaction itself while the write ran.
+    TransactionEnded(Option<WriteJobFailure>),
+    /// The write's savepoint could not be ended while the transaction stayed open.
+    SavepointNotEnded {
+        failure: Option<WriteJobFailure>,
+        savepoint_failure: rusqlite::Error,
+    },
+}
+
+// Why a write's own work stopped short.
+enum JobFault {
+    Stopped,
+    Unkept(UnkeptWrite),
+}
+
+// A write none of which is kept, and why.
+enum UnkeptWrite {
+    Refused {
+        statement_index: usize,
+        row_count: usize,
+    },
+    Failed(WriteJobFailure),
+}
+
 impl ThreadCommits {
     /// No batch counted yet, each of `after_commits` run in order after each one that commits a
     /// write.
@@ -183,58 +213,6 @@ fn close(connection: Connection, skips_checkpoint: bool) -> ThreadExit {
     }
 }
 
-// How one write of a batch ended, as the batch sees it.
-enum JobEnd {
-    /// The write committed into the batch's transaction, or rolled back alone.
-    Settled(WriteJobOutcome),
-    /// The writer is stopping: the batch rolls back whole.
-    Stopped,
-    /// SQLite ended the batch's transaction itself while the write ran.
-    TransactionEnded(Option<WriteJobFailure>),
-    /// The write's savepoint could not be ended while the transaction stayed open.
-    SavepointNotEnded {
-        failure: Option<WriteJobFailure>,
-        savepoint_failure: rusqlite::Error,
-    },
-}
-
-// Why a write's own work stopped short.
-enum JobFault {
-    Stopped,
-    Unkept(UnkeptWrite),
-}
-
-// A write none of which is kept, and why.
-enum UnkeptWrite {
-    Refused {
-        statement_index: usize,
-        row_count: usize,
-    },
-    Failed(WriteJobFailure),
-}
-
-impl UnkeptWrite {
-    fn into_outcome(self) -> WriteJobOutcome {
-        match self {
-            Self::Refused {
-                statement_index,
-                row_count,
-            } => WriteJobOutcome::Refused {
-                statement_index,
-                row_count,
-            },
-            Self::Failed(failure) => WriteJobOutcome::Failed(failure),
-        }
-    }
-
-    fn into_failure(self) -> Option<WriteJobFailure> {
-        match self {
-            Self::Refused { .. } => None,
-            Self::Failed(failure) => Some(failure),
-        }
-    }
-}
-
 /// Runs one request and answers it; false once the queue is gone, so no request follows. A copy
 /// serves the requests that come while it lives, each through here. A maintenance request's
 /// statements are measured on its asking run's meter; a batch's and a copy's answers carry the
@@ -299,6 +277,28 @@ pub(super) fn serve_request(
             };
             let (answer, is_queue_gone) = copy_database(&order, &mut serving);
             reply.send(answer).is_ok() && !is_queue_gone
+        }
+    }
+}
+
+impl UnkeptWrite {
+    fn into_outcome(self) -> WriteJobOutcome {
+        match self {
+            Self::Refused {
+                statement_index,
+                row_count,
+            } => WriteJobOutcome::Refused {
+                statement_index,
+                row_count,
+            },
+            Self::Failed(failure) => WriteJobOutcome::Failed(failure),
+        }
+    }
+
+    fn into_failure(self) -> Option<WriteJobFailure> {
+        match self {
+            Self::Refused { .. } => None,
+            Self::Failed(failure) => Some(failure),
         }
     }
 }

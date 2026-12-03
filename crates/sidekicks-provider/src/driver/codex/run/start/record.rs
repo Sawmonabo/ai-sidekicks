@@ -138,20 +138,6 @@ pub(crate) enum CodexTurnStartOutcome {
     Unclear(CodexError),
 }
 
-impl CodexTurnStartOutcome {
-    /// The outcome of a request whose reply names the turn, or that failed with `error`: a refusal
-    /// Codex answered and a request too large to send prove no turn started.
-    pub(crate) fn of_request(turn_id: Result<String, CodexError>) -> Self {
-        match turn_id {
-            Ok(turn_id) => Self::Started { turn_id },
-            Err(
-                error @ (CodexError::ProviderRequest { .. } | CodexError::RequestTooLarge { .. }),
-            ) => Self::NotStarted(error),
-            Err(error) => Self::Unclear(error),
-        }
-    }
-}
-
 /// Lets a session whose turn's start had an unknown outcome go, its conversation unsubscribed so
 /// nothing of a turn Codex may have accepted runs on unseen; the service stays.
 pub(crate) trait CodexSessionDisposal: Send + Sync {
@@ -172,56 +158,6 @@ pub(crate) struct CodexBindingAdoption {
     binding_id: RuntimeBindingId,
     previous_binding_id: Option<RuntimeBindingId>,
     generation: u64,
-}
-
-impl CodexBindingAdoption {
-    /// Whether the session had no binding before this adoption, so its first run records the
-    /// conversations it left.
-    pub(crate) fn is_first_binding(&self) -> bool {
-        self.previous_binding_id.is_none()
-    }
-}
-
-impl CodexBindingAdoptions {
-    /// Makes `binding_id` the binding of `record`'s session.
-    pub(crate) fn adopt(
-        &self,
-        record: &mut CodexSessionRecord,
-        binding_id: RuntimeBindingId,
-    ) -> CodexBindingAdoption {
-        let generation = {
-            let mut latest = self.lock();
-            let generation = latest
-                .get(&record.session_id)
-                .map_or(1, |latest| latest + 1);
-            latest.insert(record.session_id, generation);
-            generation
-        };
-        let previous_binding_id = record.binding_id.replace(binding_id.clone());
-        CodexBindingAdoption {
-            binding_id,
-            previous_binding_id,
-            generation,
-        }
-    }
-
-    /// Restores the binding `adoption` replaced, while it is still the session's latest adoption
-    /// and the session still holds its binding.
-    pub(crate) fn undo(&self, record: &mut CodexSessionRecord, adoption: CodexBindingAdoption) {
-        let is_latest = self.lock().get(&record.session_id) == Some(&adoption.generation);
-        if is_latest && record.binding_id.as_ref() == Some(&adoption.binding_id) {
-            record.binding_id = adoption.previous_binding_id;
-        }
-    }
-
-    /// Forgets a closed session's adoptions.
-    pub(crate) fn forget_session(&self, session_id: SessionId) {
-        self.lock().remove(&session_id);
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, u64>> {
-        lock(&self.latest_by_session)
-    }
 }
 
 /// What a turn's start acts through on the record.
@@ -560,6 +496,70 @@ pub(crate) fn add_run_turn(
     }
     record.add_active_turn(turn_id, run_id);
     run_routes.bind_run(run_id, record.session_id);
+}
+
+impl CodexTurnStartOutcome {
+    /// The outcome of a request whose reply names the turn, or that failed with `error`: a refusal
+    /// Codex answered and a request too large to send prove no turn started.
+    pub(crate) fn of_request(turn_id: Result<String, CodexError>) -> Self {
+        match turn_id {
+            Ok(turn_id) => Self::Started { turn_id },
+            Err(
+                error @ (CodexError::ProviderRequest { .. } | CodexError::RequestTooLarge { .. }),
+            ) => Self::NotStarted(error),
+            Err(error) => Self::Unclear(error),
+        }
+    }
+}
+
+impl CodexBindingAdoption {
+    /// Whether the session had no binding before this adoption, so its first run records the
+    /// conversations it left.
+    pub(crate) fn is_first_binding(&self) -> bool {
+        self.previous_binding_id.is_none()
+    }
+}
+
+impl CodexBindingAdoptions {
+    /// Makes `binding_id` the binding of `record`'s session.
+    pub(crate) fn adopt(
+        &self,
+        record: &mut CodexSessionRecord,
+        binding_id: RuntimeBindingId,
+    ) -> CodexBindingAdoption {
+        let generation = {
+            let mut latest = self.lock();
+            let generation = latest
+                .get(&record.session_id)
+                .map_or(1, |latest| latest + 1);
+            latest.insert(record.session_id, generation);
+            generation
+        };
+        let previous_binding_id = record.binding_id.replace(binding_id.clone());
+        CodexBindingAdoption {
+            binding_id,
+            previous_binding_id,
+            generation,
+        }
+    }
+
+    /// Restores the binding `adoption` replaced, while it is still the session's latest adoption
+    /// and the session still holds its binding.
+    pub(crate) fn undo(&self, record: &mut CodexSessionRecord, adoption: CodexBindingAdoption) {
+        let is_latest = self.lock().get(&record.session_id) == Some(&adoption.generation);
+        if is_latest && record.binding_id.as_ref() == Some(&adoption.binding_id) {
+            record.binding_id = adoption.previous_binding_id;
+        }
+    }
+
+    /// Forgets a closed session's adoptions.
+    pub(crate) fn forget_session(&self, session_id: SessionId) {
+        self.lock().remove(&session_id);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, u64>> {
+        lock(&self.latest_by_session)
+    }
 }
 
 // A start that left no turn running: a fork owed meanwhile goes on, since no turn's end will come

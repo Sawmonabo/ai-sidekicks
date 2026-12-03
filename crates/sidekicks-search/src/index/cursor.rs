@@ -1,7 +1,5 @@
 //! Cursors over the rows a phrase matches in one segment, with how often it matches each row.
 
-pub(crate) mod token;
-
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, SegmentReader, TERMINATED};
 
@@ -11,6 +9,8 @@ use crate::index::cursor::token::{
 };
 use crate::index::phrase::{PairRows, Phrase};
 use crate::index::schema::{IndexFields, PREFIX_FIELD_COUNT};
+
+pub(crate) mod token;
 
 /// What a cursor is opened for: scoring needs each phrase's count per row; marking needs where in
 /// the row each phrase sits, so every phrase reads positions.

@@ -42,6 +42,9 @@ pub(crate) struct AccountFile {
     _folder: TempDir,
 }
 
+/// A caller's `DPoP` key, which signs the proofs its requests carry.
+pub(crate) struct DpopKey(SigningKey);
+
 /// A fresh account file with its schema built.
 pub(crate) fn create_account_file() -> AccountFile {
     let folder = tempfile::tempdir().expect("the test can make a folder");
@@ -294,16 +297,16 @@ impl PasskeyVerifier for ScriptedVerifier {
 #[derive(Clone)]
 pub(crate) struct FixtureList(Arc<Mutex<String>>);
 
-impl Default for FixtureList {
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new("{}".to_owned())))
-    }
-}
-
 impl FixtureList {
     /// Answers every later fetch with `list`.
     pub(crate) fn hold(&self, list: &str) {
         list.clone_into(&mut self.0.lock().expect("no test panicked"));
+    }
+}
+
+impl Default for FixtureList {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new("{}".to_owned())))
     }
 }
 
@@ -313,9 +316,6 @@ impl AuthenticatorList for FixtureList {
         async move { Ok(list) }
     }
 }
-
-/// A caller's `DPoP` key, which signs the proofs its requests carry.
-pub(crate) struct DpopKey(SigningKey);
 
 impl DpopKey {
     /// A fresh P-256 key.

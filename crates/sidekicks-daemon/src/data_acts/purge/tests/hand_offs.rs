@@ -33,103 +33,6 @@ const HAND_OFFS_OF_FRESH_SESSION: &str =
     "SELECT COUNT(*) FROM session_hand_offs WHERE session_id = ?1";
 const PLANS_OF_SESSION: &str = "SELECT COUNT(*) FROM plans WHERE session_id = ?1";
 
-fn new_session_id() -> SessionId {
-    SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id")
-}
-
-// Stores the hand-off of `plan_id`, made in `planning`, to the fresh session `fresh`, as the
-// verdict's write does.
-async fn record_hand_off(
-    fixture: &PurgeFixture,
-    plan_id: PlanId,
-    planning: SessionId,
-    fresh: SessionId,
-) {
-    let hand_off = SessionHandOff {
-        session_id: fresh,
-        client_idempotency_key: ClientUuid::new(fresh.to_string())
-            .expect("a session id is a client UUID"),
-        plan_id,
-        planning_session_id: planning,
-        lead: SessionLead {
-            provider_name: first_provider(),
-            model_id: ProviderToken::new("model-a".to_owned()).expect("the model fits"),
-            effort: None,
-            output_speed: None,
-            options: None,
-            larger_window: None,
-        },
-        permission_level: PermissionLevel::Ask,
-        title: "Add the export button".to_owned(),
-        device_id: DeviceId::new("device-1".to_owned()).expect("a device id"),
-    };
-    fixture
-        .log
-        .writer
-        .write(vec![record_hand_off_statement(&hand_off)])
-        .await
-        .expect("the test records the hand-off");
-}
-
-// The seed of `plan_id` for `fresh`'s queue, as the hand-off's seeding sends it.
-fn seed_item(plan_id: PlanId, planning: SessionId, fresh: SessionId) -> NewQueueItem {
-    let mut seed = test_queue_item(
-        fresh,
-        RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
-        QueueItemBody::PlanMessage {
-            plan_message: PlanMessage {
-                plan_id,
-                kind: PlanMessageKind::Seed,
-                source_session_id: Some(planning),
-            },
-            text: MessageContent::new("Implement the plan.".to_owned())
-                .expect("the words are a message"),
-        },
-    );
-    seed.device_id = Some(DeviceId::new("device-1".to_owned()).expect("a device id"));
-    seed
-}
-
-// A file in `session_id`'s own storage folder, answered by its path.
-fn store_file(fixture: &PurgeFixture, session_id: SessionId) -> PathBuf {
-    let folder = session_storage_folder(fixture.home.path(), &session_id);
-    std::fs::create_dir_all(&folder).expect("the storage folder is made");
-    let file = folder.join("transcript.md");
-    std::fs::write(&file, "the planning session's transcript").expect("the file is written");
-    file
-}
-
-// The plan `plan_id` that `session_id` proposed, with the manifest that keeps its text.
-fn store_plan(connection: &Connection, session_id: SessionId, plan_id: PlanId) {
-    let artifact_id = mint_uuid_v7().to_string();
-    connection
-        .execute(
-            "INSERT INTO artifact_manifests (id, session_id, artifact_type, content_hash, \
-             size_bytes, plan_id, created_at) VALUES (?1, ?2, 'file', ?3, 1, ?4, ?5)",
-            params![
-                artifact_id,
-                session_id.text().as_str(),
-                format!("sha256:{}", "0".repeat(64)),
-                plan_id.text().as_str(),
-                "2026-10-02T00:00:00.000Z"
-            ],
-        )
-        .expect("the test stores the plan's manifest");
-    connection
-        .execute(
-            "INSERT INTO plans (id, session_id, run_id, artifact_id, title, holds_request, \
-             created_at) VALUES (?1, ?2, ?3, ?4, 'Add the export button', 0, ?5)",
-            params![
-                plan_id.text().as_str(),
-                session_id.text().as_str(),
-                mint_uuid_v7().to_string(),
-                artifact_id,
-                "2026-10-02T00:00:00.000Z"
-            ],
-        )
-        .expect("the test stores the plan");
-}
-
 // Kills: the fresh session's storage folder left by its purge, and its hand-off row left.
 #[tokio::test]
 async fn a_fresh_sessions_purge_takes_its_storage_folder_and_hand_off_row() {
@@ -232,4 +135,101 @@ async fn a_planning_sessions_purge_waits_for_the_seed_and_takes_only_its_own_row
     assert_eq!(count(&reader, PLANS_OF_SESSION, planning), 0);
     assert!(file.exists(), "the fresh session's file stays");
     assert_eq!(count(&reader, HAND_OFFS_OF_FRESH_SESSION, fresh), 1);
+}
+
+fn new_session_id() -> SessionId {
+    SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id")
+}
+
+// Stores the hand-off of `plan_id`, made in `planning`, to the fresh session `fresh`, as the
+// verdict's write does.
+async fn record_hand_off(
+    fixture: &PurgeFixture,
+    plan_id: PlanId,
+    planning: SessionId,
+    fresh: SessionId,
+) {
+    let hand_off = SessionHandOff {
+        session_id: fresh,
+        client_idempotency_key: ClientUuid::new(fresh.to_string())
+            .expect("a session id is a client UUID"),
+        plan_id,
+        planning_session_id: planning,
+        lead: SessionLead {
+            provider_name: first_provider(),
+            model_id: ProviderToken::new("model-a".to_owned()).expect("the model fits"),
+            effort: None,
+            output_speed: None,
+            options: None,
+            larger_window: None,
+        },
+        permission_level: PermissionLevel::Ask,
+        title: "Add the export button".to_owned(),
+        device_id: DeviceId::new("device-1".to_owned()).expect("a device id"),
+    };
+    fixture
+        .log
+        .writer
+        .write(vec![record_hand_off_statement(&hand_off)])
+        .await
+        .expect("the test records the hand-off");
+}
+
+// The seed of `plan_id` for `fresh`'s queue, as the hand-off's seeding sends it.
+fn seed_item(plan_id: PlanId, planning: SessionId, fresh: SessionId) -> NewQueueItem {
+    let mut seed = test_queue_item(
+        fresh,
+        RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
+        QueueItemBody::PlanMessage {
+            plan_message: PlanMessage {
+                plan_id,
+                kind: PlanMessageKind::Seed,
+                source_session_id: Some(planning),
+            },
+            text: MessageContent::new("Implement the plan.".to_owned())
+                .expect("the words are a message"),
+        },
+    );
+    seed.device_id = Some(DeviceId::new("device-1".to_owned()).expect("a device id"));
+    seed
+}
+
+// A file in `session_id`'s own storage folder, answered by its path.
+fn store_file(fixture: &PurgeFixture, session_id: SessionId) -> PathBuf {
+    let folder = session_storage_folder(fixture.home.path(), &session_id);
+    std::fs::create_dir_all(&folder).expect("the storage folder is made");
+    let file = folder.join("transcript.md");
+    std::fs::write(&file, "the planning session's transcript").expect("the file is written");
+    file
+}
+
+// The plan `plan_id` that `session_id` proposed, with the manifest that keeps its text.
+fn store_plan(connection: &Connection, session_id: SessionId, plan_id: PlanId) {
+    let artifact_id = mint_uuid_v7().to_string();
+    connection
+        .execute(
+            "INSERT INTO artifact_manifests (id, session_id, artifact_type, content_hash, \
+             size_bytes, plan_id, created_at) VALUES (?1, ?2, 'file', ?3, 1, ?4, ?5)",
+            params![
+                artifact_id,
+                session_id.text().as_str(),
+                format!("sha256:{}", "0".repeat(64)),
+                plan_id.text().as_str(),
+                "2026-10-02T00:00:00.000Z"
+            ],
+        )
+        .expect("the test stores the plan's manifest");
+    connection
+        .execute(
+            "INSERT INTO plans (id, session_id, run_id, artifact_id, title, holds_request, \
+             created_at) VALUES (?1, ?2, ?3, ?4, 'Add the export button', 0, ?5)",
+            params![
+                plan_id.text().as_str(),
+                session_id.text().as_str(),
+                mint_uuid_v7().to_string(),
+                artifact_id,
+                "2026-10-02T00:00:00.000Z"
+            ],
+        )
+        .expect("the test stores the plan");
 }

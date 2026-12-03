@@ -50,9 +50,6 @@ use crate::run::read::{
 use crate::run::refusals::{RunRefusal, require_expected_version};
 use crate::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
 
-#[cfg(test)]
-mod tests;
-
 // The version guard is the one companion of a pause's or a resume's move.
 const VERSION_GUARD_COMPANION_INDEX: usize = 0;
 
@@ -92,6 +89,10 @@ static SELECT_NEWEST_IS_CONTINUE_SQL: LazyLock<String> = LazyLock::new(|| {
         category = EventCategory::RunLifecycle.as_str(),
     )
 });
+
+/// The statements [`RunPauseControl`] prepares on a read connection: the run's row, the provider
+/// it runs on, the run's newest turn end and whether it is a provider's helper.
+pub const RUN_PAUSE_STATEMENT_CAPACITY: usize = 4;
 
 /// Why a pause or a resume did not finish; each refusal left the run exactly as it was.
 #[derive(Debug, thiserror::Error)]
@@ -226,10 +227,6 @@ impl From<RunPauseError> for ResumeHalt {
         Self::Failed(failure)
     }
 }
-
-/// The statements [`RunPauseControl`] prepares on a read connection: the run's row, the provider
-/// it runs on, the run's newest turn end and whether it is a provider's helper.
-pub const RUN_PAUSE_STATEMENT_CAPACITY: usize = 4;
 
 /// A resume the driver took: the run's answer, and whether the driver reported the pause's hold
 /// lost, a call it held withdrawn while it held, rather than released by this resume.
@@ -711,6 +708,20 @@ impl RunPauseControl {
     }
 }
 
+impl RunPauses for RunPauseControl {
+    fn settle_kept_as_taken<'pauses>(
+        &'pauses self,
+        session_id: SessionId,
+        run_id: RunId,
+        continued: &'pauses dyn ContinuedMessages,
+    ) -> BoxFuture<'pauses, Result<(), Box<dyn Error + Send + Sync>>> {
+        async move {
+            Ok(RunPauseControl::settle_kept_as_taken(self, session_id, run_id, continued).await?)
+        }
+        .boxed()
+    }
+}
+
 // The version guard of a move the caller read the run at `expected_run_version` for, as the move's
 // one companion.
 fn version_guard(run_id: RunId, expected_run_version: SafeInt<0>) -> RunWriteCompanions {
@@ -781,16 +792,5 @@ pub(crate) fn run_control_response(run_id: RunId, run: &RunRead) -> AgentRunCont
     }
 }
 
-impl RunPauses for RunPauseControl {
-    fn settle_kept_as_taken<'pauses>(
-        &'pauses self,
-        session_id: SessionId,
-        run_id: RunId,
-        continued: &'pauses dyn ContinuedMessages,
-    ) -> BoxFuture<'pauses, Result<(), Box<dyn Error + Send + Sync>>> {
-        async move {
-            Ok(RunPauseControl::settle_kept_as_taken(self, session_id, run_id, continued).await?)
-        }
-        .boxed()
-    }
-}
+#[cfg(test)]
+mod tests;

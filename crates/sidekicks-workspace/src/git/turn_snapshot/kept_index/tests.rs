@@ -17,25 +17,6 @@ const GUARDS: [&str; 3] = [
     "core.fsmonitor=false",
 ];
 
-// The argument lists of the refreshes git's event trace at `trace` records.
-fn traced_refreshes(trace: &Path) -> Vec<Vec<String>> {
-    let text = std::fs::read_to_string(trace).expect("git wrote its trace");
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event["event"] == "start")
-        .filter_map(|event| {
-            let arguments: Vec<String> = event["argv"]
-                .as_array()?
-                .iter()
-                .filter_map(|argument| argument.as_str().map(str::to_owned))
-                .collect();
-            let is_refresh = arguments.iter().any(|argument| argument == "update-index")
-                && arguments.iter().any(|argument| argument == "--refresh");
-            is_refresh.then_some(arguments)
-        })
-        .collect()
-}
-
 // Fails when the kept index is seeded without the index guards, reseeded while HEAD stands, kept
 // after HEAD moves, or left behind a lock file a git ended mid-write left beside it.
 #[tokio::test]
@@ -98,4 +79,23 @@ async fn the_kept_index_is_seeded_with_its_guards_and_again_only_when_head_moves
     assert_eq!(after_reuse.len(), 1, "an unmoved HEAD reuses it");
     assert_eq!(after_move.len(), 2, "a moved HEAD reseeds it");
     assert!(!stale_lock.exists(), "the stale lock is gone");
+}
+
+// The argument lists of the refreshes git's event trace at `trace` records.
+fn traced_refreshes(trace: &Path) -> Vec<Vec<String>> {
+    let text = std::fs::read_to_string(trace).expect("git wrote its trace");
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["event"] == "start")
+        .filter_map(|event| {
+            let arguments: Vec<String> = event["argv"]
+                .as_array()?
+                .iter()
+                .filter_map(|argument| argument.as_str().map(str::to_owned))
+                .collect();
+            let is_refresh = arguments.iter().any(|argument| argument == "update-index")
+                && arguments.iter().any(|argument| argument == "--refresh");
+            is_refresh.then_some(arguments)
+        })
+        .collect()
 }

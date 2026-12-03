@@ -44,6 +44,64 @@ pub(super) struct TestBinder {
     pub(super) archives_after_binding: AtomicBool,
 }
 
+/// A project session whose workspace is still `preparing` reads no working folder, so the start's
+/// binding makes its root, the run works there and records it, its steps take the project's own
+/// environment rows, and the session's binder is told once the write commits; a worktree's first
+/// root is made for no agent run and, the session having no title yet, named from the workflow's
+/// name. Mutations: the folder read from the session before the binding (the run works in its own
+/// folder); the rows read from the session's folder, which names no repository yet (none are
+/// taken); the context left out of the creation write; the notice dropped; the tree recorded as an
+/// agent run's; the workflow's name left out of the binding (the tree is named `run-<id>`).
+#[tokio::test]
+async fn a_project_sessions_start_binds_its_preparing_workspace() {
+    let fixture = Fixture::new(
+        &body(None, &json!([git_node()])),
+        TestSession::PreparingProject(ExecutionMode::ProvisionedWorktree),
+        None,
+    )
+    .await;
+    fixture
+        .rows
+        .execute(
+            "UPDATE projects SET environment_rows = '[{\"name\":\"REGION\",\"value\":\"eu\"}]' \
+             WHERE id = ?1",
+            [REPOSITORY_MOUNT_ID],
+        )
+        .expect("the test sets the project's environment rows");
+
+    let run = started(
+        fixture
+            .starter
+            .start(start(
+                WorkflowStartArrival::Person,
+                WorkflowRunChainPlace::Starts {},
+                Vec::new(),
+            ))
+            .await,
+    );
+
+    let (_, root, _, released_at) = fixture
+        .execution_context(run.scope.run_id)
+        .expect("the run records its execution context");
+    assert_eq!(released_at, None);
+    assert_eq!(run.scope.working_folder, Path::new(&root));
+    let tree: (String, Option<String>) = fixture
+        .rows
+        .query_row(
+            "SELECT branch_name, created_by_run_id FROM worktrees WHERE fs_root = ?1",
+            [&root],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the run's tree is recorded");
+    assert_eq!(tree, ("nightly".to_owned(), None));
+    assert_eq!(
+        serde_json::to_value(&*run.scope.environment_rows).expect("rows write as JSON"),
+        json!([{ "name": "REGION", "value": "eu" }])
+    );
+    assert_eq!(fixture.binder.notices.sessions(), vec![session_id()]);
+    assert_eq!(runs_folders(&fixture.data_folder()), Vec::<PathBuf>::new());
+}
+
 impl TestBinder {
     /// The binder over `gate`, archiving through `writer` once told to.
     pub(super) fn new(gate: impl SessionRunBinder + 'static, writer: Arc<DatabaseWriter>) -> Self {
@@ -122,62 +180,4 @@ impl SessionRunBinder for TestBinder {
     ) -> BoxFuture<'_, Result<(), RunSetupGateError>> {
         self.gate.sweep_released_run(session_id)
     }
-}
-
-/// A project session whose workspace is still `preparing` reads no working folder, so the start's
-/// binding makes its root, the run works there and records it, its steps take the project's own
-/// environment rows, and the session's binder is told once the write commits; a worktree's first
-/// root is made for no agent run and, the session having no title yet, named from the workflow's
-/// name. Mutations: the folder read from the session before the binding (the run works in its own
-/// folder); the rows read from the session's folder, which names no repository yet (none are
-/// taken); the context left out of the creation write; the notice dropped; the tree recorded as an
-/// agent run's; the workflow's name left out of the binding (the tree is named `run-<id>`).
-#[tokio::test]
-async fn a_project_sessions_start_binds_its_preparing_workspace() {
-    let fixture = Fixture::new(
-        &body(None, &json!([git_node()])),
-        TestSession::PreparingProject(ExecutionMode::ProvisionedWorktree),
-        None,
-    )
-    .await;
-    fixture
-        .rows
-        .execute(
-            "UPDATE projects SET environment_rows = '[{\"name\":\"REGION\",\"value\":\"eu\"}]' \
-             WHERE id = ?1",
-            [REPOSITORY_MOUNT_ID],
-        )
-        .expect("the test sets the project's environment rows");
-
-    let run = started(
-        fixture
-            .starter
-            .start(start(
-                WorkflowStartArrival::Person,
-                WorkflowRunChainPlace::Starts {},
-                Vec::new(),
-            ))
-            .await,
-    );
-
-    let (_, root, _, released_at) = fixture
-        .execution_context(run.scope.run_id)
-        .expect("the run records its execution context");
-    assert_eq!(released_at, None);
-    assert_eq!(run.scope.working_folder, Path::new(&root));
-    let tree: (String, Option<String>) = fixture
-        .rows
-        .query_row(
-            "SELECT branch_name, created_by_run_id FROM worktrees WHERE fs_root = ?1",
-            [&root],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("the run's tree is recorded");
-    assert_eq!(tree, ("nightly".to_owned(), None));
-    assert_eq!(
-        serde_json::to_value(&*run.scope.environment_rows).expect("rows write as JSON"),
-        json!([{ "name": "REGION", "value": "eu" }])
-    );
-    assert_eq!(fixture.binder.notices.sessions(), vec![session_id()]);
-    assert_eq!(runs_folders(&fixture.data_folder()), Vec::<PathBuf>::new());
 }

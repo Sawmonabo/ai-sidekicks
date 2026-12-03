@@ -16,31 +16,6 @@ use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_contracts::workflow::run::status::WorkflowStepStatus;
 const AT: &str = "2026-10-02T00:05:00.000Z";
 
-/// A stored column of the step at `execution_index` as JSON: an integer as a number, text as the
-/// JSON it holds or else as a string, and NULL as `Null`.
-fn step_json(harness: &TurnHarness, column: &str, execution_index: u32) -> Value {
-    let stored = harness
-        .rows
-        .query_row(
-            &format!("SELECT {column} FROM workflow_steps WHERE execution_index = ?1"),
-            params![execution_index],
-            |row| row.get::<_, SqlValue>(0),
-        )
-        .expect("the step's column reads");
-    match stored {
-        SqlValue::Null => Value::Null,
-        SqlValue::Integer(number) => json!(number),
-        SqlValue::Text(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
-        SqlValue::Real(_) | SqlValue::Blob(_) => {
-            panic!("no step column the tests read is {column}")
-        }
-    }
-}
-
-fn account() -> ProviderAccountId {
-    serde_json::from_value(json!("account-1")).expect("the test's account id")
-}
-
 /// What a wait case waits on.
 #[derive(Clone, Copy, Debug)]
 enum WaitCase {
@@ -168,4 +143,29 @@ async fn a_wait_is_stored_before_anyone_is_asked(#[case] case: WaitCase) {
         }
         (case, _) => panic!("{case:?} answered another settlement"),
     }
+}
+
+/// A stored column of the step at `execution_index` as JSON: an integer as a number, text as the
+/// JSON it holds or else as a string, and NULL as `Null`.
+fn step_json(harness: &TurnHarness, column: &str, execution_index: u32) -> Value {
+    let stored = harness
+        .rows
+        .query_row(
+            &format!("SELECT {column} FROM workflow_steps WHERE execution_index = ?1"),
+            params![execution_index],
+            |row| row.get::<_, SqlValue>(0),
+        )
+        .expect("the step's column reads");
+    match stored {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(number) => json!(number),
+        SqlValue::Text(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        SqlValue::Real(_) | SqlValue::Blob(_) => {
+            panic!("no step column the tests read is {column}")
+        }
+    }
+}
+
+fn account() -> ProviderAccountId {
+    serde_json::from_value(json!("account-1")).expect("the test's account id")
 }

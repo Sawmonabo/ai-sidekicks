@@ -98,6 +98,13 @@ struct RuleReading {
     project_index: Option<usize>,
 }
 
+// The rules listed so far, each id once, with where each sits in the list.
+#[derive(Default)]
+struct RuleListing {
+    rules: Vec<ListedRule>,
+    positions: HashMap<ProviderStandingRuleId, usize>,
+}
+
 /// Every rule call of every rule file Codex reads, one row per rule: for each account home the
 /// system folder's and the home's `rules/*.rules`, and each trusted project's `.codex/rules/`, each
 /// row with Codex's decision word and the call as its file writes it. A call a file writes twice
@@ -166,69 +173,6 @@ pub(crate) async fn revoke_codex_standing_rule(
     Ok(ProviderStandingRuleRevokeOutcome::Revoked)
 }
 
-// Every rule: for each account home its system files under no scope, each system rule once, and
-// its own files under the home, then each trusted project's files as Codex reads them beside each
-// home, a project's rule read beside two homes listed once.
-async fn list_rules(
-    sources: &CodexRuleListingSources<'_>,
-) -> Result<Vec<ListedRule>, CodexRulesError> {
-    let mut listing = RuleListing::default();
-    for (home_index, home) in sources.account_homes.iter().enumerate() {
-        let home_scope = ProviderStandingRuleScope::AccountHome {
-            account_id: home.account_id.clone(),
-        };
-        let reading = RuleReading {
-            home_index,
-            project_index: None,
-        };
-        listing
-            .collect(sources, reading, |origin| match origin {
-                RuleFileOrigin::System => Some(None),
-                RuleFileOrigin::Home => Some(Some(&home_scope)),
-                RuleFileOrigin::Project => None,
-            })
-            .await?;
-    }
-    for (project_index, project) in sources.projects.iter().enumerate() {
-        if !project.is_trusted {
-            continue;
-        }
-        let project_scope = ProviderStandingRuleScope::Project {
-            repo_mount_id: project.repo_mount_id,
-        };
-        for home_index in 0..sources.account_homes.len() {
-            let reading = RuleReading {
-                home_index,
-                project_index: Some(project_index),
-            };
-            listing
-                .collect(sources, reading, |origin| match origin {
-                    RuleFileOrigin::Project => Some(Some(&project_scope)),
-                    RuleFileOrigin::System | RuleFileOrigin::Home => None,
-                })
-                .await?;
-        }
-    }
-    Ok(listing.rules)
-}
-
-async fn find_rule(
-    sources: &CodexRuleListingSources<'_>,
-    rule_id: &ProviderStandingRuleId,
-) -> Result<Option<ListedRule>, CodexRulesError> {
-    Ok(list_rules(sources)
-        .await?
-        .into_iter()
-        .find(|listed| listed.rule.rule_id == *rule_id))
-}
-
-// The rules listed so far, each id once, with where each sits in the list.
-#[derive(Default)]
-struct RuleListing {
-    rules: Vec<ListedRule>,
-    positions: HashMap<ProviderStandingRuleId, usize>,
-}
-
 impl RuleListing {
     // Adds every rule call of the files `reading` loads whose folder `scope_of` lists, each under
     // the scope it gives, `None` for a rule that holds under no scope.
@@ -290,6 +234,62 @@ impl RuleListing {
         }
         Ok(())
     }
+}
+
+// Every rule: for each account home its system files under no scope, each system rule once, and
+// its own files under the home, then each trusted project's files as Codex reads them beside each
+// home, a project's rule read beside two homes listed once.
+async fn list_rules(
+    sources: &CodexRuleListingSources<'_>,
+) -> Result<Vec<ListedRule>, CodexRulesError> {
+    let mut listing = RuleListing::default();
+    for (home_index, home) in sources.account_homes.iter().enumerate() {
+        let home_scope = ProviderStandingRuleScope::AccountHome {
+            account_id: home.account_id.clone(),
+        };
+        let reading = RuleReading {
+            home_index,
+            project_index: None,
+        };
+        listing
+            .collect(sources, reading, |origin| match origin {
+                RuleFileOrigin::System => Some(None),
+                RuleFileOrigin::Home => Some(Some(&home_scope)),
+                RuleFileOrigin::Project => None,
+            })
+            .await?;
+    }
+    for (project_index, project) in sources.projects.iter().enumerate() {
+        if !project.is_trusted {
+            continue;
+        }
+        let project_scope = ProviderStandingRuleScope::Project {
+            repo_mount_id: project.repo_mount_id,
+        };
+        for home_index in 0..sources.account_homes.len() {
+            let reading = RuleReading {
+                home_index,
+                project_index: Some(project_index),
+            };
+            listing
+                .collect(sources, reading, |origin| match origin {
+                    RuleFileOrigin::Project => Some(Some(&project_scope)),
+                    RuleFileOrigin::System | RuleFileOrigin::Home => None,
+                })
+                .await?;
+        }
+    }
+    Ok(listing.rules)
+}
+
+async fn find_rule(
+    sources: &CodexRuleListingSources<'_>,
+    rule_id: &ProviderStandingRuleId,
+) -> Result<Option<ListedRule>, CodexRulesError> {
+    Ok(list_rules(sources)
+        .await?
+        .into_iter()
+        .find(|listed| listed.rule.rule_id == *rule_id))
 }
 
 // Where Codex reads the rules of `reading`'s sessions: its home's, with its project's where it

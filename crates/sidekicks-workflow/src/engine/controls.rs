@@ -106,21 +106,6 @@ pub(crate) enum WorkflowRunControlError {
     Append(#[from] SessionEventAppendError),
 }
 
-impl From<WorkflowRunControlError> for HandlerError {
-    /// A refusal answers its code; any other failure is a fault in the daemon.
-    fn from(error: WorkflowRunControlError) -> Self {
-        match error {
-            WorkflowRunControlError::Refused(refusal) => Self::Refused(refusal),
-            fault @ (WorkflowRunControlError::EngineGone
-            | WorkflowRunControlError::Repin(_)
-            | WorkflowRunControlError::Pool(_)
-            | WorkflowRunControlError::Rows(_)
-            | WorkflowRunControlError::Draft(_)
-            | WorkflowRunControlError::Append(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
 /// What the rows of a run the tick does not hold say of its cancel.
 enum UnheldCancel {
     /// No row answers to the run.
@@ -475,6 +460,21 @@ fn repin_refused(workflow_run_id: WorkflowRunId, refusal: RepinRefusal) -> Domai
             RefusalCode::WorkflowRunRepairFailedNodeMissing,
         )
         .with_detail(json!({ "workflowRunId": workflow_run_id, "nodeIds": node_ids })),
+    }
+}
+
+impl From<WorkflowRunControlError> for HandlerError {
+    /// A refusal answers its code; any other failure is a fault in the daemon.
+    fn from(error: WorkflowRunControlError) -> Self {
+        match error {
+            WorkflowRunControlError::Refused(refusal) => Self::Refused(refusal),
+            fault @ (WorkflowRunControlError::EngineGone
+            | WorkflowRunControlError::Repin(_)
+            | WorkflowRunControlError::Pool(_)
+            | WorkflowRunControlError::Rows(_)
+            | WorkflowRunControlError::Draft(_)
+            | WorkflowRunControlError::Append(_)) => Self::Internal(Box::new(fault)),
+        }
     }
 }
 

@@ -82,12 +82,13 @@ pub(crate) struct ClaudeSideQuestionHold {
     session_id: SessionId,
 }
 
-impl Drop for ClaudeSideQuestionHold {
-    fn drop(&mut self) {
-        if let Some(session) = lock(&self.sleep.sessions).get_mut(&self.session_id) {
-            session.side_questions = session.side_questions.saturating_sub(1);
-        }
-    }
+// The members of a scheduling call's input that are read.
+#[derive(Default, Deserialize)]
+struct ScheduleCallInput {
+    #[serde(default, deserialize_with = "read_lenient")]
+    cron: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    id: Option<String>,
 }
 
 impl ClaudeIdleSleep {
@@ -264,6 +265,14 @@ impl ClaudeIdleSleep {
             open_requests,
             is_side_question_running: session.side_questions > 0,
             schedules: session.kept_schedules(now),
+        }
+    }
+}
+
+impl Drop for ClaudeSideQuestionHold {
+    fn drop(&mut self) {
+        if let Some(session) = lock(&self.sleep.sessions).get_mut(&self.session_id) {
+            session.side_questions = session.side_questions.saturating_sub(1);
         }
     }
 }
@@ -460,15 +469,6 @@ fn mentions_schedule_tool(text: &str) -> bool {
     ]
     .iter()
     .any(|tool_name| text.contains(tool_name))
-}
-
-// The members of a scheduling call's input that are read.
-#[derive(Default, Deserialize)]
-struct ScheduleCallInput {
-    #[serde(default, deserialize_with = "read_lenient")]
-    cron: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    id: Option<String>,
 }
 
 // The scheduling calls an `assistant` frame makes, by their tool-use id.

@@ -28,6 +28,9 @@ use crate::account::home_lock::AccountHomeLock;
 use crate::account::registry::ProviderAccountRegistry;
 use crate::driver::contract::account::{MemoryImportStore, ProviderMemoryImportLegs};
 
+#[cfg(test)]
+pub(crate) mod test_fixture;
+
 /// Why a memory import did not run or did not finish. A copy that failed partway keeps what it
 /// copied and records no outcome, so the import can run again and copies only what is missing.
 #[derive(Debug, thiserror::Error)]
@@ -44,19 +47,12 @@ pub enum MemoryImportError {
     Registry(#[from] ProviderAccountRegistryError),
 }
 
-impl From<MemoryImportError> for HandlerError {
-    /// A repeat refuses `provider.account.memory.alreadyImported`, a registry failure answers as
-    /// the registry answers it, and a failed copy is the daemon's own.
-    fn from(error: MemoryImportError) -> Self {
-        match error {
-            MemoryImportError::AlreadyImported => Self::Refused(DomainError::new(
-                "The account's memory has already been imported",
-                RefusalCode::ProviderAccountMemoryAlreadyImported,
-            )),
-            MemoryImportError::Registry(failure) => failure.into(),
-            error @ MemoryImportError::Copy(_) => Self::Internal(Box::new(error)),
-        }
-    }
+// The files one copy made, each by its path under the copy's folder, so the same file copied into
+// two folders counts once; a file the folder already had is never told as copied.
+struct CopiedFiles<'copy> {
+    destination: &'copy Path,
+    began: Mutex<Option<PathBuf>>,
+    copied: Mutex<HashSet<PathBuf>>,
 }
 
 /// Copies the person's own memory into `account_id`'s home as `legs` name it, holding the home's
@@ -88,6 +84,21 @@ pub async fn import_memory(
     );
     registry.record_memory_import(&account_id, &outcome).await?;
     Ok(outcome)
+}
+
+impl From<MemoryImportError> for HandlerError {
+    /// A repeat refuses `provider.account.memory.alreadyImported`, a registry failure answers as
+    /// the registry answers it, and a failed copy is the daemon's own.
+    fn from(error: MemoryImportError) -> Self {
+        match error {
+            MemoryImportError::AlreadyImported => Self::Refused(DomainError::new(
+                "The account's memory has already been imported",
+                RefusalCode::ProviderAccountMemoryAlreadyImported,
+            )),
+            MemoryImportError::Registry(failure) => failure.into(),
+            error @ MemoryImportError::Copy(_) => Self::Internal(Box::new(error)),
+        }
+    }
 }
 
 // Copies every store `legs` name for `home`, a store whose folder does not stand skipped, and
@@ -145,14 +156,6 @@ fn copy_store(store: &MemoryImportStore) -> io::Result<u64> {
     Ok(u64::try_from(copied.len()).expect("a count of files fits a u64"))
 }
 
-// The files one copy made, each by its path under the copy's folder, so the same file copied into
-// two folders counts once; a file the folder already had is never told as copied.
-struct CopiedFiles<'copy> {
-    destination: &'copy Path,
-    began: Mutex<Option<PathBuf>>,
-    copied: Mutex<HashSet<PathBuf>>,
-}
-
 impl TreeCopyFollower for CopiedFiles<'_> {
     fn file_began(&self, destination: &Path) {
         *lock(&self.began) = destination
@@ -177,9 +180,6 @@ fn copy_failure(error: TreeCopyError) -> io::Error {
             .unwrap_or_else(|| io::Error::other("a memory folder could not be walked")),
     }
 }
-
-#[cfg(test)]
-pub(crate) mod test_fixture;
 
 #[cfg(test)]
 mod tests;

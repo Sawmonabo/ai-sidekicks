@@ -48,6 +48,12 @@ const WEB_SEARCH_OFF: (&str, &str) = ("web_search", "disabled");
 /// The default permission profile's key, and Codex's built-in read-only profile.
 const READ_ONLY_PERMISSIONS: (&str, &str) = ("default_permissions", ":read-only");
 
+// One server of `codex mcp list --json`.
+#[derive(Deserialize)]
+struct ListedServer {
+    name: String,
+}
+
 /// The config overrides of a throwaway conversation, each a dotted key and its value, with each of
 /// `server_names` disabled under the server table, where a name may hold a dot.
 pub(crate) fn compose_lockdown_overrides(server_names: &[String]) -> Vec<(String, Value)> {
@@ -73,12 +79,6 @@ pub(crate) fn write_exec_overrides(overrides: Vec<(String, Value)>) -> Vec<Strin
         .into_iter()
         .flat_map(|(key, value)| ["-c".to_owned(), write_config_override(&key, &value)])
         .collect()
-}
-
-// One server of `codex mcp list --json`.
-#[derive(Deserialize)]
-struct ListedServer {
-    name: String,
 }
 
 /// The MCP servers `codex mcp list --json` printed. Fails with `CodexError::Transport` on a

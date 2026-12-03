@@ -4,8 +4,6 @@
 //! commands, the tool boundary each finished call of the session's own turn is, and a steer's
 //! landing at its echo, where it sits among the turn's items.
 
-mod async_questions;
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
@@ -39,11 +37,22 @@ use crate::port::tool_traces::{is_recording_tool_traces, record_tool_traces};
 use crate::record_readers::{read_count, read_non_empty_string};
 use crate::run::delivery::InboundDelivery;
 
+mod async_questions;
+
 /// The item echoing a tool output a client starts a turn with in place of a message.
 const CODEX_TOOL_OUTPUT_ITEM_TYPE: &str = "functionCallOutput";
 
 /// The item of a message the person sent, which carries the id it was sent under.
 const CODEX_USER_MESSAGE_ITEM_TYPE: &str = "userMessage";
+
+/// An item's end with what its row needs.
+struct FinishedItem<'frame> {
+    item: &'frame Map<String, Value>,
+    item_id: &'frame str,
+    thread_id: &'frame str,
+    turn_id: Option<&'frame str>,
+    completed_at_ms: u64,
+}
 
 impl CodexFrameDelivery {
     pub(super) async fn deliver_item_started(
@@ -223,6 +232,66 @@ impl CodexFrameDelivery {
         }
     }
 
+    // A streamed piece of a reply, its reasoning or a plan, which goes out within the piece
+    // interval; a reply's first words end its turn's safety hold, its reasoning's do not.
+    pub(super) async fn deliver_prose_delta(
+        &self,
+        record: &mut CodexSessionRecord,
+        method: &str,
+        members: &Map<String, Value>,
+    ) {
+        let (row_type, method) = match method {
+            "item/agentMessage/delta" => (CodexProseRowType::Message, "item/agentMessage/delta"),
+            "item/plan/delta" => (CodexProseRowType::Message, "item/plan/delta"),
+            "item/reasoning/summaryTextDelta" => (
+                CodexProseRowType::Thinking,
+                "item/reasoning/summaryTextDelta",
+            ),
+            "item/reasoning/summaryPartAdded" => (
+                CodexProseRowType::Thinking,
+                "item/reasoning/summaryPartAdded",
+            ),
+            _ => (CodexProseRowType::Thinking, "item/reasoning/textDelta"),
+        };
+        // A new summary part is set off from the one before, as the finished reasoning joins them.
+        let delta = if method == "item/reasoning/summaryPartAdded" {
+            let is_later_part = read_count(members, "summaryIndex").is_some_and(|index| index > 0);
+            Some(if is_later_part { "\n\n" } else { "" })
+        } else {
+            members.get("delta").and_then(Value::as_str)
+        };
+        let Some((item_id, delta)) = read_non_empty_string(members, "itemId").zip(delta) else {
+            return;
+        };
+        let Some(run) = self.item_run(record, members, method) else {
+            return;
+        };
+        append_prose(record, &run, item_id, row_type, delta, method);
+        if method == "item/agentMessage/delta" && !delta.is_empty() {
+            self.end_safety_hold(record, &run.turn_id).await;
+        }
+    }
+
+    /// Admits one streamed piece of the item `item_id` as its row.
+    pub(in crate::driver::codex::delivery) async fn admit_prose_piece(
+        &self,
+        record: &mut CodexSessionRecord,
+        item_id: &str,
+        piece: String,
+    ) {
+        let Some(prose) = record
+            .delivery
+            .streamed_prose_by_item_id
+            .get(item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let row =
+            compose_codex_prose_piece(&prose.run, item_id, prose.row_type, piece, prose.method);
+        self.admit_row(record, row).await;
+    }
+
     // A finished item: its prose's last piece and, for a plan, the plan itself; a tool call's
     // result or failure; a review's end.
     async fn complete_item(
@@ -316,66 +385,6 @@ impl CodexFrameDelivery {
         }
     }
 
-    // A streamed piece of a reply, its reasoning or a plan, which goes out within the piece
-    // interval; a reply's first words end its turn's safety hold, its reasoning's do not.
-    pub(super) async fn deliver_prose_delta(
-        &self,
-        record: &mut CodexSessionRecord,
-        method: &str,
-        members: &Map<String, Value>,
-    ) {
-        let (row_type, method) = match method {
-            "item/agentMessage/delta" => (CodexProseRowType::Message, "item/agentMessage/delta"),
-            "item/plan/delta" => (CodexProseRowType::Message, "item/plan/delta"),
-            "item/reasoning/summaryTextDelta" => (
-                CodexProseRowType::Thinking,
-                "item/reasoning/summaryTextDelta",
-            ),
-            "item/reasoning/summaryPartAdded" => (
-                CodexProseRowType::Thinking,
-                "item/reasoning/summaryPartAdded",
-            ),
-            _ => (CodexProseRowType::Thinking, "item/reasoning/textDelta"),
-        };
-        // A new summary part is set off from the one before, as the finished reasoning joins them.
-        let delta = if method == "item/reasoning/summaryPartAdded" {
-            let is_later_part = read_count(members, "summaryIndex").is_some_and(|index| index > 0);
-            Some(if is_later_part { "\n\n" } else { "" })
-        } else {
-            members.get("delta").and_then(Value::as_str)
-        };
-        let Some((item_id, delta)) = read_non_empty_string(members, "itemId").zip(delta) else {
-            return;
-        };
-        let Some(run) = self.item_run(record, members, method) else {
-            return;
-        };
-        append_prose(record, &run, item_id, row_type, delta, method);
-        if method == "item/agentMessage/delta" && !delta.is_empty() {
-            self.end_safety_hold(record, &run.turn_id).await;
-        }
-    }
-
-    /// Admits one streamed piece of the item `item_id` as its row.
-    pub(in crate::driver::codex::delivery) async fn admit_prose_piece(
-        &self,
-        record: &mut CodexSessionRecord,
-        item_id: &str,
-        piece: String,
-    ) {
-        let Some(prose) = record
-            .delivery
-            .streamed_prose_by_item_id
-            .get(item_id)
-            .cloned()
-        else {
-            return;
-        };
-        let row =
-            compose_codex_prose_piece(&prose.run, item_id, prose.row_type, piece, prose.method);
-        self.admit_row(record, row).await;
-    }
-
     // Lands a steer Codex echoed on its turn's run, under the number the run engine gave the turn,
     // before the frames after the echo; a turn whose run ended before it opened has no number and
     // lands nothing.
@@ -437,15 +446,6 @@ impl CodexFrameDelivery {
         }
         self.row_run_for(record, members, method)
     }
-}
-
-/// An item's end with what its row needs.
-struct FinishedItem<'frame> {
-    item: &'frame Map<String, Value>,
-    item_id: &'frame str,
-    thread_id: &'frame str,
-    turn_id: Option<&'frame str>,
-    completed_at_ms: u64,
 }
 
 /// Whether an item is the call that starts a helper: v1's `spawnAgent` tool call, or v2's

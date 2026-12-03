@@ -40,6 +40,181 @@ mod wait_requests;
 /// the reading connection's statement cache.
 pub const APPROVAL_REQUEST_READER_STATEMENT_CAPACITY: usize = 14;
 
+static SESSION_OPEN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM sessions
+  WHERE id = @session_id
+    AND state NOT IN ({})",
+        *ENDED_SESSION_STATES_SQL
+    )
+});
+
+static RUN_LIVE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM runs
+  WHERE run_id = @run_id
+    AND session_id = @session_id
+    AND state NOT IN ({})",
+        *RUN_TERMINAL_STATES_SQL
+    )
+});
+
+/// The insert of a new pending ask, whose values [`request_statement`] binds.
+pub(crate) static INSERT_REQUEST_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO approval_requests
+    (id, session_id, run_id, workflow_run_id, wait_id, node_id, requested_by, category, scope,
+     resource_descriptor, ask_id, tool_call_id, input_digest, state, created_at, updated_at)
+  VALUES (@id, @session_id, @run_id, @workflow_run_id, @wait_id, @node_id, @requested_by,
+          @category, @scope, @resource_descriptor, @ask_id, @tool_call_id, @input_digest, '{}',
+          @created_at, @created_at)",
+        pending()
+    )
+});
+
+// A rebuild's write of an ask: a row a workflow gate's answer names outlives the rebuild's clear,
+// since no rebuild writes the gate's rows, and is written over with what the log says.
+static REWRITE_REQUEST_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}
+  ON CONFLICT (id) DO UPDATE SET
+    session_id = excluded.session_id, run_id = excluded.run_id,
+    workflow_run_id = excluded.workflow_run_id, wait_id = excluded.wait_id,
+    node_id = excluded.node_id, requested_by = excluded.requested_by,
+    category = excluded.category, scope = excluded.scope,
+    resource_descriptor = excluded.resource_descriptor, ask_id = excluded.ask_id,
+    tool_call_id = excluded.tool_call_id, input_digest = excluded.input_digest,
+    state = excluded.state, created_at = excluded.created_at, updated_at = excluded.updated_at",
+        *INSERT_REQUEST_SQL
+    )
+});
+
+static SETTLE_PENDING_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE approval_requests
+    SET state = @state, updated_at = @updated_at
+  WHERE id = @id
+    AND state = '{}'",
+        pending()
+    )
+});
+
+const INSERT_RESOLUTION_SQL: &str = "INSERT INTO approval_resolutions
+    (request_id, device_id, client_resolution_id, decision, effective_scope, asked_scope_kind,
+     asked_scope_pattern, edited_action, decline_reason, resolved_at)
+  VALUES (@request_id, @device_id, @client_resolution_id, @decision, @effective_scope,
+          @asked_scope_kind, @asked_scope_pattern, @edited_action, @decline_reason,
+          @resolved_at)";
+
+// A rebuild's write of an answer: the answer of an ask a workflow gate names outlives the
+// rebuild's clear with its ask, and is written over with what the log says, the rule asked for
+// from the answer's event and the rule made cleared until the log's own rule event writes it.
+static REWRITE_RESOLUTION_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{INSERT_RESOLUTION_SQL}
+  ON CONFLICT (request_id) DO UPDATE SET
+    device_id = excluded.device_id, client_resolution_id = excluded.client_resolution_id,
+    decision = excluded.decision, effective_scope = excluded.effective_scope,
+    remembered_scope_kind = NULL, remembered_scope_pattern = NULL,
+    asked_scope_kind = excluded.asked_scope_kind,
+    asked_scope_pattern = excluded.asked_scope_pattern,
+    edited_action = excluded.edited_action, decline_reason = excluded.decline_reason,
+    resolved_at = excluded.resolved_at"
+    )
+});
+
+// Refused, by changing no row, once the correction was carried out.
+const INSERT_CORRECTION_USE_SQL: &str = "INSERT INTO approval_correction_uses
+    (request_id, session_id, used_at)
+  VALUES (@request_id, @session_id, @used_at)
+  ON CONFLICT (request_id) DO NOTHING";
+
+const SET_REMEMBERED_SCOPE_SQL: &str = "UPDATE approval_resolutions
+    SET remembered_scope_kind = @kind, remembered_scope_pattern = @pattern
+  WHERE request_id = @request_id";
+
+/// The columns every read of asks selects, in the order [`stored_request_of`] reads them.
+pub(crate) const SELECT_REQUESTS_SQL: &str =
+    "SELECT request.id, request.session_id, request.run_id,
+       request.requested_by, request.category, request.scope, request.resource_descriptor,
+       request.ask_id, request.state, request.created_at, request.updated_at,
+       resolution.device_id, resolution.client_resolution_id, resolution.decision,
+       resolution.effective_scope, resolution.remembered_scope_kind,
+       resolution.remembered_scope_pattern, resolution.asked_scope_kind,
+       resolution.asked_scope_pattern, resolution.edited_action, resolution.decline_reason,
+       resolution.resolved_at, session.shape AS session_shape, request.tool_call_id,
+       request.input_digest, request.workflow_run_id, request.wait_id, request.node_id
+  FROM approval_requests AS request
+  LEFT JOIN approval_resolutions AS resolution ON resolution.request_id = request.id
+  LEFT JOIN sessions AS session ON session.id = request.session_id";
+
+static SELECT_REQUEST_SQL: LazyLock<String> =
+    LazyLock::new(|| format!("{SELECT_REQUESTS_SQL} WHERE request.id = ?"));
+
+static SELECT_ASK_REQUEST_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{SELECT_REQUESTS_SQL}
+  WHERE request.run_id = @run_id AND request.ask_id = @ask_id"
+    )
+});
+
+static SELECT_SESSION_REQUESTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{SELECT_REQUESTS_SQL}
+  WHERE request.session_id = @session_id
+    AND (@state IS NULL OR request.state = @state)
+    AND (@category IS NULL OR request.category = @category)
+  ORDER BY request.created_at, request.id"
+    )
+});
+
+static SELECT_PENDING_FOR_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{SELECT_REQUESTS_SQL}
+  WHERE request.run_id = ? AND request.state = '{}'
+  ORDER BY request.created_at, request.id",
+        pending()
+    )
+});
+
+static SELECT_PENDING_FOR_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{SELECT_REQUESTS_SQL}
+  WHERE request.session_id = ? AND request.state = '{}' AND request.run_id IS NOT NULL
+  ORDER BY request.created_at, request.id",
+        pending()
+    )
+});
+
+// A wait's card closes only with its wait, so a closed session's sweep looks for run-held asks.
+static SELECT_ENDED_SESSIONS_WITH_PENDING_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT DISTINCT request.session_id
+  FROM approval_requests AS request
+  JOIN sessions AS session ON session.id = request.session_id
+  WHERE request.state = '{}' AND request.run_id IS NOT NULL
+    AND session.state IN ({})",
+        pending(),
+        *ENDED_SESSION_STATES_SQL
+    )
+});
+
+// Every ended run holding an ask still pending, with its session.
+static SELECT_ENDED_RUNS_WITH_PENDING_SQL: LazyLock<SessionScopedSql> = LazyLock::new(|| {
+    SessionScopedSql::new("request.session_id", |session_condition| {
+        format!(
+            "SELECT DISTINCT request.run_id, request.session_id
+  FROM approval_requests AS request
+  JOIN runs ON runs.run_id = request.run_id
+  WHERE request.state = '{}'
+    AND runs.state IN ({})
+    {session_condition}",
+            pending(),
+            *RUN_TERMINAL_STATES_SQL
+        )
+    })
+});
+
 /// An ask as its rows hold it, with the answers its card may offer and its answer once it has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredApprovalRequest {
@@ -207,185 +382,6 @@ pub(crate) struct ApprovalCorrectionUse {
     /// When the correction ran.
     pub(crate) used_at: WireInstant,
 }
-
-static SESSION_OPEN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM sessions
-  WHERE id = @session_id
-    AND state NOT IN ({})",
-        *ENDED_SESSION_STATES_SQL
-    )
-});
-
-static RUN_LIVE_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM runs
-  WHERE run_id = @run_id
-    AND session_id = @session_id
-    AND state NOT IN ({})",
-        *RUN_TERMINAL_STATES_SQL
-    )
-});
-
-/// The insert of a new pending ask, whose values [`request_statement`] binds.
-pub(crate) static INSERT_REQUEST_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "INSERT INTO approval_requests
-    (id, session_id, run_id, workflow_run_id, wait_id, node_id, requested_by, category, scope,
-     resource_descriptor, ask_id, tool_call_id, input_digest, state, created_at, updated_at)
-  VALUES (@id, @session_id, @run_id, @workflow_run_id, @wait_id, @node_id, @requested_by,
-          @category, @scope, @resource_descriptor, @ask_id, @tool_call_id, @input_digest, '{}',
-          @created_at, @created_at)",
-        pending()
-    )
-});
-
-// A rebuild's write of an ask: a row a workflow gate's answer names outlives the rebuild's clear,
-// since no rebuild writes the gate's rows, and is written over with what the log says.
-static REWRITE_REQUEST_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "{}
-  ON CONFLICT (id) DO UPDATE SET
-    session_id = excluded.session_id, run_id = excluded.run_id,
-    workflow_run_id = excluded.workflow_run_id, wait_id = excluded.wait_id,
-    node_id = excluded.node_id, requested_by = excluded.requested_by,
-    category = excluded.category, scope = excluded.scope,
-    resource_descriptor = excluded.resource_descriptor, ask_id = excluded.ask_id,
-    tool_call_id = excluded.tool_call_id, input_digest = excluded.input_digest,
-    state = excluded.state, created_at = excluded.created_at, updated_at = excluded.updated_at",
-        *INSERT_REQUEST_SQL
-    )
-});
-
-static SETTLE_PENDING_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "UPDATE approval_requests
-    SET state = @state, updated_at = @updated_at
-  WHERE id = @id
-    AND state = '{}'",
-        pending()
-    )
-});
-
-const INSERT_RESOLUTION_SQL: &str = "INSERT INTO approval_resolutions
-    (request_id, device_id, client_resolution_id, decision, effective_scope, asked_scope_kind,
-     asked_scope_pattern, edited_action, decline_reason, resolved_at)
-  VALUES (@request_id, @device_id, @client_resolution_id, @decision, @effective_scope,
-          @asked_scope_kind, @asked_scope_pattern, @edited_action, @decline_reason,
-          @resolved_at)";
-
-// A rebuild's write of an answer: the answer of an ask a workflow gate names outlives the
-// rebuild's clear with its ask, and is written over with what the log says, the rule asked for
-// from the answer's event and the rule made cleared until the log's own rule event writes it.
-static REWRITE_RESOLUTION_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "{INSERT_RESOLUTION_SQL}
-  ON CONFLICT (request_id) DO UPDATE SET
-    device_id = excluded.device_id, client_resolution_id = excluded.client_resolution_id,
-    decision = excluded.decision, effective_scope = excluded.effective_scope,
-    remembered_scope_kind = NULL, remembered_scope_pattern = NULL,
-    asked_scope_kind = excluded.asked_scope_kind,
-    asked_scope_pattern = excluded.asked_scope_pattern,
-    edited_action = excluded.edited_action, decline_reason = excluded.decline_reason,
-    resolved_at = excluded.resolved_at"
-    )
-});
-
-// Refused, by changing no row, once the correction was carried out.
-const INSERT_CORRECTION_USE_SQL: &str = "INSERT INTO approval_correction_uses
-    (request_id, session_id, used_at)
-  VALUES (@request_id, @session_id, @used_at)
-  ON CONFLICT (request_id) DO NOTHING";
-
-const SET_REMEMBERED_SCOPE_SQL: &str = "UPDATE approval_resolutions
-    SET remembered_scope_kind = @kind, remembered_scope_pattern = @pattern
-  WHERE request_id = @request_id";
-
-fn pending() -> &'static str {
-    ApprovalState::Pending.into()
-}
-
-/// The columns every read of asks selects, in the order [`stored_request_of`] reads them.
-pub(crate) const SELECT_REQUESTS_SQL: &str =
-    "SELECT request.id, request.session_id, request.run_id,
-       request.requested_by, request.category, request.scope, request.resource_descriptor,
-       request.ask_id, request.state, request.created_at, request.updated_at,
-       resolution.device_id, resolution.client_resolution_id, resolution.decision,
-       resolution.effective_scope, resolution.remembered_scope_kind,
-       resolution.remembered_scope_pattern, resolution.asked_scope_kind,
-       resolution.asked_scope_pattern, resolution.edited_action, resolution.decline_reason,
-       resolution.resolved_at, session.shape AS session_shape, request.tool_call_id,
-       request.input_digest, request.workflow_run_id, request.wait_id, request.node_id
-  FROM approval_requests AS request
-  LEFT JOIN approval_resolutions AS resolution ON resolution.request_id = request.id
-  LEFT JOIN sessions AS session ON session.id = request.session_id";
-
-static SELECT_REQUEST_SQL: LazyLock<String> =
-    LazyLock::new(|| format!("{SELECT_REQUESTS_SQL} WHERE request.id = ?"));
-
-static SELECT_ASK_REQUEST_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "{SELECT_REQUESTS_SQL}
-  WHERE request.run_id = @run_id AND request.ask_id = @ask_id"
-    )
-});
-
-static SELECT_SESSION_REQUESTS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "{SELECT_REQUESTS_SQL}
-  WHERE request.session_id = @session_id
-    AND (@state IS NULL OR request.state = @state)
-    AND (@category IS NULL OR request.category = @category)
-  ORDER BY request.created_at, request.id"
-    )
-});
-
-static SELECT_PENDING_FOR_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "{SELECT_REQUESTS_SQL}
-  WHERE request.run_id = ? AND request.state = '{}'
-  ORDER BY request.created_at, request.id",
-        pending()
-    )
-});
-
-static SELECT_PENDING_FOR_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "{SELECT_REQUESTS_SQL}
-  WHERE request.session_id = ? AND request.state = '{}' AND request.run_id IS NOT NULL
-  ORDER BY request.created_at, request.id",
-        pending()
-    )
-});
-
-// A wait's card closes only with its wait, so a closed session's sweep looks for run-held asks.
-static SELECT_ENDED_SESSIONS_WITH_PENDING_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT DISTINCT request.session_id
-  FROM approval_requests AS request
-  JOIN sessions AS session ON session.id = request.session_id
-  WHERE request.state = '{}' AND request.run_id IS NOT NULL
-    AND session.state IN ({})",
-        pending(),
-        *ENDED_SESSION_STATES_SQL
-    )
-});
-
-// Every ended run holding an ask still pending, with its session.
-static SELECT_ENDED_RUNS_WITH_PENDING_SQL: LazyLock<SessionScopedSql> = LazyLock::new(|| {
-    SessionScopedSql::new("request.session_id", |session_condition| {
-        format!(
-            "SELECT DISTINCT request.run_id, request.session_id
-  FROM approval_requests AS request
-  JOIN runs ON runs.run_id = request.run_id
-  WHERE request.state = '{}'
-    AND runs.state IN ({})
-    {session_condition}",
-            pending(),
-            *RUN_TERMINAL_STATES_SQL
-        )
-    })
-});
 
 /// A guard that refuses its write once the session is closed or being deleted.
 pub(crate) fn session_open_statement(session_id: &SessionId) -> WriteStatement {
@@ -708,6 +704,10 @@ struct NotASha256Hex;
 #[derive(Debug, thiserror::Error)]
 #[error("the stored text is empty")]
 struct EmptyStoredText;
+
+fn pending() -> &'static str {
+    ApprovalState::Pending.into()
+}
 
 fn non_empty_text(text: String) -> Result<NonEmptyText, EmptyStoredText> {
     NonEmptyText::new(text).ok_or(EmptyStoredText)

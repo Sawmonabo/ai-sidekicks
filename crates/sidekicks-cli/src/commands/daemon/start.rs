@@ -46,6 +46,15 @@ use crate::daemon_program::{daemon_program, is_same_program};
 use crate::exit_codes::{CommandFailure, ExitCode};
 use crate::program::describe_repairing;
 
+/// The line a command prints once it started the background service.
+pub(crate) const STARTED_LINE: &str = "Started the background service.\n";
+
+/// The line a start prints where the background service already runs.
+const ALREADY_RUNNING_LINE: &str = "The background service is already running.\n";
+
+/// How long a start under `sudo` waits between reads of whether launchd runs the system service.
+const SYSTEM_SERVICE_READ_INTERVAL: Duration = Duration::from_millis(100);
+
 /// `daemon start`'s options.
 #[derive(Debug, Args)]
 pub(crate) struct StartArgs {
@@ -58,14 +67,6 @@ pub(crate) struct StartArgs {
     /// 10000].
     #[arg(long, value_name = "MS")]
     timeout: Option<u64>,
-}
-
-impl StartArgs {
-    /// How long the start waits for the started service.
-    fn deadline(&self) -> Duration {
-        self.timeout
-            .map_or(HANDSHAKE_DEADLINE, Duration::from_millis)
-    }
 }
 
 /// How a start ended without failing.
@@ -84,14 +85,29 @@ pub(crate) enum DaemonStart {
 /// The started daemon's exit, answered once it has exited and been reaped.
 type DaemonExit = Pin<Box<dyn Future<Output = io::Result<ExitStatus>> + Send>>;
 
-/// The line a command prints once it started the background service.
-pub(crate) const STARTED_LINE: &str = "Started the background service.\n";
+/// How a start reaches the service.
+enum StartRoute {
+    /// The login agent was started through the service manager, which keeps its process.
+    Agent,
+    /// The program starts as this command's lasting child.
+    LastingChild,
+}
 
-/// The line a start prints where the background service already runs.
-const ALREADY_RUNNING_LINE: &str = "The background service is already running.\n";
+/// The repair's line on stderr, written once however often a waited-for daemon answers that it is
+/// repairing its database file; a failed write is kept for [`RepairLine::finish`].
+pub(crate) struct RepairLine<'a, ErrorOutput: Write> {
+    stderr: &'a mut ErrorOutput,
+    is_shown: bool,
+    written: io::Result<()>,
+}
 
-/// How long a start under `sudo` waits between reads of whether launchd runs the system service.
-const SYSTEM_SERVICE_READ_INTERVAL: Duration = Duration::from_millis(100);
+impl StartArgs {
+    /// How long the start waits for the started service.
+    fn deadline(&self) -> Duration {
+        self.timeout
+            .map_or(HANDSHAKE_DEADLINE, Duration::from_millis)
+    }
+}
 
 /// Starts the background service unless it is running, and answers 0 once it answers: the repair's
 /// line on stderr while it repairs its database file, then on stdout `started_line` where this
@@ -125,14 +141,6 @@ pub(crate) fn start_and_report<Output: Write, ErrorOutput: Write>(
     context.stdout.write_all(line.as_bytes())?;
     context.stdout.flush()?;
     Ok(ExitCode::Success)
-}
-
-/// The repair's line on stderr, written once however often a waited-for daemon answers that it is
-/// repairing its database file; a failed write is kept for [`RepairLine::finish`].
-pub(crate) struct RepairLine<'a, ErrorOutput: Write> {
-    stderr: &'a mut ErrorOutput,
-    is_shown: bool,
-    written: io::Result<()>,
 }
 
 impl<'a, ErrorOutput: Write> RepairLine<'a, ErrorOutput> {
@@ -185,14 +193,6 @@ pub(crate) fn start_daemon(
             _ = ctrl_c.recv() => Err(ClientError::Canceled.into()),
         }
     })
-}
-
-/// How a start reaches the service.
-enum StartRoute {
-    /// The login agent was started through the service manager, which keeps its process.
-    Agent,
-    /// The program starts as this command's lasting child.
-    LastingChild,
 }
 
 /// Starts the login agent registered for this account's home where there is one and someone is

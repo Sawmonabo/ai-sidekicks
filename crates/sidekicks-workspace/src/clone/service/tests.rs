@@ -201,46 +201,6 @@ impl Harness {
     }
 }
 
-fn start_request(url: &str, parent_folder: &Path, key: &ClientUuid) -> ProjectCloneStartRequest {
-    ProjectCloneStartRequest {
-        url: FreeFormText::new(url.to_owned()).expect("the address is short"),
-        parent_folder: Some(
-            FilesystemPath::new(parent_folder.to_string_lossy().into_owned())
-                .expect("the folder is a wire path"),
-        ),
-        place: None,
-        project_id: None,
-        client_idempotency_key: key.clone(),
-    }
-}
-
-fn new_key() -> ClientUuid {
-    ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is a client key")
-}
-
-// Follows the project's card until its run ends, and answers how it ended.
-async fn follow_to_end(service: &CloneService, project_id: ProjectId) -> ProjectCloneStatus {
-    let mut card = LatestValueFeed::open(|outlet| async move {
-        Ok::<_, HandlerError>(service.follow_card(project_id, outlet).await?)
-    })
-    .await
-    .expect("the card opens");
-    loop {
-        let status = tokio::time::timeout(WAIT, card.next(&OpenGate))
-            .await
-            .expect("the run ends in time")
-            .expect("the card reads")
-            .expect("the card stays open");
-        match status {
-            ProjectCloneStatus::Cloning { .. } | ProjectCloneStatus::PullingLargeFiles { .. } => {}
-            ended @ (ProjectCloneStatus::Failed { .. }
-            | ProjectCloneStatus::LargeFilesMissing { .. }
-            | ProjectCloneStatus::Canceled { .. }
-            | ProjectCloneStatus::Done { .. }) => return ended,
-        }
-    }
-}
-
 // Kills `--recurse-submodules` dropped (the submodule's file is missing), the key record written
 // outside the project's insert (the start commits twice, or the resend clones again and commits),
 // the key's comparison dropped (the differing parent folder answers the first project), and the
@@ -625,4 +585,44 @@ async fn a_rerun_waits_for_the_removal_of_its_own_folder_and_clones_into_the_emp
         "the clone the stop left is gone"
     );
     service.close(WAIT).await.expect("the service closes");
+}
+
+fn start_request(url: &str, parent_folder: &Path, key: &ClientUuid) -> ProjectCloneStartRequest {
+    ProjectCloneStartRequest {
+        url: FreeFormText::new(url.to_owned()).expect("the address is short"),
+        parent_folder: Some(
+            FilesystemPath::new(parent_folder.to_string_lossy().into_owned())
+                .expect("the folder is a wire path"),
+        ),
+        place: None,
+        project_id: None,
+        client_idempotency_key: key.clone(),
+    }
+}
+
+fn new_key() -> ClientUuid {
+    ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is a client key")
+}
+
+// Follows the project's card until its run ends, and answers how it ended.
+async fn follow_to_end(service: &CloneService, project_id: ProjectId) -> ProjectCloneStatus {
+    let mut card = LatestValueFeed::open(|outlet| async move {
+        Ok::<_, HandlerError>(service.follow_card(project_id, outlet).await?)
+    })
+    .await
+    .expect("the card opens");
+    loop {
+        let status = tokio::time::timeout(WAIT, card.next(&OpenGate))
+            .await
+            .expect("the run ends in time")
+            .expect("the card reads")
+            .expect("the card stays open");
+        match status {
+            ProjectCloneStatus::Cloning { .. } | ProjectCloneStatus::PullingLargeFiles { .. } => {}
+            ended @ (ProjectCloneStatus::Failed { .. }
+            | ProjectCloneStatus::LargeFilesMissing { .. }
+            | ProjectCloneStatus::Canceled { .. }
+            | ProjectCloneStatus::Done { .. }) => return ended,
+        }
+    }
 }

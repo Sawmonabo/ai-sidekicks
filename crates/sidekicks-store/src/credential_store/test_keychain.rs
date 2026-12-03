@@ -18,24 +18,6 @@ use crate::credential_store::os::TestStoreAccess;
 use crate::credential_store::service::KeychainService;
 use crate::credential_store::{KeychainRefusal, SecretKeychain};
 
-/// `service`'s keychain over an in-memory platform store, with that store and the data folder
-/// it keeps its place record in, which must outlive the keychain.
-pub fn test_keychain(
-    service: KeychainService,
-) -> (TempDir, PlatformCredentialStore, Arc<dyn SecretKeychain>) {
-    let data_folder = tempfile::tempdir().expect("the test makes a data folder");
-    let credentials = PlatformCredentialStore::in_memory();
-    let items = SecretItems::new(SecretItemsStart {
-        data_folder: data_folder.path().to_path_buf(),
-        runs_while_logged_out: false,
-        access: TestStoreAccess::new(credentials.clone()) as _,
-        call_timeout: Duration::from_secs(5),
-    })
-    .expect("the system gives random bytes");
-    let keychain = Arc::new(items.keychain(service));
-    (data_folder, credentials, keychain)
-}
-
 /// A keychain counting reads and writes, which a test can refuse. Reads can also be refused once
 /// or held at a pause point.
 pub struct CountingKeychain {
@@ -53,6 +35,24 @@ pub struct CountingKeychain {
     next_read_refusal: Mutex<Option<KeychainRefusalCause>>,
     /// Where a read waits while a test holds it.
     read_pause: PausePoint,
+}
+
+/// `service`'s keychain over an in-memory platform store, with that store and the data folder
+/// it keeps its place record in, which must outlive the keychain.
+pub fn test_keychain(
+    service: KeychainService,
+) -> (TempDir, PlatformCredentialStore, Arc<dyn SecretKeychain>) {
+    let data_folder = tempfile::tempdir().expect("the test makes a data folder");
+    let credentials = PlatformCredentialStore::in_memory();
+    let items = SecretItems::new(SecretItemsStart {
+        data_folder: data_folder.path().to_path_buf(),
+        runs_while_logged_out: false,
+        access: TestStoreAccess::new(credentials.clone()) as _,
+        call_timeout: Duration::from_secs(5),
+    })
+    .expect("the system gives random bytes");
+    let keychain = Arc::new(items.keychain(service));
+    (data_folder, credentials, keychain)
 }
 
 impl CountingKeychain {

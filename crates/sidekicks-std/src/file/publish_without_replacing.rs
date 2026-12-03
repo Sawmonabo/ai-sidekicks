@@ -13,6 +13,9 @@ use crate::cleanup_failures::CleanupFailures;
 use crate::file::removal_after_failure::remove_file_after_failure;
 use crate::missing_entry::MissingEntry;
 
+// What a publish's failure names as its operation.
+const PUBLISHING: &str = "publishing the file";
+
 /// How a publish ended: the file has the target's name, or another file had it already.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishOutcome {
@@ -98,6 +101,3 @@ fn remove_temporary(temporary_path: &Path) -> Result<(), CleanupFailures<io::Err
     fs::remove_file(temporary_path)
         .map_err(|removal_failure| CleanupFailures::new(removal_failure, Vec::new(), PUBLISHING))
 }
-
-// What a publish's failure names as its operation.
-const PUBLISHING: &str = "publishing the file";

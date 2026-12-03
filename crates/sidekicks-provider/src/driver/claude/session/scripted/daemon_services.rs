@@ -111,6 +111,56 @@ pub(crate) struct RecordingPorts {
     pub(crate) tool_traces: Arc<KeptToolTraces>,
 }
 
+/// A usage record that keeps each metered delta, each priced request and each set of quota
+/// windows, answers each delta a row of its own charged to the account it is set to, and answers
+/// one set of sums as every thread's already reported ones.
+#[derive(Default)]
+pub(crate) struct RecordingUsage {
+    reported: Mutex<UsageAxisCounts>,
+    metered: Mutex<Vec<MeteredUsage>>,
+    priced: Mutex<Vec<PricedRequest>>,
+    // The account each row is charged to, the test account until a test moves it.
+    account: Mutex<Option<ProviderAccountId>>,
+    quota_windows: Mutex<Vec<(ProviderAccountId, Vec<ProviderQuotaWindow>)>>,
+}
+
+/// Files whose read takes the given time, and stored PNG pictures: a picture's id answers its
+/// stored copy, and every other id its unresolved marker once its delay passed, so a message's
+/// blocks name it.
+#[derive(Default)]
+pub(crate) struct ScriptedAttachments {
+    delays: Mutex<HashMap<ArtifactId, Duration>>,
+    pictures: Mutex<HashMap<ArtifactId, PathBuf>>,
+}
+
+/// Opens every daemon turn on one binding, after the process opener the recording ports hold
+/// where a test set one, and admits each on the account and at the posture a scripted session is
+/// created with.
+struct ScriptedBindings(Arc<RecordingPorts>);
+
+/// A machine with no repositories.
+struct NoRepositories;
+
+// Runs no tool and records nothing: no seam is registered, so no call reaches either.
+struct NoCallbackTools;
+
+/// One write a binding store took: an account move or the recovery data kept.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TakenBindingWrite {
+    /// The binding moved onto the account.
+    Move(RuntimeBindingId, ProviderAccountId),
+    /// The binding holds this recovery data now.
+    RecoveryData(RuntimeBindingId, Map<String, Value>),
+}
+
+/// A binding store that takes every write, so a rewind's fork is adopted, and keeps each account
+/// move and each recovery data kept, in the order made; a test can have it refuse every move.
+#[derive(Default)]
+pub(crate) struct TakenBindingWrites {
+    writes: Mutex<Vec<TakenBindingWrite>>,
+    is_refusing_moves: AtomicBool,
+}
+
 impl RecordingPorts {
     /// Every call so far, in order.
     pub(crate) fn calls(&self) -> Vec<PortCall> {
@@ -239,19 +289,6 @@ pub(super) fn register_scripted_ports(ports: &DriverPorts, recording: &Arc<Recor
         .expect("the tool traces register once");
 }
 
-/// A usage record that keeps each metered delta, each priced request and each set of quota
-/// windows, answers each delta a row of its own charged to the account it is set to, and answers
-/// one set of sums as every thread's already reported ones.
-#[derive(Default)]
-pub(crate) struct RecordingUsage {
-    reported: Mutex<UsageAxisCounts>,
-    metered: Mutex<Vec<MeteredUsage>>,
-    priced: Mutex<Vec<PricedRequest>>,
-    // The account each row is charged to, the test account until a test moves it.
-    account: Mutex<Option<ProviderAccountId>>,
-    quota_windows: Mutex<Vec<(ProviderAccountId, Vec<ProviderQuotaWindow>)>>,
-}
-
 impl RecordingUsage {
     /// Every delta metered so far, with where it came from, in order.
     pub(crate) fn metered(&self) -> Vec<MeteredUsage> {
@@ -351,15 +388,6 @@ impl UsageSink for RecordingUsage {
     }
 }
 
-/// Files whose read takes the given time, and stored PNG pictures: a picture's id answers its
-/// stored copy, and every other id its unresolved marker once its delay passed, so a message's
-/// blocks name it.
-#[derive(Default)]
-pub(crate) struct ScriptedAttachments {
-    delays: Mutex<HashMap<ArtifactId, Duration>>,
-    pictures: Mutex<HashMap<ArtifactId, PathBuf>>,
-}
-
 impl ScriptedAttachments {
     /// A file whose read takes `delay`.
     pub(crate) fn slow_file(&self, delay: Duration) -> ArtifactId {
@@ -405,11 +433,6 @@ impl AttachmentResolver for ScriptedAttachments {
         .boxed()
     }
 }
-
-/// Opens every daemon turn on one binding, after the process opener the recording ports hold
-/// where a test set one, and admits each on the account and at the posture a scripted session is
-/// created with.
-struct ScriptedBindings(Arc<RecordingPorts>);
 
 impl DaemonTurnBindingResolver for ScriptedBindings {
     fn open_daemon_turn_binding(
@@ -467,9 +490,6 @@ impl DaemonTurnBindingResolver for ScriptedBindings {
     }
 }
 
-/// A machine with no repositories.
-struct NoRepositories;
-
 impl RepositoryReader for NoRepositories {
     fn read_repository<'a>(
         &'a self,
@@ -505,9 +525,6 @@ pub(super) fn test_callback_tool_binding(session_id: SessionId) -> Arc<CallbackT
     ))
 }
 
-// Runs no tool and records nothing: no seam is registered, so no call reaches either.
-struct NoCallbackTools;
-
 impl CallbackToolExecutor for NoCallbackTools {
     fn execute(
         &self,
@@ -530,23 +547,6 @@ impl CallbackToolActivitySink for NoCallbackTools {
     ) -> BoxFuture<'a, Result<(), CallbackToolPortError>> {
         async { Ok(()) }.boxed()
     }
-}
-
-/// One write a binding store took: an account move or the recovery data kept.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum TakenBindingWrite {
-    /// The binding moved onto the account.
-    Move(RuntimeBindingId, ProviderAccountId),
-    /// The binding holds this recovery data now.
-    RecoveryData(RuntimeBindingId, Map<String, Value>),
-}
-
-/// A binding store that takes every write, so a rewind's fork is adopted, and keeps each account
-/// move and each recovery data kept, in the order made; a test can have it refuse every move.
-#[derive(Default)]
-pub(crate) struct TakenBindingWrites {
-    writes: Mutex<Vec<TakenBindingWrite>>,
-    is_refusing_moves: AtomicBool,
 }
 
 impl TakenBindingWrites {

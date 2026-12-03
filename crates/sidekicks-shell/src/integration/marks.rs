@@ -20,8 +20,6 @@ const NONCE_OPTION: &[u8] = b";nonce=";
 const STRING_TERMINATOR_LENGTH: usize = 2;
 /// The longest exit code a shell reports: a signed 32-bit integer.
 const LONGEST_EXIT_CODE: &[u8] = b"-2147483648";
-/// The most digits an exit code a mark carries may have.
-const EXIT_CODE_MAX_DIGITS: usize = 10;
 
 /// A mark the shell reported, at `offset`: the index in the `kept` buffer of the read that took it
 /// out. A `CommandEnd` written with no command started since the last prompt carries no exit code.
@@ -198,6 +196,8 @@ impl ShellMarkReader {
 /// The exit code `;<code>` at the start of `rest`, an optional `-` and one to ten ASCII digits, and
 /// what follows it; no exit code and `rest` whole when it does not start with one.
 fn split_exit_code(rest: &[u8]) -> (Option<i64>, &[u8]) {
+    const EXIT_CODE_MAX_DIGITS: usize = 10;
+
     let Some(after) = rest.strip_prefix(b";") else {
         return (None, rest);
     };

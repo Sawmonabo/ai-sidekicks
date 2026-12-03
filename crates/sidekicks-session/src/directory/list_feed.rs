@@ -18,11 +18,6 @@
 //!   sleeps; the timer runs only while such a session and a subscriber exist. Every emission
 //!   stamps its send as the activity's renewal.
 
-pub mod rows;
-pub(crate) mod subscriber;
-#[cfg(test)]
-mod tests;
-
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +48,9 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::directory::list_feed::rows::{ListRowSql, OPENING_READ_PAGE_ROWS, SessionListRow};
 use crate::directory::list_feed::subscriber::{ListEnd, SessionListSubscriber, SubscriberChanges};
 use crate::plan_holds::PlanHolds;
+
+pub mod rows;
+pub(crate) mod subscriber;
 
 // The sessions one read of changed rows takes at most, so a burst of changes reads in short reads.
 const CHANGED_READ_SESSIONS: usize = 64;
@@ -655,3 +653,6 @@ fn counts_as_chat(entry: &SessionListEntry) -> u64 {
 fn safe_count(count: u64) -> SafeInt<0> {
     SafeInt::new(count).expect("the chats count is at most the sessions held")
 }
+
+#[cfg(test)]
+mod tests;

@@ -29,30 +29,6 @@ struct RecordedEvents {
     held_requests_dropped: Mutex<Vec<CodexForgottenRequest>>,
 }
 
-impl CodexConnectionEvents for RecordedEvents {
-    fn notification(&self, _method: &str, _params: Box<RawValue>) {}
-
-    fn dropped(&self, reason: &str) {
-        self.dropped
-            .lock()
-            .expect("no test thread panicked")
-            .push(reason.to_owned());
-    }
-
-    fn held_requests_dropped(&self, dropped: Vec<CodexForgottenRequest>) {
-        self.held_requests_dropped
-            .lock()
-            .expect("no test thread panicked")
-            .extend(dropped);
-    }
-
-    fn service_draining(&self, _message: &str) {}
-
-    fn request_timed_out(&self, _silent_for: Duration) {}
-
-    fn answered_after_timeout(&self) {}
-}
-
 enum TestResponder {
     // Holds every ask, notifying once it is held.
     Hold(Arc<Notify>),
@@ -60,55 +36,6 @@ enum TestResponder {
     AcceptElicitation(String),
     // Fails every ask.
     Fail,
-}
-
-impl CodexServerRequestResponder for TestResponder {
-    fn answer(
-        &self,
-        _request: CodexInboundServerRequest,
-    ) -> BoxFuture<'static, Result<CodexServerRequestDecision, DriverError>> {
-        let decision = match self {
-            Self::Hold(held) => {
-                let held = Arc::clone(held);
-                Ok(CodexServerRequestDecision::Held {
-                    on_held: Some(Box::new(move || held.notify_one())),
-                })
-            }
-            Self::AcceptElicitation(text) => {
-                let payload: Map<String, Value> = serde_json::from_value(json!({ "answer": text }))
-                    .expect("the payload is an object");
-                Ok(CodexServerRequestDecision::Answer(
-                    CodexServerRequestAnswer::Allow {
-                        is_for_session: false,
-                        payload: Some(payload),
-                    },
-                ))
-            }
-            Self::Fail => Err(DriverError::Internal("the responder failed".into())),
-        };
-        Box::pin(async move { decision })
-    }
-}
-
-fn connect(
-    limit: usize,
-    responder: Option<Arc<dyn CodexServerRequestResponder>>,
-) -> (
-    CodexAppServerConnection,
-    ScriptedService,
-    Arc<RecordedEvents>,
-) {
-    let events = Arc::new(RecordedEvents::default());
-    let (connection, service) = connect_scripted_service(
-        limit,
-        CodexConnectionHandlers {
-            events: Arc::clone(&events) as Arc<dyn CodexConnectionEvents>,
-            responder,
-            token_refresher: None,
-            raw_messages: Arc::new(PortRegistration::new("raw provider messages")),
-        },
-    );
-    (connection, service, events)
 }
 
 // Kills: a request past its deadline mapped back to `Transport`, which a caller would send again
@@ -127,17 +54,6 @@ async fn a_request_past_its_deadline_is_unanswered() {
 
     assert!(is_pending_before);
     assert_unanswered(error, "thread/read", RefusalCode::ProviderTimeout);
-}
-
-fn assert_unanswered(error: CodexError, requested_method: &str, code: RefusalCode) {
-    let CodexError::Unanswered { method, .. } = &error else {
-        panic!("the request ended as {error:?}");
-    };
-    assert_eq!(method, requested_method);
-    let DriverError::Unanswered(unanswered) = DriverError::from(error) else {
-        panic!("the driver error is not unanswered");
-    };
-    assert_eq!(unanswered.refusal.code, code);
 }
 
 // Kills: the overloaded or draining answer left on the `Internal` arm, or the connection closed on
@@ -261,16 +177,41 @@ async fn a_dropped_socket_fails_every_pending_request_and_withdraws_the_held_ask
         *events.dropped.lock().expect("no test thread panicked"),
         ["the service ended"]
     );
+
+    // A responder decision can finish after the connection's reader reports the close.
+    let late_held = Arc::clone(&held);
+    let decision = CodexServerRequestDecision::Held {
+        on_held: Some(Box::new(move || late_held.notify_one())),
+    };
+    Arc::clone(&connection.shared)
+        .answer_routed_request(
+            RawValue::from_string("8".to_owned()).expect("the id is JSON"),
+            CodexRoutedMethod::CommandExecutionApproval,
+            RawValue::from_string(r#"{"threadId":"thread-2","turnId":"turn-2"}"#.to_owned())
+                .expect("the params are JSON"),
+            Some(Box::pin(std::future::ready(Ok(decision)))),
+        )
+        .await;
+    let announced = held.notified();
+    tokio::pin!(announced);
+    assert!(poll!(announced.as_mut()).is_pending());
     assert_eq!(
         *events
             .held_requests_dropped
             .lock()
             .expect("no test thread panicked"),
-        [CodexForgottenRequest {
-            request_id: "7".to_owned(),
-            ask_kind: CodexAskKind::Approval,
-            thread_id: Some("thread-1".to_owned()),
-        }]
+        [
+            CodexForgottenRequest {
+                request_id: "7".to_owned(),
+                ask_kind: CodexAskKind::Approval,
+                thread_id: Some("thread-1".to_owned()),
+            },
+            CodexForgottenRequest {
+                request_id: "8".to_owned(),
+                ask_kind: CodexAskKind::Approval,
+                thread_id: Some("thread-2".to_owned()),
+            },
+        ]
     );
 }
 
@@ -334,4 +275,88 @@ async fn an_answer_past_the_limit_is_refused_and_a_refusal_past_it_sends_nothing
     service.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "currentTime/read" }));
     assert_eq!(service.next_sent().await["id"], json!(2));
     assert!(service.sent.try_recv().is_err(), "nothing else was sent");
+}
+
+impl CodexConnectionEvents for RecordedEvents {
+    fn notification(&self, _method: &str, _params: Box<RawValue>) {}
+
+    fn dropped(&self, reason: &str) {
+        self.dropped
+            .lock()
+            .expect("no test thread panicked")
+            .push(reason.to_owned());
+    }
+
+    fn held_requests_dropped(&self, dropped: Vec<CodexForgottenRequest>) {
+        self.held_requests_dropped
+            .lock()
+            .expect("no test thread panicked")
+            .extend(dropped);
+    }
+
+    fn service_draining(&self, _message: &str) {}
+
+    fn request_timed_out(&self, _silent_for: Duration) {}
+
+    fn answered_after_timeout(&self) {}
+}
+
+impl CodexServerRequestResponder for TestResponder {
+    fn answer(
+        &self,
+        _request: CodexInboundServerRequest,
+    ) -> BoxFuture<'static, Result<CodexServerRequestDecision, DriverError>> {
+        let decision = match self {
+            Self::Hold(held) => {
+                let held = Arc::clone(held);
+                Ok(CodexServerRequestDecision::Held {
+                    on_held: Some(Box::new(move || held.notify_one())),
+                })
+            }
+            Self::AcceptElicitation(text) => {
+                let payload: Map<String, Value> = serde_json::from_value(json!({ "answer": text }))
+                    .expect("the payload is an object");
+                Ok(CodexServerRequestDecision::Answer(
+                    CodexServerRequestAnswer::Allow {
+                        is_for_session: false,
+                        payload: Some(payload),
+                    },
+                ))
+            }
+            Self::Fail => Err(DriverError::Internal("the responder failed".into())),
+        };
+        Box::pin(async move { decision })
+    }
+}
+
+fn connect(
+    limit: usize,
+    responder: Option<Arc<dyn CodexServerRequestResponder>>,
+) -> (
+    CodexAppServerConnection,
+    ScriptedService,
+    Arc<RecordedEvents>,
+) {
+    let events = Arc::new(RecordedEvents::default());
+    let (connection, service) = connect_scripted_service(
+        limit,
+        CodexConnectionHandlers {
+            events: Arc::clone(&events) as Arc<dyn CodexConnectionEvents>,
+            responder,
+            token_refresher: None,
+            raw_messages: Arc::new(PortRegistration::new("raw provider messages")),
+        },
+    );
+    (connection, service, events)
+}
+
+fn assert_unanswered(error: CodexError, requested_method: &str, code: RefusalCode) {
+    let CodexError::Unanswered { method, .. } = &error else {
+        panic!("the request ended as {error:?}");
+    };
+    assert_eq!(method, requested_method);
+    let DriverError::Unanswered(unanswered) = DriverError::from(error) else {
+        panic!("the driver error is not unanswered");
+    };
+    assert_eq!(unanswered.refusal.code, code);
 }

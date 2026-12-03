@@ -57,6 +57,62 @@ pub(crate) enum StepPayloadWriteError {
     Artifact(#[source] PortError),
 }
 
+/// A step payload ready to keep: the reference its row will store and, where that names an
+/// artifact, the artifact's bytes, not yet written.
+pub(crate) struct PreparedStepPayload {
+    reference: WorkflowPayloadRef,
+    bytes: Option<Vec<u8>>,
+}
+
+/// Why a stored step payload could not be read back into its items or its outputs.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StepPayloadReadError {
+    /// The payload store did not give back the artifact's bytes.
+    #[error("the step's stored payload could not be read")]
+    Artifact(#[source] PortError),
+    /// The artifact's bytes do not read as items.
+    #[error("the step's stored payload does not read as items")]
+    Json(#[source] serde_json::Error),
+    /// The artifact holds another number of items than its reference records.
+    #[error("the step's stored payload records {recorded} items but holds {held}")]
+    ItemCountMismatch {
+        /// The items the reference records.
+        recorded: u64,
+        /// The items the artifact holds.
+        held: usize,
+    },
+    /// The output item counts do not add up to the items the payload holds.
+    #[error("the step's output counts add up to {counted} items but its payload holds {held}")]
+    CountsMismatch {
+        /// The items the counts add up to.
+        counted: usize,
+        /// The items the payload holds.
+        held: usize,
+    },
+}
+
+/// Why a step payload read failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WorkflowStepPayloadError {
+    /// The run holds no step at the request's key (`workflow.step.notFound`).
+    #[error(transparent)]
+    NotFound(#[from] WorkflowNotFound),
+    /// The cursor is not one this reader wrote, or points past the payload's end
+    /// (`workflow.cursorUnresolvable`).
+    #[error(transparent)]
+    CursorUnresolvable(#[from] WorkflowCursorUnresolvable),
+    /// SQLite failed the read, or the stored reference did not read as its type.
+    #[error("reading the workflow step's payload failed")]
+    Database(#[from] rusqlite::Error),
+}
+
+/// Reads one step's stored payloads for its step panel, on one of the daemon's read connections.
+#[expect(dead_code, reason = "the workflow.step.read handler")]
+pub(crate) struct WorkflowStepPayloadReader<'connection> {
+    /// A read-only connection.
+    reader: &'connection Connection,
+}
+
 /// `items`, a payload of `step` in `session_id` that a committed row names, as the reference its
 /// row stores, inline within the cap or else stored through `payloads` with no reservation, as a
 /// test sets up an earlier run's payloads. Fails as [`StepPayloadWriteError`] says.
@@ -128,13 +184,6 @@ pub(crate) fn mint_payload_artifact_id() -> ArtifactId {
     ArtifactId::try_from(mint_uuid_v7()).expect("a minted UUID is an artifact id")
 }
 
-/// A step payload ready to keep: the reference its row will store and, where that names an
-/// artifact, the artifact's bytes, not yet written.
-pub(crate) struct PreparedStepPayload {
-    reference: WorkflowPayloadRef,
-    bytes: Option<Vec<u8>>,
-}
-
 impl PreparedStepPayload {
     /// The artifact the payload is kept as, `None` for one carried inline.
     pub(crate) fn artifact_id(&self) -> Option<ArtifactId> {
@@ -176,33 +225,6 @@ pub(crate) fn join_step_outputs(outputs: &[Vec<WorkflowItem>]) -> Cow<'_, [Workf
         [only] => Cow::Borrowed(only.as_slice()),
         many => Cow::Owned(many.concat()),
     }
-}
-
-/// Why a stored step payload could not be read back into its items or its outputs.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum StepPayloadReadError {
-    /// The payload store did not give back the artifact's bytes.
-    #[error("the step's stored payload could not be read")]
-    Artifact(#[source] PortError),
-    /// The artifact's bytes do not read as items.
-    #[error("the step's stored payload does not read as items")]
-    Json(#[source] serde_json::Error),
-    /// The artifact holds another number of items than its reference records.
-    #[error("the step's stored payload records {recorded} items but holds {held}")]
-    ItemCountMismatch {
-        /// The items the reference records.
-        recorded: u64,
-        /// The items the artifact holds.
-        held: usize,
-    },
-    /// The output item counts do not add up to the items the payload holds.
-    #[error("the step's output counts add up to {counted} items but its payload holds {held}")]
-    CountsMismatch {
-        /// The items the counts add up to.
-        counted: usize,
-        /// The items the payload holds.
-        held: usize,
-    },
 }
 
 /// The items `payload_ref` holds: an inline payload's own, or an artifact's read through
@@ -278,28 +300,6 @@ pub(crate) fn stored_output_lengths(counts: &[SafeInt<0>]) -> Vec<usize> {
         .iter()
         .map(|count| usize::try_from(count.get()).expect("a safe integer fits in a usize"))
         .collect()
-}
-
-/// Why a step payload read failed.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum WorkflowStepPayloadError {
-    /// The run holds no step at the request's key (`workflow.step.notFound`).
-    #[error(transparent)]
-    NotFound(#[from] WorkflowNotFound),
-    /// The cursor is not one this reader wrote, or points past the payload's end
-    /// (`workflow.cursorUnresolvable`).
-    #[error(transparent)]
-    CursorUnresolvable(#[from] WorkflowCursorUnresolvable),
-    /// SQLite failed the read, or the stored reference did not read as its type.
-    #[error("reading the workflow step's payload failed")]
-    Database(#[from] rusqlite::Error),
-}
-
-/// Reads one step's stored payloads for its step panel, on one of the daemon's read connections.
-#[expect(dead_code, reason = "the workflow.step.read handler")]
-pub(crate) struct WorkflowStepPayloadReader<'connection> {
-    /// A read-only connection.
-    reader: &'connection Connection,
 }
 
 #[expect(dead_code, reason = "the workflow.step.read handler")]

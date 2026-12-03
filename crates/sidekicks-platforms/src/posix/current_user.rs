@@ -6,6 +6,14 @@ use std::path::PathBuf;
 
 use nix::unistd::{User, getuid};
 
+/// The current user's entry in the user database: its login name and the login shell it names.
+pub(crate) struct CurrentUser {
+    /// The account's login name.
+    pub(crate) name: String,
+    /// The login shell the entry names, `None` when it names none.
+    pub(crate) login_shell: Option<PathBuf>,
+}
+
 /// The current user's real id, the one a provider names its per-user socket folder with; `None`
 /// on native Windows, which has none.
 pub fn current_user_id() -> Option<u32> {
@@ -17,14 +25,6 @@ pub fn current_user_id() -> Option<u32> {
 /// or cannot be read, which such a provider answers with a fixed name.
 pub fn current_user_name() -> Option<String> {
     read_current_user().ok().map(|user| user.name)
-}
-
-/// The current user's entry in the user database: its login name and the login shell it names.
-pub(crate) struct CurrentUser {
-    /// The account's login name.
-    pub(crate) name: String,
-    /// The login shell the entry names, `None` when it names none.
-    pub(crate) login_shell: Option<PathBuf>,
 }
 
 /// The current user's entry in the user database, read at each call. Fails with the system's error

@@ -46,60 +46,8 @@ use crate::error::QueueError;
 use crate::service::undo::{ConversationCut, ConversationCutError, ProviderCut};
 use crate::test_items::Form;
 
-/// The companions recovery passes when it undoes to where both sides agree: its resolution, and a
-/// guard that holds only while `run_id` stands at `run_version` once the rollback moved it, with
-/// `check` as the guard's check.
-fn recovery_companions(
-    scene: &Scene,
-    run_id: RunId,
-    run_version: i64,
-    check: RollbackCompanionCheck,
-) -> RollbackCompanions {
-    let session_id = scene.fixture.session_id;
-    let mut write = RunWriteCompanions::default();
-    write.statements = vec![run_at_version(run_id, run_version)];
-    write.preceding_events = vec![
-        SessionEventDraft::of_session(
-            session_id,
-            &SessionEvent::AgentRunRecoveryResolved(AgentRunRecoveryResolvedPayload {
-                session_id,
-                run_id: scene.run_id,
-                choice: RunRecoveryChoice::UndoToAgreed,
-            }),
-        )
-        .expect("the event passes its checks"),
-    ];
-    RollbackCompanions { write, check }
-}
-
-/// The check of [`run_at_version`]'s guard, read before the cut: the rollback advances the run's
-/// version by one.
-fn checks_run_reaching(run_id: RunId, run_version: i64) -> RollbackCompanionCheck {
-    Arc::new(move |reader: &Connection| {
-        let version: i64 = reader.query_row(
-            "SELECT run_version FROM runs WHERE run_id = ?1",
-            [run_id.text().as_str()],
-            |row| row.get(0),
-        )?;
-        if version + 1 == run_version {
-            Ok(())
-        } else {
-            Err(RollbackCheckError::CompanionRefused { companion_index: 0 })
-        }
-    })
-}
-
-/// A companion statement that holds only while `run_id` stands at `run_version`.
-fn run_at_version(run_id: RunId, run_version: i64) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed("SELECT 1 FROM runs WHERE run_id = @run_id AND run_version = @version"),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@run_id", run_id.text().as_str()),
-            (Cow::Borrowed("@version"), SqlValue::Integer(run_version)),
-        ]),
-        expected_row_count: Some(1),
-    }
-}
+/// A turn's opening on the run, as the provider asks the engine for it.
+type Opening = JoinHandle<Result<Option<StartedTurn>, RunHostError>>;
 
 /// Why a cut wrote nothing.
 #[derive(Clone, Copy, Debug)]
@@ -562,9 +510,6 @@ async fn a_cut_waits_for_the_turns_end_before_the_provider_is_asked() {
     assert_eq!(scene.rewinds.load(Ordering::SeqCst), 1);
 }
 
-/// A turn's opening on the run, as the provider asks the engine for it.
-type Opening = JoinHandle<Result<Option<StartedTurn>, RunHostError>>;
-
 // A turn the provider opens on the target's run once it answered the cut, while the cut waits for
 // the session's queue lock, opens only after the rollback is written, and the cut lands. Killed by
 // the undo's write left unmarked, where the opening writes its start within the watch and its open
@@ -656,4 +601,59 @@ async fn a_turn_opened_once_the_provider_answered_opens_after_the_rollback() {
         "{:?}",
         fixture.event_types()
     );
+}
+
+/// The companions recovery passes when it undoes to where both sides agree: its resolution, and a
+/// guard that holds only while `run_id` stands at `run_version` once the rollback moved it, with
+/// `check` as the guard's check.
+fn recovery_companions(
+    scene: &Scene,
+    run_id: RunId,
+    run_version: i64,
+    check: RollbackCompanionCheck,
+) -> RollbackCompanions {
+    let session_id = scene.fixture.session_id;
+    let mut write = RunWriteCompanions::default();
+    write.statements = vec![run_at_version(run_id, run_version)];
+    write.preceding_events = vec![
+        SessionEventDraft::of_session(
+            session_id,
+            &SessionEvent::AgentRunRecoveryResolved(AgentRunRecoveryResolvedPayload {
+                session_id,
+                run_id: scene.run_id,
+                choice: RunRecoveryChoice::UndoToAgreed,
+            }),
+        )
+        .expect("the event passes its checks"),
+    ];
+    RollbackCompanions { write, check }
+}
+
+/// The check of [`run_at_version`]'s guard, read before the cut: the rollback advances the run's
+/// version by one.
+fn checks_run_reaching(run_id: RunId, run_version: i64) -> RollbackCompanionCheck {
+    Arc::new(move |reader: &Connection| {
+        let version: i64 = reader.query_row(
+            "SELECT run_version FROM runs WHERE run_id = ?1",
+            [run_id.text().as_str()],
+            |row| row.get(0),
+        )?;
+        if version + 1 == run_version {
+            Ok(())
+        } else {
+            Err(RollbackCheckError::CompanionRefused { companion_index: 0 })
+        }
+    })
+}
+
+/// A companion statement that holds only while `run_id` stands at `run_version`.
+fn run_at_version(run_id: RunId, run_version: i64) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed("SELECT 1 FROM runs WHERE run_id = @run_id AND run_version = @version"),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@run_id", run_id.text().as_str()),
+            (Cow::Borrowed("@version"), SqlValue::Integer(run_version)),
+        ]),
+        expected_row_count: Some(1),
+    }
 }

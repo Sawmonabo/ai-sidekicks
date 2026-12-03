@@ -28,6 +28,9 @@ pub(crate) const OPEN_REQUESTS_KEPT: usize = 10_000;
 // `result` states; past it the oldest goes, and its record is priced at the process's end.
 const STREAMED_KEPT: usize = 256;
 
+// How many interactions' sequences are kept for the cross-check.
+const INTERACTIONS_KEPT: usize = 64;
+
 // One message the stream showed: its id, where its frames named one, its model, and its input,
 // cache-read and cache-write counts summed over its frames.
 struct StreamedMessage {
@@ -35,9 +38,6 @@ struct StreamedMessage {
     model_id: ModelId,
     counts: [u64; 3],
 }
-
-// How many interactions' sequences are kept for the cross-check.
-const INTERACTIONS_KEPT: usize = 64;
 
 // A model id as a usage row carries it.
 type ModelId = FreeFormText<EVENT_FIELD_MAX_LEN>;
@@ -63,18 +63,6 @@ struct OpenRequest {
     record: Option<ClaudeExportedRequest>,
     span: Option<ClaudeExportedRequest>,
     arrived_at: Instant,
-}
-
-impl OpenRequest {
-    // When it ended, by the latest of its record and span.
-    fn ended_at_ms(&self) -> u64 {
-        self.record
-            .iter()
-            .chain(&self.span)
-            .map(|request| request.ended_at_ms)
-            .max()
-            .unwrap_or(0)
-    }
 }
 
 // One lead `result` the process wrote: when, by the wall clock and the runtime's, and how many
@@ -386,6 +374,18 @@ impl ClaudeProcessRequests {
         {
             self.results.pop_front();
         }
+    }
+}
+
+impl OpenRequest {
+    // When it ended, by the latest of its record and span.
+    fn ended_at_ms(&self) -> u64 {
+        self.record
+            .iter()
+            .chain(&self.span)
+            .map(|request| request.ended_at_ms)
+            .max()
+            .unwrap_or(0)
     }
 }
 

@@ -159,6 +159,15 @@ pub(crate) fn read_header_text<B>(request: &axum::http::Request<B>, name: &str) 
         .map(str::to_owned)
 }
 
+/// A setting as text, `None` when it is absent; a binding the runtime fails to read is logged and
+/// reads as absent, which fails the route that needs it.
+pub(crate) fn read_setting(env: &Env, key: &str) -> Option<String> {
+    read_variable(env, key).unwrap_or_else(|error| {
+        log_internal_failure(None, &error);
+        None
+    })
+}
+
 // A variable as text, `None` when the Worker has no such binding; a binding that is not text is
 // logged and reads as absent, which the gates refuse.
 fn read_variable(env: &Env, key: &str) -> Result<Option<String>, worker::Error> {
@@ -167,13 +176,4 @@ fn read_variable(env: &Env, key: &str) -> Result<Option<String>, worker::Error> 
         worker::console_warn!("control-plane variable {key} is bound but is not text");
     }
     Ok(value.as_string())
-}
-
-/// A setting as text, `None` when it is absent; a binding the runtime fails to read is logged and
-/// reads as absent, which fails the route that needs it.
-pub(crate) fn read_setting(env: &Env, key: &str) -> Option<String> {
-    read_variable(env, key).unwrap_or_else(|error| {
-        log_internal_failure(None, &error);
-        None
-    })
 }

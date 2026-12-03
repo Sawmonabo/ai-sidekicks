@@ -110,6 +110,11 @@ enum Question {
     CellSize,
 }
 
+/// The `vte` performer that stops the parser at each question the screen copy leaves unanswered.
+struct QuestionFinder {
+    question: Option<Question>,
+}
+
 impl ShellScreenListener {
     /// A listener calling out through `hooks`, for a screen drawn at `size`.
     pub(crate) fn new(hooks: ShellScreenHooks, size: ShellSize) -> Self {
@@ -165,6 +170,32 @@ impl ShellScreenListener {
             (self.shared.hooks.report_title_change)();
         }
     }
+}
+
+/// `title` cut after its last whole grapheme within the wire's bound in code points, so an emoji
+/// or an accented letter is never split; cut at the bound itself only when its first grapheme
+/// alone is longer.
+pub(crate) fn cut_title(title: &str) -> &str {
+    let mut code_points = 0;
+    let mut end = 0;
+    for grapheme in title.graphemes(true) {
+        code_points += grapheme.chars().count();
+        if code_points > SHELL_TITLE_MAX_LEN {
+            return if end == 0 {
+                cut_to_code_points(title, SHELL_TITLE_MAX_LEN)
+            } else {
+                &title[..end]
+            };
+        }
+        end += grapheme.len();
+    }
+    title
+}
+
+/// Whether the program in the shell asked for pasted text to be marked as pasted, as of the output
+/// the screen copy has drawn.
+pub(crate) fn is_bracketed_paste_requested(screen: &TerminalScreen<ShellScreenListener>) -> bool {
+    screen.term().mode().contains(TermMode::BRACKETED_PASTE)
 }
 
 impl EventListener for ShellScreenListener {
@@ -250,17 +281,6 @@ impl ScreenListener for ShellScreenListener {
     }
 }
 
-/// Whether the program in the shell asked for pasted text to be marked as pasted, as of the output
-/// the screen copy has drawn.
-pub(crate) fn is_bracketed_paste_requested(screen: &TerminalScreen<ShellScreenListener>) -> bool {
-    screen.term().mode().contains(TermMode::BRACKETED_PASTE)
-}
-
-/// The `vte` performer that stops the parser at each question the screen copy leaves unanswered.
-struct QuestionFinder {
-    question: Option<Question>,
-}
-
 impl Perform for QuestionFinder {
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         if ignore {
@@ -336,24 +356,4 @@ fn channels(color: &HexColor) -> [u8; 3] {
     [1, 3, 5].map(|start| {
         u8::from_str_radix(&text[start..start + 2], 16).expect("a checked color is #rrggbb")
     })
-}
-
-/// `title` cut after its last whole grapheme within the wire's bound in code points, so an emoji
-/// or an accented letter is never split; cut at the bound itself only when its first grapheme
-/// alone is longer.
-pub(crate) fn cut_title(title: &str) -> &str {
-    let mut code_points = 0;
-    let mut end = 0;
-    for grapheme in title.graphemes(true) {
-        code_points += grapheme.chars().count();
-        if code_points > SHELL_TITLE_MAX_LEN {
-            return if end == 0 {
-                cut_to_code_points(title, SHELL_TITLE_MAX_LEN)
-            } else {
-                &title[..end]
-            };
-        }
-        end += grapheme.len();
-    }
-    title
 }

@@ -7,17 +7,6 @@
 //! trigger step starts on, and the one write of the run's row with its execution context and its
 //! `workflow.run.started`, which holds a run joining a chain at its limit and appends a joining
 //! run's `workflow.chain.runJoined` in its chain's first run's session.
-mod check;
-mod errors;
-mod folder;
-mod node_run;
-mod pins;
-pub(crate) mod reload;
-mod retry;
-mod stored_payloads;
-#[cfg(test)]
-mod tests;
-
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -81,18 +70,28 @@ use crate::runs::creation::{
 use crate::runs::deletion::remove_run_folder;
 use crate::secrets::redaction::RunRedaction;
 
+use self::folder::{PreparedStart, RunFolder};
+use self::pins::started_pins;
+use self::retry::RetriedRun;
+
+mod check;
+mod errors;
+mod folder;
+mod node_run;
+mod pins;
+pub(crate) mod reload;
+mod retry;
+mod stored_payloads;
+
 pub(crate) use self::check::check_run_graph;
 pub(crate) use self::errors::WorkflowRunStartError;
-use self::folder::{PreparedStart, RunFolder};
 pub(crate) use self::node_run::{StartedNodeRun, StartedReusedStep};
 #[cfg(test)]
 pub(crate) use self::pins::started_pin_data;
-use self::pins::started_pins;
 pub(crate) use self::pins::{hash_pin_data, hash_run_pins};
 pub(crate) use self::reload::{
     ReloadedRepin, ReloadedRun, ReloadedScope, ReloadedStep, ReplayedEvent,
 };
-use self::retry::RetriedRun;
 pub(crate) use self::stored_payloads::StartPayloads;
 
 /// The statements a start prepares on a read connection: the pinned version by its id, the
@@ -191,22 +190,6 @@ pub(crate) struct StartedTrigger {
     pub(crate) input_ref: WorkflowPayloadRef,
     /// Its items, kept so the run reads back no artifact the start just wrote.
     pub(crate) items: Vec<WorkflowItem>,
-}
-
-impl fmt::Debug for StartedRun {
-    /// The run and the folder it works in; the rest of its scope is left out.
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("StartedRun")
-            .field("workflow_run_id", &self.scope.run_id)
-            .field("working_folder", &self.scope.working_folder)
-            .field(
-                "trigger_input",
-                &self.trigger.as_ref().map(|trigger| &trigger.input_ref),
-            )
-            .field("started_sequence", &self.started_sequence)
-            .finish_non_exhaustive()
-    }
 }
 
 /// How a start that passed its checks ended.
@@ -811,6 +794,22 @@ impl WorkflowRunStarter {
     }
 }
 
+impl fmt::Debug for StartedRun {
+    /// The run and the folder it works in; the rest of its scope is left out.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StartedRun")
+            .field("workflow_run_id", &self.scope.run_id)
+            .field("working_folder", &self.scope.working_folder)
+            .field(
+                "trigger_input",
+                &self.trigger.as_ref().map(|trigger| &trigger.input_ref),
+            )
+            .field("started_sequence", &self.started_sequence)
+            .finish_non_exhaustive()
+    }
+}
+
 // The project `session_id` works in; `None` for a chat or a session not bound to a project yet.
 #[cfg_attr(
     not(test),
@@ -826,3 +825,6 @@ fn read_session_project(
             optional_text_column(row, 0, |text| ProjectId::new(&text))
         })
 }
+
+#[cfg(test)]
+mod tests;

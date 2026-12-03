@@ -118,24 +118,6 @@ pub(crate) enum WorkflowKeptValueError {
 #[error("{} artifacts of dropped kept values could not be deleted", .0.len())]
 pub(crate) struct KeptArtifactsLeftBehind(pub(crate) Vec<(ArtifactId, PortError)>);
 
-impl From<WorkflowKeptValueError> for HandlerError {
-    /// A workflow not in the library answers its not-found refusal; any other failure is a fault in
-    /// the daemon.
-    fn from(error: WorkflowKeptValueError) -> Self {
-        match error {
-            WorkflowKeptValueError::NotFound(not_found) => Self::Refused(not_found.into()),
-            fault @ (WorkflowKeptValueError::Write(_)
-            | WorkflowKeptValueError::Database(_)
-            | WorkflowKeptValueError::Pool(_)
-            | WorkflowKeptValueError::Payload(_)
-            | WorkflowKeptValueError::PayloadItem(_)
-            | WorkflowKeptValueError::ArtifactsLeftBehind { .. }) => {
-                Self::Internal(Box::new(fault))
-            }
-        }
-    }
-}
-
 /// The statements of a write that drops kept values: the read of the artifacts the dropped values
 /// name, first, then the statements that drop them.
 #[derive(Debug)]
@@ -153,6 +135,21 @@ pub(crate) struct KeptValueWrite {
 pub(crate) struct KeptArtifactReads {
     dropped_reads: Vec<usize>,
     kept_artifacts: Vec<(usize, ArtifactId)>,
+}
+
+/// Reads and clears a workflow's kept values, reading through the daemon's read pool, writing
+/// through its writer and resolving a value kept as an artifact through the payload store.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the workflow.keptValue.clear handler and the engine's run start"
+    )
+)]
+pub(crate) struct WorkflowKeptValueStore {
+    pool: Arc<DatabaseReadPool>,
+    writer: Arc<DatabaseWriter>,
+    payloads: Arc<dyn StepPayloadArtifacts>,
 }
 
 impl KeptArtifactReads {
@@ -316,21 +313,6 @@ pub(crate) fn kept_value_statements<'value>(
     })
 }
 
-/// Reads and clears a workflow's kept values, reading through the daemon's read pool, writing
-/// through its writer and resolving a value kept as an artifact through the payload store.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the workflow.keptValue.clear handler and the engine's run start"
-    )
-)]
-pub(crate) struct WorkflowKeptValueStore {
-    pool: Arc<DatabaseReadPool>,
-    writer: Arc<DatabaseWriter>,
-    payloads: Arc<dyn StepPayloadArtifacts>,
-}
-
 #[cfg_attr(
     not(test),
     expect(
@@ -461,6 +443,23 @@ fn read_kept_values(
         },
     )?;
     rows.collect()
+}
+impl From<WorkflowKeptValueError> for HandlerError {
+    /// A workflow not in the library answers its not-found refusal; any other failure is a fault in
+    /// the daemon.
+    fn from(error: WorkflowKeptValueError) -> Self {
+        match error {
+            WorkflowKeptValueError::NotFound(not_found) => Self::Refused(not_found.into()),
+            fault @ (WorkflowKeptValueError::Write(_)
+            | WorkflowKeptValueError::Database(_)
+            | WorkflowKeptValueError::Pool(_)
+            | WorkflowKeptValueError::Payload(_)
+            | WorkflowKeptValueError::PayloadItem(_)
+            | WorkflowKeptValueError::ArtifactsLeftBehind { .. }) => {
+                Self::Internal(Box::new(fault))
+            }
+        }
+    }
 }
 
 #[cfg(test)]

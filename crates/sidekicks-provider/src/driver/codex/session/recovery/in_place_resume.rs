@@ -86,10 +86,16 @@ pub(crate) struct CodexHelperReopenWaits {
     loaded_on_by_thread_id: HashMap<String, Option<Arc<CodexService>>>,
 }
 
-impl Drop for CodexHelperReopenWaits {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
+// One helper whose child run is bound: its conversation, its child run and the run beneath which
+// it runs.
+#[expect(
+    clippy::struct_field_names,
+    reason = "each member is an id, named for what it identifies"
+)]
+struct BoundHelper {
+    thread_id: String,
+    run_id: RunId,
+    parent_run_id: RunId,
 }
 
 /// Ends the waits an earlier move left on `record` and answers each helper they had not reopened
@@ -172,16 +178,44 @@ pub(crate) async fn resume_codex_session_in_place(
     (resumed.outcome, routed)
 }
 
-// One helper whose child run is bound: its conversation, its child run and the run beneath which
-// it runs.
-#[expect(
-    clippy::struct_field_names,
-    reason = "each member is an id, named for what it identifies"
-)]
-struct BoundHelper {
-    thread_id: String,
-    run_id: RunId,
-    parent_run_id: RunId,
+/// Reopens the helper `thread_id` on the session's connection, a move's unload wait over, where
+/// the session still runs on the service `service_id` the move reopens it on, the record still
+/// waits to reopen it and still binds its child run, and routes its owed end where its newest
+/// turn is over. A refused reopen is logged. Answers the frames the end produced.
+pub(crate) async fn reopen_released_codex_helper(
+    task: &mut CodexSessionTask<'_>,
+    dependencies: &CodexSessionCallDependencies,
+    thread_id: &str,
+    service_id: CodexServiceId,
+) -> CodexRoutedFrames {
+    // The session moved on to another service, or a later move took the wait over.
+    if task.record.service.id() != service_id
+        || task
+            .record
+            .helper_reopen_waits
+            .loaded_on_by_thread_id
+            .remove(thread_id)
+            .is_none()
+    {
+        return CodexRoutedFrames::default();
+    }
+    let Some(helper) = list_bound_codex_helpers(task)
+        .into_iter()
+        .find(|helper| helper.thread_id == thread_id)
+    else {
+        // Its child run ended while its unload was waited for.
+        return CodexRoutedFrames::default();
+    };
+    let Some(connection) = read_session_connection(task) else {
+        return CodexRoutedFrames::default();
+    };
+    reopen_bound_codex_helper(task, dependencies, &connection, &helper).await
+}
+
+impl Drop for CodexHelperReopenWaits {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 // The helpers whose child runs the record still binds, parents first.
@@ -310,40 +344,6 @@ fn reopen_released_codex_helpers(
         });
     }
     task.record.helper_reopen_waits = waits;
-}
-
-/// Reopens the helper `thread_id` on the session's connection, a move's unload wait over, where
-/// the session still runs on the service `service_id` the move reopens it on, the record still
-/// waits to reopen it and still binds its child run, and routes its owed end where its newest
-/// turn is over. A refused reopen is logged. Answers the frames the end produced.
-pub(crate) async fn reopen_released_codex_helper(
-    task: &mut CodexSessionTask<'_>,
-    dependencies: &CodexSessionCallDependencies,
-    thread_id: &str,
-    service_id: CodexServiceId,
-) -> CodexRoutedFrames {
-    // The session moved on to another service, or a later move took the wait over.
-    if task.record.service.id() != service_id
-        || task
-            .record
-            .helper_reopen_waits
-            .loaded_on_by_thread_id
-            .remove(thread_id)
-            .is_none()
-    {
-        return CodexRoutedFrames::default();
-    }
-    let Some(helper) = list_bound_codex_helpers(task)
-        .into_iter()
-        .find(|helper| helper.thread_id == thread_id)
-    else {
-        // Its child run ended while its unload was waited for.
-        return CodexRoutedFrames::default();
-    };
-    let Some(connection) = read_session_connection(task) else {
-        return CodexRoutedFrames::default();
-    };
-    reopen_bound_codex_helper(task, dependencies, &connection, &helper).await
 }
 
 // Reopens one bound helper on `connection`, registered on the session's service, and routes its

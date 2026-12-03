@@ -17,69 +17,6 @@ use super::{
     item_ids, set_run_state, settle, stored_item,
 };
 use crate::delivery::interrupt::InterruptEndWrites;
-/// A run with three messages waiting: the first two handed to the provider, the third not.
-async fn interrupted_fixture() -> (Fixture, [QueueItemRecord; 3]) {
-    let mut driver = driver_handing(HANDS_AT_ONCE);
-    count_steers(&mut driver);
-    let fixture = fixture(driver).await;
-    let given_back = insert_item(&fixture).await;
-    let still_handed = insert_item(&fixture).await;
-    hand(&fixture).await;
-    settle(&fixture).await;
-    let unhanded = insert_item(&fixture).await;
-    (fixture, [given_back, still_handed, unhanded])
-}
-
-/// The interrupt's end writes for `pending` and `deliver_first`, the provider giving back
-/// `canceled`, on the session's chain.
-async fn end_writes(
-    fixture: &Fixture,
-    pending: InterruptPendingChoice,
-    deliver_first: Option<QueueItemId>,
-    canceled: &[QueueItemId],
-) -> InterruptEndWrites {
-    timeout(
-        WAIT,
-        fixture.delivery.run_between_hands(
-            fixture.session_id,
-            fixture
-                .delivery
-                .interrupt_end_writes(fixture.run_id, pending, deliver_first, canceled),
-        ),
-    )
-    .await
-    .expect("the chain gives the end its turn")
-    .expect("the end's writes are built")
-}
-
-/// The first message given back with an id the provider was never handed.
-fn given_back_with_an_unknown_id(given_back: &QueueItemRecord) -> [QueueItemId; 2] {
-    let unknown = QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id");
-    [given_back.id, unknown]
-}
-
-/// Commits `writes` as the run's end commits them: the item events, then the last one carrying
-/// the row moves.
-async fn commit(fixture: &Fixture, mut writes: InterruptEndWrites) {
-    let draft = writes
-        .preceding_events
-        .pop()
-        .expect("each cancel carries its event");
-    SessionEventAppender::new(
-        Arc::clone(&fixture.log.service),
-        SESSION_EVENT_VERSION.clone(),
-    )
-    .append(
-        draft,
-        SessionEventLinkage {
-            transactional_prelude: writes.statements,
-            preceding_events: writes.preceding_events,
-            ..SessionEventLinkage::default()
-        },
-    )
-    .await
-    .expect("the end's writes commit");
-}
 
 // `returnToDraft`: the writes, committed as the run's end commits them, cancel the message given
 // back and the one never handed; the one the provider still holds stays waiting and handed.
@@ -165,4 +102,67 @@ async fn an_interrupt_of_a_starting_run_takes_its_opening_with_the_rest() {
     let writes = end_writes(&fixture, InterruptPendingChoice::ReturnToDraft, None, &[]).await;
 
     assert_eq!(item_ids(&writes.changed), vec![opening.id]);
+}
+/// A run with three messages waiting: the first two handed to the provider, the third not.
+async fn interrupted_fixture() -> (Fixture, [QueueItemRecord; 3]) {
+    let mut driver = driver_handing(HANDS_AT_ONCE);
+    count_steers(&mut driver);
+    let fixture = fixture(driver).await;
+    let given_back = insert_item(&fixture).await;
+    let still_handed = insert_item(&fixture).await;
+    hand(&fixture).await;
+    settle(&fixture).await;
+    let unhanded = insert_item(&fixture).await;
+    (fixture, [given_back, still_handed, unhanded])
+}
+
+/// The interrupt's end writes for `pending` and `deliver_first`, the provider giving back
+/// `canceled`, on the session's chain.
+async fn end_writes(
+    fixture: &Fixture,
+    pending: InterruptPendingChoice,
+    deliver_first: Option<QueueItemId>,
+    canceled: &[QueueItemId],
+) -> InterruptEndWrites {
+    timeout(
+        WAIT,
+        fixture.delivery.run_between_hands(
+            fixture.session_id,
+            fixture
+                .delivery
+                .interrupt_end_writes(fixture.run_id, pending, deliver_first, canceled),
+        ),
+    )
+    .await
+    .expect("the chain gives the end its turn")
+    .expect("the end's writes are built")
+}
+
+/// The first message given back with an id the provider was never handed.
+fn given_back_with_an_unknown_id(given_back: &QueueItemRecord) -> [QueueItemId; 2] {
+    let unknown = QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id");
+    [given_back.id, unknown]
+}
+
+/// Commits `writes` as the run's end commits them: the item events, then the last one carrying
+/// the row moves.
+async fn commit(fixture: &Fixture, mut writes: InterruptEndWrites) {
+    let draft = writes
+        .preceding_events
+        .pop()
+        .expect("each cancel carries its event");
+    SessionEventAppender::new(
+        Arc::clone(&fixture.log.service),
+        SESSION_EVENT_VERSION.clone(),
+    )
+    .append(
+        draft,
+        SessionEventLinkage {
+            transactional_prelude: writes.statements,
+            preceding_events: writes.preceding_events,
+            ..SessionEventLinkage::default()
+        },
+    )
+    .await
+    .expect("the end's writes commit");
 }

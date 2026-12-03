@@ -37,6 +37,36 @@ pub trait MachineWakeHelper: Send + Sync {
     fn status(&self) -> BoxFuture<'_, Result<WakeHelperStatus, WakeHelperError>>;
 }
 
+/// The system's wake helper, installed from the helper program the service ships beside it.
+pub struct SystemWakeHelper {
+    helper: WakeHelper,
+    spawner: Spawner,
+    helper_program: PathBuf,
+}
+
+/// One call a test's wake helper took.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeHelperCall {
+    /// A wake booked for this time.
+    Book(SystemTime),
+    /// The wake booked for this time canceled.
+    Cancel(SystemTime),
+    /// The helper installed.
+    Install,
+    /// The helper removed.
+    Uninstall,
+}
+
+/// A wake helper for tests: it records each call, books and cancels every wake, answers the
+/// status it is set to, and installs unless told to refuse.
+#[cfg(any(test, feature = "test-support"))]
+pub struct ScriptedWakeHelper {
+    calls: std::sync::Mutex<Vec<WakeHelperCall>>,
+    status: std::sync::Mutex<WakeHelperStatus>,
+    is_install_refused: std::sync::atomic::AtomicBool,
+}
+
 /// The helper's status as the wire reads it.
 pub fn wake_helper_state(status: WakeHelperStatus) -> ProviderWakeHelperState {
     match status {
@@ -55,13 +85,6 @@ pub fn wake_helper_not_installed(error: &WakeHelperError) -> ProviderWakeHelperS
         )
         .expect("an error's words are neither blank nor hold a NUL"),
     }
-}
-
-/// The system's wake helper, installed from the helper program the service ships beside it.
-pub struct SystemWakeHelper {
-    helper: WakeHelper,
-    spawner: Spawner,
-    helper_program: PathBuf,
 }
 
 impl SystemWakeHelper {
@@ -105,29 +128,6 @@ impl MachineWakeHelper for SystemWakeHelper {
         }
         .boxed()
     }
-}
-
-/// One call a test's wake helper took.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WakeHelperCall {
-    /// A wake booked for this time.
-    Book(SystemTime),
-    /// The wake booked for this time canceled.
-    Cancel(SystemTime),
-    /// The helper installed.
-    Install,
-    /// The helper removed.
-    Uninstall,
-}
-
-/// A wake helper for tests: it records each call, books and cancels every wake, answers the
-/// status it is set to, and installs unless told to refuse.
-#[cfg(any(test, feature = "test-support"))]
-pub struct ScriptedWakeHelper {
-    calls: std::sync::Mutex<Vec<WakeHelperCall>>,
-    status: std::sync::Mutex<WakeHelperStatus>,
-    is_install_refused: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(any(test, feature = "test-support"))]

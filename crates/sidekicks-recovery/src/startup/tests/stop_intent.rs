@@ -57,52 +57,6 @@ enum Case {
     KeptTurnCutAtStop,
 }
 
-// The intent's names, written as the pass writes them: whole, then named.
-async fn write_names(intent: &StopIntentFile, sessions: BTreeSet<SessionId>) {
-    intent.write_whole().await.expect("the Stop writes");
-    intent
-        .name_sessions(&StopIntent::Whole, sessions)
-        .await
-        .expect("the names are written");
-}
-
-// The pass's run of `fixture`, waited out.
-async fn run_pass(fixture: &PassFixture, stop: &CancellationToken) {
-    tokio::time::timeout(
-        SETTLE_WAIT,
-        fixture.pass(Arc::clone(&fixture.status)).run(stop),
-    )
-    .await
-    .expect("the pass ends");
-}
-
-// The words `session_id`'s draft holds, `None` with no draft row.
-fn draft_text(fixture: &PassFixture, session_id: SessionId) -> Option<String> {
-    fixture
-        .store
-        .database
-        .reader()
-        .query_row(
-            "SELECT text FROM session_drafts WHERE session_id = ?1",
-            [session_id.text().as_str()],
-            |row| row.get(0),
-        )
-        .optional()
-        .expect("the draft reads")
-}
-
-// Asserts `run_id` in `session_id` ended `interrupted` by the person's Stop of the service.
-fn assert_ended_by_the_stop(fixture: &PassFixture, session_id: SessionId, run_id: RunId) {
-    assert_eq!(
-        stored_run_state(&fixture.store.database, &run_id).0,
-        "interrupted"
-    );
-    assert_eq!(
-        fixture.run_trigger(session_id, run_id).as_deref(),
-        Some("daemonStop")
-    );
-}
-
 // A pass under the stop intent ends each named session's runs as the person's Stop ends them and
 // opens none of them, ends their kept turns for the stop, puts a queued message's words back in
 // the draft, and drops each name only once its settle has committed; with no intent a crash's
@@ -557,5 +511,51 @@ async fn a_pass_under_the_stop_intent_admits_the_messages_the_provider_took() {
     assert_eq!(
         draft_text(&fixture, session_id).as_deref(),
         Some("Look again")
+    );
+}
+
+// The intent's names, written as the pass writes them: whole, then named.
+async fn write_names(intent: &StopIntentFile, sessions: BTreeSet<SessionId>) {
+    intent.write_whole().await.expect("the Stop writes");
+    intent
+        .name_sessions(&StopIntent::Whole, sessions)
+        .await
+        .expect("the names are written");
+}
+
+// The pass's run of `fixture`, waited out.
+async fn run_pass(fixture: &PassFixture, stop: &CancellationToken) {
+    tokio::time::timeout(
+        SETTLE_WAIT,
+        fixture.pass(Arc::clone(&fixture.status)).run(stop),
+    )
+    .await
+    .expect("the pass ends");
+}
+
+// The words `session_id`'s draft holds, `None` with no draft row.
+fn draft_text(fixture: &PassFixture, session_id: SessionId) -> Option<String> {
+    fixture
+        .store
+        .database
+        .reader()
+        .query_row(
+            "SELECT text FROM session_drafts WHERE session_id = ?1",
+            [session_id.text().as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("the draft reads")
+}
+
+// Asserts `run_id` in `session_id` ended `interrupted` by the person's Stop of the service.
+fn assert_ended_by_the_stop(fixture: &PassFixture, session_id: SessionId, run_id: RunId) {
+    assert_eq!(
+        stored_run_state(&fixture.store.database, &run_id).0,
+        "interrupted"
+    );
+    assert_eq!(
+        fixture.run_trigger(session_id, run_id).as_deref(),
+        Some("daemonStop")
     );
 }

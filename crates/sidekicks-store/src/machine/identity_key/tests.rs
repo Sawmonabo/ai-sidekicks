@@ -49,131 +49,6 @@ struct Fixture {
     writer: Arc<DatabaseWriter>,
 }
 
-impl Fixture {
-    async fn new(pins: (Option<Vec<u8>>, Option<Vec<u8>>)) -> Self {
-        let database = TestDatabase::new(schema_parts());
-        let writer = DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-            .await
-            .expect("the writer opens its database");
-        let machine = LocalMachine {
-            machine_id: machine_id(),
-            owner_user_id: UserId::try_from(mint_uuid_v7()).expect("a minted UUID is a user id"),
-            name: "desk".to_owned(),
-        };
-        database
-            .reader()
-            .execute(
-                "INSERT INTO local_machine (singleton, machine_id, owner_user_id, name, minted_at,
-                   identity_public_key, channel_public_key)
-                 VALUES (1, ?1, ?2, 'desk', '2026-10-27T00:00:00.000Z', ?3, ?4)",
-                params![
-                    machine.machine_id.as_str(),
-                    machine.owner_user_id.to_string(),
-                    pins.0,
-                    pins.1
-                ],
-            )
-            .expect("the test stores this machine's row");
-        let (keychain_folder, _platform_store, keychain) =
-            test_keychain(KeychainService::MachineKeys);
-        Self {
-            reads: Arc::new(DatabaseReadPool::new(database.path(), 0)),
-            database,
-            _keychain_folder: keychain_folder,
-            machine,
-            keychain: Arc::new(CountingKeychain::new(keychain)),
-            writer: Arc::new(writer),
-        }
-    }
-
-    fn identity_account(&self) -> String {
-        format!("identity-{}", self.machine.machine_id.as_str())
-    }
-
-    fn channel_account(&self) -> String {
-        format!("channel-{}", self.machine.machine_id.as_str())
-    }
-
-    fn identity(&self) -> Arc<MachineIdentity> {
-        MachineIdentity::with_keychain(
-            &self.machine,
-            Arc::clone(&self.keychain) as Arc<dyn SecretKeychain>,
-            Arc::clone(&self.reads),
-            Arc::clone(&self.writer),
-        )
-    }
-
-    // Files `text` under `account` past the counting keychain, so no write is counted.
-    async fn file(&self, account: String, text: String) {
-        self.keychain
-            .inner()
-            .write(&account, &SecretString::from(text))
-            .await
-            .expect("the test keychain files the item");
-    }
-
-    // The item under `account`, read past the counting keychain.
-    async fn item(&self, account: String) -> Option<String> {
-        self.keychain
-            .inner()
-            .read(&account)
-            .await
-            .expect("the test keychain reads the item")
-            .map(|item| item.expose_secret().to_owned())
-    }
-
-    async fn items(&self) -> (Option<String>, Option<String>) {
-        (
-            self.item(self.identity_account()).await,
-            self.item(self.channel_account()).await,
-        )
-    }
-
-    fn pins(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-        self.database
-            .reader()
-            .query_row(
-                "SELECT identity_public_key, channel_public_key FROM local_machine",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("the test reads the pins")
-    }
-}
-
-fn machine_id() -> MachineId {
-    MachineId::new(mint_uuid_v7().to_string()).expect("a minted UUID is a machine id")
-}
-
-fn hex(seed: &[u8; SEED_LENGTH]) -> String {
-    base16ct::lower::encode_string(seed)
-}
-
-// The public halves the two seeds make.
-fn public_halves(
-    identity: &[u8; SEED_LENGTH],
-    channel: &[u8; SEED_LENGTH],
-) -> ([u8; 32], [u8; 32]) {
-    (
-        SigningKey::from_seed(identity).public_half(),
-        StaticSecret::from_seed(channel).public_half(),
-    )
-}
-
-// The pins `keys` set.
-fn pins_of(keys: &MachinePublicKeys) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-    let MachineIdentityKey::Ed25519 {
-        public_key: identity,
-    } = &keys.identity_key;
-    let ChannelPublicKey::X25519 {
-        public_key: channel,
-    } = &keys.channel_key;
-    (
-        Some(identity.as_bytes().to_vec()),
-        Some(channel.as_bytes().to_vec()),
-    )
-}
-
 /// The pins before the first read.
 #[derive(Clone, Copy, Debug)]
 enum Pins {
@@ -192,17 +67,6 @@ enum Items {
     Zeros,
 }
 
-impl Items {
-    fn text(self, seed: &[u8; SEED_LENGTH]) -> Option<String> {
-        match self {
-            Self::Absent => None,
-            Self::Keys => Some(hex(seed)),
-            Self::ShortHex => Some(hex(seed)[..62].to_owned()),
-            Self::Zeros => Some("0".repeat(64)),
-        }
-    }
-}
-
 /// What the read finds.
 #[derive(Clone, Copy, Debug)]
 enum Expected {
@@ -210,6 +74,19 @@ enum Expected {
     Adopted,
     Held,
     Refused(DaemonMachineKeyState, Option<DaemonMachineKeyCause>),
+}
+/// What the channel item holds while the identity item matches its pin.
+#[derive(Clone, Copy, Debug)]
+enum ChannelItem {
+    Absent,
+    OtherKey,
+}
+
+/// Where a registration names a machine.
+#[derive(Clone, Copy, Debug)]
+enum Registration {
+    ThisMachine,
+    AnotherMachine,
 }
 
 /// One read over each row of the pin-and-item table, read again once the first read ended: each
@@ -430,13 +307,6 @@ async fn a_status_read_after_the_stop_starts_no_read() {
     assert_eq!(fixture.keychain.writes(), 1);
 }
 
-/// What the channel item holds while the identity item matches its pin.
-#[derive(Clone, Copy, Debug)]
-enum ChannelItem {
-    Absent,
-    OtherKey,
-}
-
 /// A channel key lost or changed alone refuses the pair, the channel and the status member, while
 /// the identity key still signs, and nothing is written. Killed by the channel key read against no
 /// pin, and by a signature that needs both keys.
@@ -539,13 +409,6 @@ async fn a_relink_stopped_before_its_pins_is_finished_by_the_next_read() {
     assert_eq!(fixture.pins(), pins_of(&second));
 }
 
-/// Where a registration names a machine.
-#[derive(Clone, Copy, Debug)]
-enum Registration {
-    ThisMachine,
-    AnotherMachine,
-}
-
 /// A sign-in mints both keys again only while this machine has no registration. Killed by the
 /// registration read dropped, and by one that ignores the machine id.
 #[rstest]
@@ -589,5 +452,141 @@ async fn a_sign_in_mints_again_only_while_unregistered(
         ));
         assert_eq!(now, first);
         assert_eq!(identity.machine_key().await, None);
+    }
+}
+
+impl Fixture {
+    async fn new(pins: (Option<Vec<u8>>, Option<Vec<u8>>)) -> Self {
+        let database = TestDatabase::new(schema_parts());
+        let writer = DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
+            .await
+            .expect("the writer opens its database");
+        let machine = LocalMachine {
+            machine_id: machine_id(),
+            owner_user_id: UserId::try_from(mint_uuid_v7()).expect("a minted UUID is a user id"),
+            name: "desk".to_owned(),
+        };
+        database
+            .reader()
+            .execute(
+                "INSERT INTO local_machine (singleton, machine_id, owner_user_id, name, minted_at,
+                   identity_public_key, channel_public_key)
+                 VALUES (1, ?1, ?2, 'desk', '2026-10-27T00:00:00.000Z', ?3, ?4)",
+                params![
+                    machine.machine_id.as_str(),
+                    machine.owner_user_id.to_string(),
+                    pins.0,
+                    pins.1
+                ],
+            )
+            .expect("the test stores this machine's row");
+        let (keychain_folder, _platform_store, keychain) =
+            test_keychain(KeychainService::MachineKeys);
+        Self {
+            reads: Arc::new(DatabaseReadPool::new(database.path(), 0)),
+            database,
+            _keychain_folder: keychain_folder,
+            machine,
+            keychain: Arc::new(CountingKeychain::new(keychain)),
+            writer: Arc::new(writer),
+        }
+    }
+
+    fn identity_account(&self) -> String {
+        format!("identity-{}", self.machine.machine_id.as_str())
+    }
+
+    fn channel_account(&self) -> String {
+        format!("channel-{}", self.machine.machine_id.as_str())
+    }
+
+    fn identity(&self) -> Arc<MachineIdentity> {
+        MachineIdentity::with_keychain(
+            &self.machine,
+            Arc::clone(&self.keychain) as Arc<dyn SecretKeychain>,
+            Arc::clone(&self.reads),
+            Arc::clone(&self.writer),
+        )
+    }
+
+    // Files `text` under `account` past the counting keychain, so no write is counted.
+    async fn file(&self, account: String, text: String) {
+        self.keychain
+            .inner()
+            .write(&account, &SecretString::from(text))
+            .await
+            .expect("the test keychain files the item");
+    }
+
+    // The item under `account`, read past the counting keychain.
+    async fn item(&self, account: String) -> Option<String> {
+        self.keychain
+            .inner()
+            .read(&account)
+            .await
+            .expect("the test keychain reads the item")
+            .map(|item| item.expose_secret().to_owned())
+    }
+
+    async fn items(&self) -> (Option<String>, Option<String>) {
+        (
+            self.item(self.identity_account()).await,
+            self.item(self.channel_account()).await,
+        )
+    }
+
+    fn pins(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        self.database
+            .reader()
+            .query_row(
+                "SELECT identity_public_key, channel_public_key FROM local_machine",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the test reads the pins")
+    }
+}
+
+fn machine_id() -> MachineId {
+    MachineId::new(mint_uuid_v7().to_string()).expect("a minted UUID is a machine id")
+}
+
+fn hex(seed: &[u8; SEED_LENGTH]) -> String {
+    base16ct::lower::encode_string(seed)
+}
+
+// The public halves the two seeds make.
+fn public_halves(
+    identity: &[u8; SEED_LENGTH],
+    channel: &[u8; SEED_LENGTH],
+) -> ([u8; 32], [u8; 32]) {
+    (
+        SigningKey::from_seed(identity).public_half(),
+        StaticSecret::from_seed(channel).public_half(),
+    )
+}
+
+// The pins `keys` set.
+fn pins_of(keys: &MachinePublicKeys) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let MachineIdentityKey::Ed25519 {
+        public_key: identity,
+    } = &keys.identity_key;
+    let ChannelPublicKey::X25519 {
+        public_key: channel,
+    } = &keys.channel_key;
+    (
+        Some(identity.as_bytes().to_vec()),
+        Some(channel.as_bytes().to_vec()),
+    )
+}
+
+impl Items {
+    fn text(self, seed: &[u8; SEED_LENGTH]) -> Option<String> {
+        match self {
+            Self::Absent => None,
+            Self::Keys => Some(hex(seed)),
+            Self::ShortHex => Some(hex(seed)[..62].to_owned()),
+            Self::Zeros => Some("0".repeat(64)),
+        }
     }
 }

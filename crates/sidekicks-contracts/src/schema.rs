@@ -16,70 +16,55 @@ use crate::typescript::SchemaContract;
 /// The keywords a model's tool listing keeps at its schema's root.
 const LISTED_ROOT_KEYWORDS: [&str; 4] = ["type", "properties", "required", "additionalProperties"];
 
-/// A draft 2020-12 generator for the schemas `contract` describes.
-pub fn generator(contract: SchemaContract) -> SchemaGenerator {
-    settings(contract).into_generator()
+/// The checks built so far, one per received type; bounded by the contract types, and an ordered
+/// map, so making it draws no randomness. Reads share the lock; only a first build writes.
+static RECEIVED_CHECKS: RwLock<BTreeMap<TypeId, Arc<jsonschema::Validator>>> =
+    RwLock::new(BTreeMap::new());
+
+/// Why a schema cannot be cut to its shape: it holds a `$dynamicRef`, which marks members a kept
+/// `unevaluatedProperties` reads, so dropping it would refuse valid input.
+#[derive(Debug, thiserror::Error)]
+#[error("`$dynamicRef` marks members a kept `unevaluatedProperties` reads")]
+pub struct ShapeError;
+
+/// Why a tool listing's schema could not be written.
+#[derive(Debug, thiserror::Error)]
+pub enum ListedSchemaError {
+    /// The type's schema does not serialize.
+    #[error(transparent)]
+    Schema(#[from] serde_json::Error),
+    /// The type refers to itself, so its schema keeps definitions a listing cannot hold.
+    #[error("the schema of {type_name} refers to itself, so it cannot be written in place")]
+    Recursive {
+        /// The type's schema name.
+        type_name: String,
+    },
 }
 
-// The draft 2020-12 settings for the schemas `contract` describes.
-fn settings(contract: SchemaContract) -> SchemaSettings {
-    let settings = SchemaSettings::draft2020_12();
-    let settings = match contract {
-        SchemaContract::Read => settings.for_deserialize(),
-        SchemaContract::Sent => settings.for_serialize(),
-    };
-    settings
-        .with_transform(RecursiveTransform(enum_of_documented_words))
-        .with_transform(RecursiveTransform(discriminate_tagged_arms))
-}
-
-/// Writes a closed set of words whose variants carry docs, which schemars spells as a `oneOf` of
-/// one `const` each, as one `enum`, so a check compares one list instead of trying every arm.
-fn enum_of_documented_words(schema: &mut Schema) {
-    let Some(Value::Array(arms)) = schema.get("oneOf") else {
-        return;
-    };
-    let words: Option<Vec<Value>> = arms
-        .iter()
-        .map(|arm| {
-            let arm = arm.as_object()?;
-            let is_word_only = arm
-                .keys()
-                .all(|key| matches!(key.as_str(), "const" | "type" | "description"));
-            let is_string = arm.get("type").is_none_or(|kind| kind == "string");
-            let word = arm.get("const").filter(|word| word.is_string())?;
-            (is_word_only && is_string).then(|| word.clone())
-        })
-        .collect();
-    let Some(words) = words.filter(|words| !words.is_empty()) else {
-        return;
-    };
-    let object = schema.ensure_object();
-    object.remove("oneOf");
-    object.insert("type".into(), "string".into());
-    object.insert("enum".into(), Value::Array(words));
-}
-
-/// Names the tag of a tagged union written as `oneOf` as its `discriminator`, so Ajv picks the arm
-/// by the tag, unless it names one already. The generator sees no definitions, so a union whose
-/// arms are `$ref`s stays plain. A union whose schema declares members of its own beside it, as an
-/// internally tagged enum held beside another arm's tag does, stays plain too: Ajv's discriminator
-/// counts those members as evaluated only when it picks the first arm, so a closed ancestor would
-/// refuse them under every other.
-fn discriminate_tagged_arms(schema: &mut Schema) {
-    let Some(Value::Array(arms)) = schema.get("oneOf") else {
-        return;
-    };
-    if schema.get("discriminator").is_some() || schema.get("properties").is_some() {
-        return;
-    }
-    let Some(tag) = tagged_union(arms, |arm| arm).map(|union| union.tag) else {
-        return;
-    };
-    let object = schema.ensure_object();
-    object.insert("discriminator".into(), json!({ "propertyName": tag }));
-    // Every arm is an object, and Ajv's strict mode states that beside the discriminator.
-    object.insert("type".into(), "object".into());
+/// Why the check of a received type could not be built.
+#[derive(Debug, thiserror::Error)]
+pub enum ReceivedCheckError {
+    /// The type's schema does not serialize.
+    #[error(transparent)]
+    Schema(#[from] serde_json::Error),
+    /// The type's schema holds a keyword the shape would drop although a kept keyword reads it.
+    #[error("the schema of {type_name} cannot be cut to its shape")]
+    Shape {
+        /// The type's schema name.
+        type_name: String,
+        /// The keyword in the way.
+        #[source]
+        source: ShapeError,
+    },
+    /// The checker refused the type's schema.
+    #[error("the schema of {type_name} does not build a check")]
+    Build {
+        /// The type's schema name.
+        type_name: String,
+        /// The checker's refusal.
+        #[source]
+        source: Box<jsonschema::ValidationError<'static>>,
+    },
 }
 
 /// A union whose arms an object's tag tells apart: the tag's name and each arm's word, in arm
@@ -89,56 +74,9 @@ struct TaggedUnion<'schema> {
     words: Vec<&'schema str>,
 }
 
-/// The tag of a union whose every arm, as `resolve` reads it, states `type: "object"`, requires
-/// one shared member and fixes it to a string of its own; `None` for any other union. Ajv compiles
-/// a discriminator only over such a tag, and the received shape checks only the arm it selects.
-fn tagged_union<'schema>(
-    arms: &'schema [Value],
-    resolve: impl Fn(&'schema Value) -> &'schema Value,
-) -> Option<TaggedUnion<'schema>> {
-    let constant_members_of = |arm: &'schema Value| -> Option<Vec<&'schema str>> {
-        if arm.get("type").and_then(Value::as_str) != Some("object") {
-            return None;
-        }
-        let required = arm.get("required")?.as_array()?;
-        let properties = arm.get("properties")?.as_object()?;
-        Some(
-            required
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|member| {
-                    properties
-                        .get(*member)
-                        .is_some_and(|property| property.get("const").is_some())
-                })
-                .collect(),
-        )
-    };
-    let mut shared = constant_members_of(resolve(arms.first()?))?;
-    for arm in arms.iter().skip(1) {
-        let members = constant_members_of(resolve(arm))?;
-        shared.retain(|tag| members.contains(tag));
-    }
-    let [tag] = shared.as_slice() else {
-        return None;
-    };
-    let words: Vec<&str> = arms
-        .iter()
-        .map(|arm| {
-            resolve(arm)
-                .get("properties")?
-                .get(*tag)?
-                .get("const")?
-                .as_str()
-        })
-        .collect::<Option<_>>()?;
-    let mut distinct = words.clone();
-    distinct.sort_unstable();
-    distinct.dedup();
-    (distinct.len() == words.len()).then(|| TaggedUnion {
-        tag: (*tag).to_owned(),
-        words,
-    })
+/// A draft 2020-12 generator for the schemas `contract` describes.
+pub fn generator(contract: SchemaContract) -> SchemaGenerator {
+    settings(contract).into_generator()
 }
 
 /// `T`'s schema as a reader accepts it, with its definitions, closed by
@@ -182,51 +120,6 @@ pub fn listed_schema_for<T: JsonSchema>() -> Result<Value, ListedSchemaError> {
     }
     Ok(schema)
 }
-
-/// Why a tool listing's schema could not be written.
-#[derive(Debug, thiserror::Error)]
-pub enum ListedSchemaError {
-    /// The type's schema does not serialize.
-    #[error(transparent)]
-    Schema(#[from] serde_json::Error),
-    /// The type refers to itself, so its schema keeps definitions a listing cannot hold.
-    #[error("the schema of {type_name} refers to itself, so it cannot be written in place")]
-    Recursive {
-        /// The type's schema name.
-        type_name: String,
-    },
-}
-
-/// Why the check of a received type could not be built.
-#[derive(Debug, thiserror::Error)]
-pub enum ReceivedCheckError {
-    /// The type's schema does not serialize.
-    #[error(transparent)]
-    Schema(#[from] serde_json::Error),
-    /// The type's schema holds a keyword the shape would drop although a kept keyword reads it.
-    #[error("the schema of {type_name} cannot be cut to its shape")]
-    Shape {
-        /// The type's schema name.
-        type_name: String,
-        /// The keyword in the way.
-        #[source]
-        source: ShapeError,
-    },
-    /// The checker refused the type's schema.
-    #[error("the schema of {type_name} does not build a check")]
-    Build {
-        /// The type's schema name.
-        type_name: String,
-        /// The checker's refusal.
-        #[source]
-        source: Box<jsonschema::ValidationError<'static>>,
-    },
-}
-
-/// The checks built so far, one per received type; bounded by the contract types, and an ordered
-/// map, so making it draws no randomness. Reads share the lock; only a first build writes.
-static RECEIVED_CHECKS: RwLock<BTreeMap<TypeId, Arc<jsonschema::Validator>>> =
-    RwLock::new(BTreeMap::new());
 
 /// The check a received `T` passes before serde reads it: [`received_schema_for`] compiled on
 /// first use and held for the process's life, the first one built kept when two race. Fails where
@@ -293,12 +186,6 @@ pub(crate) fn required_member(member: &str) -> Value {
 pub fn close_composite_objects(schema: &mut Value) {
     close(schema, false);
 }
-
-/// Why a schema cannot be cut to its shape: it holds a `$dynamicRef`, which marks members a kept
-/// `unevaluatedProperties` reads, so dropping it would refuse valid input.
-#[derive(Debug, thiserror::Error)]
-#[error("`$dynamicRef` marks members a kept `unevaluatedProperties` reads")]
-pub struct ShapeError;
 
 /// The shape of a closed schema, the part of it that says which members and which JSON kinds a
 /// message holds, which the receiving side checks before serde reads it; garde holds every other
@@ -549,4 +436,116 @@ fn close(schema: &mut Value, is_inside_closed: bool) {
             close(item, false);
         }
     }
+}
+// The draft 2020-12 settings for the schemas `contract` describes.
+fn settings(contract: SchemaContract) -> SchemaSettings {
+    let settings = SchemaSettings::draft2020_12();
+    let settings = match contract {
+        SchemaContract::Read => settings.for_deserialize(),
+        SchemaContract::Sent => settings.for_serialize(),
+    };
+    settings
+        .with_transform(RecursiveTransform(enum_of_documented_words))
+        .with_transform(RecursiveTransform(discriminate_tagged_arms))
+}
+
+/// Writes a closed set of words whose variants carry docs, which schemars spells as a `oneOf` of
+/// one `const` each, as one `enum`, so a check compares one list instead of trying every arm.
+fn enum_of_documented_words(schema: &mut Schema) {
+    let Some(Value::Array(arms)) = schema.get("oneOf") else {
+        return;
+    };
+    let words: Option<Vec<Value>> = arms
+        .iter()
+        .map(|arm| {
+            let arm = arm.as_object()?;
+            let is_word_only = arm
+                .keys()
+                .all(|key| matches!(key.as_str(), "const" | "type" | "description"));
+            let is_string = arm.get("type").is_none_or(|kind| kind == "string");
+            let word = arm.get("const").filter(|word| word.is_string())?;
+            (is_word_only && is_string).then(|| word.clone())
+        })
+        .collect();
+    let Some(words) = words.filter(|words| !words.is_empty()) else {
+        return;
+    };
+    let object = schema.ensure_object();
+    object.remove("oneOf");
+    object.insert("type".into(), "string".into());
+    object.insert("enum".into(), Value::Array(words));
+}
+
+/// Names the tag of a tagged union written as `oneOf` as its `discriminator`, so Ajv picks the arm
+/// by the tag, unless it names one already. The generator sees no definitions, so a union whose
+/// arms are `$ref`s stays plain. A union whose schema declares members of its own beside it, as an
+/// internally tagged enum held beside another arm's tag does, stays plain too: Ajv's discriminator
+/// counts those members as evaluated only when it picks the first arm, so a closed ancestor would
+/// refuse them under every other.
+fn discriminate_tagged_arms(schema: &mut Schema) {
+    let Some(Value::Array(arms)) = schema.get("oneOf") else {
+        return;
+    };
+    if schema.get("discriminator").is_some() || schema.get("properties").is_some() {
+        return;
+    }
+    let Some(tag) = tagged_union(arms, |arm| arm).map(|union| union.tag) else {
+        return;
+    };
+    let object = schema.ensure_object();
+    object.insert("discriminator".into(), json!({ "propertyName": tag }));
+    // Every arm is an object, and Ajv's strict mode states that beside the discriminator.
+    object.insert("type".into(), "object".into());
+}
+
+/// The tag of a union whose every arm, as `resolve` reads it, states `type: "object"`, requires
+/// one shared member and fixes it to a string of its own; `None` for any other union. Ajv compiles
+/// a discriminator only over such a tag, and the received shape checks only the arm it selects.
+fn tagged_union<'schema>(
+    arms: &'schema [Value],
+    resolve: impl Fn(&'schema Value) -> &'schema Value,
+) -> Option<TaggedUnion<'schema>> {
+    let constant_members_of = |arm: &'schema Value| -> Option<Vec<&'schema str>> {
+        if arm.get("type").and_then(Value::as_str) != Some("object") {
+            return None;
+        }
+        let required = arm.get("required")?.as_array()?;
+        let properties = arm.get("properties")?.as_object()?;
+        Some(
+            required
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|member| {
+                    properties
+                        .get(*member)
+                        .is_some_and(|property| property.get("const").is_some())
+                })
+                .collect(),
+        )
+    };
+    let mut shared = constant_members_of(resolve(arms.first()?))?;
+    for arm in arms.iter().skip(1) {
+        let members = constant_members_of(resolve(arm))?;
+        shared.retain(|tag| members.contains(tag));
+    }
+    let [tag] = shared.as_slice() else {
+        return None;
+    };
+    let words: Vec<&str> = arms
+        .iter()
+        .map(|arm| {
+            resolve(arm)
+                .get("properties")?
+                .get(*tag)?
+                .get("const")?
+                .as_str()
+        })
+        .collect::<Option<_>>()?;
+    let mut distinct = words.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    (distinct.len() == words.len()).then(|| TaggedUnion {
+        tag: (*tag).to_owned(),
+        words,
+    })
 }

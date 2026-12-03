@@ -16,53 +16,6 @@ use crate::client::test_server::{
 };
 use crate::command_receipts::InFlightReceipt;
 
-/// The receipt of a 2025-11-25 task on the tracker at its address, left in flight.
-async fn v1_left_in_flight(fixture: &Fixture) -> InFlightReceipt {
-    let endpoint = McpServerEndpoint::at_address(&tracker_digest());
-    left_in_flight(fixture, Some((McpTaskGeneration::V1, endpoint))).await
-}
-
-/// Resumes `receipt` over `standing` as the restart's sweep does.
-async fn resume(
-    fixture: &Fixture,
-    standing: &McpStandingConnection,
-    receipt: InFlightReceipt,
-    contact: &watch::Sender<McpTaskContact>,
-    cancellation: &CancellationToken,
-) -> McpDispatchedCall {
-    Box::pin(
-        fixture
-            .dispatch
-            .resume(standing, receipt, contact, cancellation),
-    )
-    .await
-    .expect("the receipt is resumed")
-}
-
-/// A 2025-11-25 server's error answer with `code`.
-fn error_reply(code: i64) -> Reply {
-    Reply::Answer(json!({ "error": { "code": code, "message": "not now" } }))
-}
-
-/// The answer to `tasks/result` once the task ended: the result [`text_result`] `tracked`.
-fn tracked_result() -> Reply {
-    Reply::Answer(json!({ "result": text_result("tracked") }))
-}
-
-/// A 2025-11-25 server whose task `task-1` waits on input at every poll, its held `tasks/result`
-/// asking [`task_elicitation`] and never answering, and whose `tasks/cancel` is answered through
-/// `cancel_reply` with how many came before.
-fn waiting_task_server(mut cancel_reply: impl FnMut(usize) -> Reply + Send + 'static) -> Responder {
-    task_server(move |method, earlier| match method {
-        "tasks/get" => v1_status_reply("input_required"),
-        "tasks/result" => Reply::AskThenSilent {
-            request: task_elicitation("first"),
-        },
-        "tasks/cancel" => cancel_reply(earlier),
-        _ => method_not_found(),
-    })
-}
-
 // Mutations: in `resume_task`, skip a 2026-07-28 task's inputs after a restart, or adopt asked
 // keys no watch holds.
 #[tokio::test(start_paused = true)]
@@ -201,4 +154,51 @@ async fn a_failed_restart_cancel_is_owed_no_more_once_the_task_stops_waiting_on_
         fixture.receipts(),
         [address_task_receipt("completed", true)]
     );
+}
+
+/// The receipt of a 2025-11-25 task on the tracker at its address, left in flight.
+async fn v1_left_in_flight(fixture: &Fixture) -> InFlightReceipt {
+    let endpoint = McpServerEndpoint::at_address(&tracker_digest());
+    left_in_flight(fixture, Some((McpTaskGeneration::V1, endpoint))).await
+}
+
+/// Resumes `receipt` over `standing` as the restart's sweep does.
+async fn resume(
+    fixture: &Fixture,
+    standing: &McpStandingConnection,
+    receipt: InFlightReceipt,
+    contact: &watch::Sender<McpTaskContact>,
+    cancellation: &CancellationToken,
+) -> McpDispatchedCall {
+    Box::pin(
+        fixture
+            .dispatch
+            .resume(standing, receipt, contact, cancellation),
+    )
+    .await
+    .expect("the receipt is resumed")
+}
+
+/// A 2025-11-25 server's error answer with `code`.
+fn error_reply(code: i64) -> Reply {
+    Reply::Answer(json!({ "error": { "code": code, "message": "not now" } }))
+}
+
+/// The answer to `tasks/result` once the task ended: the result [`text_result`] `tracked`.
+fn tracked_result() -> Reply {
+    Reply::Answer(json!({ "result": text_result("tracked") }))
+}
+
+/// A 2025-11-25 server whose task `task-1` waits on input at every poll, its held `tasks/result`
+/// asking [`task_elicitation`] and never answering, and whose `tasks/cancel` is answered through
+/// `cancel_reply` with how many came before.
+fn waiting_task_server(mut cancel_reply: impl FnMut(usize) -> Reply + Send + 'static) -> Responder {
+    task_server(move |method, earlier| match method {
+        "tasks/get" => v1_status_reply("input_required"),
+        "tasks/result" => Reply::AskThenSilent {
+            request: task_elicitation("first"),
+        },
+        "tasks/cancel" => cancel_reply(earlier),
+        _ => method_not_found(),
+    })
 }

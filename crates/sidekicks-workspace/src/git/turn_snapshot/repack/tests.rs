@@ -28,55 +28,6 @@ const SETTLED_READ_DELAY: Duration = Duration::from_secs(3);
 // Twice the age past which a leftover is removed.
 const LEFTOVER_AGE: Duration = Duration::from_hours(2);
 
-// The value `count-objects -v` reports for `key` in the git folder `folder`.
-async fn counted(git: &GitRunner, folder: &Path, key: &str) -> u64 {
-    let report = answer_in_git_folder(git, folder, &["count-objects", "-v"], &[]).await;
-    report
-        .lines()
-        .find_map(|line| line.strip_prefix(key)?.strip_prefix(": "))
-        .expect("count-objects reports the key")
-        .parse()
-        .expect("the count is a number")
-}
-
-// Writes `text` to `name` in `repository` and stages it, so its blob is a loose object of the
-// repository that only the index names.
-async fn stage_file(git: &GitRunner, repository: &Path, name: &str, text: &str) {
-    tokio::fs::write(repository.join(name), text)
-        .await
-        .expect("the file is written");
-    write_in(git, repository, &["add", name]).await;
-}
-
-// Expires every reflog entry and prunes every object no ref reaches, now.
-async fn collect_garbage(git: &GitRunner, repository: &Path) {
-    write_in(
-        git,
-        repository,
-        &["reflog", "expire", "--expire=now", "--all"],
-    )
-    .await;
-    write_in(git, repository, &["gc", "--quiet", "--prune=now"]).await;
-}
-
-// A turn-snapshot service and the packing it shares with the test.
-fn service_and_packing(
-    git: &GitRunner,
-    database: &TestDatabase,
-) -> (TurnSnapshotService, Arc<CapturePacking>) {
-    let packing = Arc::new(CapturePacking::new(
-        git.clone(),
-        Arc::new(GitFloorReports::default()),
-    ));
-    let service = service_reading(
-        git.clone(),
-        database,
-        Arc::new(KeyedLock::new()),
-        Arc::clone(&packing),
-    );
-    (service, packing)
-}
-
 // Fails when a capture's borrowed blob is not packed into its capture folder (the gc in the
 // repository then takes it), when packing waits for a HEAD move, when the pack runs without the
 // repository attached or with `--local` or `--incremental`, when the tree form leaves the
@@ -124,51 +75,6 @@ async fn each_turn_snapshot_packs_what_it_borrows_so_a_gc_takes_none_of_it() {
         .await;
         assert_eq!(read, text);
     }
-}
-
-// A repository with a commit under `root` and its capture folder for an owner, the folder holding
-// eleven packs of one blob each, one past the fold's threshold, and no loose object.
-async fn folder_with_eleven_packs(git: &GitRunner, root: &Path) -> (PathBuf, PathBuf) {
-    let (repository, _) = repository_with_a_commit(git, root).await;
-    let common = read_git_common_folder(git, None, &repository, None)
-        .await
-        .expect("the repository's git folder is read");
-    let owner = root.join("owner");
-    let packing = CapturePacking::new(git.clone(), Arc::default());
-    let capture_folder = CaptureFolder::open_or_create(git, None, &packing, &owner, &common)
-        .await
-        .expect("the capture folder is made");
-    let folder = capture_folder.folder().to_path_buf();
-    for index in 0..11 {
-        let blob = git
-            .run(
-                None,
-                GitCall::read([
-                    git_folder_argument(&folder),
-                    "hash-object".into(),
-                    "-w".into(),
-                    "--stdin".into(),
-                ])
-                .with_input(format!("blob {index}\n").into_bytes()),
-            )
-            .await
-            .expect("the blob is written");
-        let pack_base = folder.join("objects").join("pack").join("pack");
-        git.run(
-            None,
-            GitCall::read([
-                git_folder_argument(&folder),
-                "pack-objects".into(),
-                "-q".into(),
-                OsString::from(pack_base),
-            ])
-            .with_input(blob.stdout),
-        )
-        .await
-        .expect("the blob is packed");
-    }
-    answer_in_git_folder(git, &folder, &["prune-packed"], &[]).await;
-    (repository, folder)
 }
 
 // Fails when the fold writes a bitmap (a `pack.writeBitmaps` setting then fails it), writes
@@ -496,4 +402,98 @@ async fn a_sweep_of_a_deleted_repository_answers_its_absence_and_keeps_its_folde
         "the capture folder is kept"
     );
     assert!(!partial.exists(), "the partial folder is removed");
+}
+
+// The value `count-objects -v` reports for `key` in the git folder `folder`.
+async fn counted(git: &GitRunner, folder: &Path, key: &str) -> u64 {
+    let report = answer_in_git_folder(git, folder, &["count-objects", "-v"], &[]).await;
+    report
+        .lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(": "))
+        .expect("count-objects reports the key")
+        .parse()
+        .expect("the count is a number")
+}
+
+// Writes `text` to `name` in `repository` and stages it, so its blob is a loose object of the
+// repository that only the index names.
+async fn stage_file(git: &GitRunner, repository: &Path, name: &str, text: &str) {
+    tokio::fs::write(repository.join(name), text)
+        .await
+        .expect("the file is written");
+    write_in(git, repository, &["add", name]).await;
+}
+
+// Expires every reflog entry and prunes every object no ref reaches, now.
+async fn collect_garbage(git: &GitRunner, repository: &Path) {
+    write_in(
+        git,
+        repository,
+        &["reflog", "expire", "--expire=now", "--all"],
+    )
+    .await;
+    write_in(git, repository, &["gc", "--quiet", "--prune=now"]).await;
+}
+
+// A turn-snapshot service and the packing it shares with the test.
+fn service_and_packing(
+    git: &GitRunner,
+    database: &TestDatabase,
+) -> (TurnSnapshotService, Arc<CapturePacking>) {
+    let packing = Arc::new(CapturePacking::new(
+        git.clone(),
+        Arc::new(GitFloorReports::default()),
+    ));
+    let service = service_reading(
+        git.clone(),
+        database,
+        Arc::new(KeyedLock::new()),
+        Arc::clone(&packing),
+    );
+    (service, packing)
+}
+
+// A repository with a commit under `root` and its capture folder for an owner, the folder holding
+// eleven packs of one blob each, one past the fold's threshold, and no loose object.
+async fn folder_with_eleven_packs(git: &GitRunner, root: &Path) -> (PathBuf, PathBuf) {
+    let (repository, _) = repository_with_a_commit(git, root).await;
+    let common = read_git_common_folder(git, None, &repository, None)
+        .await
+        .expect("the repository's git folder is read");
+    let owner = root.join("owner");
+    let packing = CapturePacking::new(git.clone(), Arc::default());
+    let capture_folder = CaptureFolder::open_or_create(git, None, &packing, &owner, &common)
+        .await
+        .expect("the capture folder is made");
+    let folder = capture_folder.folder().to_path_buf();
+    for index in 0..11 {
+        let blob = git
+            .run(
+                None,
+                GitCall::read([
+                    git_folder_argument(&folder),
+                    "hash-object".into(),
+                    "-w".into(),
+                    "--stdin".into(),
+                ])
+                .with_input(format!("blob {index}\n").into_bytes()),
+            )
+            .await
+            .expect("the blob is written");
+        let pack_base = folder.join("objects").join("pack").join("pack");
+        git.run(
+            None,
+            GitCall::read([
+                git_folder_argument(&folder),
+                "pack-objects".into(),
+                "-q".into(),
+                OsString::from(pack_base),
+            ])
+            .with_input(blob.stdout),
+        )
+        .await
+        .expect("the blob is packed");
+    }
+    answer_in_git_folder(git, &folder, &["prune-packed"], &[]).await;
+    (repository, folder)
 }

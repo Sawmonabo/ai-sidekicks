@@ -43,6 +43,14 @@ pub(crate) enum CodexExecTelemetry {
     },
 }
 
+/// One exec's export: its place in the register and the guard of its token, both dropped with
+/// it, and the responses its records stated.
+pub(crate) struct CodexExecExport {
+    _tag: CodexExportTag,
+    _bearer: TelemetryBearer,
+    responses: CodexExecResponses,
+}
+
 impl CodexExecTelemetry {
     /// The `-c` pairs an exec on a home of `home_kind` starts with: the home's own, then this
     /// telemetry's.
@@ -75,14 +83,6 @@ impl CodexExecTelemetry {
             Self::Printed { .. } => None,
         }
     }
-}
-
-/// One exec's export: its place in the register and the guard of its token, both dropped with
-/// it, and the responses its records stated.
-pub(crate) struct CodexExecExport {
-    _tag: CodexExportTag,
-    _bearer: TelemetryBearer,
-    responses: CodexExecResponses,
 }
 
 impl CodexExecExport {

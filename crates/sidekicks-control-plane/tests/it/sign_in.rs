@@ -21,9 +21,8 @@ const OTHER_HANDLE: &str = "dXNlci10d28";
 const PASSKEY: &str = "cGFzc2tleS1vbmU";
 const OTHER_PASSKEY: &str = "cGFzc2tleS10d28";
 
-fn count(relay: &crate::helpers::Relay, statement: &str) -> i64 {
-    relay.query(statement)[0]["n"].as_i64().expect("a count")
-}
+/// How a proof is spoiled: its claims, then its header, each changed before signing.
+type Spoil = fn(&mut Value, &mut Value);
 
 #[tokio::test]
 async fn two_verifies_of_one_challenge_issue_one_pair() {
@@ -120,9 +119,6 @@ async fn every_failed_passkey_check_answers_alike_and_advances_nothing(
     );
 }
 
-/// How a proof is spoiled: its claims, then its header, each changed before signing.
-type Spoil = fn(&mut Value, &mut Value);
-
 #[rstest]
 #[case::ath_present(|claims: &mut Value, _: &mut Value| claims["ath"] = json!("aGFzaA"))]
 #[case::iat_61_seconds_old(
@@ -205,6 +201,22 @@ async fn a_proof_refuses_a_bad_signature_and_replay_at_the_window_boundary() {
     assert_eq!(refusal["code"], "auth.dpopMismatch");
 }
 
+#[tokio::test]
+async fn a_sign_in_is_checked_against_the_relying_party_and_the_stored_key() {
+    let relay = start_relay();
+    relay.add_user_with_passkey(USER, HANDLE, PASSKEY, 0);
+    let key = DpopKey::generate();
+    let (status, _, signed_in) = sign_in(&relay, &relay.router, &key, PASSKEY, HANDLE, 0).await;
+    assert_eq!(status, StatusCode::OK, "{signed_in}");
+    assert_eq!(signed_in["userId"], USER);
+    let checks = relay.verifier.checks();
+    let check = checks.last().expect("the verifier was called");
+    assert_eq!(check["expectedOrigin"], json!([ORIGIN]));
+    assert_eq!(check["expectedRPID"], "relay.example");
+    assert_eq!(check["requireUserVerification"], true);
+    assert_eq!(check["credential"]["publicKey"], "pQECAw");
+}
+
 // A set instant, and the last second of a proof window that opened there.
 fn read_fixed_clock() -> Result<Timestamp, jiff::Error> {
     "2026-10-21T12:00:00Z".parse()
@@ -250,18 +262,6 @@ async fn assert_proof_refused(relay: &crate::helpers::Relay, proof: &str) {
     );
 }
 
-#[tokio::test]
-async fn a_sign_in_is_checked_against_the_relying_party_and_the_stored_key() {
-    let relay = start_relay();
-    relay.add_user_with_passkey(USER, HANDLE, PASSKEY, 0);
-    let key = DpopKey::generate();
-    let (status, _, signed_in) = sign_in(&relay, &relay.router, &key, PASSKEY, HANDLE, 0).await;
-    assert_eq!(status, StatusCode::OK, "{signed_in}");
-    assert_eq!(signed_in["userId"], USER);
-    let checks = relay.verifier.checks();
-    let check = checks.last().expect("the verifier was called");
-    assert_eq!(check["expectedOrigin"], json!([ORIGIN]));
-    assert_eq!(check["expectedRPID"], "relay.example");
-    assert_eq!(check["requireUserVerification"], true);
-    assert_eq!(check["credential"]["publicKey"], "pQECAw");
+fn count(relay: &crate::helpers::Relay, statement: &str) -> i64 {
+    relay.query(statement)[0]["n"].as_i64().expect("a count")
 }

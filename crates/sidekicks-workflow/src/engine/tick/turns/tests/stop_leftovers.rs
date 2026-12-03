@@ -11,16 +11,6 @@ use tokio::time::timeout;
 use super::harness::{Harness, WAIT, edge, item, large_items, node, run_status, step_column};
 use crate::runs::step_payload::read_step_payload;
 
-/// How many payload reservations are stored.
-fn reservations(rows: &Connection) -> i64 {
-    rows.query_row(
-        "SELECT count(*) FROM workflow_payload_reservations",
-        [],
-        |row| row.get(0),
-    )
-    .expect("the reservations count")
-}
-
 /// The restart's sweep deletes what a start the stop cut reserved under its run, with the
 /// reservation, and leaves the artifact of a value a deleted run kept, which no reservation names.
 /// Mutations: the sweep reading every artifact of the session (the kept artifact is deleted); the
@@ -205,4 +195,14 @@ async fn a_reload_beside_a_live_turn_leaves_the_artifact_its_write_names() {
         0,
         "the turn's write deletes its reservations"
     );
+}
+
+/// How many payload reservations are stored.
+fn reservations(rows: &Connection) -> i64 {
+    rows.query_row(
+        "SELECT count(*) FROM workflow_payload_reservations",
+        [],
+        |row| row.get(0),
+    )
+    .expect("the reservations count")
 }

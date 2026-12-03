@@ -43,6 +43,16 @@ const BUSY_RETRY_DELAY: Duration = Duration::from_secs(1);
 pub(crate) const EXIT_TIME_OUT_SECONDS: u64 =
     (DAEMON_STOP_DRAIN_BOUND_MS + DAEMON_KILL_GRACE_MS).div_ceil(1_000);
 
+/// What one `launchctl` run answered.
+pub(crate) struct LaunchctlAnswer {
+    /// How it exited.
+    pub(crate) status: std::process::ExitStatus,
+    /// What it printed.
+    pub(crate) stdout: Vec<u8>,
+    /// What it wrote on its error stream.
+    pub(crate) stderr: Vec<u8>,
+}
+
 /// The service's login agent on this Mac, for the account this run acts for.
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceRegistration {
@@ -392,16 +402,6 @@ pub(crate) fn is_list_turned_off(path: PathBuf) -> Result<bool, ServiceRegistrat
             Err(ServiceRegistrationError::UnknownLoginItemStatus { value })
         }
     }
-}
-
-/// What one `launchctl` run answered.
-pub(crate) struct LaunchctlAnswer {
-    /// How it exited.
-    pub(crate) status: std::process::ExitStatus,
-    /// What it printed.
-    pub(crate) stdout: Vec<u8>,
-    /// What it wrote on its error stream.
-    pub(crate) stderr: Vec<u8>,
 }
 
 impl LaunchctlAnswer {

@@ -103,20 +103,6 @@ pub enum CallbackPath<'a> {
     PerServer(&'a str),
 }
 
-impl CallbackPath<'_> {
-    /// The path segment the daemon appends for its own server-specific callback: the first 16 hex
-    /// digits of a `blake3` hash over the server's digest, the same for every attempt.
-    fn segment(self) -> Option<String> {
-        match self {
-            Self::Shared => None,
-            Self::PerServer(server_address) => {
-                let hash = blake3::hash(server_address.as_bytes());
-                Some(hash.to_hex()[..16].to_owned())
-            }
-        }
-    }
-}
-
 /// What the authorization server sent back through the browser.
 pub enum AuthorizationResponse {
     /// The authorization code to redeem.
@@ -148,15 +134,6 @@ pub enum ResultPage {
     SignedIn,
     /// `Sign-in did not finish.`
     NotFinished,
-}
-
-impl ResultPage {
-    fn path(self) -> &'static str {
-        match self {
-            Self::SignedIn => SIGNED_IN_PATH,
-            Self::NotFinished => SIGN_IN_FAILED_PATH,
-        }
-    }
 }
 
 /// The owner's answer to one callback.
@@ -191,6 +168,47 @@ pub trait RedirectCallbackOwner: Send + Sync {
 pub struct RedirectListener {
     listener: TcpListener,
     redirect_address: RedirectAddress,
+}
+
+/// A serving receiver; dropping it before a final answer closes the listener and its connections.
+pub struct RedirectReceiver {
+    _stop: DropGuard,
+}
+
+/// What every request's handling reads.
+struct ReceiverState {
+    /// The `Host` a request must carry: the redirect address's host and port.
+    authority: String,
+    /// The redirect address, which a callback's query is read back onto.
+    redirect_url: Url,
+    /// The `state` a callback must carry, which a restart replaces.
+    expected_state: Mutex<String>,
+    owner: Arc<dyn RedirectCallbackOwner>,
+    /// Set once the owner gave its final answer (or the hold ran out).
+    answered: watch::Sender<bool>,
+}
+
+impl ResultPage {
+    fn path(self) -> &'static str {
+        match self {
+            Self::SignedIn => SIGNED_IN_PATH,
+            Self::NotFinished => SIGN_IN_FAILED_PATH,
+        }
+    }
+}
+
+impl CallbackPath<'_> {
+    /// The path segment the daemon appends for its own server-specific callback: the first 16 hex
+    /// digits of a `blake3` hash over the server's digest, the same for every attempt.
+    fn segment(self) -> Option<String> {
+        match self {
+            Self::Shared => None,
+            Self::PerServer(server_address) => {
+                let hash = blake3::hash(server_address.as_bytes());
+                Some(hash.to_hex()[..16].to_owned())
+            }
+        }
+    }
 }
 
 impl RedirectListener {
@@ -293,24 +311,6 @@ impl RedirectListener {
             _stop: stop.drop_guard(),
         }
     }
-}
-
-/// A serving receiver; dropping it before a final answer closes the listener and its connections.
-pub struct RedirectReceiver {
-    _stop: DropGuard,
-}
-
-/// What every request's handling reads.
-struct ReceiverState {
-    /// The `Host` a request must carry: the redirect address's host and port.
-    authority: String,
-    /// The redirect address, which a callback's query is read back onto.
-    redirect_url: Url,
-    /// The `state` a callback must carry, which a restart replaces.
-    expected_state: Mutex<String>,
-    owner: Arc<dyn RedirectCallbackOwner>,
-    /// Set once the owner gave its final answer (or the hold ran out).
-    answered: watch::Sender<bool>,
 }
 
 async fn bind_free_loopback_port() -> io::Result<TcpListener> {

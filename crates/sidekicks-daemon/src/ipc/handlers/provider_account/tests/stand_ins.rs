@@ -36,6 +36,15 @@ use crate::orchestration::account_switch::SessionLevelMoves;
 // A provider's status read that accepts every pasted token as an OAuth token.
 pub(super) struct AcceptingStatusRead;
 
+// A usage record no test reads: no provider here has a limits read or a window turn.
+pub(super) struct UnreadUsage;
+
+// No session holds a turn or a running process here.
+pub(super) struct NoSessions;
+
+// A sign-in whose flow starts and never ends, so its account stays signing in.
+pub(super) struct EndlessSignIn;
+
 impl ProviderTokenStatusLegs for AcceptingStatusRead {
     fn read_token_status<'call>(
         &'call self,
@@ -55,9 +64,6 @@ impl ProviderTokenStatusLegs for AcceptingStatusRead {
         async { Ok(()) }.boxed()
     }
 }
-
-// A usage record no test reads: no provider here has a limits read or a window turn.
-pub(super) struct UnreadUsage;
 
 impl UsageSink for UnreadUsage {
     fn record_metered(
@@ -117,9 +123,6 @@ impl UsageSink for UnreadUsage {
     }
 }
 
-// No session holds a turn or a running process here.
-pub(super) struct NoSessions;
-
 impl AccountLiveTurns for NoSessions {
     fn sessions_with_live_turns(&self, _provider_account_id: &ProviderAccountId) -> Vec<SessionId> {
         Vec::new()
@@ -135,9 +138,6 @@ impl SessionLevelMoves for NoSessions {
         async { Err("no session runs here".into()) }.boxed()
     }
 }
-
-// A sign-in whose flow starts and never ends, so its account stays signing in.
-pub(super) struct EndlessSignIn;
 
 impl ProviderSignInLegs for EndlessSignIn {
     fn start_sign_in(

@@ -58,16 +58,12 @@ pub enum NoticeWriteError {
     Emit(Box<SessionEventEmitError>),
 }
 
-impl From<DomainError> for NoticeWriteError {
-    fn from(refusal: DomainError) -> Self {
-        Self::Refused(Box::new(refusal))
-    }
-}
-
-impl From<SessionEventEmitError> for NoticeWriteError {
-    fn from(failure: SessionEventEmitError) -> Self {
-        Self::Emit(Box::new(failure))
-    }
+// Which of a session's controls a stored move changes.
+#[derive(Clone, Copy)]
+enum MovedControls {
+    Level,
+    Mode,
+    Both,
 }
 
 impl ProviderSessions {
@@ -447,11 +443,14 @@ impl ProviderSessions {
         }
     }
 }
+impl From<DomainError> for NoticeWriteError {
+    fn from(refusal: DomainError) -> Self {
+        Self::Refused(Box::new(refusal))
+    }
+}
 
-// Which of a session's controls a stored move changes.
-#[derive(Clone, Copy)]
-enum MovedControls {
-    Level,
-    Mode,
-    Both,
+impl From<SessionEventEmitError> for NoticeWriteError {
+    fn from(failure: SessionEventEmitError) -> Self {
+        Self::Emit(Box::new(failure))
+    }
 }

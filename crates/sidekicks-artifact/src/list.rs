@@ -63,6 +63,11 @@ static FILE_ENTRIES_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// A stored workspace path that is empty, which no write stores.
+#[derive(Debug, thiserror::Error)]
+#[error("the stored workspace path is empty")]
+struct StoredPathEmptyError;
+
 /// The artifacts of `session_id`: its plans, then the files and folders of its chat folder. Fails
 /// with `session.notFound` for a session the daemon does not hold, and as the read fails.
 pub async fn list_artifacts(
@@ -120,8 +125,3 @@ fn read_list_entries(
     }
     Ok(entries)
 }
-
-/// A stored workspace path that is empty, which no write stores.
-#[derive(Debug, thiserror::Error)]
-#[error("the stored workspace path is empty")]
-struct StoredPathEmptyError;

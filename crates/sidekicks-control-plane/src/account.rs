@@ -45,6 +45,30 @@ pub struct AccountRoutes<S, V, L> {
     clock: Clock,
 }
 
+/// A failure inside an account route, which its caller reads only as the logged 500.
+#[derive(Debug, thiserror::Error)]
+enum AccountRouteError {
+    /// The account store failed.
+    #[error("the account store failed")]
+    Store(#[from] AccountStoreError),
+    /// A challenge could not be issued.
+    #[error("the challenge could not be issued")]
+    Challenge(#[from] ChallengeError),
+    /// The token pair could not be issued.
+    #[error("the token pair could not be issued")]
+    TokenIssue(#[from] TokenIssueError),
+    /// The passkey verifier gave no verdict.
+    #[error("the passkey verifier gave no verdict")]
+    Verifier(#[from] VerifierError),
+    /// The clock read outside what a timestamp holds.
+    #[error("the clock is out of range")]
+    Clock(#[from] jiff::Error),
+}
+
+/// What an account route's step answers: its value or the caller's refusal, or a failure that
+/// becomes the logged 500.
+type RouteOutcome<T> = Result<Result<T, ControlPlaneRefusal>, AccountRouteError>;
+
 impl<S, V, L> AccountRoutes<S, V, L> {
     /// The routes' state over `store`, `verifier` and `authenticator_list`, with `settings` as
     /// read; a settings error fails each route that needs them with the logged 500.
@@ -73,60 +97,6 @@ impl<S, V, L> AccountRoutes<S, V, L> {
             .clone()
             .map_err(|error| ControlPlaneRefusal::refuse_internal_failure(request_id, &*error))
     }
-}
-
-/// A failure inside an account route, which its caller reads only as the logged 500.
-#[derive(Debug, thiserror::Error)]
-enum AccountRouteError {
-    /// The account store failed.
-    #[error("the account store failed")]
-    Store(#[from] AccountStoreError),
-    /// A challenge could not be issued.
-    #[error("the challenge could not be issued")]
-    Challenge(#[from] ChallengeError),
-    /// The token pair could not be issued.
-    #[error("the token pair could not be issued")]
-    TokenIssue(#[from] TokenIssueError),
-    /// The passkey verifier gave no verdict.
-    #[error("the passkey verifier gave no verdict")]
-    Verifier(#[from] VerifierError),
-    /// The clock read outside what a timestamp holds.
-    #[error("the clock is out of range")]
-    Clock(#[from] jiff::Error),
-}
-
-/// What an account route's step answers: its value or the caller's refusal, or a failure that
-/// becomes the logged 500.
-type RouteOutcome<T> = Result<Result<T, ControlPlaneRefusal>, AccountRouteError>;
-
-// The logged 500 for a failure, or what the route answered.
-fn settle<T>(
-    request_id: Option<&RequestId>,
-    outcome: RouteOutcome<T>,
-) -> Result<T, ControlPlaneRefusal> {
-    outcome.unwrap_or_else(|error| {
-        Err(ControlPlaneRefusal::refuse_internal_failure(
-            request_id,
-            &error as &(dyn Error + 'static),
-        ))
-    })
-}
-
-// The path a method is served at.
-fn route_path<M: Method>() -> String {
-    format!("/{}", M::DESCRIPTOR.method)
-}
-
-/// The path of each account route, in the order [`build_account_router`] serves them: the
-/// registration options and verify, the sign-in options and verify, and the passkey revoke.
-pub(crate) fn list_account_route_paths() -> [String; 5] {
-    [
-        route_path::<WebAuthnRegistrationOptionsIssue>(),
-        route_path::<WebAuthnRegistrationVerify>(),
-        route_path::<WebAuthnAuthenticationOptionsIssue>(),
-        route_path::<WebAuthnAuthenticationVerify>(),
-        route_path::<WebAuthnCredentialRevoke>(),
-    ]
 }
 
 /// Builds the account's routes over `routes`, the four ceremony routes counted by `admission` in
@@ -173,4 +143,34 @@ where
             post(credential::revoke_passkey::<S, V, L>),
         );
     router.with_state(routes)
+}
+
+/// The path of each account route, in the order [`build_account_router`] serves them: the
+/// registration options and verify, the sign-in options and verify, and the passkey revoke.
+pub(crate) fn list_account_route_paths() -> [String; 5] {
+    [
+        route_path::<WebAuthnRegistrationOptionsIssue>(),
+        route_path::<WebAuthnRegistrationVerify>(),
+        route_path::<WebAuthnAuthenticationOptionsIssue>(),
+        route_path::<WebAuthnAuthenticationVerify>(),
+        route_path::<WebAuthnCredentialRevoke>(),
+    ]
+}
+
+// The logged 500 for a failure, or what the route answered.
+fn settle<T>(
+    request_id: Option<&RequestId>,
+    outcome: RouteOutcome<T>,
+) -> Result<T, ControlPlaneRefusal> {
+    outcome.unwrap_or_else(|error| {
+        Err(ControlPlaneRefusal::refuse_internal_failure(
+            request_id,
+            &error as &(dyn Error + 'static),
+        ))
+    })
+}
+
+// The path a method is served at.
+fn route_path<M: Method>() -> String {
+    format!("/{}", M::DESCRIPTOR.method)
 }

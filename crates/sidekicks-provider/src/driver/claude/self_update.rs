@@ -63,32 +63,6 @@ pub(crate) enum ClaudeUpdateOptOutVariable {
     NonessentialTraffic,
 }
 
-impl ClaudeUpdateOptOutVariable {
-    // Every variable, in the order the read checks them.
-    const ALL: [Self; 3] = [
-        Self::AllUpdates,
-        Self::BackgroundUpdates,
-        Self::NonessentialTraffic,
-    ];
-
-    /// The variable's name, as Claude Code reads it.
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::AllUpdates => "DISABLE_UPDATES",
-            Self::BackgroundUpdates => "DISABLE_AUTOUPDATER",
-            Self::NonessentialTraffic => "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-        }
-    }
-
-    // Whether `value` turns the variable on, as Claude Code reads it.
-    fn is_set_by(self, value: &str) -> bool {
-        match self {
-            Self::AllUpdates | Self::BackgroundUpdates => is_switched_on(value),
-            Self::NonessentialTraffic => !value.is_empty(),
-        }
-    }
-}
-
 /// Where a variable's deciding value was found: a managed settings file's `env` outranks the
 /// person's `settings.json`, whose `env` outranks the login shell, as Claude Code applies them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +156,32 @@ pub(crate) async fn read_claude_self_update(
         kept_from_updating,
         channel,
     })
+}
+
+impl ClaudeUpdateOptOutVariable {
+    // Every variable, in the order the read checks them.
+    const ALL: [Self; 3] = [
+        Self::AllUpdates,
+        Self::BackgroundUpdates,
+        Self::NonessentialTraffic,
+    ];
+
+    /// The variable's name, as Claude Code reads it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::AllUpdates => "DISABLE_UPDATES",
+            Self::BackgroundUpdates => "DISABLE_AUTOUPDATER",
+            Self::NonessentialTraffic => "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        }
+    }
+
+    // Whether `value` turns the variable on, as Claude Code reads it.
+    fn is_set_by(self, value: &str) -> bool {
+        match self {
+            Self::AllUpdates | Self::BackgroundUpdates => is_switched_on(value),
+            Self::NonessentialTraffic => !value.is_empty(),
+        }
+    }
 }
 
 // The value of `variable` Claude Code runs with and where it was found: the managed `env`, else

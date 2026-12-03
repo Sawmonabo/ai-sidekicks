@@ -30,63 +30,6 @@ use crate::runs::spent_account::spent_account_columns;
 /// list.
 pub const WORKFLOW_RUN_STORE_STATEMENT_CAPACITY: usize = 2;
 
-/// One run as `workflow.run.read` builds on it: its row, the first run of its chain, whether it
-/// recorded an execution context, and every step in execution order.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct StoredWorkflowRunRead {
-    /// The run's row.
-    pub(crate) run: StoredWorkflowRun,
-    /// The first run of its chain; absent once that run has been deleted.
-    pub(crate) chain_root: Option<WorkflowChainRoot>,
-    /// Whether the run recorded the checkout it works in.
-    pub(crate) execution_context_captured: bool,
-    /// Every step, in execution order.
-    pub(crate) steps: Vec<StoredWorkflowStep>,
-}
-
-/// One run as the runs list reads it: its row, its workflow's name, how many steps it has, and,
-/// while a step waits, what the first waiting step waits on and when an account wait resumes.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct StoredWorkflowRunListEntry {
-    /// The run's row.
-    pub(crate) run: StoredWorkflowRun,
-    /// Its workflow's name in the version it pins.
-    pub(crate) definition_name: String,
-    /// How many steps it has.
-    pub(crate) step_count: SafeInt<0>,
-    /// What its first waiting step waits on.
-    pub(crate) wait_cause: Option<WorkflowWaitCause>,
-    /// When that step's account wait resumes itself, where one is armed.
-    pub(crate) resume_at: Option<WireInstant>,
-}
-
-/// One page of the runs list, newest first, and how many runs the filters match in all. Each run
-/// is listed once across pages: the order is the run's start and then its id, neither of which
-/// changes after the run is written.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct StoredWorkflowRunListPage {
-    /// The page's runs.
-    pub(crate) runs: Vec<StoredWorkflowRunListEntry>,
-    /// Where the next page starts; absent on the last.
-    pub(crate) next_cursor: Option<WorkflowRunListCursor>,
-    /// How many runs the filters match.
-    pub(crate) total_count: SafeInt<0>,
-}
-
-/// Why a run read or a runs-list read failed.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum WorkflowRunStoreError {
-    /// No run answers to the id (`workflow.run.notFound`).
-    #[error(transparent)]
-    NotFound(#[from] WorkflowNotFound),
-    /// The cursor is not one this store wrote (`workflow.cursorUnresolvable`).
-    #[error(transparent)]
-    CursorUnresolvable(#[from] WorkflowCursorUnresolvable),
-    /// SQLite failed the read, or a stored value did not read as its type.
-    #[error("reading the workflow runs failed")]
-    Database(#[from] rusqlite::Error),
-}
-
 // The run's row once per step, or once with null step columns for a run with no step yet.
 static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -155,6 +98,63 @@ static LIST_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// One run as `workflow.run.read` builds on it: its row, the first run of its chain, whether it
+/// recorded an execution context, and every step in execution order.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StoredWorkflowRunRead {
+    /// The run's row.
+    pub(crate) run: StoredWorkflowRun,
+    /// The first run of its chain; absent once that run has been deleted.
+    pub(crate) chain_root: Option<WorkflowChainRoot>,
+    /// Whether the run recorded the checkout it works in.
+    pub(crate) execution_context_captured: bool,
+    /// Every step, in execution order.
+    pub(crate) steps: Vec<StoredWorkflowStep>,
+}
+
+/// One run as the runs list reads it: its row, its workflow's name, how many steps it has, and,
+/// while a step waits, what the first waiting step waits on and when an account wait resumes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StoredWorkflowRunListEntry {
+    /// The run's row.
+    pub(crate) run: StoredWorkflowRun,
+    /// Its workflow's name in the version it pins.
+    pub(crate) definition_name: String,
+    /// How many steps it has.
+    pub(crate) step_count: SafeInt<0>,
+    /// What its first waiting step waits on.
+    pub(crate) wait_cause: Option<WorkflowWaitCause>,
+    /// When that step's account wait resumes itself, where one is armed.
+    pub(crate) resume_at: Option<WireInstant>,
+}
+
+/// One page of the runs list, newest first, and how many runs the filters match in all. Each run
+/// is listed once across pages: the order is the run's start and then its id, neither of which
+/// changes after the run is written.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StoredWorkflowRunListPage {
+    /// The page's runs.
+    pub(crate) runs: Vec<StoredWorkflowRunListEntry>,
+    /// Where the next page starts; absent on the last.
+    pub(crate) next_cursor: Option<WorkflowRunListCursor>,
+    /// How many runs the filters match.
+    pub(crate) total_count: SafeInt<0>,
+}
+
+/// Why a run read or a runs-list read failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WorkflowRunStoreError {
+    /// No run answers to the id (`workflow.run.notFound`).
+    #[error(transparent)]
+    NotFound(#[from] WorkflowNotFound),
+    /// The cursor is not one this store wrote (`workflow.cursorUnresolvable`).
+    #[error(transparent)]
+    CursorUnresolvable(#[from] WorkflowCursorUnresolvable),
+    /// SQLite failed the read, or a stored value did not read as its type.
+    #[error("reading the workflow runs failed")]
+    Database(#[from] rusqlite::Error),
+}
+
 /// Reads runs and their steps for the run page and the runs list, on one of the daemon's read
 /// connections, which sees each write once it has committed.
 #[expect(
@@ -164,6 +164,12 @@ static LIST_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
 pub(crate) struct WorkflowRunStore<'connection> {
     /// A read-only connection.
     reader: &'connection Connection,
+}
+
+// A run list's place after the run a page ended on.
+struct RunListPlace {
+    started_at: WireInstant,
+    workflow_run_id: WorkflowRunId,
 }
 
 #[expect(
@@ -301,12 +307,6 @@ impl<'connection> WorkflowRunStore<'connection> {
             total_count: total_count.expect("the anchor row always answers the total"),
         })
     }
-}
-
-// A run list's place after the run a page ended on.
-struct RunListPlace {
-    started_at: WireInstant,
-    workflow_run_id: WorkflowRunId,
 }
 
 /// The cursor naming the run a page ended on: its stored start and its id, which a later page

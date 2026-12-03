@@ -16,6 +16,12 @@ ts_constants! {
     pub const APP_LINK_SCHEME: &str = "sidekicks";
 }
 
+/// The link's host for a session.
+const SESSION_HOST: &str = "session";
+
+/// The link's host for a workflow run's page.
+const WORKFLOW_RUN_HOST: &str = "workflow-run";
+
 /// What a `sidekicks://` link opens: a session, or a workflow run's page.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(test, derive(serde::Deserialize))]
@@ -37,12 +43,6 @@ pub enum AppLinkTarget {
         workflow_run_id: WorkflowRunId,
     },
 }
-
-/// The link's host for a session.
-const SESSION_HOST: &str = "session";
-
-/// The link's host for a workflow run's page.
-const WORKFLOW_RUN_HOST: &str = "workflow-run";
 
 /// Writes the link for a target: `sidekicks://session/<id>` or `sidekicks://workflow-run/<id>`.
 /// An id is a UUID, whose characters a URI leaves unescaped, so the link needs no encoding.

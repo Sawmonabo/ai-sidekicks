@@ -79,36 +79,6 @@ pub(crate) fn test_backups(
     })
 }
 
-// Writes an older backup taken at `taken_at` into `folder`.
-fn write_older_backup(folder: &Path, taken_at: &str) {
-    let backup = folder.join(taken_at);
-    fs::create_dir_all(&backup).expect("the backup's folder is made");
-    fs::write(backup.join("daemon.db"), b"an older copy").expect("written");
-    let manifest = json!({
-        "backupId": taken_at,
-        "takenAt": taken_at,
-        "appVersion": "0.1.0",
-        "serviceVersion": "0.1.0",
-        "totalBytes": 13,
-        "computerName": "Studio",
-    });
-    fs::write(
-        backup.join("manifest.json"),
-        serde_json::to_vec(&manifest).expect("a manifest writes"),
-    )
-    .expect("written");
-}
-
-fn backup_folders(folder: &Path) -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> = fs::read_dir(folder)
-        .expect("the backups folder lists")
-        .map(|entry| entry.expect("an entry lists").path())
-        .filter(|path| path.is_dir() && path.file_name().is_some_and(|name| name != "mirror"))
-        .collect();
-    folders.sort();
-    folders
-}
-
 // A run whose mirror fails after the database is copied records why and keeps every backup there
 // is, its own unfinished one removed; the next run writes a backup that passes SQLite's check,
 // mirrors a place found under the home folder, prunes what no day or week keeps and a folder a
@@ -316,4 +286,34 @@ async fn a_back_up_now_that_joins_a_daily_run_makes_it_copy() {
 
     assert_eq!(backup_folders(&backups_folder).len(), 1);
     assert!(lock(&backups.pending).is_none());
+}
+
+// Writes an older backup taken at `taken_at` into `folder`.
+fn write_older_backup(folder: &Path, taken_at: &str) {
+    let backup = folder.join(taken_at);
+    fs::create_dir_all(&backup).expect("the backup's folder is made");
+    fs::write(backup.join("daemon.db"), b"an older copy").expect("written");
+    let manifest = json!({
+        "backupId": taken_at,
+        "takenAt": taken_at,
+        "appVersion": "0.1.0",
+        "serviceVersion": "0.1.0",
+        "totalBytes": 13,
+        "computerName": "Studio",
+    });
+    fs::write(
+        backup.join("manifest.json"),
+        serde_json::to_vec(&manifest).expect("a manifest writes"),
+    )
+    .expect("written");
+}
+
+fn backup_folders(folder: &Path) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = fs::read_dir(folder)
+        .expect("the backups folder lists")
+        .map(|entry| entry.expect("an entry lists").path())
+        .filter(|path| path.is_dir() && path.file_name().is_some_and(|name| name != "mirror"))
+        .collect();
+    folders.sort();
+    folders
 }

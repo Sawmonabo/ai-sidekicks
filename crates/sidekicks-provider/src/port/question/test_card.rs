@@ -70,65 +70,6 @@ impl QuestionCard {
             .collect()
     }
 
-    // Opens `question` with `answer`; the open list's lock is held by the caller.
-    fn open_question(
-        &self,
-        open: &mut Vec<CardQuestion>,
-        question: ProviderQuestion,
-        answer: Option<Arc<dyn ToolServerQuestionAnswer>>,
-    ) {
-        self.taken
-            .lock()
-            .expect("never poisoned")
-            .push(question.clone());
-        open.push((question, answer));
-        self.asked.notify_waiters();
-        self.changes.send_replace(());
-    }
-
-    // Places `question` on the card as its record's write does, open when `may_open` and its run
-    // has none open, else waiting for its run, then answers once the take gate lets it.
-    async fn record(
-        &self,
-        question: ProviderQuestion,
-        answer: Option<Arc<dyn ToolServerQuestionAnswer>>,
-        may_open: bool,
-    ) -> Result<QuestionAskedState, Box<dyn Error + Send + Sync>> {
-        let taking = {
-            let mut open = self.open.lock().expect("never poisoned");
-            let may_open = may_open && !self.is_waiting_open_failing.load(Ordering::SeqCst);
-            if may_open && !Self::is_waiting_on_question(&open, question.run_id) {
-                self.open_question(&mut open, question, answer);
-                QuestionAskedState::Open
-            } else {
-                self.waiting
-                    .lock()
-                    .expect("never poisoned")
-                    .push((question, answer));
-                self.changes.send_replace(());
-                QuestionAskedState::WaitingForRun
-            }
-        };
-        let gate = self.take_gate.lock().expect("never poisoned").clone();
-        if let Some(gate) = gate {
-            gate.notified().await;
-        }
-        Ok(taking)
-    }
-
-    // Whether `run_id` has a question open, so the run does not read running.
-    fn is_waiting_on_question(open: &[CardQuestion], run_id: RunId) -> bool {
-        open.iter().any(|(held, _)| held.run_id == run_id)
-    }
-
-    // Waits until `condition` holds, read again after each change to the card's records.
-    async fn wait_until(&self, condition: impl Fn(&Self) -> bool) {
-        let mut changes = self.changes.subscribe();
-        while !condition(self) {
-            changes.changed().await.expect("the card holds its sender");
-        }
-    }
-
     /// Waits until no question is open, as once every one was answered or withdrawn.
     pub async fn wait_until_none_open(&self) {
         self.wait_until(|card| card.open.lock().expect("never poisoned").is_empty())
@@ -280,6 +221,65 @@ impl QuestionCard {
             .iter()
             .map(|(question, _)| question.clone())
             .collect()
+    }
+
+    // Opens `question` with `answer`; the open list's lock is held by the caller.
+    fn open_question(
+        &self,
+        open: &mut Vec<CardQuestion>,
+        question: ProviderQuestion,
+        answer: Option<Arc<dyn ToolServerQuestionAnswer>>,
+    ) {
+        self.taken
+            .lock()
+            .expect("never poisoned")
+            .push(question.clone());
+        open.push((question, answer));
+        self.asked.notify_waiters();
+        self.changes.send_replace(());
+    }
+
+    // Places `question` on the card as its record's write does, open when `may_open` and its run
+    // has none open, else waiting for its run, then answers once the take gate lets it.
+    async fn record(
+        &self,
+        question: ProviderQuestion,
+        answer: Option<Arc<dyn ToolServerQuestionAnswer>>,
+        may_open: bool,
+    ) -> Result<QuestionAskedState, Box<dyn Error + Send + Sync>> {
+        let taking = {
+            let mut open = self.open.lock().expect("never poisoned");
+            let may_open = may_open && !self.is_waiting_open_failing.load(Ordering::SeqCst);
+            if may_open && !Self::is_waiting_on_question(&open, question.run_id) {
+                self.open_question(&mut open, question, answer);
+                QuestionAskedState::Open
+            } else {
+                self.waiting
+                    .lock()
+                    .expect("never poisoned")
+                    .push((question, answer));
+                self.changes.send_replace(());
+                QuestionAskedState::WaitingForRun
+            }
+        };
+        let gate = self.take_gate.lock().expect("never poisoned").clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        Ok(taking)
+    }
+
+    // Whether `run_id` has a question open, so the run does not read running.
+    fn is_waiting_on_question(open: &[CardQuestion], run_id: RunId) -> bool {
+        open.iter().any(|(held, _)| held.run_id == run_id)
+    }
+
+    // Waits until `condition` holds, read again after each change to the card's records.
+    async fn wait_until(&self, condition: impl Fn(&Self) -> bool) {
+        let mut changes = self.changes.subscribe();
+        while !condition(self) {
+            changes.changed().await.expect("the card holds its sender");
+        }
     }
 }
 

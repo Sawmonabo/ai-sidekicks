@@ -3,10 +3,6 @@
 //! `attention.webAddress.delete`, which removes the address. Each runs on the sender, which holds
 //! the address's keychain and the lock its attempts take.
 
-mod delete;
-mod secret_rotate;
-mod update;
-
 use std::sync::Arc;
 
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
@@ -15,6 +11,10 @@ use sidekicks_session::attention::delivery::web_address::sender::WebAddressSende
 use crate::ipc::handlers::attention::web_address::delete::register_web_address_delete;
 use crate::ipc::handlers::attention::web_address::secret_rotate::register_web_address_secret_rotate;
 use crate::ipc::handlers::attention::web_address::update::register_web_address_update;
+
+mod delete;
+mod secret_rotate;
+mod update;
 
 /// Registers the three web address methods over `sender`. Fails the start when a method is already
 /// registered.

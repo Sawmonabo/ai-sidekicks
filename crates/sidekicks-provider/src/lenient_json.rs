@@ -40,6 +40,24 @@ pub(crate) fn read_is_non_empty_text<'de, D: Deserializer<'de>>(
 /// Skips any JSON value but the one shape `Wanted` reads, which each `Visitor` impl names.
 pub(crate) struct LenientVisitor<Wanted>(pub(crate) PhantomData<Wanted>);
 
+// The error `is_number_key`'s probe discards: it drops the message, so a refusal allocates nothing.
+#[derive(Debug)]
+struct DiscardedProbeError;
+
+// A map whose first key was already read: that key, then the rest of the map.
+struct KeyReplayingMap<A> {
+    first_key: Option<String>,
+    rest: A,
+}
+
+/// A JSON array read leniently: the elements that read as `T`, every other element skipped; any
+/// value that is no array reads as absent.
+#[derive(Debug)]
+pub(crate) struct LenientList<T>(pub(crate) Vec<T>);
+
+/// One element of a lenient list: `None` when it reads as another shape.
+pub(crate) struct LenientElement<T>(pub(crate) Option<T>);
+
 /// The `Visitor` methods that answer `None` for the JSON shapes `Wanted` does not take: scalars by
 /// method and argument, `seq` and `map` skipping every element.
 macro_rules! skip_other_shapes {
@@ -138,10 +156,6 @@ fn is_number_key(key: &str) -> bool {
     serde_json::Number::deserialize(number_form).is_ok()
 }
 
-// The error `is_number_key`'s probe discards: it drops the message, so a refusal allocates nothing.
-#[derive(Debug)]
-struct DiscardedProbeError;
-
 impl fmt::Display for DiscardedProbeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("not serde_json's map form of a number")
@@ -154,12 +168,6 @@ impl de::Error for DiscardedProbeError {
     fn custom<T: fmt::Display>(_message: T) -> Self {
         Self
     }
-}
-
-// A map whose first key was already read: that key, then the rest of the map.
-struct KeyReplayingMap<A> {
-    first_key: Option<String>,
-    rest: A,
 }
 
 impl<'de, A: MapAccess<'de>> MapAccess<'de> for KeyReplayingMap<A> {
@@ -277,11 +285,6 @@ impl Lenient for f64 {
     }
 }
 
-/// A JSON array read leniently: the elements that read as `T`, every other element skipped; any
-/// value that is no array reads as absent.
-#[derive(Debug)]
-pub(crate) struct LenientList<T>(pub(crate) Vec<T>);
-
 impl<'de, T: Lenient> Visitor<'de> for LenientVisitor<LenientList<T>> {
     type Value = Option<LenientList<T>>;
 
@@ -314,9 +317,6 @@ impl<T: Lenient> Lenient for LenientList<T> {
         deserializer.deserialize_any(LenientVisitor::<Self>(PhantomData))
     }
 }
-
-/// One element of a lenient list: `None` when it reads as another shape.
-pub(crate) struct LenientElement<T>(pub(crate) Option<T>);
 
 impl<'de, T: Lenient> Deserialize<'de> for LenientElement<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

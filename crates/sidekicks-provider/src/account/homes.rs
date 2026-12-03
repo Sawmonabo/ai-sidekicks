@@ -58,6 +58,23 @@ pub struct AccountHome {
     pub has_removal_begun: bool,
 }
 
+/// One provider's switching home, apart from every account home, where its one switching service
+/// keeps the conversations of every session that followed the current account.
+pub struct SwitchingHome {
+    /// The provider's id.
+    pub provider: String,
+    /// The home folder.
+    pub home: PathBuf,
+}
+
+/// One home an erase signs out before it deletes it, and how its account stood on the list.
+pub struct HomeToErase {
+    /// The account's home.
+    pub home: AccountHome,
+    /// How the account stood on the list.
+    pub listing: DataEraseAccountListing,
+}
+
 impl AccountHome {
     /// The account's folders, by the path rule every provider's account runs on. Fails with
     /// [`AccountHomesReadError::UnnamedHome`] when the row's provider is no provider id.
@@ -78,15 +95,6 @@ impl AccountHome {
             account_id: self.account_id.clone(),
         }
     }
-}
-
-/// One provider's switching home, apart from every account home, where its one switching service
-/// keeps the conversations of every session that followed the current account.
-pub struct SwitchingHome {
-    /// The provider's id.
-    pub provider: String,
-    /// The home folder.
-    pub home: PathBuf,
 }
 
 /// The switching home under the daemon's `data_folder` of each provider in `providers` whose
@@ -128,14 +136,6 @@ pub fn query_account_homes(
         })?
         .collect::<Result<_, _>>()?;
     Ok(homes)
-}
-
-/// One home an erase signs out before it deletes it, and how its account stood on the list.
-pub struct HomeToErase {
-    /// The account's home.
-    pub home: AccountHome,
-    /// How the account stood on the list.
-    pub listing: DataEraseAccountListing,
 }
 
 impl HomeToErase {

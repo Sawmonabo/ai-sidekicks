@@ -44,6 +44,25 @@ pub(crate) struct NodeRunStartOutcome {
     pub(crate) reused_node_ids: Vec<WorkflowNodeId>,
 }
 
+/// What a node run covers and the earlier steps it replays, which its walk is seeded with.
+pub(crate) struct StartedNodeRun {
+    /// Whether each place of the run's graph, by place, is one the run covers.
+    pub(crate) covered: Arc<[bool]>,
+    /// A node run's target's place, whose outputs feed nothing; `None` for a retry.
+    pub(crate) sealed: Option<usize>,
+    /// The earlier steps the walk replays, each node's in its earlier run's execution order.
+    pub(crate) reused: Vec<StartedReusedStep>,
+}
+
+/// One earlier step a node run replays: the seed its walk takes, carrying its outputs, and the
+/// session its payloads live in.
+pub(crate) struct StartedReusedStep {
+    /// The step as the walk replays it.
+    pub(crate) seed: ReusedSeedStep,
+    /// The session its payloads live in, whose purge erases only that session's payloads.
+    pub(crate) session_id: SessionId,
+}
+
 impl WorkflowRunStarter {
     /// Starts `start`'s run as `node_run`, on its plan: the start's checks, with
     /// `workflow.node.notFound` for a node the version lacks; the plan on one pooled read; the
@@ -160,25 +179,6 @@ impl WorkflowRunStarter {
             reused_node_ids,
         })
     }
-}
-
-/// What a node run covers and the earlier steps it replays, which its walk is seeded with.
-pub(crate) struct StartedNodeRun {
-    /// Whether each place of the run's graph, by place, is one the run covers.
-    pub(crate) covered: Arc<[bool]>,
-    /// A node run's target's place, whose outputs feed nothing; `None` for a retry.
-    pub(crate) sealed: Option<usize>,
-    /// The earlier steps the walk replays, each node's in its earlier run's execution order.
-    pub(crate) reused: Vec<StartedReusedStep>,
-}
-
-/// One earlier step a node run replays: the seed its walk takes, carrying its outputs, and the
-/// session its payloads live in.
-pub(crate) struct StartedReusedStep {
-    /// The step as the walk replays it.
-    pub(crate) seed: ReusedSeedStep,
-    /// The session its payloads live in, whose purge erases only that session's payloads.
-    pub(crate) session_id: SessionId,
 }
 
 impl StartedNodeRun {

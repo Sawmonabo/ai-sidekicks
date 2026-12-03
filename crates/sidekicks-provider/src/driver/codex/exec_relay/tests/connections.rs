@@ -63,23 +63,6 @@ async fn a_closed_connections_answer_reaches_no_one_and_the_other_goes_on() {
     assert_quiet(&mut staying).await;
 }
 
-// A client's `fs/getMetadata` of `path` under `id`.
-fn metadata_request(id: u64, path: &str) -> Value {
-    json!({ "id": id, "method": "fs/getMetadata", "params": { "path": path, "sandbox": null } })
-}
-
-// An `fs/getMetadata` result told apart by `modified_at_ms`.
-fn metadata(modified_at_ms: i64) -> Value {
-    json!({
-        "isDirectory": false,
-        "isFile": true,
-        "isSymlink": false,
-        "size": 1,
-        "createdAtMs": 0,
-        "modifiedAtMs": modified_at_ms,
-    })
-}
-
 // A connection whose writer stops taking lines holds up none of the executor's lines for another
 // connection. A burst past its queue waits in order and reaches it once it reads again, the
 // connection kept, and a queue its writer then takes nothing from for the stall bound lets it go,
@@ -147,4 +130,21 @@ async fn a_connection_that_stops_reading_holds_up_no_other_and_goes_only_past_it
     tokio::time::timeout(QUEUE_STALL_BOUND * 2, stalled_closed.cancelled())
         .await
         .expect("a queue its writer takes nothing from past the bound lets the connection go");
+}
+
+// A client's `fs/getMetadata` of `path` under `id`.
+fn metadata_request(id: u64, path: &str) -> Value {
+    json!({ "id": id, "method": "fs/getMetadata", "params": { "path": path, "sandbox": null } })
+}
+
+// An `fs/getMetadata` result told apart by `modified_at_ms`.
+fn metadata(modified_at_ms: i64) -> Value {
+    json!({
+        "isDirectory": false,
+        "isFile": true,
+        "isSymlink": false,
+        "size": 1,
+        "createdAtMs": 0,
+        "modifiedAtMs": modified_at_ms,
+    })
 }

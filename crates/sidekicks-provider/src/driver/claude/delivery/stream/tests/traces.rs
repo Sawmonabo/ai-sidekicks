@@ -11,33 +11,6 @@ use crate::driver::claude::session::scripted::{SCRIPTED_PROVIDER_SESSION_ID, Scr
 use crate::run::delivery::LateAppendableRow;
 use crate::tool_call_arguments::{TOOL_CALL_ARGUMENT_BOUNDS, tool_call_arguments_folder};
 
-// A helper's message calling `tool_name` under `call_id` with `input`.
-fn helper_call(helper_id: &str, call_id: &str, tool_name: &str, input: &Value) -> Value {
-    json!({
-        "type": "assistant",
-        "session_id": SCRIPTED_PROVIDER_SESSION_ID,
-        "agent_id": helper_id,
-        "message": {
-            "id": format!("message-{call_id}"),
-            "role": "assistant",
-            "content": [{"type": "tool_use", "id": call_id, "name": tool_name, "input": input}],
-        },
-    })
-}
-
-// A helper's frame answering `call_id` with `content`.
-fn helper_result(helper_id: &str, call_id: &str, content: &Value) -> Value {
-    json!({
-        "type": "user",
-        "session_id": SCRIPTED_PROVIDER_SESSION_ID,
-        "agent_id": helper_id,
-        "message": {
-            "role": "user",
-            "content": [{"type": "tool_result", "tool_use_id": call_id, "content": content}],
-        },
-    })
-}
-
 // Past the bound on calls kept in memory the oldest helper call's arguments go to the process's
 // file, and its trace still carries them word for word, read back at its result; the file goes
 // once nothing on it waits. Mutations: no spill after a helper's calls (no file); arguments past
@@ -121,4 +94,31 @@ async fn a_call_kept_past_the_memory_bound_is_traced_from_disk() {
         0,
         "the file goes once nothing on it waits"
     );
+}
+
+// A helper's message calling `tool_name` under `call_id` with `input`.
+fn helper_call(helper_id: &str, call_id: &str, tool_name: &str, input: &Value) -> Value {
+    json!({
+        "type": "assistant",
+        "session_id": SCRIPTED_PROVIDER_SESSION_ID,
+        "agent_id": helper_id,
+        "message": {
+            "id": format!("message-{call_id}"),
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": call_id, "name": tool_name, "input": input}],
+        },
+    })
+}
+
+// A helper's frame answering `call_id` with `content`.
+fn helper_result(helper_id: &str, call_id: &str, content: &Value) -> Value {
+    json!({
+        "type": "user",
+        "session_id": SCRIPTED_PROVIDER_SESSION_ID,
+        "agent_id": helper_id,
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": call_id, "content": content}],
+        },
+    })
 }

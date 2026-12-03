@@ -4,12 +4,6 @@
 //! the shell expands into file names or alternatives kept as its source text in the line. A word
 //! is never copied out of its pieces, and each query on it costs the pieces it reads.
 
-mod brace_expansion;
-mod options;
-mod quote_removal;
-mod split_string;
-mod unexpanded_word;
-
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -17,24 +11,18 @@ use memchr::{memchr, memchr_iter, memrchr};
 use tree_sitter::Node;
 
 use self::brace_expansion::holds_brace_expansion;
-pub use self::options::is_option;
-pub(super) use self::options::{long_option_named, short_option_named};
-pub(in crate::shell_commands) use self::quote_removal::decode_ansi_c;
 use self::quote_removal::{unescape_bare, unescape_double_quoted};
 use super::starts_variable_name;
 
-/// `count` as a reading's offset or count: its line is within the reader's limit, a system's
-/// argument bound far below 4 GiB, and its pieces and words are a small multiple of the line.
-pub(super) fn offset(count: usize) -> u32 {
-    u32::try_from(count).expect("a reading's offsets and counts stay below 4 GiB")
-}
+mod brace_expansion;
+mod options;
+mod quote_removal;
+mod split_string;
+mod unexpanded_word;
 
-/// The source text `node` spans.
-pub(super) fn node_text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
-    source
-        .get(node.byte_range())
-        .expect("the parser ends a node only between characters of the line it read")
-}
+pub use self::options::is_option;
+pub(super) use self::options::{long_option_named, short_option_named};
+pub(in crate::shell_commands) use self::quote_removal::decode_ansi_c;
 
 /// What a piece holds, and so which text its range indexes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -811,6 +799,19 @@ impl<'s> WordBuilder<'s> {
             self.push_line(range, PieceKind::Literal);
         }
     }
+}
+
+/// `count` as a reading's offset or count: its line is within the reader's limit, a system's
+/// argument bound far below 4 GiB, and its pieces and words are a small multiple of the line.
+pub(super) fn offset(count: usize) -> u32 {
+    u32::try_from(count).expect("a reading's offsets and counts stay below 4 GiB")
+}
+
+/// The source text `node` spans.
+pub(super) fn node_text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
+    source
+        .get(node.byte_range())
+        .expect("the parser ends a node only between characters of the line it read")
 }
 
 // The word of the pieces from `first_piece` to the last one built.

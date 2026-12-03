@@ -5,11 +5,6 @@
 //! already named keeps that name. What a pass spends is recorded and priced as the session's own,
 //! counted toward no run, on the binding of its first completed run.
 
-pub(crate) mod lockdown;
-mod one_shot;
-#[cfg(test)]
-mod tests;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,6 +52,9 @@ use crate::driver::session_control::{
 use crate::runtime_binding::store::RuntimeBinding;
 use crate::spawned_version::ResolvedProviderExecutable;
 
+pub(crate) mod lockdown;
+mod one_shot;
+
 const THREAD_NAME_SET_METHOD: &str = "thread/name/set";
 
 /// What a title conversation is started from, as Codex names its own title pass's.
@@ -93,6 +91,65 @@ pub(crate) const REASONING_EFFORT_KEY: &str = "model_reasoning_effort";
 const TITLE_INSTRUCTIONS: &str = "Name this coding session from its first exchange below, in at \
                                   most six words, as a title would read. Answer with the title \
                                   alone.";
+
+#[derive(Deserialize)]
+struct TitleAnswer {
+    title: String,
+}
+
+/// What a title pass on a service reads of the session.
+struct TitleRequest {
+    /// The session, whose tier the title conversation's start declares.
+    session_id: SessionId,
+    /// The service the pass runs on, whose region its spend is priced in.
+    service: Arc<CodexService>,
+    /// The session's conversation, whose given name a joined service is asked for; `None` where
+    /// none is stored.
+    thread_id: Option<String>,
+    /// The folder whose config the title conversation is read and started under: the session's
+    /// own where it is live, else a scratch folder of the pass's.
+    working_directory: PathBuf,
+    /// The session's model, which the title turn runs on where the small title model is not
+    /// offered; `None` at rest, where the home's default runs.
+    session_model: Option<String>,
+    /// The pass's prompt.
+    prompt: String,
+}
+
+/// How a title conversation's start went: a name the conversation already had, or the
+/// conversation started with the effort its turn runs at.
+enum TitleThread {
+    /// The person's own terminal named the conversation.
+    Named(String),
+    /// A throwaway conversation started.
+    Started {
+        /// The conversation's meter, at the model and tier its start named.
+        meter: Box<CopyTurnMeter>,
+        /// The effort its turn runs at, `None` on the session's own model.
+        effort: Option<&'static str>,
+    },
+}
+
+/// The model and effort a title turn runs on.
+struct TitleModel {
+    /// The model, `None` for the home's default.
+    model: Option<String>,
+    /// The effort, `None` for the model's own.
+    effort: Option<&'static str>,
+}
+
+// The sandbox a title conversation's start answers it runs under, and the model it runs.
+#[derive(Deserialize)]
+struct StartedTitleThread {
+    sandbox: Option<SandboxReading>,
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SandboxReading {
+    #[serde(rename = "type")]
+    sandbox_type: Option<String>,
+}
 
 impl CodexDriver {
     /// The session's name from its first exchange, drawn on the service of the account the
@@ -204,34 +261,6 @@ impl CodexDriver {
         }
     }
 
-    // The name `pass` drew on a service, run on a task of its own, so a caller that stops waiting
-    // still has its turn stopped and what it spent recorded; `None`, logged, where it failed.
-    async fn draw_on_service(
-        &self,
-        session_id: SessionId,
-        pass: impl Future<Output = Result<Option<String>, CodexError>> + Send + 'static,
-    ) -> Option<String> {
-        match self.tasks.spawn(pass).await {
-            Ok(Ok(named)) => named,
-            Ok(Err(error)) => {
-                tracing::info!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    %session_id,
-                    "a codex session's name could not be drawn on its service"
-                );
-                None
-            }
-            Err(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    %session_id,
-                    "a codex session's naming pass on its service ended unfinished"
-                );
-                None
-            }
-        }
-    }
-
     /// Tells Codex the name the session goes by: on its live conversation, else on its stored
     /// one, on the service of the account its leg ran on, started for the call; a session that
     /// never ran has no conversation to name and answers at once. Fails as the stored leg cannot be
@@ -286,6 +315,57 @@ impl CodexDriver {
             .await
             .map_err(DriverError::Internal)
     }
+
+    // The name `pass` drew on a service, run on a task of its own, so a caller that stops waiting
+    // still has its turn stopped and what it spent recorded; `None`, logged, where it failed.
+    async fn draw_on_service(
+        &self,
+        session_id: SessionId,
+        pass: impl Future<Output = Result<Option<String>, CodexError>> + Send + 'static,
+    ) -> Option<String> {
+        match self.tasks.spawn(pass).await {
+            Ok(Ok(named)) => named,
+            Ok(Err(error)) => {
+                tracing::info!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    %session_id,
+                    "a codex session's name could not be drawn on its service"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    %session_id,
+                    "a codex session's naming pass on its service ended unfinished"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// The MCP servers `codex mcp list --json` names on the home of `home_kind` `executable` runs
+/// for, with that home's own switches, within `deadline`. Fails with `CodexError::Transport` when
+/// the list cannot be run or read.
+pub(crate) async fn list_mcp_server_names(
+    dependencies: &CodexServiceDependencies,
+    executable: &ResolvedProviderExecutable,
+    home_kind: &CodexHomeKind,
+    deadline: Duration,
+) -> Result<Vec<String>, CodexError> {
+    let mut arguments = home_exec_switches(home_kind);
+    arguments.extend(["mcp".to_owned(), "list".to_owned(), "--json".to_owned()]);
+    let launch = compose_codex_native_launch(&dependencies.data_folder, executable, arguments)
+        .await?
+        .launch;
+    let listing = run_codex_command(&dependencies.spawner, launch, deadline)
+        .await
+        .map_err(|error| CodexError::Transport {
+            detail: "Codex's MCP server list could not be read.".to_owned(),
+            cause: Some(Box::new(error)),
+        })?;
+    lockdown::read_listed_server_names(&listing)
 }
 
 // The session's first message and the reply, under the naming instructions; a message of files
@@ -308,11 +388,6 @@ fn title_schema() -> Value {
         "required": ["title"],
         "additionalProperties": false,
     })
-}
-
-#[derive(Deserialize)]
-struct TitleAnswer {
-    title: String,
 }
 
 // The title an answer holds, trimmed; `None` for one that holds none or runs past the cap.
@@ -352,39 +427,6 @@ async fn name_on_service(
         connection = request.service.open_detached_connection(events) => connection?,
     };
     draw_title(connection, frames, &request, filing, &cancel, deadline).await
-}
-
-/// What a title pass on a service reads of the session.
-struct TitleRequest {
-    /// The session, whose tier the title conversation's start declares.
-    session_id: SessionId,
-    /// The service the pass runs on, whose region its spend is priced in.
-    service: Arc<CodexService>,
-    /// The session's conversation, whose given name a joined service is asked for; `None` where
-    /// none is stored.
-    thread_id: Option<String>,
-    /// The folder whose config the title conversation is read and started under: the session's
-    /// own where it is live, else a scratch folder of the pass's.
-    working_directory: PathBuf,
-    /// The session's model, which the title turn runs on where the small title model is not
-    /// offered; `None` at rest, where the home's default runs.
-    session_model: Option<String>,
-    /// The pass's prompt.
-    prompt: String,
-}
-
-/// How a title conversation's start went: a name the conversation already had, or the
-/// conversation started with the effort its turn runs at.
-enum TitleThread {
-    /// The person's own terminal named the conversation.
-    Named(String),
-    /// A throwaway conversation started.
-    Started {
-        /// The conversation's meter, at the model and tier its start named.
-        meter: Box<CopyTurnMeter>,
-        /// The effort its turn runs at, `None` on the session's own model.
-        effort: Option<&'static str>,
-    },
 }
 
 // The title of `request`'s conversation drawn over `connection`, whose notifications arrive on
@@ -552,14 +594,6 @@ async fn start_title_thread(
     })
 }
 
-/// The model and effort a title turn runs on.
-struct TitleModel {
-    /// The model, `None` for the home's default.
-    model: Option<String>,
-    /// The effort, `None` for the model's own.
-    effort: Option<&'static str>,
-}
-
 // Codex's small title model at low effort where the catalog `connection` lists for the account
 // offers it, else `session_model` at its own effort; a catalog that cannot be read offers nothing.
 async fn choose_title_model(
@@ -593,38 +627,5 @@ async fn choose_title_model(
     }
 }
 
-/// The MCP servers `codex mcp list --json` names on the home of `home_kind` `executable` runs
-/// for, with that home's own switches, within `deadline`. Fails with `CodexError::Transport` when
-/// the list cannot be run or read.
-pub(crate) async fn list_mcp_server_names(
-    dependencies: &CodexServiceDependencies,
-    executable: &ResolvedProviderExecutable,
-    home_kind: &CodexHomeKind,
-    deadline: Duration,
-) -> Result<Vec<String>, CodexError> {
-    let mut arguments = home_exec_switches(home_kind);
-    arguments.extend(["mcp".to_owned(), "list".to_owned(), "--json".to_owned()]);
-    let launch = compose_codex_native_launch(&dependencies.data_folder, executable, arguments)
-        .await?
-        .launch;
-    let listing = run_codex_command(&dependencies.spawner, launch, deadline)
-        .await
-        .map_err(|error| CodexError::Transport {
-            detail: "Codex's MCP server list could not be read.".to_owned(),
-            cause: Some(Box::new(error)),
-        })?;
-    lockdown::read_listed_server_names(&listing)
-}
-
-// The sandbox a title conversation's start answers it runs under, and the model it runs.
-#[derive(Deserialize)]
-struct StartedTitleThread {
-    sandbox: Option<SandboxReading>,
-    model: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct SandboxReading {
-    #[serde(rename = "type")]
-    sandbox_type: Option<String>,
-}
+#[cfg(test)]
+mod tests;

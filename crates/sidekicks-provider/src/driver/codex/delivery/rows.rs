@@ -116,6 +116,27 @@ pub(crate) struct CodexRowDelivery {
     pub(crate) method: &'static str,
 }
 
+/// One row read from an item, with how the reorder buffer pairs it.
+pub(crate) type CodexItemRow = ReorderBufferedEvent<CodexRowDelivery>;
+
+/// The row type a streamed or finished piece of prose is written as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexProseRowType {
+    /// A reply, a review's report or a plan: `agent.message.sent`.
+    Message,
+    /// The reasoning: `agent.thinking.updated`.
+    Thinking,
+}
+
+/// The prose a finished item carries and the row it is written as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodexItemProse {
+    /// The row type.
+    pub(crate) row_type: CodexProseRowType,
+    /// The whole text.
+    pub(crate) text: String,
+}
+
 impl CodexRowDelivery {
     /// The tool call a `tool.invoked` row opens, whose event a reviewer flag points at.
     pub(crate) fn invoked_tool_call_id(&self) -> Option<&str> {
@@ -168,27 +189,6 @@ impl CodexRow {
             },
         }
     }
-}
-
-/// One row read from an item, with how the reorder buffer pairs it.
-pub(crate) type CodexItemRow = ReorderBufferedEvent<CodexRowDelivery>;
-
-/// The row type a streamed or finished piece of prose is written as.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CodexProseRowType {
-    /// A reply, a review's report or a plan: `agent.message.sent`.
-    Message,
-    /// The reasoning: `agent.thinking.updated`.
-    Thinking,
-}
-
-/// The prose a finished item carries and the row it is written as.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CodexItemProse {
-    /// The row type.
-    pub(crate) row_type: CodexProseRowType,
-    /// The whole text.
-    pub(crate) text: String,
 }
 
 /// Whether an item is one of the tool calls a turn's rows show.
@@ -356,6 +356,28 @@ pub(crate) fn event_text(text: &str) -> Option<FreeFormText<EVENT_FIELD_MAX_LEN>
     FreeFormText::new(cut_to_code_points(text, EVENT_FIELD_MAX_LEN).to_owned()).ok()
 }
 
+/// The trace of a finished tool item of `session_id`: the member it carries its arguments in as
+/// its arguments, `null` where it carries none, and the whole finished item as its result; `None`
+/// for an item that is no tool call or names no id.
+pub(crate) fn read_codex_tool_trace(
+    item: &Map<String, Value>,
+    session_id: SessionId,
+) -> Option<ToolTrace> {
+    let tool_call_id = read_non_empty_string(item, "id")?;
+    if !is_codex_tool_item(item) {
+        return None;
+    }
+    Some(ToolTrace {
+        session_id,
+        provider: DESCRIPTOR.provider_id(),
+        tool_call_id: tool_call_id.to_owned(),
+        tool_name: read_tool_name(item).to_owned(),
+        arguments: to_raw_value(read_invocation_member(item).unwrap_or(&Value::Null))
+            .expect("a JSON value writes as JSON"),
+        result: to_raw_value(item).expect("a JSON object writes as JSON"),
+    })
+}
+
 fn tool_activity(
     item: &Map<String, Value>,
     run: &CodexRowRun,
@@ -426,28 +448,6 @@ fn read_invocation_member(item: &Map<String, Value>) -> Option<&Value> {
         "imageView" => "path",
         CODEX_COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => "prompt",
         _ => "arguments",
-    })
-}
-
-/// The trace of a finished tool item of `session_id`: the member it carries its arguments in as
-/// its arguments, `null` where it carries none, and the whole finished item as its result; `None`
-/// for an item that is no tool call or names no id.
-pub(crate) fn read_codex_tool_trace(
-    item: &Map<String, Value>,
-    session_id: SessionId,
-) -> Option<ToolTrace> {
-    let tool_call_id = read_non_empty_string(item, "id")?;
-    if !is_codex_tool_item(item) {
-        return None;
-    }
-    Some(ToolTrace {
-        session_id,
-        provider: DESCRIPTOR.provider_id(),
-        tool_call_id: tool_call_id.to_owned(),
-        tool_name: read_tool_name(item).to_owned(),
-        arguments: to_raw_value(read_invocation_member(item).unwrap_or(&Value::Null))
-            .expect("a JSON value writes as JSON"),
-        result: to_raw_value(item).expect("a JSON object writes as JSON"),
     })
 }
 

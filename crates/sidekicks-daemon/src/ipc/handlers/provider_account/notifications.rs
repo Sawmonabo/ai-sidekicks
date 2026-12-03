@@ -29,33 +29,17 @@ pub(crate) struct ProviderAccountNotifications {
     sender: broadcast::Sender<ProviderAccountNotification>,
 }
 
-impl ProviderAccountNotifications {
-    /// A broadcast with no subscription open yet.
-    pub(crate) fn new() -> Self {
-        Self {
-            sender: broadcast::Sender::new(NOTIFICATIONS_HELD),
-        }
-    }
-
-    /// A subscription that reads every notification published from this call on, missing the
-    /// oldest once it falls further behind than the broadcast holds.
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<ProviderAccountNotification> {
-        self.sender.subscribe()
-    }
-}
-
-impl ProviderAccountNotificationPublisher for ProviderAccountNotifications {
-    fn publish(&self, notification: ProviderAccountNotification) {
-        // With no subscription open the send finds no receiver, which is no failure.
-        let _receivers = self.sender.send(notification);
-    }
-}
-
 /// A subscription that fell further behind the broadcast than it holds, so it missed
 /// notifications; its stream ends with this fault, and the client lists the accounts again.
 #[derive(Debug, thiserror::Error)]
 #[error("the subscription fell behind and missed {0} provider account notifications")]
 struct NotificationsMissed(u64);
+
+/// One subscription's notifications, each read only once its lane has credit; the broadcast holds
+/// what waits, so a slow reader costs at most the notifications the broadcast keeps.
+struct NotificationFeed {
+    notifications: broadcast::Receiver<ProviderAccountNotification>,
+}
 
 /// Registers `provider.account.subscribe` over `sources`' broadcast: each subscription reads every
 /// notification published once its call is taken. Fails the start when it is already registered.
@@ -78,10 +62,26 @@ pub(super) fn register_provider_account_subscribe(
     )
 }
 
-/// One subscription's notifications, each read only once its lane has credit; the broadcast holds
-/// what waits, so a slow reader costs at most the notifications the broadcast keeps.
-struct NotificationFeed {
-    notifications: broadcast::Receiver<ProviderAccountNotification>,
+impl ProviderAccountNotifications {
+    /// A broadcast with no subscription open yet.
+    pub(crate) fn new() -> Self {
+        Self {
+            sender: broadcast::Sender::new(NOTIFICATIONS_HELD),
+        }
+    }
+
+    /// A subscription that reads every notification published from this call on, missing the
+    /// oldest once it falls further behind than the broadcast holds.
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<ProviderAccountNotification> {
+        self.sender.subscribe()
+    }
+}
+
+impl ProviderAccountNotificationPublisher for ProviderAccountNotifications {
+    fn publish(&self, notification: ProviderAccountNotification) {
+        // With no subscription open the send finds no receiver, which is no failure.
+        let _receivers = self.sender.send(notification);
+    }
 }
 
 impl Feed for NotificationFeed {

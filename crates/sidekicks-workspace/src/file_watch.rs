@@ -46,15 +46,13 @@ use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-mod ceiling;
-mod root_watchers;
-#[cfg(test)]
-mod tests;
-mod walk;
-
 use ceiling::{CeilingMisses, CeilingRetryOutcome, log_watch_ceiling, retry_after_ceiling};
 use root_watchers::{RootWatchers, arms_each_folder};
 use walk::{WalkOutput, WalkRequest, arm_roots, walk};
+
+mod ceiling;
+mod root_watchers;
+mod walk;
 
 /// How many of the system's events wait for the reader; past it the feed is marked lost and one
 /// rescan of every root replaces what was dropped, so a burst costs a walk, never memory.
@@ -159,18 +157,6 @@ pub enum FileWatchError {
 pub(crate) struct ChangeFeed {
     events: mpsc::Sender<notify::Result<Event>>,
     has_lost_events: Arc<AtomicBool>,
-}
-
-impl EventHandler for ChangeFeed {
-    fn handle_event(&mut self, event: notify::Result<Event>) {
-        match self.events.try_send(event) {
-            // A closed channel means the reader is gone, so the watch is being dropped.
-            Ok(()) | Err(TrySendError::Closed(_)) => {}
-            // An error dropped here leaves no watch dead unnoticed: the rescan this mark causes
-            // watches every root again.
-            Err(TrySendError::Full(_)) => self.has_lost_events.store(true, Ordering::Release),
-        }
-    }
 }
 
 /// One watch over a set of roots, read by its owner one notice at a time; dropping it ends the
@@ -793,6 +779,18 @@ impl<W: Watcher + Send + 'static> FileWatch<W> {
     }
 }
 
+impl EventHandler for ChangeFeed {
+    fn handle_event(&mut self, event: notify::Result<Event>) {
+        match self.events.try_send(event) {
+            // A closed channel means the reader is gone, so the watch is being dropped.
+            Ok(()) | Err(TrySendError::Closed(_)) => {}
+            // An error dropped here leaves no watch dead unnoticed: the rescan this mark causes
+            // watches every root again.
+            Err(TrySendError::Full(_)) => self.has_lost_events.store(true, Ordering::Release),
+        }
+    }
+}
+
 async fn next_walk_output(walk: &mut Option<WalkUnderWay>) -> Option<WalkOutput> {
     match walk {
         Some(walk) => walk.outputs.recv().await,
@@ -872,3 +870,6 @@ fn lowered_for_clock_step(
         Ok(_) | Err(_) => whole_since,
     }
 }
+
+#[cfg(test)]
+mod tests;

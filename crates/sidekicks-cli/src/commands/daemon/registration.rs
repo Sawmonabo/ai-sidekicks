@@ -23,6 +23,36 @@ use crate::exit_codes::{CommandFailure, ExitCode};
 pub(crate) const TURNED_OFF_IN_LOGIN_ITEMS: &str = "The background service is installed but turned \
      off in System Settings › General › Login Items & Extensions.";
 
+/// How a step run as root failed, as the person is told it.
+pub(crate) enum RootStepFailure {
+    /// The person canceled the administrator password prompt.
+    Canceled,
+    /// The step ran and failed, or its program could not run: macOS's own message, or what could
+    /// not be started.
+    NotDone {
+        /// The message, in macOS's words where it gave one.
+        message: String,
+    },
+    /// A failure before the step ran, such as the account's read.
+    Other(ServiceRegistrationError),
+}
+
+/// Whether the service starts at login, as `daemon status` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoginStart {
+    /// No registration starts it.
+    NotInstalled,
+    /// The command line's own login agent, which the person turned off in Login Items.
+    TurnedOff,
+    /// The command line's or the app's login agent starts it.
+    Installed,
+    /// This account's system service runs it while the person is logged out.
+    SystemService {
+        /// Whether the person turned the system service off in Login Items.
+        is_turned_off: bool,
+    },
+}
+
 /// The steps of the service's registration the install and uninstall commands take.
 pub(crate) trait LoginRegistration {
     /// Which registration starts the service at login; fails when it cannot be read.
@@ -34,20 +64,6 @@ pub(crate) trait LoginRegistration {
 
     /// Removes the command line's registration; fails with the step that failed.
     fn uninstall(&self) -> Result<(), ServiceRegistrationError>;
-}
-
-impl LoginRegistration for ServiceRegistration {
-    fn owner(&self) -> Result<ServiceOwner, ServiceRegistrationError> {
-        ServiceRegistration::owner(self)
-    }
-
-    fn install(&self, daemon_program: &Path) -> Result<ServiceInstall, ServiceRegistrationError> {
-        ServiceRegistration::install(self, daemon_program)
-    }
-
-    fn uninstall(&self) -> Result<(), ServiceRegistrationError> {
-        ServiceRegistration::uninstall(self)
-    }
 }
 
 /// Refuses an install or uninstall through `registration` with
@@ -130,20 +146,6 @@ pub(crate) fn registration_failure(
     anyhow::Error::new(failure).context(doing)
 }
 
-/// How a step run as root failed, as the person is told it.
-pub(crate) enum RootStepFailure {
-    /// The person canceled the administrator password prompt.
-    Canceled,
-    /// The step ran and failed, or its program could not run: macOS's own message, or what could
-    /// not be started.
-    NotDone {
-        /// The message, in macOS's words where it gave one.
-        message: String,
-    },
-    /// A failure before the step ran, such as the account's read.
-    Other(ServiceRegistrationError),
-}
-
 /// `failure` of a step run as root, behind the administrator password prompt unless the run
 /// `runs_as_root`, read for what the person is told.
 pub(crate) fn read_root_step_failure(
@@ -201,20 +203,25 @@ pub(crate) fn read_owner(registration: &impl LoginRegistration) -> anyhow::Resul
     })
 }
 
-/// Whether the service starts at login, as `daemon status` reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LoginStart {
-    /// No registration starts it.
-    NotInstalled,
-    /// The command line's own login agent, which the person turned off in Login Items.
-    TurnedOff,
-    /// The command line's or the app's login agent starts it.
-    Installed,
-    /// This account's system service runs it while the person is logged out.
-    SystemService {
-        /// Whether the person turned the system service off in Login Items.
-        is_turned_off: bool,
-    },
+/// Whether the service starts through `registration`: this account's system service first, and
+/// whether the person turned it off; else the login agent's owner, and for the command line's own
+/// agent whether the person turned it off. Fails as any of these reads does.
+pub(crate) fn read_login_start(
+    registration: ServiceRegistration,
+) -> Result<LoginStart, ServiceRegistrationError> {
+    match registration.system_service_owner(None)? {
+        SystemServiceOwner::ThisAccount | SystemServiceOwner::ThisAccountOtherProgram => {
+            return Ok(LoginStart::SystemService {
+                is_turned_off: registration.is_system_service_turned_off()?,
+            });
+        }
+        SystemServiceOwner::NotInstalled | SystemServiceOwner::OtherAccount => {}
+    }
+    Ok(match registration.owner()? {
+        ServiceOwner::None => LoginStart::NotInstalled,
+        ServiceOwner::CommandLine if registration.is_turned_off()? => LoginStart::TurnedOff,
+        ServiceOwner::CommandLine | ServiceOwner::App => LoginStart::Installed,
+    })
 }
 
 impl LoginStart {
@@ -263,25 +270,18 @@ impl LoginStart {
     }
 }
 
-/// Whether the service starts through `registration`: this account's system service first, and
-/// whether the person turned it off; else the login agent's owner, and for the command line's own
-/// agent whether the person turned it off. Fails as any of these reads does.
-pub(crate) fn read_login_start(
-    registration: ServiceRegistration,
-) -> Result<LoginStart, ServiceRegistrationError> {
-    match registration.system_service_owner(None)? {
-        SystemServiceOwner::ThisAccount | SystemServiceOwner::ThisAccountOtherProgram => {
-            return Ok(LoginStart::SystemService {
-                is_turned_off: registration.is_system_service_turned_off()?,
-            });
-        }
-        SystemServiceOwner::NotInstalled | SystemServiceOwner::OtherAccount => {}
+impl LoginRegistration for ServiceRegistration {
+    fn owner(&self) -> Result<ServiceOwner, ServiceRegistrationError> {
+        ServiceRegistration::owner(self)
     }
-    Ok(match registration.owner()? {
-        ServiceOwner::None => LoginStart::NotInstalled,
-        ServiceOwner::CommandLine if registration.is_turned_off()? => LoginStart::TurnedOff,
-        ServiceOwner::CommandLine | ServiceOwner::App => LoginStart::Installed,
-    })
+
+    fn install(&self, daemon_program: &Path) -> Result<ServiceInstall, ServiceRegistrationError> {
+        ServiceRegistration::install(self, daemon_program)
+    }
+
+    fn uninstall(&self) -> Result<(), ServiceRegistrationError> {
+        ServiceRegistration::uninstall(self)
+    }
 }
 
 #[cfg(test)]

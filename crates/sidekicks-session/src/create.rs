@@ -14,11 +14,6 @@
 //!   planning session's project or folder, and finishes it with the seeding port's writes and the
 //!   verdict's level; see [`hand_off`].
 
-pub mod hand_off;
-mod provisioning;
-#[cfg(test)]
-mod tests;
-
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::error::Error;
@@ -89,6 +84,9 @@ use crate::changes::renamed_event;
 use crate::console_state::INSERT_CONSOLE_STATE_SQL;
 use crate::create::hand_off::HandOffSeeding;
 use crate::create::provisioning::{SessionFinishFailure, SessionToFinish};
+
+pub mod hand_off;
+mod provisioning;
 
 /// The statements the creation's reads keep prepared on each read connection: a recorded create,
 /// the current account and whether any is registered, a project's target, the sessions left
@@ -865,3 +863,6 @@ fn read_recorded_create(
         })
         .optional()?)
 }
+
+#[cfg(test)]
+mod tests;

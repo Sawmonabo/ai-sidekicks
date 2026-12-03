@@ -26,34 +26,18 @@ use sidekicks_control_plane::server::router::{RequestId, SourceAddress, add_refu
 
 use crate::helpers::{call, create_account_file};
 
-fn build_counted_route<A: AdmissionCheck>(admission: A, clock: Clock) -> Router {
-    let route = CountedRoute {
-        admission,
-        endpoint: RateLimitEndpointGroup::AuthEndpoint,
-        clock,
-    };
-    add_refusal_fallbacks(
-        Router::new().route(
-            "/sign-in",
-            post(|| async { StatusCode::NO_CONTENT })
-                .route_layer(from_fn_with_state(route, rate_limit::<A>)),
-        ),
-    )
-}
+/// The instant the fixed clock reads.
+const NOW_MS: i64 = 1_900_000_000_000;
 
-fn sign_in(source_address: Option<&str>) -> Request<Body> {
-    let mut request = Request::post("/sign-in")
-        .body(Body::empty())
-        .expect("the request builds");
-    request
-        .extensions_mut()
-        .insert(RequestId("ray-1".to_owned()));
-    if let Some(address) = source_address {
-        request
-            .extensions_mut()
-            .insert(SourceAddress(address.to_owned()));
-    }
-    request
+/// An admission check that refuses with a window that frees at `.0`, in Unix milliseconds.
+#[derive(Clone)]
+struct RefusedUntil(i64);
+
+/// The account file's admission, whose first count fails.
+#[derive(Clone)]
+struct FailsOnce {
+    admission: AccountFileAdmission,
+    has_failed: Arc<AtomicBool>,
 }
 
 #[tokio::test]
@@ -112,38 +96,6 @@ async fn the_request_past_the_limit_is_refused_with_its_wait() {
     );
 }
 
-/// The instant the fixed clock reads.
-const NOW_MS: i64 = 1_900_000_000_000;
-
-fn read_fixed_clock() -> Result<Timestamp, jiff::Error> {
-    Timestamp::from_millisecond(NOW_MS)
-}
-
-/// An admission check that refuses with a window that frees at `.0`, in Unix milliseconds.
-#[derive(Clone)]
-struct RefusedUntil(i64);
-
-impl AdmissionCheck for RefusedUntil {
-    fn check_admission(
-        &self,
-        _request: RateLimitCheckRequest,
-        _request_id: Option<RequestId>,
-    ) -> impl Future<Output = Result<RateLimitCheckResponse, AdmissionError>> + Send {
-        let reset_at = Timestamp::from_millisecond(self.0)
-            .ok()
-            .and_then(WireInstant::from_timestamp)
-            .expect("the test's reset instant has a wire form");
-        async move {
-            Ok(RateLimitCheckResponse {
-                allowed: false,
-                remaining: 0,
-                reset_at,
-                limit: 20,
-            })
-        }
-    }
-}
-
 #[tokio::test]
 async fn the_wait_rounds_up_and_saturates_after_expiry() {
     for (reset_in_ms, wait) in [(59_001, 60), (1, 1), (-3_600_000, 0)] {
@@ -152,30 +104,6 @@ async fn the_wait_rounds_up_and_saturates_after_expiry() {
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(headers[RETRY_AFTER], wait.to_string(), "{reset_in_ms} ms");
         assert_eq!(body["retryAfter"], wait, "{reset_in_ms} ms");
-    }
-}
-
-/// The account file's admission, whose first count fails.
-#[derive(Clone)]
-struct FailsOnce {
-    admission: AccountFileAdmission,
-    has_failed: Arc<AtomicBool>,
-}
-
-impl AdmissionCheck for FailsOnce {
-    fn check_admission(
-        &self,
-        request: RateLimitCheckRequest,
-        request_id: Option<RequestId>,
-    ) -> impl Future<Output = Result<RateLimitCheckResponse, AdmissionError>> + Send {
-        let has_failed = self.has_failed.swap(true, Ordering::SeqCst);
-        let admission = self.admission.clone();
-        async move {
-            if !has_failed {
-                return Err(AdmissionError::Limiter(RateLimiterError::ResetUnwritable));
-            }
-            admission.check_admission(request, request_id).await
-        }
     }
 }
 
@@ -208,4 +136,76 @@ async fn a_counter_failure_fails_only_its_own_request() {
         1,
         "the next request was counted"
     );
+}
+
+impl AdmissionCheck for RefusedUntil {
+    fn check_admission(
+        &self,
+        _request: RateLimitCheckRequest,
+        _request_id: Option<RequestId>,
+    ) -> impl Future<Output = Result<RateLimitCheckResponse, AdmissionError>> + Send {
+        let reset_at = Timestamp::from_millisecond(self.0)
+            .ok()
+            .and_then(WireInstant::from_timestamp)
+            .expect("the test's reset instant has a wire form");
+        async move {
+            Ok(RateLimitCheckResponse {
+                allowed: false,
+                remaining: 0,
+                reset_at,
+                limit: 20,
+            })
+        }
+    }
+}
+
+impl AdmissionCheck for FailsOnce {
+    fn check_admission(
+        &self,
+        request: RateLimitCheckRequest,
+        request_id: Option<RequestId>,
+    ) -> impl Future<Output = Result<RateLimitCheckResponse, AdmissionError>> + Send {
+        let has_failed = self.has_failed.swap(true, Ordering::SeqCst);
+        let admission = self.admission.clone();
+        async move {
+            if !has_failed {
+                return Err(AdmissionError::Limiter(RateLimiterError::ResetUnwritable));
+            }
+            admission.check_admission(request, request_id).await
+        }
+    }
+}
+
+fn build_counted_route<A: AdmissionCheck>(admission: A, clock: Clock) -> Router {
+    let route = CountedRoute {
+        admission,
+        endpoint: RateLimitEndpointGroup::AuthEndpoint,
+        clock,
+    };
+    add_refusal_fallbacks(
+        Router::new().route(
+            "/sign-in",
+            post(|| async { StatusCode::NO_CONTENT })
+                .route_layer(from_fn_with_state(route, rate_limit::<A>)),
+        ),
+    )
+}
+
+fn sign_in(source_address: Option<&str>) -> Request<Body> {
+    let mut request = Request::post("/sign-in")
+        .body(Body::empty())
+        .expect("the request builds");
+    request
+        .extensions_mut()
+        .insert(RequestId("ray-1".to_owned()));
+    if let Some(address) = source_address {
+        request
+            .extensions_mut()
+            .insert(SourceAddress(address.to_owned()));
+    }
+    request
+}
+
+fn read_fixed_clock() -> Result<Timestamp, jiff::Error> {
+    Timestamp::from_millisecond(NOW_MS)
 }

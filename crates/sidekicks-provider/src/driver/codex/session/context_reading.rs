@@ -31,6 +31,9 @@ use crate::port::context_reading_publisher::ContextReadingPublisher;
 use crate::runtime_binding::writer::RuntimeBindingWriter;
 use crate::usage_delta_accountant::WindowTelemetry;
 
+/// The key of a binding's recovery data that keeps its conversation's fixed start, in tokens.
+const FIXED_START_TOKENS_KEY: &str = "contextFixedStartTokens";
+
 /// What a context reading is composed from beyond its window and usage, in tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CodexContextStops {
@@ -46,40 +49,6 @@ struct CodexContextStops {
 struct CodexReadingSettings {
     model: String,
     requested_window: Option<u64>,
-}
-
-impl CodexReadingSettings {
-    fn of(record: &CodexSessionRecord) -> Self {
-        Self {
-            model: record.thread_settings.model.clone(),
-            requested_window: record.thread_settings.model_context_window,
-        }
-    }
-}
-
-/// The key of a binding's recovery data that keeps its conversation's fixed start, in tokens.
-const FIXED_START_TOKENS_KEY: &str = "contextFixedStartTokens";
-
-/// The fixed start, in tokens, a binding's recovery data `runtime_metadata` kept; `None` where it
-/// kept none.
-pub(crate) fn read_codex_kept_fixed_start(runtime_metadata: &Map<String, Value>) -> Option<u64> {
-    runtime_metadata
-        .get(FIXED_START_TOKENS_KEY)
-        .and_then(Value::as_u64)
-}
-
-/// A conversation's recovery data: its fixed start, in tokens, where one is known, and the home
-/// that holds it.
-pub(crate) fn compose_codex_recovery_data(
-    fixed_start_tokens: Option<u64>,
-    home: CodexConversationHome,
-) -> Map<String, Value> {
-    let mut runtime_metadata = Map::new();
-    if let Some(tokens) = fixed_start_tokens {
-        runtime_metadata.insert(FIXED_START_TOKENS_KEY.to_owned(), Value::from(tokens));
-    }
-    home.keep_in(&mut runtime_metadata);
-    runtime_metadata
 }
 
 /// Where an opening session's conversation takes its fixed start from.
@@ -124,6 +93,28 @@ struct PublishedReadings {
 struct LateReading {
     published_before: u64,
     settings_generation: u64,
+}
+
+/// The fixed start, in tokens, a binding's recovery data `runtime_metadata` kept; `None` where it
+/// kept none.
+pub(crate) fn read_codex_kept_fixed_start(runtime_metadata: &Map<String, Value>) -> Option<u64> {
+    runtime_metadata
+        .get(FIXED_START_TOKENS_KEY)
+        .and_then(Value::as_u64)
+}
+
+/// A conversation's recovery data: its fixed start, in tokens, where one is known, and the home
+/// that holds it.
+pub(crate) fn compose_codex_recovery_data(
+    fixed_start_tokens: Option<u64>,
+    home: CodexConversationHome,
+) -> Map<String, Value> {
+    let mut runtime_metadata = Map::new();
+    if let Some(tokens) = fixed_start_tokens {
+        runtime_metadata.insert(FIXED_START_TOKENS_KEY.to_owned(), Value::from(tokens));
+    }
+    home.keep_in(&mut runtime_metadata);
+    runtime_metadata
 }
 
 impl CodexSessionContextReadings {
@@ -209,55 +200,6 @@ impl CodexSessionContextReadings {
         }
     }
 
-    // Takes the fixed start from a new conversation's first request, never from a later one or
-    // from a resumed conversation's.
-    fn note_fixed_start(&mut self, reading: &CodexContextWindowReading) {
-        if self.notes_first_request && reading.is_conversation_start {
-            self.fixed_start_tokens = self.fixed_start_tokens.or(reading.breakdown.input);
-        }
-    }
-
-    // Keeps the known fixed start on the session's binding once per binding, off the session's
-    // task, marked before the write so a report meanwhile starts no second one; a failed write is
-    // logged, unmarked and tried again at the next report.
-    fn keep_fixed_start(&self, parts: &CodexDriverParts, record: &CodexSessionRecord) {
-        let (Some(tokens), Some(binding_id)) = (self.fixed_start_tokens, &record.binding_id) else {
-            return;
-        };
-        {
-            let mut kept_on = lock(&self.fixed_start_kept_on);
-            if kept_on.as_ref() == Some(binding_id) {
-                return;
-            }
-            *kept_on = Some(binding_id.clone());
-        }
-        let kept_on = Arc::clone(&self.fixed_start_kept_on);
-        let runtime_bindings = Arc::clone(&parts.runtime_bindings);
-        let binding_id = binding_id.clone();
-        let session_id = self.session_id;
-        // The write replaces the recovery data whole, so it keeps the conversation's home too.
-        let runtime_metadata = compose_codex_recovery_data(
-            Some(tokens),
-            CodexConversationHome::of_service(record.service.home()),
-        );
-        parts.tasks.spawn(async move {
-            if let Err(error) = runtime_bindings
-                .keep_recovery_data(binding_id.clone(), runtime_metadata)
-                .await
-            {
-                tracing::warn!(
-                    error = &*error as &(dyn std::error::Error + 'static),
-                    %session_id,
-                    "a codex session's fixed start could not be kept on its binding"
-                );
-                let mut kept_on = lock(&kept_on);
-                if kept_on.as_ref() == Some(&binding_id) {
-                    *kept_on = None;
-                }
-            }
-        });
-    }
-
     /// Publishes a reading with no usage when the session's model or window is not the one its
     /// last reading was composed for, its window read from the service's catalog off the
     /// session's task where none is kept yet.
@@ -314,6 +256,64 @@ impl CodexSessionContextReadings {
                 publish_counted(&published, Some(late), publisher.as_ref(), composed);
             }
         });
+    }
+
+    // Takes the fixed start from a new conversation's first request, never from a later one or
+    // from a resumed conversation's.
+    fn note_fixed_start(&mut self, reading: &CodexContextWindowReading) {
+        if self.notes_first_request && reading.is_conversation_start {
+            self.fixed_start_tokens = self.fixed_start_tokens.or(reading.breakdown.input);
+        }
+    }
+
+    // Keeps the known fixed start on the session's binding once per binding, off the session's
+    // task, marked before the write so a report meanwhile starts no second one; a failed write is
+    // logged, unmarked and tried again at the next report.
+    fn keep_fixed_start(&self, parts: &CodexDriverParts, record: &CodexSessionRecord) {
+        let (Some(tokens), Some(binding_id)) = (self.fixed_start_tokens, &record.binding_id) else {
+            return;
+        };
+        {
+            let mut kept_on = lock(&self.fixed_start_kept_on);
+            if kept_on.as_ref() == Some(binding_id) {
+                return;
+            }
+            *kept_on = Some(binding_id.clone());
+        }
+        let kept_on = Arc::clone(&self.fixed_start_kept_on);
+        let runtime_bindings = Arc::clone(&parts.runtime_bindings);
+        let binding_id = binding_id.clone();
+        let session_id = self.session_id;
+        // The write replaces the recovery data whole, so it keeps the conversation's home too.
+        let runtime_metadata = compose_codex_recovery_data(
+            Some(tokens),
+            CodexConversationHome::of_service(record.service.home()),
+        );
+        parts.tasks.spawn(async move {
+            if let Err(error) = runtime_bindings
+                .keep_recovery_data(binding_id.clone(), runtime_metadata)
+                .await
+            {
+                tracing::warn!(
+                    error = &*error as &(dyn std::error::Error + 'static),
+                    %session_id,
+                    "a codex session's fixed start could not be kept on its binding"
+                );
+                let mut kept_on = lock(&kept_on);
+                if kept_on.as_ref() == Some(&binding_id) {
+                    *kept_on = None;
+                }
+            }
+        });
+    }
+}
+
+impl CodexReadingSettings {
+    fn of(record: &CodexSessionRecord) -> Self {
+        Self {
+            model: record.thread_settings.model.clone(),
+            requested_window: record.thread_settings.model_context_window,
+        }
     }
 }
 

@@ -30,6 +30,7 @@ pub(super) mod side_questions;
 pub(super) mod slots;
 pub(super) mod starting_level;
 pub(super) mod state;
+pub(super) mod thread_turns;
+
 #[cfg(test)]
 pub(super) mod test_fixture;
-pub(super) mod thread_turns;

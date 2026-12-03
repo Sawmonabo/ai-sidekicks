@@ -47,45 +47,8 @@ pub(crate) const ADDRESS_KEY_ACCOUNT: &str = "address-key";
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ServerAddressDigest(String);
 
-impl ServerAddressDigest {
-    /// The digest a row or a keychain account stores as `text`, which a digest wrote, so it is
-    /// not checked again.
-    pub(crate) fn from_stored(text: String) -> Self {
-        Self(text)
-    }
-
-    /// The digest as stored.
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 /// The 32-byte key every server's digest is keyed with, wiped when it drops.
 pub(crate) struct ServerAddressKey(SecretBox<[u8; SEED_LENGTH]>);
-
-impl ServerAddressKey {
-    /// The digest of `address`: HMAC-SHA256 of its canonical form, so two spellings of one server
-    /// (`HTTPS://Docs.Example.com/mcp/` and `https://docs.example.com/mcp`) have one digest.
-    pub(crate) fn digest(&self, address: &McpServerAddress) -> ServerAddressDigest {
-        let mut mac = Hmac::<Sha256>::new_from_slice(self.0.expose_secret())
-            .expect("HMAC takes a key of any length");
-        mac.update(fold_server_address(address).as_bytes());
-        ServerAddressDigest(base16ct::lower::encode_string(&mac.finalize().into_bytes()))
-    }
-
-    /// A key whose 32 bytes are all `fill`, for a test's digests.
-    #[cfg(test)]
-    pub(crate) fn of_test_fill(fill: u8) -> Self {
-        Self(SecretBox::new(Box::new([fill; SEED_LENGTH])))
-    }
-
-    // The key `seed` is, copied straight into its wiped box.
-    fn of_seed(seed: &Seed) -> Self {
-        Self(SecretBox::init_with_mut(|key: &mut [u8; SEED_LENGTH]| {
-            key.copy_from_slice(seed.as_slice());
-        }))
-    }
-}
 
 /// Why the address key could not be read or made; nothing was kept under a digest.
 #[derive(Debug, thiserror::Error)]
@@ -103,25 +66,6 @@ pub(crate) enum ServerAddressKeyError {
     /// written, so the next read moves the sign-ins and the rows again.
     #[error("the rows naming an MCP server were not rewritten under the new address key")]
     Rows(#[source] Box<dyn Error + Send + Sync>),
-}
-
-impl From<ServerAddressKeyError> for McpRefusal {
-    /// A key the keychain cannot give fails the call closed, naming the keychain's cause.
-    fn from(error: ServerAddressKeyError) -> Self {
-        let cause = match &error {
-            ServerAddressKeyError::Keychain(refusal) => {
-                Some(McpBindingStoreUnavailableCause::Keychain(refusal.cause()))
-            }
-            ServerAddressKeyError::Damaged => Some(McpBindingStoreUnavailableCause::AddressKey(
-                McpAddressKeyCause::AddressKeyDamaged,
-            )),
-            ServerAddressKeyError::Random(_) | ServerAddressKeyError::Rows(_) => None,
-        };
-        Self::BindingStoreUnavailable {
-            cause,
-            source: Some(Box::new(error)),
-        }
-    }
 }
 
 /// A sign-in filed under a new address key: the digest it was filed under and its new one.
@@ -149,6 +93,43 @@ pub(crate) struct ServerAddressKeys {
     rows: OnceLock<Arc<dyn ServerDigestRows>>,
     // Whether this life has logged the key's item as damaged, which it does once.
     is_damage_logged: AtomicBool,
+}
+
+impl ServerAddressKey {
+    /// The digest of `address`: HMAC-SHA256 of its canonical form, so two spellings of one server
+    /// (`HTTPS://Docs.Example.com/mcp/` and `https://docs.example.com/mcp`) have one digest.
+    pub(crate) fn digest(&self, address: &McpServerAddress) -> ServerAddressDigest {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.0.expose_secret())
+            .expect("HMAC takes a key of any length");
+        mac.update(fold_server_address(address).as_bytes());
+        ServerAddressDigest(base16ct::lower::encode_string(&mac.finalize().into_bytes()))
+    }
+
+    /// A key whose 32 bytes are all `fill`, for a test's digests.
+    #[cfg(test)]
+    pub(crate) fn of_test_fill(fill: u8) -> Self {
+        Self(SecretBox::new(Box::new([fill; SEED_LENGTH])))
+    }
+
+    // The key `seed` is, copied straight into its wiped box.
+    fn of_seed(seed: &Seed) -> Self {
+        Self(SecretBox::init_with_mut(|key: &mut [u8; SEED_LENGTH]| {
+            key.copy_from_slice(seed.as_slice());
+        }))
+    }
+}
+
+impl ServerAddressDigest {
+    /// The digest a row or a keychain account stores as `text`, which a digest wrote, so it is
+    /// not checked again.
+    pub(crate) fn from_stored(text: String) -> Self {
+        Self(text)
+    }
+
+    /// The digest as stored.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl ServerAddressKeys {
@@ -250,5 +231,24 @@ impl ServerAddressKeys {
         address: &McpServerAddress,
     ) -> Result<ServerAddressDigest, ServerAddressKeyError> {
         Ok(self.read().await?.digest(address))
+    }
+}
+
+impl From<ServerAddressKeyError> for McpRefusal {
+    /// A key the keychain cannot give fails the call closed, naming the keychain's cause.
+    fn from(error: ServerAddressKeyError) -> Self {
+        let cause = match &error {
+            ServerAddressKeyError::Keychain(refusal) => {
+                Some(McpBindingStoreUnavailableCause::Keychain(refusal.cause()))
+            }
+            ServerAddressKeyError::Damaged => Some(McpBindingStoreUnavailableCause::AddressKey(
+                McpAddressKeyCause::AddressKeyDamaged,
+            )),
+            ServerAddressKeyError::Random(_) | ServerAddressKeyError::Rows(_) => None,
+        };
+        Self::BindingStoreUnavailable {
+            cause,
+            source: Some(Box::new(error)),
+        }
     }
 }

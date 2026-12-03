@@ -16,47 +16,6 @@ const USER: &str = "0190a000-0000-7000-8000-000000000001";
 const HANDLE: &str = "dXNlci1vbmU";
 const PASSKEY: &str = "cGFzc2tleS1vbmU";
 
-// An hour ago, so a pair minted under it is already expired.
-fn read_hour_ago_clock() -> Result<Timestamp, jiff::Error> {
-    Timestamp::now().checked_sub(SignedDuration::from_hours(1))
-}
-
-// A signed-in user and the access token its sign-in under `key` issued.
-async fn sign_in_user(relay: &Relay, key: &DpopKey) -> String {
-    relay.add_user_with_passkey(USER, HANDLE, PASSKEY, 0);
-    let (status, _, signed_in) = sign_in(relay, &relay.router, key, PASSKEY, HANDLE, 1).await;
-    assert_eq!(status, StatusCode::OK, "{signed_in}");
-    signed_in["accessToken"]
-        .as_str()
-        .expect("a token")
-        .to_owned()
-}
-
-// A v4.public token's claims, which it carries in the clear before its 64-byte signature.
-fn read_token_claims(token: &str) -> serde_json::Value {
-    let signed = URL_SAFE_NO_PAD
-        .decode(token.trim_start_matches("v4.public."))
-        .expect("the token is base64url");
-    serde_json::from_slice(&signed[..signed.len() - 64]).expect("the claims are JSON")
-}
-
-async fn revoke(
-    relay: &Relay,
-    passkey_id: &str,
-    authorization: Option<&str>,
-    proof: Option<&str>,
-) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
-    let mut headers = Vec::new();
-    if let Some(authorization) = authorization {
-        headers.push(("Authorization", authorization));
-    }
-    if let Some(proof) = proof {
-        headers.push(("DPoP", proof));
-    }
-    let body = json!({ "passkeyId": passkey_id });
-    call(&relay.router, post(REVOKE_PATH, &body, &headers)).await
-}
-
 #[tokio::test]
 async fn a_token_passes_only_with_a_proof_under_its_own_key() {
     let relay = start_relay();
@@ -231,4 +190,45 @@ async fn a_revoke_removes_only_the_callers_own_passkey() {
     let (status, _, refusal) = sign_in(&relay, &relay.router, &key, PASSKEY, HANDLE, 5).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(refusal["code"], "account.passkey.verificationFailed");
+}
+
+// An hour ago, so a pair minted under it is already expired.
+fn read_hour_ago_clock() -> Result<Timestamp, jiff::Error> {
+    Timestamp::now().checked_sub(SignedDuration::from_hours(1))
+}
+
+// A signed-in user and the access token its sign-in under `key` issued.
+async fn sign_in_user(relay: &Relay, key: &DpopKey) -> String {
+    relay.add_user_with_passkey(USER, HANDLE, PASSKEY, 0);
+    let (status, _, signed_in) = sign_in(relay, &relay.router, key, PASSKEY, HANDLE, 1).await;
+    assert_eq!(status, StatusCode::OK, "{signed_in}");
+    signed_in["accessToken"]
+        .as_str()
+        .expect("a token")
+        .to_owned()
+}
+
+// A v4.public token's claims, which it carries in the clear before its 64-byte signature.
+fn read_token_claims(token: &str) -> serde_json::Value {
+    let signed = URL_SAFE_NO_PAD
+        .decode(token.trim_start_matches("v4.public."))
+        .expect("the token is base64url");
+    serde_json::from_slice(&signed[..signed.len() - 64]).expect("the claims are JSON")
+}
+
+async fn revoke(
+    relay: &Relay,
+    passkey_id: &str,
+    authorization: Option<&str>,
+    proof: Option<&str>,
+) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+    let mut headers = Vec::new();
+    if let Some(authorization) = authorization {
+        headers.push(("Authorization", authorization));
+    }
+    if let Some(proof) = proof {
+        headers.push(("DPoP", proof));
+    }
+    let body = json!({ "passkeyId": passkey_id });
+    call(&relay.router, post(REVOKE_PATH, &body, &headers)).await
 }

@@ -5,6 +5,13 @@
 // where this lint reports each `pub` item the tests leave unused.
 #![warn(dead_code_pub_in_binary)]
 
+use std::io;
+
+use anstream::stream::RawStream;
+use anstream::{AutoStream, ColorChoice};
+
+use crate::command_context::CommandContext;
+
 mod command_context;
 mod commands;
 mod confirmation;
@@ -13,12 +20,6 @@ mod daemon_program;
 mod exit_codes;
 mod local;
 mod program;
-
-use std::io;
-
-use anstream::stream::RawStream;
-use anstream::{AutoStream, ColorChoice};
-use command_context::CommandContext;
 
 fn main() -> std::process::ExitCode {
     let (stdout, stderr) = (io::stdout().lock(), io::stderr().lock());

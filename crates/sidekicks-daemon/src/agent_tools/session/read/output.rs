@@ -46,13 +46,6 @@ const CHANGED_FILES_GOING_ON: &str = "changed (cont.): ";
 /// credential store keeps, so a cursor one start of the daemon handed out reads at the next.
 pub(crate) struct LineCursorKey(Seed);
 
-impl LineCursorKey {
-    /// The cursor key `key` derives.
-    pub(crate) fn of(key: &ToolServerSecretKey) -> Self {
-        Self(key.derive_key(LINE_CURSOR_KEY_CONTEXT))
-    }
-}
-
 /// Where in an output's text a cursor goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LinePlace {
@@ -62,23 +55,6 @@ pub(super) enum LinePlace {
     Inside,
     /// Inside the list of the files a tool call changed.
     ChangedFiles,
-}
-
-impl LinePlace {
-    // The byte that stands between a cursor's line and offset, and that its tag covers.
-    const fn separator(self) -> u8 {
-        match self {
-            Self::Start => b'@',
-            Self::Inside => b'+',
-            Self::ChangedFiles => b'~',
-        }
-    }
-
-    fn of_separator(separator: char) -> Option<Self> {
-        [Self::Start, Self::Inside, Self::ChangedFiles]
-            .into_iter()
-            .find(|place| char::from(place.separator()) == separator)
-    }
 }
 
 /// Where an output's page goes on: its line, the byte offset in the text and what that offset is.
@@ -98,6 +74,62 @@ struct BodyLine<'text> {
     start: u64,
     text: &'text str,
     is_continued: bool,
+}
+
+// Which of a text's lines a read hands on: those from `first` to `last`, and with `search` only
+// the pages of them that hold it.
+#[derive(Clone, Copy)]
+struct LineSelection<'search> {
+    first: u64,
+    last: u64,
+    search: Option<&'search str>,
+}
+
+// A text's numbered lines as it is read part by part, split where `str::lines` splits it, with
+// where each starts in the text, handed as `LineSelection` selects them. A line longer than
+// `LINE_KEPT_MAX_BYTES` is handed once that much of it is held and the rest of it is passed over.
+// A searched line is held a page at a time, with the bytes a match opening on that page can run on
+// into, and its first page that holds the search is handed; the rest of it is passed over. A read
+// from inside a line is searched the same way from there, so a cursor that reads on from a handed
+// page finds the next match past it. So a read holds no more of a line than a page and the
+// search's length.
+struct BodyLines<'search> {
+    ended: u64,
+    line: String,
+    // The text's bytes taken so far, from its start.
+    taken: u64,
+    // Where the held text of the line being read starts in the text.
+    line_start: u64,
+    // Whether the held text starts inside its line, where a cursor or a passed page goes on.
+    is_continued: bool,
+    // Whether the line being read was handed already or is not selected, its rest passed over to
+    // its end.
+    is_handed: bool,
+    selection: LineSelection<'search>,
+}
+
+impl LinePlace {
+    // The byte that stands between a cursor's line and offset, and that its tag covers.
+    const fn separator(self) -> u8 {
+        match self {
+            Self::Start => b'@',
+            Self::Inside => b'+',
+            Self::ChangedFiles => b'~',
+        }
+    }
+
+    fn of_separator(separator: char) -> Option<Self> {
+        [Self::Start, Self::Inside, Self::ChangedFiles]
+            .into_iter()
+            .find(|place| char::from(place.separator()) == separator)
+    }
+}
+
+impl LineCursorKey {
+    /// The cursor key `key` derives.
+    pub(crate) fn of(key: &ToolServerSecretKey) -> Self {
+        Self(key.derive_key(LINE_CURSOR_KEY_CONTEXT))
+    }
 }
 
 impl SessionReading<'_> {
@@ -384,47 +416,6 @@ fn line_label(number: u64, is_continued: bool) -> String {
     }
 }
 
-// Which of a text's lines a read hands on: those from `first` to `last`, and with `search` only
-// the pages of them that hold it.
-#[derive(Clone, Copy)]
-struct LineSelection<'search> {
-    first: u64,
-    last: u64,
-    search: Option<&'search str>,
-}
-
-impl LineSelection<'_> {
-    // Every line, whole.
-    const EVERY_LINE: Self = Self {
-        first: 1,
-        last: u64::MAX,
-        search: None,
-    };
-}
-
-// A text's numbered lines as it is read part by part, split where `str::lines` splits it, with
-// where each starts in the text, handed as `LineSelection` selects them. A line longer than
-// `LINE_KEPT_MAX_BYTES` is handed once that much of it is held and the rest of it is passed over.
-// A searched line is held a page at a time, with the bytes a match opening on that page can run on
-// into, and its first page that holds the search is handed; the rest of it is passed over. A read
-// from inside a line is searched the same way from there, so a cursor that reads on from a handed
-// page finds the next match past it. So a read holds no more of a line than a page and the
-// search's length.
-struct BodyLines<'search> {
-    ended: u64,
-    line: String,
-    // The text's bytes taken so far, from its start.
-    taken: u64,
-    // Where the held text of the line being read starts in the text.
-    line_start: u64,
-    // Whether the held text starts inside its line, where a cursor or a passed page goes on.
-    is_continued: bool,
-    // Whether the line being read was handed already or is not selected, its rest passed over to
-    // its end.
-    is_handed: bool,
-    selection: LineSelection<'search>,
-}
-
 impl<'search> BodyLines<'search> {
     // The lines `selection` selects of a text read from the cursor's offset, which falls in its
     // line.
@@ -618,4 +609,13 @@ impl<'search> BodyLines<'search> {
             .push_str(&segment[..segment.floor_char_boundary(room)]);
         false
     }
+}
+
+impl LineSelection<'_> {
+    // Every line, whole.
+    const EVERY_LINE: Self = Self {
+        first: 1,
+        last: u64::MAX,
+        search: None,
+    };
 }

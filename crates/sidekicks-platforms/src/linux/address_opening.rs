@@ -51,12 +51,6 @@ pub fn open_address(address: &str) -> io::Result<()> {
     Ok(())
 }
 
-// A tool that cannot start, kept apart from `NotFound` so a missing `xdg-utils` never reads as an
-// address no application claims.
-fn tool_start_error(tool: &str, error: &io::Error) -> io::Error {
-    io::Error::other(format!("{tool} could not start: {error}"))
-}
-
 /// Whether a browser opened from this process reaches its person on Linux: one of `DISPLAY`,
 /// `WAYLAND_DISPLAY` and `MIR_SOCKET` set and not empty in `environment`; inside a WSL
 /// distribution, whatever the display, its interop with Windows on, which opens the Windows
@@ -87,4 +81,10 @@ fn can_show_browser(
     environment
         .iter()
         .any(|(name, value)| DISPLAY_VARIABLES.contains(&name.as_str()) && !value.is_empty())
+}
+
+// A tool that cannot start, kept apart from `NotFound` so a missing `xdg-utils` never reads as an
+// address no application claims.
+fn tool_start_error(tool: &str, error: &io::Error) -> io::Error {
+    io::Error::other(format!("{tool} could not start: {error}"))
 }

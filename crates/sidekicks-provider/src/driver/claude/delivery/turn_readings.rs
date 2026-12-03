@@ -53,6 +53,16 @@ lenient_object!(
     ClaudeStreamUsage
 );
 
+/// The lead's running turn as the working line reads it: its tokens received and its task list.
+#[derive(Clone, Default)]
+pub(crate) struct ClaudeTurnReadings {
+    turn: Option<(RunId, ProviderTurnId)>,
+    open_message: Option<String>,
+    output_tokens: HashMap<String, u64>,
+    tasks: TaskListFold,
+    task_calls: HashMap<String, (String, Option<Value>)>,
+}
+
 /// Whether the streamed event `text` is a `message_start`, which opens the reply to a model request
 /// Claude Code just made.
 pub(crate) fn is_claude_message_start(text: &str) -> bool {
@@ -129,16 +139,6 @@ pub(crate) fn read_claude_task_list_change(call: &ToolCallRecord<'_>) -> Option<
         _ => None,
     };
     Some(change.unwrap_or(TaskListChange::Nothing))
-}
-
-/// The lead's running turn as the working line reads it: its tokens received and its task list.
-#[derive(Clone, Default)]
-pub(crate) struct ClaudeTurnReadings {
-    turn: Option<(RunId, ProviderTurnId)>,
-    open_message: Option<String>,
-    output_tokens: HashMap<String, u64>,
-    tasks: TaskListFold,
-    task_calls: HashMap<String, (String, Option<Value>)>,
 }
 
 impl ClaudeTurnReadings {

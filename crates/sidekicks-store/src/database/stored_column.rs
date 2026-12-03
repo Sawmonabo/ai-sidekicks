@@ -12,6 +12,28 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::wire::integer::SafeInt;
 
+/// Where and how a stored JSON value failed to read, without the parser's message, which can
+/// quote the stored value.
+#[derive(Debug, thiserror::Error)]
+#[error("{kind:?} fault at line {line}, column {column}")]
+pub struct StoredJsonFault {
+    /// Whether the text, its syntax or its data failed.
+    kind: serde_json::error::Category,
+    /// The line, from 1; 0 for a fault in data already parsed.
+    line: usize,
+    /// The column, from 1; 0 for a fault in data already parsed.
+    column: usize,
+}
+
+/// A stored integer below the least its column allows or past 2^53 − 1, which JavaScript's
+/// numbers cannot hold exactly.
+#[derive(Debug, thiserror::Error)]
+#[error("the stored integer {value} is outside {min}..=2^53 - 1")]
+struct IntegerOutsideSafeRangeError {
+    value: i64,
+    min: u64,
+}
+
 /// The TEXT column at `index` read through `parse`; fails with
 /// `rusqlite::Error::FromSqlConversionFailure` keeping `parse`'s failure.
 pub fn text_column<Parsed, Failure>(
@@ -58,29 +80,6 @@ pub fn json_object_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Map<S
 /// Stored `text` read as a JSON object; fails with where and how it does not read.
 pub fn parse_stored_json_object(text: &str) -> Result<Map<String, Value>, StoredJsonFault> {
     serde_json::from_str(text).map_err(StoredJsonFault::from)
-}
-
-/// Where and how a stored JSON value failed to read, without the parser's message, which can
-/// quote the stored value.
-#[derive(Debug, thiserror::Error)]
-#[error("{kind:?} fault at line {line}, column {column}")]
-pub struct StoredJsonFault {
-    /// Whether the text, its syntax or its data failed.
-    kind: serde_json::error::Category,
-    /// The line, from 1; 0 for a fault in data already parsed.
-    line: usize,
-    /// The column, from 1; 0 for a fault in data already parsed.
-    column: usize,
-}
-
-impl From<serde_json::Error> for StoredJsonFault {
-    fn from(error: serde_json::Error) -> Self {
-        Self {
-            kind: error.classify(),
-            line: error.line(),
-            column: error.column(),
-        }
-    }
 }
 
 /// A word of a closed set, read by its serde spelling; fails for text that names no member.
@@ -183,13 +182,14 @@ pub fn optional_safe_int_column<const MIN: u64>(
         .transpose()
 }
 
-/// A stored integer below the least its column allows or past 2^53 − 1, which JavaScript's
-/// numbers cannot hold exactly.
-#[derive(Debug, thiserror::Error)]
-#[error("the stored integer {value} is outside {min}..=2^53 - 1")]
-struct IntegerOutsideSafeRangeError {
-    value: i64,
-    min: u64,
+impl From<serde_json::Error> for StoredJsonFault {
+    fn from(error: serde_json::Error) -> Self {
+        Self {
+            kind: error.classify(),
+            line: error.line(),
+            column: error.column(),
+        }
+    }
 }
 
 fn conversion_failure(

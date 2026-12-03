@@ -3,19 +3,6 @@ use serde_json::{Value, json};
 use super::{AgentQueueItemCreateRequest, PlanMessageKind, UserMessageSentPayload};
 use crate::wire::attachment::parse_received;
 
-fn sent_row(plan_message: Option<Value>) -> Value {
-    let mut row = json!({
-        "sessionId": "0190f5a4-1c2b-7d3e-8f40-5a6b7c8d9e0f",
-        "actor": "device-1",
-        "message": "Build this plan.",
-        "firstWords": "Build this plan.",
-    });
-    if let Some(plan_message) = plan_message {
-        row["planMessage"] = plan_message;
-    }
-    row
-}
-
 // A person's message reads and writes without the plan marker, a plan message keeps it whole,
 // and an explicit `null` is refused rather than read as a person's message.
 #[test]
@@ -45,18 +32,6 @@ fn the_plan_marker_is_absent_or_whole_and_never_null() {
     assert!(serde_json::from_value::<UserMessageSentPayload>(sent_row(Some(Value::Null))).is_err());
 }
 
-fn send(content: &str, attachments: Option<Value>) -> Vec<u8> {
-    let mut request = json!({
-        "sessionId": "0190f5a4-1c2b-7d3e-8f40-5a6b7c8d9e0f",
-        "clientIdempotencyKey": "0190f2a0-0000-7000-8000-000000000002",
-        "content": content,
-    });
-    if let Some(attachments) = attachments {
-        request["attachments"] = attachments;
-    }
-    serde_json::to_vec(&request).expect("a send serializes")
-}
-
 // A send holds words or at least one file: blank words alone, or beside an empty file list, are
 // refused, and blank words beside a file are taken. Killed by a rule that reads only the words,
 // which refuses the file alone, and by one that reads only the list's presence, which takes the
@@ -70,4 +45,29 @@ fn a_send_holds_words_or_at_least_one_file() {
     for taken in [send("  ", Some(file)), send("Look.", None)] {
         assert!(parse_received::<AgentQueueItemCreateRequest>(&taken, Vec::new()).is_ok());
     }
+}
+
+fn sent_row(plan_message: Option<Value>) -> Value {
+    let mut row = json!({
+        "sessionId": "0190f5a4-1c2b-7d3e-8f40-5a6b7c8d9e0f",
+        "actor": "device-1",
+        "message": "Build this plan.",
+        "firstWords": "Build this plan.",
+    });
+    if let Some(plan_message) = plan_message {
+        row["planMessage"] = plan_message;
+    }
+    row
+}
+
+fn send(content: &str, attachments: Option<Value>) -> Vec<u8> {
+    let mut request = json!({
+        "sessionId": "0190f5a4-1c2b-7d3e-8f40-5a6b7c8d9e0f",
+        "clientIdempotencyKey": "0190f2a0-0000-7000-8000-000000000002",
+        "content": content,
+    });
+    if let Some(attachments) = attachments {
+        request["attachments"] = attachments;
+    }
+    serde_json::to_vec(&request).expect("a send serializes")
 }

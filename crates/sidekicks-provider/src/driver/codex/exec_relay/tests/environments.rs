@@ -29,6 +29,15 @@ use crate::driver::test_registry::new_session_id;
 // The environment of a side question's copy, admitted beside the service's own.
 const COPY_ENVIRONMENT: &str = "sidekicks-copy";
 
+// How a dropped connection's hold ends.
+#[derive(Clone, Copy, Debug)]
+enum HoldEnd {
+    // Its window passes.
+    Window,
+    // Its environment opens afresh.
+    FreshStart,
+}
+
 // A connection with no token or a wrong one is refused, and each environment's token admits that
 // environment alone: a session the service's connection opened is not resumed through the copy's
 // token, and is through the service's. A start retires both tokens and admits the service's own
@@ -118,15 +127,6 @@ async fn a_dropped_connections_processes_wait_for_its_resume() {
         next_text(&mut resumed).await,
         output(&json!(OWN_PROCESS), "YmFjaw==")
     );
-}
-
-// How a dropped connection's hold ends.
-#[derive(Clone, Copy, Debug)]
-enum HoldEnd {
-    // Its window passes.
-    Window,
-    // Its environment opens afresh.
-    FreshStart,
 }
 
 // A dropped connection that started a tool server's process and a call's command: nothing is

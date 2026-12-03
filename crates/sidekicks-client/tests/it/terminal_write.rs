@@ -29,31 +29,6 @@ const FIRST_PANE: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0001";
 const SECOND_PANE: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0002";
 const REOPENED_PANE: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0003";
 
-/// The shell every case types into, through the pane whose output subscription is `pane`.
-fn target(pane: &str) -> ShellTarget {
-    ShellTarget {
-        session_id: SessionId::new("0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c1001").expect("a session id"),
-        terminal_id: TerminalId::new("shell-1".to_owned()).expect("a terminal id"),
-        output_subscription_id: SubscriptionId::new(pane).expect("a subscription id"),
-    }
-}
-
-/// Types one key at a time from `input` until the shell's window is full, answering the ids of
-/// the writes waiting.
-async fn fill_the_window(
-    input: &ShellInput,
-    daemon: &mut ScriptedDaemon<DuplexStream>,
-) -> Vec<Value> {
-    let mut waiting = Vec::new();
-    for key in 0..TERMINAL_WRITES_WAITING_PER_SHELL {
-        input.type_keys(&key.to_string());
-        let write = daemon.next_message().await;
-        assert_eq!(write["params"]["data"], key.to_string());
-        waiting.push(write["id"].clone());
-    }
-    waiting
-}
-
 #[tokio::test(start_paused = true)]
 async fn keys_past_the_window_join_and_an_interrupt_goes_at_once() {
     let client = JsonRpcClient::new();
@@ -404,4 +379,29 @@ async fn keys_typed_from_a_thread_outside_the_runtime_are_written() {
         .expect("typing outside the runtime does not panic");
     let write = daemon.next_message().await;
     assert_eq!(write["params"]["data"], "x");
+}
+
+/// The shell every case types into, through the pane whose output subscription is `pane`.
+fn target(pane: &str) -> ShellTarget {
+    ShellTarget {
+        session_id: SessionId::new("0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c1001").expect("a session id"),
+        terminal_id: TerminalId::new("shell-1".to_owned()).expect("a terminal id"),
+        output_subscription_id: SubscriptionId::new(pane).expect("a subscription id"),
+    }
+}
+
+/// Types one key at a time from `input` until the shell's window is full, answering the ids of
+/// the writes waiting.
+async fn fill_the_window(
+    input: &ShellInput,
+    daemon: &mut ScriptedDaemon<DuplexStream>,
+) -> Vec<Value> {
+    let mut waiting = Vec::new();
+    for key in 0..TERMINAL_WRITES_WAITING_PER_SHELL {
+        input.type_keys(&key.to_string());
+        let write = daemon.next_message().await;
+        assert_eq!(write["params"]["data"], key.to_string());
+        waiting.push(write["id"].clone());
+    }
+    waiting
 }

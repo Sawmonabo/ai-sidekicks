@@ -72,53 +72,6 @@ impl KeepAwake {
     }
 }
 
-// Keep-awake over a hold whose stand-in system refuses as many asks as `refusals` holds. Each ask
-// is told once its answer is decided, so a refusal the test sets on seeing an ask meets the next.
-fn keep_awake() -> KeepAwake {
-    let (sender, events) = mpsc::unbounded_channel();
-    let refusals = Arc::new(AtomicUsize::new(0));
-    let refused = Arc::clone(&refusals);
-    let hold = KeepAwakeHold::with_guard_taker(move |purpose| {
-        let is_refused = refused
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok();
-        sender
-            .send(GuardEvent::Asked(purpose))
-            .expect("the test reads every event");
-        if is_refused {
-            Err(KeepAwakeRefused::stand_in(purpose))
-        } else {
-            Ok(RecordedGuard {
-                purpose,
-                events: sender.clone(),
-            })
-        }
-    })
-    .expect("the hold's thread starts");
-    let live_runs = watch::Sender::new(0);
-    let settings = watch::Sender::new(MachineSettings::default());
-    let is_on_power = watch::Sender::new(false);
-    let stop = CancellationToken::new();
-    let running = tokio::spawn(keep_machine_awake(KeepAwakeDeps {
-        hold,
-        live_runs: live_runs.subscribe(),
-        settings: settings.subscribe(),
-        is_on_power: is_on_power.subscribe(),
-        stop: stop.clone(),
-    }));
-    KeepAwake {
-        events,
-        refusals,
-        live_runs,
-        settings,
-        is_on_power,
-        stop,
-        running,
-    }
-}
-
 // With the agent switch on, the first live run takes a guard and the last ending lets it go; the
 // switch turned off lets it go; the other-devices switch holds the machine only on power, under
 // the agent's hold while a run is live, and moving between them takes the new guard before the
@@ -205,4 +158,51 @@ async fn a_refused_hold_keeps_the_old_one_and_is_asked_again_at_the_next_change(
     keep_awake
         .assert_next_event(GuardEvent::Dropped(KeepAwakePurpose::OtherDevices))
         .await;
+}
+
+// Keep-awake over a hold whose stand-in system refuses as many asks as `refusals` holds. Each ask
+// is told once its answer is decided, so a refusal the test sets on seeing an ask meets the next.
+fn keep_awake() -> KeepAwake {
+    let (sender, events) = mpsc::unbounded_channel();
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::clone(&refusals);
+    let hold = KeepAwakeHold::with_guard_taker(move |purpose| {
+        let is_refused = refused
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        sender
+            .send(GuardEvent::Asked(purpose))
+            .expect("the test reads every event");
+        if is_refused {
+            Err(KeepAwakeRefused::stand_in(purpose))
+        } else {
+            Ok(RecordedGuard {
+                purpose,
+                events: sender.clone(),
+            })
+        }
+    })
+    .expect("the hold's thread starts");
+    let live_runs = watch::Sender::new(0);
+    let settings = watch::Sender::new(MachineSettings::default());
+    let is_on_power = watch::Sender::new(false);
+    let stop = CancellationToken::new();
+    let running = tokio::spawn(keep_machine_awake(KeepAwakeDeps {
+        hold,
+        live_runs: live_runs.subscribe(),
+        settings: settings.subscribe(),
+        is_on_power: is_on_power.subscribe(),
+        stop: stop.clone(),
+    }));
+    KeepAwake {
+        events,
+        refusals,
+        live_runs,
+        settings,
+        is_on_power,
+        stop,
+        running,
+    }
 }

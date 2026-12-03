@@ -1,12 +1,12 @@
 //! A Codex service the tests script: a connection started on in-memory socket halves, what it sends
 //! read back as JSON, and what the service sends written in.
 
-use futures::future::BoxFuture;
 #[cfg(test)]
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 #[cfg(test)]
 use serde_json::Value;
 #[cfg(test)]
@@ -42,6 +42,15 @@ pub(crate) struct ScriptedService {
     pub(crate) sent: mpsc::UnboundedReceiver<String>,
     /// What the service sends the connection.
     inbound: mpsc::UnboundedSender<CodexSocketEvent>,
+}
+
+struct ScriptedWriter {
+    sent: mpsc::UnboundedSender<String>,
+    limit: usize,
+}
+
+struct ScriptedReader {
+    inbound: mpsc::UnboundedReceiver<CodexSocketEvent>,
 }
 
 #[cfg(test)]
@@ -124,11 +133,6 @@ pub(crate) fn scripted_connection() -> (
     (connection, script, frames)
 }
 
-struct ScriptedWriter {
-    sent: mpsc::UnboundedSender<String>,
-    limit: usize,
-}
-
 impl ServiceMessageWriter for ScriptedWriter {
     fn sent_message_byte_limit(&self) -> usize {
         self.limit
@@ -150,10 +154,6 @@ impl ServiceMessageWriter for ScriptedWriter {
     fn close(self: Box<Self>) -> BoxFuture<'static, Result<(), CodexError>> {
         Box::pin(async { Ok(()) })
     }
-}
-
-struct ScriptedReader {
-    inbound: mpsc::UnboundedReceiver<CodexSocketEvent>,
 }
 
 impl ServiceMessageReader for ScriptedReader {

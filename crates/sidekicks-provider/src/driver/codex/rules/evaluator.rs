@@ -78,41 +78,12 @@ enum Decision {
     Forbidden,
 }
 
-impl Decision {
-    fn parse(raw: &str) -> Result<Self, RuleFileError> {
-        match raw {
-            "allow" => Ok(Self::Allow),
-            "prompt" => Ok(Self::Prompt),
-            "forbidden" => Ok(Self::Forbidden),
-            other => Err(RuleFileError::InvalidDecision(other.to_owned())),
-        }
-    }
-
-    // An allow or a block; a rule Codex asks on is neither.
-    fn sense(self) -> Option<RememberedRuleSense> {
-        match self {
-            Self::Allow => Some(RememberedRuleSense::Allow),
-            Self::Forbidden => Some(RememberedRuleSense::Block),
-            Self::Prompt => None,
-        }
-    }
-}
-
 // One word of a pattern: a word, or the words it may be. Named and shaped as Codex's, whose
 // rendering its refusals quote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PatternToken {
     Single(String),
     Alts(Vec<String>),
-}
-
-impl PatternToken {
-    fn alternatives(&self) -> &[String] {
-        match self {
-            Self::Single(word) => std::slice::from_ref(word),
-            Self::Alts(words) => words,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,25 +97,6 @@ struct PrefixRule {
     pattern: PrefixPattern,
     decision: Decision,
     justification: Option<String>,
-}
-
-impl PrefixRule {
-    // The words of `command` the rule matches as a prefix, or `None`.
-    fn matches_prefix(&self, command: &[String]) -> Option<Vec<String>> {
-        let length = self.rest().len() + 1;
-        if command.len() < length || command[0] != *self.pattern.first {
-            return None;
-        }
-        self.rest()
-            .iter()
-            .zip(&command[1..length])
-            .all(|(token, word)| token.alternatives().contains(word))
-            .then(|| command[..length].to_vec())
-    }
-
-    fn rest(&self) -> &[PatternToken] {
-        &self.pattern.rest
-    }
 }
 
 // A rule matched by an example, as Codex's refusal of a counterexample quotes it.
@@ -296,19 +248,52 @@ impl RuleFileEvaluator {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "starlark hands a builtin its context only through this trait"
-)]
-// SAFETY: the type holds no lifetime, so it is its own type with every lifetime dropped, which is
-// all the trait asks; starlark's evaluator hands the builtins this collector through it.
-unsafe impl ProvidesStaticType<'_> for RuleCollector {
-    type StaticType = Self;
+impl Decision {
+    fn parse(raw: &str) -> Result<Self, RuleFileError> {
+        match raw {
+            "allow" => Ok(Self::Allow),
+            "prompt" => Ok(Self::Prompt),
+            "forbidden" => Ok(Self::Forbidden),
+            other => Err(RuleFileError::InvalidDecision(other.to_owned())),
+        }
+    }
+
+    // An allow or a block; a rule Codex asks on is neither.
+    fn sense(self) -> Option<RememberedRuleSense> {
+        match self {
+            Self::Allow => Some(RememberedRuleSense::Allow),
+            Self::Forbidden => Some(RememberedRuleSense::Block),
+            Self::Prompt => None,
+        }
+    }
 }
 
-// Whether starlark stopped the evaluation at its cancel check; any other error keeps Codex's text.
-fn is_canceled(error: &starlark::Error) -> bool {
-    matches!(error.kind(), ErrorKind::Other(cause) if cause.to_string() == STARLARK_CANCELED_ERROR)
+impl PatternToken {
+    fn alternatives(&self) -> &[String] {
+        match self {
+            Self::Single(word) => std::slice::from_ref(word),
+            Self::Alts(words) => words,
+        }
+    }
+}
+
+impl PrefixRule {
+    // The words of `command` the rule matches as a prefix, or `None`.
+    fn matches_prefix(&self, command: &[String]) -> Option<Vec<String>> {
+        let length = self.rest().len() + 1;
+        if command.len() < length || command[0] != *self.pattern.first {
+            return None;
+        }
+        self.rest()
+            .iter()
+            .zip(&command[1..length])
+            .all(|(token, word)| token.alternatives().contains(word))
+            .then(|| command[..length].to_vec())
+    }
+
+    fn rest(&self) -> &[PatternToken] {
+        &self.pattern.rest
+    }
 }
 
 impl RuleCollector {
@@ -423,6 +408,21 @@ impl RuleCollector {
             .filter_map(|rule| prefix_rule_match(rule, &by_name, Some(&normalized)))
             .collect()
     }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "starlark hands a builtin its context only through this trait"
+)]
+// SAFETY: the type holds no lifetime, so it is its own type with every lifetime dropped, which is
+// all the trait asks; starlark's evaluator hands the builtins this collector through it.
+unsafe impl ProvidesStaticType<'_> for RuleCollector {
+    type StaticType = Self;
+}
+
+// Whether starlark stopped the evaluation at its cancel check; any other error keeps Codex's text.
+fn is_canceled(error: &starlark::Error) -> bool {
+    matches!(error.kind(), ErrorKind::Other(cause) if cause.to_string() == STARLARK_CANCELED_ERROR)
 }
 
 fn rule_collector<'a>(evaluator: &Evaluator<'_, 'a, '_>) -> RefMut<'a, RuleCollector> {

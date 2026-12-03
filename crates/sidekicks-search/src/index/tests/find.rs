@@ -28,18 +28,6 @@ const LARGEST_SESSION: u64 = 2;
 // A prefix longer than every prefix field that no seeded word begins.
 const RARE_PREFIX: &str = "qqqqq";
 
-// Whether every phrase of `searched` occurs in `text` on its own.
-fn every_phrase_occurs(text: &str, searched: &SearchQuery) -> bool {
-    let last = searched.words.len() - 1;
-    searched.words.iter().enumerate().all(|(index, word)| {
-        let alone = query(
-            &[word.as_str()],
-            searched.last_word_is_prefix && index == last,
-        );
-        !mark_matches(text, &alone).is_empty()
-    })
-}
-
 #[test]
 fn find_counts_equal_the_marks_on_every_row() {
     let mut rows: Vec<IndexRow> = Vec::new();
@@ -193,23 +181,6 @@ fn find_counts_equal_the_marks_on_every_row() {
     }
 }
 
-// How many times `phrase`'s tokens sit in order in `text`, by the index's own tokens.
-fn occurrences(text: &str, phrase: &Phrase) -> u32 {
-    let tokens = tokenize(text);
-    let occurs_at = |start: usize| {
-        (0..phrase.parts.len()).all(|offset| {
-            tokens.get(start + offset).is_some_and(|token| {
-                token.position
-                    == tokens[start].position
-                        + u32::try_from(offset).expect("a phrase's parts fit a u32")
-                    && phrase.part_matches(offset, &token.folded)
-            })
-        })
-    };
-    let count = (0..tokens.len()).filter(|start| occurs_at(*start)).count();
-    u32::try_from(count).expect("a row's tokens fit a u32")
-}
-
 #[test]
 fn a_ranked_typed_word_counts_each_place_its_tokens_sit_in_order() {
     let mut rows: Vec<IndexRow> = Vec::new();
@@ -305,4 +276,33 @@ fn a_ranked_typed_word_counts_each_place_its_tokens_sit_in_order() {
             assert_eq!(counted, expected, "{word:?} asked {asked:?}");
         }
     }
+}
+
+// Whether every phrase of `searched` occurs in `text` on its own.
+fn every_phrase_occurs(text: &str, searched: &SearchQuery) -> bool {
+    let last = searched.words.len() - 1;
+    searched.words.iter().enumerate().all(|(index, word)| {
+        let alone = query(
+            &[word.as_str()],
+            searched.last_word_is_prefix && index == last,
+        );
+        !mark_matches(text, &alone).is_empty()
+    })
+}
+
+// How many times `phrase`'s tokens sit in order in `text`, by the index's own tokens.
+fn occurrences(text: &str, phrase: &Phrase) -> u32 {
+    let tokens = tokenize(text);
+    let occurs_at = |start: usize| {
+        (0..phrase.parts.len()).all(|offset| {
+            tokens.get(start + offset).is_some_and(|token| {
+                token.position
+                    == tokens[start].position
+                        + u32::try_from(offset).expect("a phrase's parts fit a u32")
+                    && phrase.part_matches(offset, &token.folded)
+            })
+        })
+    };
+    let count = (0..tokens.len()).filter(|start| occurs_at(*start)).count();
+    u32::try_from(count).expect("a row's tokens fit a u32")
 }

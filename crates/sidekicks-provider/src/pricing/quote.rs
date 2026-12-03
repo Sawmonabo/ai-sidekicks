@@ -50,6 +50,13 @@ pub(crate) struct RequestTokenCounts {
     pub(crate) cache_write_extended: u64,
 }
 
+// An exact amount in dollars, `significand × 10^-scale`, the scale growing as factors multiply.
+#[derive(Clone, Copy)]
+struct ScaledAmount {
+    significand: u128,
+    scale: u32,
+}
+
 /// Why a request was left unpriced.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum QuoteRefusal {
@@ -217,18 +224,6 @@ pub(crate) fn split_figure(figure: UsdMicros, weights: &[u64]) -> Vec<UsdMicros>
     shares
 }
 
-// A share no larger than the figure it was taken from, so within the wire's range.
-fn usd_micros_within(share: u64) -> UsdMicros {
-    UsdMicros(SafeInt::new(share).expect("a share is at most the figure"))
-}
-
-// An exact amount in dollars, `significand × 10^-scale`, the scale growing as factors multiply.
-#[derive(Clone, Copy)]
-struct ScaledAmount {
-    significand: u128,
-    scale: u32,
-}
-
 impl ScaledAmount {
     const ZERO: Self = Self {
         significand: 0,
@@ -305,6 +300,11 @@ impl From<ExactDecimal> for ScaledAmount {
             scale: u32::from(decimal.scale()),
         }
     }
+}
+
+// A share no larger than the figure it was taken from, so within the wire's range.
+fn usd_micros_within(share: u64) -> UsdMicros {
+    UsdMicros(SafeInt::new(share).expect("a share is at most the figure"))
 }
 
 fn power_of_ten(exponent: u32) -> Result<u128, QuoteRefusal> {

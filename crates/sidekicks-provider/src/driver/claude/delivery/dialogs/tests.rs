@@ -22,119 +22,6 @@ use crate::driver::run_control::{
 use crate::run::delivery::{InboundDelivery, InboundOutcome, UnstampedRow};
 use crate::runtime_binding::test_store::test_provider_account_id;
 
-// What each delivery was, in the order handed over: a row's kind or a move's target state.
-type Delivered = Arc<Mutex<Vec<String>>>;
-
-fn label(delivery: &InboundDelivery<'static>) -> String {
-    match delivery {
-        InboundDelivery::RunLifecycle { change, .. } => format!("{:?}", change.entry.state()),
-        InboundDelivery::UnstampedRow { row, .. } => match row {
-            UnstampedRow::AgentRunRefusalChoiceRequested(_) => "refusalRequested".to_owned(),
-            UnstampedRow::AgentRunRefusalChoiceResolved(_) => "refusalResolved".to_owned(),
-            UnstampedRow::AgentRunUsageCreditsChoiceRequested(_) => "creditsRequested".to_owned(),
-            UnstampedRow::AgentRunUsageCreditsChoiceResolved(payload) => {
-                format!("creditsResolved:{}", serde_json::json!(payload.choice))
-            }
-            UnstampedRow::ApprovalReviewerFlagged(_) => "otherRow".to_owned(),
-        },
-        InboundDelivery::TurnBoundary { .. }
-        | InboundDelivery::TurnSteered { .. }
-        | InboundDelivery::RunContinued { .. }
-        | InboundDelivery::ChildRun { .. }
-        | InboundDelivery::ChildRunParentCorrected { .. }
-        | InboundDelivery::RunMarker { .. }
-        | InboundDelivery::LiveRunState { .. }
-        | InboundDelivery::ThinkingUpdate { .. }
-        | InboundDelivery::SessionNotice { .. }
-        | InboundDelivery::SessionEvent { .. }
-        | InboundDelivery::MachineEvent { .. }
-        | InboundDelivery::PermissionAsk { .. }
-        | InboundDelivery::SessionRow { .. }
-        | InboundDelivery::AfterRunRow { .. } => "otherDelivery".to_owned(),
-    }
-}
-
-fn dialogs(
-    delivered: &Delivered,
-    ends: &Delivered,
-) -> ClaudeProviderDialogs<MockClaudeDialogPorts> {
-    let mut ports = MockClaudeDialogPorts::new();
-    let sink = Arc::clone(delivered);
-    ports
-        .expect_deliver()
-        .returning(move |_session_id, delivery| {
-            sink.lock()
-                .expect("the sink is never poisoned")
-                .push(label(&delivery));
-            async { Some(InboundOutcome::Published) }.boxed()
-        });
-    ports
-        .expect_event_ids_for_messages()
-        .returning(|_, _| async { Vec::new() }.boxed());
-    let (marked, confirmed, released) = (Arc::clone(ends), Arc::clone(ends), Arc::clone(ends));
-    ports
-        .expect_mark_daemon_ended()
-        .returning(move |_, is_confirmed| {
-            marked
-                .lock()
-                .expect("the sink is never poisoned")
-                .push(format!("mark:{is_confirmed}"));
-        });
-    ports.expect_confirm_daemon_end().returning(move |_| {
-        confirmed
-            .lock()
-            .expect("the sink is never poisoned")
-            .push("confirm".to_owned());
-    });
-    ports.expect_release_daemon_end().returning(move |_| {
-        released
-            .lock()
-            .expect("the sink is never poisoned")
-            .push("release".to_owned());
-    });
-    ClaudeProviderDialogs::new(ports)
-}
-
-fn session(channel: &MockClaudeProcessChannel) -> ClaudeDialogSession<'_> {
-    ClaudeDialogSession {
-        session_id: SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id"),
-        channel,
-        running_model: "claude-opus-5",
-        offered_models: &[],
-        provider_account_id: test_provider_account_id(),
-    }
-}
-
-fn bound_run() -> ClaudeBoundRun {
-    ClaudeBoundRun {
-        run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
-        binding_id: RuntimeBindingId::new("binding".to_owned()).expect("a binding id"),
-    }
-}
-
-fn dialog(kind: &str, payload: &str) -> ClaudeUserDialog {
-    ClaudeUserDialog {
-        dialog_kind: Some(kind.to_owned()),
-        payload: Some(RawValue::from_string(payload.to_owned()).expect("a JSON payload")),
-    }
-}
-
-fn answer_params(
-    session: &ClaudeDialogSession<'_>,
-    run: &ClaudeBoundRun,
-    answer: ProviderChoiceAnswer,
-) -> AnswerProviderChoiceParams {
-    AnswerProviderChoiceParams {
-        session_id: session.session_id,
-        run_id: run.run_id,
-        answer,
-    }
-}
-
-fn taken(sink: &Delivered) -> Vec<String> {
-    sink.lock().expect("the sink is never poisoned").clone()
-}
-
 const REFUSAL: (&str, &str) = (
     "refusal_fallback_prompt",
     r#"{"originalModel":"claude-fable-5","fallbackModel":"claude-opus-5"}"#,
@@ -143,21 +30,6 @@ const USAGE_CREDITS: (&str, &str) = (
     "fable_overage_consent_prompt",
     r#"{"overagesEnabled":true}"#,
 );
-
-// A channel whose every answer is written, each one recorded with its request id.
-fn writing_channel(written: &Arc<Mutex<Vec<(String, String)>>>) -> MockClaudeProcessChannel {
-    let mut channel = MockClaudeProcessChannel::new();
-    let sink = Arc::clone(written);
-    channel
-        .expect_answer_inbound_request()
-        .returning(move |request_id, answer| {
-            sink.lock()
-                .expect("the sink is never poisoned")
-                .push((request_id, answer.get().to_owned()));
-            async { ClaudeWriteAttempt::Written }.boxed()
-        });
-    channel
-}
 
 // Kills: a dialog sent again, before or after its answer, showing a second row and a second move
 // (the seen ids removed), and an answer sent in the contract's spelling instead of Claude Code's.
@@ -345,4 +217,132 @@ async fn a_persons_interrupt_cancels_the_refusal_and_delivers_none_of_its_end(
     );
     assert_eq!(taken(&delivered), ["refusalRequested", "WaitingForInput"]);
     assert_eq!(taken(&ends), Vec::<String>::new());
+}
+
+// What each delivery was, in the order handed over: a row's kind or a move's target state.
+type Delivered = Arc<Mutex<Vec<String>>>;
+
+fn label(delivery: &InboundDelivery<'static>) -> String {
+    match delivery {
+        InboundDelivery::RunLifecycle { change, .. } => format!("{:?}", change.entry.state()),
+        InboundDelivery::UnstampedRow { row, .. } => match row {
+            UnstampedRow::AgentRunRefusalChoiceRequested(_) => "refusalRequested".to_owned(),
+            UnstampedRow::AgentRunRefusalChoiceResolved(_) => "refusalResolved".to_owned(),
+            UnstampedRow::AgentRunUsageCreditsChoiceRequested(_) => "creditsRequested".to_owned(),
+            UnstampedRow::AgentRunUsageCreditsChoiceResolved(payload) => {
+                format!("creditsResolved:{}", serde_json::json!(payload.choice))
+            }
+            UnstampedRow::ApprovalReviewerFlagged(_) => "otherRow".to_owned(),
+        },
+        InboundDelivery::TurnBoundary { .. }
+        | InboundDelivery::TurnSteered { .. }
+        | InboundDelivery::RunContinued { .. }
+        | InboundDelivery::ChildRun { .. }
+        | InboundDelivery::ChildRunParentCorrected { .. }
+        | InboundDelivery::RunMarker { .. }
+        | InboundDelivery::LiveRunState { .. }
+        | InboundDelivery::ThinkingUpdate { .. }
+        | InboundDelivery::SessionNotice { .. }
+        | InboundDelivery::SessionEvent { .. }
+        | InboundDelivery::MachineEvent { .. }
+        | InboundDelivery::PermissionAsk { .. }
+        | InboundDelivery::SessionRow { .. }
+        | InboundDelivery::AfterRunRow { .. } => "otherDelivery".to_owned(),
+    }
+}
+
+fn dialogs(
+    delivered: &Delivered,
+    ends: &Delivered,
+) -> ClaudeProviderDialogs<MockClaudeDialogPorts> {
+    let mut ports = MockClaudeDialogPorts::new();
+    let sink = Arc::clone(delivered);
+    ports
+        .expect_deliver()
+        .returning(move |_session_id, delivery| {
+            sink.lock()
+                .expect("the sink is never poisoned")
+                .push(label(&delivery));
+            async { Some(InboundOutcome::Published) }.boxed()
+        });
+    ports
+        .expect_event_ids_for_messages()
+        .returning(|_, _| async { Vec::new() }.boxed());
+    let (marked, confirmed, released) = (Arc::clone(ends), Arc::clone(ends), Arc::clone(ends));
+    ports
+        .expect_mark_daemon_ended()
+        .returning(move |_, is_confirmed| {
+            marked
+                .lock()
+                .expect("the sink is never poisoned")
+                .push(format!("mark:{is_confirmed}"));
+        });
+    ports.expect_confirm_daemon_end().returning(move |_| {
+        confirmed
+            .lock()
+            .expect("the sink is never poisoned")
+            .push("confirm".to_owned());
+    });
+    ports.expect_release_daemon_end().returning(move |_| {
+        released
+            .lock()
+            .expect("the sink is never poisoned")
+            .push("release".to_owned());
+    });
+    ClaudeProviderDialogs::new(ports)
+}
+
+fn session(channel: &MockClaudeProcessChannel) -> ClaudeDialogSession<'_> {
+    ClaudeDialogSession {
+        session_id: SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id"),
+        channel,
+        running_model: "claude-opus-5",
+        offered_models: &[],
+        provider_account_id: test_provider_account_id(),
+    }
+}
+
+fn bound_run() -> ClaudeBoundRun {
+    ClaudeBoundRun {
+        run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
+        binding_id: RuntimeBindingId::new("binding".to_owned()).expect("a binding id"),
+    }
+}
+
+fn dialog(kind: &str, payload: &str) -> ClaudeUserDialog {
+    ClaudeUserDialog {
+        dialog_kind: Some(kind.to_owned()),
+        payload: Some(RawValue::from_string(payload.to_owned()).expect("a JSON payload")),
+    }
+}
+
+fn answer_params(
+    session: &ClaudeDialogSession<'_>,
+    run: &ClaudeBoundRun,
+    answer: ProviderChoiceAnswer,
+) -> AnswerProviderChoiceParams {
+    AnswerProviderChoiceParams {
+        session_id: session.session_id,
+        run_id: run.run_id,
+        answer,
+    }
+}
+
+fn taken(sink: &Delivered) -> Vec<String> {
+    sink.lock().expect("the sink is never poisoned").clone()
+}
+
+// A channel whose every answer is written, each one recorded with its request id.
+fn writing_channel(written: &Arc<Mutex<Vec<(String, String)>>>) -> MockClaudeProcessChannel {
+    let mut channel = MockClaudeProcessChannel::new();
+    let sink = Arc::clone(written);
+    channel
+        .expect_answer_inbound_request()
+        .returning(move |request_id, answer| {
+            sink.lock()
+                .expect("the sink is never poisoned")
+                .push((request_id, answer.get().to_owned()));
+            async { ClaudeWriteAttempt::Written }.boxed()
+        });
+    channel
 }

@@ -61,6 +61,18 @@ pub enum ChildTreeOutputError {
     Io(#[source] io::Error),
 }
 
+/// A child's output pipe as each system's read at its exit takes it.
+#[cfg(unix)]
+trait ChildPipe: AsyncRead + std::os::fd::AsFd + Unpin {}
+#[cfg(unix)]
+impl<Pipe: AsyncRead + std::os::fd::AsFd + Unpin> ChildPipe for Pipe {}
+
+/// A child's output pipe as each system's read at its exit takes it.
+#[cfg(windows)]
+trait ChildPipe: AsyncRead + std::os::windows::io::AsRawHandle + Unpin {}
+#[cfg(windows)]
+impl<Pipe: AsyncRead + std::os::windows::io::AsRawHandle + Unpin> ChildPipe for Pipe {}
+
 /// Starts `command` as a child of the daemon `daemon_pid` leading a tree of its own: on macOS and
 /// Linux the leader of a process group of its own, prepared as `prepare_child_command` prepares
 /// it; on Windows in a job of its own that opens no console window and that closing the daemon's
@@ -227,6 +239,18 @@ impl ChildTree {
     }
 }
 
+/// Reads into `into` what `stderr`, a child's standard error taken with
+/// [`take_stderr`](ChildTree::take_stderr), holds once the child has exited, without waiting for an
+/// end of file a process it left behind can hold off; a read of it dropped at the exit loses
+/// nothing. Fails with `TooLarge` once `into` passes `bound`, else with the read's error.
+pub async fn read_stderr_left_at_exit(
+    stderr: &mut ChildStderr,
+    into: &mut Vec<u8>,
+    bound: usize,
+) -> Result<(), ChildTreeOutputError> {
+    read_left_at_exit(Some(stderr), into, bound).await
+}
+
 impl Drop for ChildTree {
     fn drop(&mut self) {
         if self.is_reaped {
@@ -244,30 +268,6 @@ impl Drop for ChildTree {
         }
     }
 }
-
-/// Reads into `into` what `stderr`, a child's standard error taken with
-/// [`take_stderr`](ChildTree::take_stderr), holds once the child has exited, without waiting for an
-/// end of file a process it left behind can hold off; a read of it dropped at the exit loses
-/// nothing. Fails with `TooLarge` once `into` passes `bound`, else with the read's error.
-pub async fn read_stderr_left_at_exit(
-    stderr: &mut ChildStderr,
-    into: &mut Vec<u8>,
-    bound: usize,
-) -> Result<(), ChildTreeOutputError> {
-    read_left_at_exit(Some(stderr), into, bound).await
-}
-
-/// A child's output pipe as each system's read at its exit takes it.
-#[cfg(unix)]
-trait ChildPipe: AsyncRead + std::os::fd::AsFd + Unpin {}
-#[cfg(unix)]
-impl<Pipe: AsyncRead + std::os::fd::AsFd + Unpin> ChildPipe for Pipe {}
-
-/// A child's output pipe as each system's read at its exit takes it.
-#[cfg(windows)]
-trait ChildPipe: AsyncRead + std::os::windows::io::AsRawHandle + Unpin {}
-#[cfg(windows)]
-impl<Pipe: AsyncRead + std::os::windows::io::AsRawHandle + Unpin> ChildPipe for Pipe {}
 
 // Reads what `stream` holds at its child's exit: what the pipe holds now on macOS and Linux, and on
 // Windows the read tokio left under way, canceled with its bytes kept, then what the pipe holds.

@@ -40,58 +40,6 @@ struct HeldCapture {
     starts: Arc<Mutex<Vec<CommandWindowStart>>>,
 }
 
-impl CommandCapture for HeldCapture {
-    fn open_window(
-        &self,
-        start: CommandWindowStart,
-    ) -> BoxFuture<'_, Result<CommandWindowId, CommandWindowOpenError>> {
-        lock(&self.starts).push(start);
-        let mut opens = self.opens.clone();
-        let window = self.opened.fetch_add(1, Ordering::SeqCst) + 1;
-        // A call after the test ended, the close of a window it left open, reaches no one.
-        self.calls
-            .send(CaptureCall::Open(window))
-            .unwrap_or_default();
-        async move {
-            let opened = *opens
-                .wait_for(Option::is_some)
-                .await
-                .expect("the test holds the opens");
-            if opened == Some(true) {
-                Ok(CommandWindowId::new(window.to_string()))
-            } else {
-                Err(CommandWindowOpenError::CaptureFailed(
-                    "the test failed it".into(),
-                ))
-            }
-        }
-        .boxed()
-    }
-
-    fn command_began(&self, window: &CommandWindowId, is_covered: bool) -> BoxFuture<'_, ()> {
-        let window = window.as_str().parse().expect("an open's ordinal");
-        self.calls
-            .send(CaptureCall::Began(window, is_covered))
-            .unwrap_or_default();
-        async {}.boxed()
-    }
-
-    fn close_window(&self, window: CommandWindowId, end: CommandWindowEnd) -> BoxFuture<'_, ()> {
-        let window = window.as_str().parse().expect("an open's ordinal");
-        self.calls
-            .send(CaptureCall::Close(window, end))
-            .unwrap_or_default();
-        async {}.boxed()
-    }
-
-    fn record_uncovered_command(&self, start: CommandWindowStart) -> BoxFuture<'_, ()> {
-        self.calls
-            .send(CaptureCall::Uncovered(start))
-            .unwrap_or_default();
-        async {}.boxed()
-    }
-}
-
 // A test capture's registration, as a leg takes it.
 type CaptureRegistration = Arc<PortRegistration<Arc<dyn CommandCapture>>>;
 
@@ -159,4 +107,56 @@ pub async fn no_call(called: &mut mpsc::UnboundedReceiver<CaptureCall>, what: &s
     let call = tokio::time::timeout(Duration::from_millis(200), called.recv()).await;
     // A closed channel is no call: the capture was handed away, not called.
     assert!(!matches!(call, Ok(Some(_))), "{what}: {call:?}");
+}
+
+impl CommandCapture for HeldCapture {
+    fn open_window(
+        &self,
+        start: CommandWindowStart,
+    ) -> BoxFuture<'_, Result<CommandWindowId, CommandWindowOpenError>> {
+        lock(&self.starts).push(start);
+        let mut opens = self.opens.clone();
+        let window = self.opened.fetch_add(1, Ordering::SeqCst) + 1;
+        // A call after the test ended, the close of a window it left open, reaches no one.
+        self.calls
+            .send(CaptureCall::Open(window))
+            .unwrap_or_default();
+        async move {
+            let opened = *opens
+                .wait_for(Option::is_some)
+                .await
+                .expect("the test holds the opens");
+            if opened == Some(true) {
+                Ok(CommandWindowId::new(window.to_string()))
+            } else {
+                Err(CommandWindowOpenError::CaptureFailed(
+                    "the test failed it".into(),
+                ))
+            }
+        }
+        .boxed()
+    }
+
+    fn command_began(&self, window: &CommandWindowId, is_covered: bool) -> BoxFuture<'_, ()> {
+        let window = window.as_str().parse().expect("an open's ordinal");
+        self.calls
+            .send(CaptureCall::Began(window, is_covered))
+            .unwrap_or_default();
+        async {}.boxed()
+    }
+
+    fn close_window(&self, window: CommandWindowId, end: CommandWindowEnd) -> BoxFuture<'_, ()> {
+        let window = window.as_str().parse().expect("an open's ordinal");
+        self.calls
+            .send(CaptureCall::Close(window, end))
+            .unwrap_or_default();
+        async {}.boxed()
+    }
+
+    fn record_uncovered_command(&self, start: CommandWindowStart) -> BoxFuture<'_, ()> {
+        self.calls
+            .send(CaptureCall::Uncovered(start))
+            .unwrap_or_default();
+        async {}.boxed()
+    }
 }

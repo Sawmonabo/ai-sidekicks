@@ -365,59 +365,6 @@ impl CodexDriver {
         }
     }
 
-    // Sends `turn/interrupt` for every open turn of each live session on a service the daemon does
-    // not own, all at once, and waits for the answers until `deadline`. One refused, failed or
-    // still unanswered then is logged and never sent again; the next start tries again.
-    async fn interrupt_joined_turns(&self, deadline: Instant) {
-        let mut interrupts = Vec::new();
-        for session_id in self.slots.held_sessions() {
-            let Some(conversation) = self.views.conversation(session_id) else {
-                continue;
-            };
-            if conversation.service.kind().is_daemons_own() {
-                continue;
-            }
-            let turn_ids = self.views.open_turn_ids(session_id);
-            if turn_ids.is_empty() {
-                continue;
-            }
-            let connection = match conversation.service.connection() {
-                Ok(connection) => connection,
-                Err(error) => {
-                    tracing::warn!(
-                        %session_id,
-                        error = &error as &(dyn Error + 'static),
-                        "the Codex service a stopped session runs on could not be reached, so its \
-                         open turns are not interrupted"
-                    );
-                    continue;
-                }
-            };
-            for turn_id in turn_ids {
-                let connection = Arc::clone(&connection);
-                let thread_id = conversation.thread_id.clone();
-                interrupts.push(async move {
-                    if let Err(error) =
-                        interrupt_codex_turn(&connection, &thread_id, &turn_id).await
-                    {
-                        tracing::warn!(
-                            %session_id,
-                            %turn_id,
-                            error = &error as &(dyn Error + 'static),
-                            "Codex did not take the interrupt of a stopped session's open turn"
-                        );
-                    }
-                });
-            }
-        }
-        if timeout_at(deadline, join_all(interrupts)).await.is_err() {
-            tracing::warn!(
-                "Codex had not answered every interrupt of the stopped sessions' open turns by the \
-                 stop's deadline, so the ones still waiting are withdrawn"
-            );
-        }
-    }
-
     /// The run behind a call of the daemon's tools: `_meta.threadId` names the conversation that
     /// made it, the session's own giving its running run and a helper's giving that helper's child
     /// run; `_meta.itemId`, where Codex knows it, is the call's own id. A `_meta` naming no
@@ -510,6 +457,59 @@ impl CodexDriver {
             | CodexTurnListing::Indeterminate => Vec::new(),
         };
         Ok(TakenMessages { taken })
+    }
+
+    // Sends `turn/interrupt` for every open turn of each live session on a service the daemon does
+    // not own, all at once, and waits for the answers until `deadline`. One refused, failed or
+    // still unanswered then is logged and never sent again; the next start tries again.
+    async fn interrupt_joined_turns(&self, deadline: Instant) {
+        let mut interrupts = Vec::new();
+        for session_id in self.slots.held_sessions() {
+            let Some(conversation) = self.views.conversation(session_id) else {
+                continue;
+            };
+            if conversation.service.kind().is_daemons_own() {
+                continue;
+            }
+            let turn_ids = self.views.open_turn_ids(session_id);
+            if turn_ids.is_empty() {
+                continue;
+            }
+            let connection = match conversation.service.connection() {
+                Ok(connection) => connection,
+                Err(error) => {
+                    tracing::warn!(
+                        %session_id,
+                        error = &error as &(dyn Error + 'static),
+                        "the Codex service a stopped session runs on could not be reached, so its \
+                         open turns are not interrupted"
+                    );
+                    continue;
+                }
+            };
+            for turn_id in turn_ids {
+                let connection = Arc::clone(&connection);
+                let thread_id = conversation.thread_id.clone();
+                interrupts.push(async move {
+                    if let Err(error) =
+                        interrupt_codex_turn(&connection, &thread_id, &turn_id).await
+                    {
+                        tracing::warn!(
+                            %session_id,
+                            %turn_id,
+                            error = &error as &(dyn Error + 'static),
+                            "Codex did not take the interrupt of a stopped session's open turn"
+                        );
+                    }
+                });
+            }
+        }
+        if timeout_at(deadline, join_all(interrupts)).await.is_err() {
+            tracing::warn!(
+                "Codex had not answered every interrupt of the stopped sessions' open turns by the \
+                 stop's deadline, so the ones still waiting are withdrawn"
+            );
+        }
     }
 }
 

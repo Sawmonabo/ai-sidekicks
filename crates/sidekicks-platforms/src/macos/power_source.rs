@@ -42,37 +42,6 @@ struct PowerSourceState {
     is_failure_logged: AtomicBool,
 }
 
-impl PowerSourceState {
-    // Reads the providing source and publishes whether it is AC, only when that changed; a failed
-    // read publishes not on AC and logs once until a read succeeds again.
-    fn publish_reading(&self) {
-        let on_ac = match (self.read_is_on_ac)() {
-            Ok(on_ac) => {
-                self.is_failure_logged.store(false, Ordering::Relaxed);
-                on_ac
-            }
-            Err(error) => {
-                self.log_failure_once(&error);
-                false
-            }
-        };
-        self.on_ac.send_if_modified(|current| {
-            let is_changed = *current != on_ac;
-            *current = on_ac;
-            is_changed
-        });
-    }
-
-    fn log_failure_once(&self, error: &io::Error) {
-        if !self.is_failure_logged.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                error = error as &(dyn Error + 'static),
-                "the power source cannot be read, so this mac reads as not on ac power"
-            );
-        }
-    }
-}
-
 /// Whether this Mac runs on AC power, heard from the system's power-source notification and read
 /// once at start; a registration or read that fails reads as not on AC.
 pub struct PowerSourceWatch {
@@ -129,6 +98,37 @@ impl PowerSourceWatch {
     /// each change.
     pub fn receiver(&self) -> watch::Receiver<bool> {
         self.state.on_ac.subscribe()
+    }
+}
+
+impl PowerSourceState {
+    // Reads the providing source and publishes whether it is AC, only when that changed; a failed
+    // read publishes not on AC and logs once until a read succeeds again.
+    fn publish_reading(&self) {
+        let on_ac = match (self.read_is_on_ac)() {
+            Ok(on_ac) => {
+                self.is_failure_logged.store(false, Ordering::Relaxed);
+                on_ac
+            }
+            Err(error) => {
+                self.log_failure_once(&error);
+                false
+            }
+        };
+        self.on_ac.send_if_modified(|current| {
+            let is_changed = *current != on_ac;
+            *current = on_ac;
+            is_changed
+        });
+    }
+
+    fn log_failure_once(&self, error: &io::Error) {
+        if !self.is_failure_logged.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                error = error as &(dyn Error + 'static),
+                "the power source cannot be read, so this mac reads as not on ac power"
+            );
+        }
     }
 }
 

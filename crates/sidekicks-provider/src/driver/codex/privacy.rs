@@ -21,22 +21,6 @@ pub(crate) struct CodexPrivacyReading {
     feedback_enabled: Option<bool>,
 }
 
-impl CodexPrivacyReading {
-    /// The `key=value` switches that carry each choice the person set into a service's start, as
-    /// read; none for a choice left unset, so Codex's own default stands there.
-    pub(crate) fn config_overrides(self) -> Vec<String> {
-        [
-            (ANALYTICS_TABLE, self.analytics_enabled),
-            (FEEDBACK_TABLE, self.feedback_enabled),
-        ]
-        .into_iter()
-        .filter_map(|(table, value)| {
-            value.map(|is_enabled| format!("{table}.{ENABLED_KEY}={is_enabled}"))
-        })
-        .collect()
-    }
-}
-
 /// Reads the privacy choices in `config.toml` under `personal_home`, the person's own Codex folder;
 /// a file that is absent sets none. Fails with `CodexError::ConfigUnreadable` naming the file,
 /// never its text, when it cannot be read or does not parse, or when a privacy table or switch
@@ -75,6 +59,22 @@ pub(crate) async fn read_codex_privacy(
         analytics_enabled: switch(ANALYTICS_TABLE)?,
         feedback_enabled: switch(FEEDBACK_TABLE)?,
     })
+}
+
+impl CodexPrivacyReading {
+    /// The `key=value` switches that carry each choice the person set into a service's start, as
+    /// read; none for a choice left unset, so Codex's own default stands there.
+    pub(crate) fn config_overrides(self) -> Vec<String> {
+        [
+            (ANALYTICS_TABLE, self.analytics_enabled),
+            (FEEDBACK_TABLE, self.feedback_enabled),
+        ]
+        .into_iter()
+        .filter_map(|(table, value)| {
+            value.map(|is_enabled| format!("{table}.{ENABLED_KEY}={is_enabled}"))
+        })
+        .collect()
+    }
 }
 
 #[cfg(test)]

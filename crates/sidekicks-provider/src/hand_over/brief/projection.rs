@@ -1,7 +1,7 @@
 //! The hand-over brief's word-for-word tail: the newest exchanges of a canonical transcript,
 //! transformed and rendered under the brief's budget. It reads only its arguments, never a clock,
-//! store, file or process, so the brief is rebuilt from the log on every send and no caller can hold
-//! a stale one.
+//! store, file or process, so the brief is rebuilt from the log on every send and no caller can
+//! hold a stale one.
 //!
 //! - The budget is a share of the target's context window, never a fixed token count.
 //! - Eviction removes whole exchanges only, so a tool call never travels without its result, and
@@ -46,6 +46,16 @@ pub(crate) struct BriefBudgetPolicy {
     pub(crate) budget_percent_of_window: u64,
     /// How many of the newest tool-bearing exchanges eviction never removes, each on its own.
     pub(crate) protected_tail_tool_exchange_count: usize,
+}
+
+/// Consecutive turns that eviction keeps or drops as one: each opens at a person's turn, or at the
+/// first turn, and no tool call id's first-to-last span crosses an exchange's edge, so a call and
+/// its result travel together.
+pub(crate) struct TranscriptExchange {
+    /// The exchange's turns, as indices into the turns it was cut from.
+    pub(crate) turns: std::ops::Range<usize>,
+    /// Whether any of its turns holds a tool call or result.
+    carries_tool_activity: bool,
 }
 
 impl BriefBudgetPolicy {
@@ -201,16 +211,6 @@ impl BriefProjection {
             declared_losses: order_declared_losses(losses),
         }
     }
-}
-
-/// Consecutive turns that eviction keeps or drops as one: each opens at a person's turn, or at the
-/// first turn, and no tool call id's first-to-last span crosses an exchange's edge, so a call and
-/// its result travel together.
-pub(crate) struct TranscriptExchange {
-    /// The exchange's turns, as indices into the turns it was cut from.
-    pub(crate) turns: std::ops::Range<usize>,
-    /// Whether any of its turns holds a tool call or result.
-    carries_tool_activity: bool,
 }
 
 /// `turns` cut into exchanges before every person's turn that no tool call's span crosses.

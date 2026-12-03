@@ -1,11 +1,6 @@
 //! Each shell's read loop: it reads the terminal's output into the screen copy and to the caller,
 //! writes the caller's input in order, and reports the program's exit after its last output.
 
-pub(crate) mod control;
-pub(crate) mod output;
-mod pause;
-mod run;
-
 use std::error::Error;
 use std::io;
 use std::sync::atomic::AtomicBool;
@@ -28,6 +23,11 @@ use crate::read_loop::output::{OutputFilter, TerminalOutput};
 use crate::read_loop::pause::PausedRead;
 use crate::read_loop::run::ReadLoop;
 use crate::screen::{ScreenListener, TerminalScreen};
+
+pub(crate) mod control;
+pub(crate) mod output;
+mod pause;
+mod run;
 
 /// How many of the caller's resizes wait for the loop before a caller waits for room.
 const RESIZE_CAPACITY: usize = 4;
@@ -54,28 +54,6 @@ pub(super) struct PtySlot {
     opened: Option<OpenedPty>,
     name: String,
     control: Arc<TerminalControl>,
-}
-
-impl PtySlot {
-    /// Takes the PTY, which the loop does once, at its first poll.
-    pub(super) fn take(&mut self) -> OpenedPty {
-        self.opened
-            .take()
-            .expect("the slot holds the PTY until the loop takes it")
-    }
-}
-
-impl Drop for PtySlot {
-    fn drop(&mut self) {
-        let Some(opened) = self.opened.take() else {
-            return;
-        };
-        let control = Arc::clone(&self.control);
-        release_off_runtime(
-            &self.name,
-            Box::new(move || opened.release(|| control.mark_exited())),
-        );
-    }
 }
 
 /// A PTY's release, which may block until its program exits.
@@ -189,6 +167,28 @@ pub(crate) fn release_off_runtime(name: &str, release: Release) {
             "a terminal's release thread could not start, so the release runs in place"
         );
         run_release(&slot);
+    }
+}
+
+impl PtySlot {
+    /// Takes the PTY, which the loop does once, at its first poll.
+    pub(super) fn take(&mut self) -> OpenedPty {
+        self.opened
+            .take()
+            .expect("the slot holds the PTY until the loop takes it")
+    }
+}
+
+impl Drop for PtySlot {
+    fn drop(&mut self) {
+        let Some(opened) = self.opened.take() else {
+            return;
+        };
+        let control = Arc::clone(&self.control);
+        release_off_runtime(
+            &self.name,
+            Box::new(move || opened.release(|| control.mark_exited())),
+        );
     }
 }
 

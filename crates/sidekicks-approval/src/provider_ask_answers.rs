@@ -13,6 +13,9 @@ use sidekicks_provider::port::permission_ask::ProviderAskAction;
 use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
 use sidekicks_workspace::trust_envelope::is_contained_within;
 
+// The extension of a note in the agent-memory folder.
+const AGENT_NOTE_EXTENSION: &str = "md";
+
 /// The daemon's own answer to an ask; a refusal carries the reason the agent reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProviderAskAnswer {
@@ -24,9 +27,6 @@ pub(crate) enum ProviderAskAnswer {
         reason: &'static str,
     },
 }
-
-// The extension of a note in the agent-memory folder.
-const AGENT_NOTE_EXTENSION: &str = "md";
 
 /// The daemon's own answer to an ask for `action`, or `None` when it has none and the ask goes on
 /// to the person. `command_refusal` is what `refuse_background_work` read from a command action's

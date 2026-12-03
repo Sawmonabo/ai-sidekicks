@@ -50,6 +50,14 @@ pub struct SessionEventFollowers {
     change_counts: Mutex<HashMap<SessionId, watch::Sender<u64>>>,
 }
 
+/// One attachment of a follower of every session; dropping it detaches that follower.
+#[must_use = "dropping the attachment detaches the follower"]
+pub struct FollowerAttachment {
+    // Weak, so an attachment a follower keeps never holds the followers alive.
+    followers: Weak<SessionEventFollowers>,
+    id: u64,
+}
+
 impl SessionEventFollowers {
     /// Attaches `follower` to every session's committed events from now on. Dropping the returned
     /// attachment detaches it; one function attached twice is detached once per attachment.
@@ -125,14 +133,6 @@ impl SessionEventFollowers {
         // The map holds no invariant a panicking holder could break.
         lock(&self.change_counts)
     }
-}
-
-/// One attachment of a follower of every session; dropping it detaches that follower.
-#[must_use = "dropping the attachment detaches the follower"]
-pub struct FollowerAttachment {
-    // Weak, so an attachment a follower keeps never holds the followers alive.
-    followers: Weak<SessionEventFollowers>,
-    id: u64,
 }
 
 impl Drop for FollowerAttachment {

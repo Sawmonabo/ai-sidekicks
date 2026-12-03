@@ -4,8 +4,6 @@
 //! shared `more_trailer`, whose cursor the next call hands back; a row longer than a page ends with
 //! a line naming the id and the cursor its rest reads on under.
 
-pub(crate) mod output;
-
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
@@ -37,12 +35,67 @@ use crate::orchestration::session_directory::{
     CallerReference, SessionDirectory, resolve_session_reference,
 };
 
+pub(crate) mod output;
+
 /// The most text one result carries, in UTF-8 bytes, so a read stays a small part of the calling
 /// model's context; the rest follows a page at a time.
 const READ_PAGE_MAX_BYTES: usize = 64 * 1024;
 
 /// The limit of a transcript window that holds only the row it stands around.
 const ONE_ROW: TranscriptReadLimit = TranscriptReadLimit::new(1).expect("one row is a limit");
+
+// One session being read: the directory and store it is read through, the key its line cursors
+// are drawn under, its id and the name a result uses.
+struct SessionReading<'read> {
+    directory: &'read SessionDirectory,
+    sessions: &'read SessionService,
+    cursor_key: &'read LineCursorKey,
+    session_id: SessionId,
+    name: String,
+}
+
+// Which rows a read shows: the answers alone, or the messages and what `include` names.
+struct ShownRows {
+    is_answer_only: bool,
+    include: HashSet<Include>,
+}
+
+// One transcript window's rows, oldest first, and where the read continues.
+struct Window {
+    rows: Vec<TranscriptReadRow>,
+    has_more: bool,
+    next_cursor: Option<EventCursor>,
+}
+
+// One row's text, and the part of it a read by the row's id serves on past a page's cut.
+struct RowPiece {
+    text: String,
+    served: Option<ServedPart>,
+}
+
+// The tail of a row's text that a read by the row's id serves, from `start`, a byte offset in
+// the row's text.
+struct ServedPart {
+    start: usize,
+    text: ServedText,
+}
+
+// What a read by a row's id serves: the text's lines, or the list of the files a tool call
+// changed.
+#[derive(Clone, Copy)]
+enum ServedText {
+    Lines,
+    ChangedFiles,
+}
+
+// The members a read takes from a row of either arm.
+struct RowParts<'row> {
+    id: &'row str,
+    event_type: &'row str,
+    payload: &'row Map<String, Value>,
+    content: &'row TranscriptRowContent,
+    changed_paths: Vec<&'row str>,
+}
 
 /// `session_read` for a call `caller` makes, its line cursors drawn under `cursor_key`. Refuses,
 /// in the text the model reads, a name the directory does not resolve to one session, a session
@@ -119,108 +172,6 @@ pub(crate) async fn read_session(
         return Ok(nothing_yet(&reading.name));
     }
     reading.render(&rows, &shown, continues_after).await
-}
-
-// One session being read: the directory and store it is read through, the key its line cursors
-// are drawn under, its id and the name a result uses.
-struct SessionReading<'read> {
-    directory: &'read SessionDirectory,
-    sessions: &'read SessionService,
-    cursor_key: &'read LineCursorKey,
-    session_id: SessionId,
-    name: String,
-}
-
-// Which rows a read shows: the answers alone, or the messages and what `include` names.
-struct ShownRows {
-    is_answer_only: bool,
-    include: HashSet<Include>,
-}
-
-// One transcript window's rows, oldest first, and where the read continues.
-struct Window {
-    rows: Vec<TranscriptReadRow>,
-    has_more: bool,
-    next_cursor: Option<EventCursor>,
-}
-
-// One row's text, and the part of it a read by the row's id serves on past a page's cut.
-struct RowPiece {
-    text: String,
-    served: Option<ServedPart>,
-}
-
-// The tail of a row's text that a read by the row's id serves, from `start`, a byte offset in
-// the row's text.
-struct ServedPart {
-    start: usize,
-    text: ServedText,
-}
-
-// What a read by a row's id serves: the text's lines, or the list of the files a tool call
-// changed.
-#[derive(Clone, Copy)]
-enum ServedText {
-    Lines,
-    ChangedFiles,
-}
-
-// The members a read takes from a row of either arm.
-struct RowParts<'row> {
-    id: &'row str,
-    event_type: &'row str,
-    payload: &'row Map<String, Value>,
-    content: &'row TranscriptRowContent,
-    changed_paths: Vec<&'row str>,
-}
-
-fn parts_of(row: &TranscriptReadRow) -> Option<RowParts<'_>> {
-    let (id, event_type, payload, content, omitted) = match row {
-        TranscriptReadRow::RollbackBoundary(_) => return None,
-        TranscriptReadRow::Run(entry) => (
-            entry.id.as_str(),
-            entry.event_type.as_str(),
-            &entry.payload,
-            &entry.content,
-            entry.omitted_patches.as_ref(),
-        ),
-        TranscriptReadRow::General(entry) => (
-            entry.id.as_str(),
-            entry.event_type.as_str(),
-            &entry.payload,
-            &entry.content,
-            entry.omitted_patches.as_ref(),
-        ),
-    };
-    let changed_paths = omitted
-        .map(|patches| {
-            patches
-                .as_slice()
-                .iter()
-                .map(|patch| patch.path.as_str())
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(RowParts {
-        id,
-        event_type,
-        payload,
-        content,
-        changed_paths,
-    })
-}
-
-fn row_cursor(row: &TranscriptReadRow) -> &EventCursor {
-    match row {
-        TranscriptReadRow::RollbackBoundary(boundary) => &boundary.cursor,
-        TranscriptReadRow::Run(entry) => &entry.cursor,
-        TranscriptReadRow::General(entry) => &entry.cursor,
-    }
-}
-
-fn is_user_message(row: &TranscriptReadRow) -> bool {
-    parts_of(row)
-        .is_some_and(|parts| parts.event_type == SessionEventType::UserMessageSent.as_str())
 }
 
 impl SessionReading<'_> {
@@ -568,6 +519,55 @@ impl SessionReading<'_> {
             }
         }
     }
+}
+
+fn parts_of(row: &TranscriptReadRow) -> Option<RowParts<'_>> {
+    let (id, event_type, payload, content, omitted) = match row {
+        TranscriptReadRow::RollbackBoundary(_) => return None,
+        TranscriptReadRow::Run(entry) => (
+            entry.id.as_str(),
+            entry.event_type.as_str(),
+            &entry.payload,
+            &entry.content,
+            entry.omitted_patches.as_ref(),
+        ),
+        TranscriptReadRow::General(entry) => (
+            entry.id.as_str(),
+            entry.event_type.as_str(),
+            &entry.payload,
+            &entry.content,
+            entry.omitted_patches.as_ref(),
+        ),
+    };
+    let changed_paths = omitted
+        .map(|patches| {
+            patches
+                .as_slice()
+                .iter()
+                .map(|patch| patch.path.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(RowParts {
+        id,
+        event_type,
+        payload,
+        content,
+        changed_paths,
+    })
+}
+
+fn row_cursor(row: &TranscriptReadRow) -> &EventCursor {
+    match row {
+        TranscriptReadRow::RollbackBoundary(boundary) => &boundary.cursor,
+        TranscriptReadRow::Run(entry) => &entry.cursor,
+        TranscriptReadRow::General(entry) => &entry.cursor,
+    }
+}
+
+fn is_user_message(row: &TranscriptReadRow) -> bool {
+    parts_of(row)
+        .is_some_and(|parts| parts.event_type == SessionEventType::UserMessageSent.as_str())
 }
 
 // Where a page with `room` bytes cuts `text`, which runs past it: on a character's boundary, and

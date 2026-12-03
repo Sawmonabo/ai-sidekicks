@@ -24,12 +24,11 @@ use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
 use crate::wire::record::{JsonRecord, Record, RecordKey};
 use crate::wire::text::{FreeFormText, NonEmptyText};
+use binding::{AgentDefinitionBindings, AgentListedBindings, AgentProviderBinding};
 
 pub mod binding;
 pub mod refusal;
 pub mod requests;
-
-use binding::{AgentDefinitionBindings, AgentListedBindings, AgentProviderBinding};
 
 ts_constants! {
     /// The longest reason text a refusal or a load failure carries.

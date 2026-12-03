@@ -28,13 +28,6 @@ pub(crate) struct ConfigMethodsDeps {
     pub(crate) provider_messages_path: FilesystemPath,
 }
 
-impl From<ConfigurationError> for HandlerError {
-    /// A configuration the daemon cannot read or write is a fault in the daemon.
-    fn from(error: ConfigurationError) -> Self {
-        Self::Internal(Box::new(error))
-    }
-}
-
 /// Registers `daemon.config.read` and `daemon.config.update`; an update changes exactly one
 /// setting and answers the settings with it. Fails the start when a method is already registered.
 pub(crate) fn register_config_methods(
@@ -62,6 +55,13 @@ pub(crate) fn register_config_methods(
             .boxed()
         },
     )
+}
+
+impl From<ConfigurationError> for HandlerError {
+    /// A configuration the daemon cannot read or write is a fault in the daemon.
+    fn from(error: ConfigurationError) -> Self {
+        Self::Internal(Box::new(error))
+    }
 }
 
 // The settings the wire reads, from the stored configuration and the two facts beside it.

@@ -68,30 +68,6 @@ pub fn open_regular_file(root: &Path, relative: &Path) -> io::Result<RegularFile
     Ok(RegularFileOpen::Opened(file))
 }
 
-// Opens `relative` under `root` with `flags`, refusing a link at any component with `ELOOP`.
-#[cfg(target_os = "macos")]
-fn open_through_no_link(root: &File, relative: &Path, flags: OFlag) -> io::Result<OwnedFd> {
-    let no_link = OFlag::from_bits_retain(libc::O_NOFOLLOW_ANY);
-    Ok(nix::fcntl::openat(
-        root,
-        relative,
-        flags | no_link,
-        nix::sys::stat::Mode::empty(),
-    )?)
-}
-
-// Opens `relative` under `root` with `flags`, refusing a link at any component with `ELOOP` and a
-// path that leaves `root`.
-#[cfg(target_os = "linux")]
-fn open_through_no_link(root: &File, relative: &Path, flags: OFlag) -> io::Result<OwnedFd> {
-    use nix::fcntl::{OpenHow, ResolveFlag};
-
-    let how = OpenHow::new()
-        .flags(flags | OFlag::O_NOFOLLOW)
-        .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH);
-    Ok(nix::fcntl::openat2(root, relative, how)?)
-}
-
 /// Whether the entry at `path`, never followed through a link, has exactly the mode bits `mode`:
 /// its permission, set-id and sticky bits. Fails with the stat's error.
 pub fn has_file_mode(path: &Path, mode: u32) -> io::Result<bool> {
@@ -264,6 +240,30 @@ impl Drop for ChangedMode {
         fs::set_permissions(&self.path, self.permissions.clone())
             .expect("the entry's mode is given back");
     }
+}
+
+// Opens `relative` under `root` with `flags`, refusing a link at any component with `ELOOP`.
+#[cfg(target_os = "macos")]
+fn open_through_no_link(root: &File, relative: &Path, flags: OFlag) -> io::Result<OwnedFd> {
+    let no_link = OFlag::from_bits_retain(libc::O_NOFOLLOW_ANY);
+    Ok(nix::fcntl::openat(
+        root,
+        relative,
+        flags | no_link,
+        nix::sys::stat::Mode::empty(),
+    )?)
+}
+
+// Opens `relative` under `root` with `flags`, refusing a link at any component with `ELOOP` and a
+// path that leaves `root`.
+#[cfg(target_os = "linux")]
+fn open_through_no_link(root: &File, relative: &Path, flags: OFlag) -> io::Result<OwnedFd> {
+    use nix::fcntl::{OpenHow, ResolveFlag};
+
+    let how = OpenHow::new()
+        .flags(flags | OFlag::O_NOFOLLOW)
+        .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH);
+    Ok(nix::fcntl::openat2(root, relative, how)?)
 }
 
 #[cfg(test)]

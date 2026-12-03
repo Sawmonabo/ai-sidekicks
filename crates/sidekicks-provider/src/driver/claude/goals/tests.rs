@@ -1,10 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
-
-use rstest::rstest;
 
 use super::degraded;
 use crate::driver::claude::goals::endings::GoalEndingInput;
@@ -16,6 +15,46 @@ use crate::driver::claude::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::driver::claude::session::transport::declarations::ClaudeHandshakeDeclaration;
 use crate::driver::contract::error::DriverError;
 use crate::driver::session_control::DriverGoalResult;
+
+// With no goal held before, a read-back showing none is `Applied` only where the conversation
+// file recorded the goal set after the command: Claude Code set it and met it before the
+// read-back ran. Killed by answering `Degraded` whenever the read-back shows the goal before,
+// and by reading a set recorded before the command as this one's.
+#[rstest]
+#[case::recorded_after_the_command(Some(false), DriverGoalResult::Applied {})]
+#[case::recorded_before_the_command(Some(true), degraded())]
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_goal_met_before_the_read_back_is_applied_where_recorded_set(
+    #[case] recorded_set_before: Option<bool>,
+    #[case] expected: DriverGoalResult,
+) {
+    let session = goal_session().await;
+    let endings = Arc::clone(&session.parts.establishment.task_services.goal_endings);
+    let record_set = || {
+        endings.classify(
+            session.session_id,
+            session.live.agent_id,
+            GoalEndingInput::Record(&record(false, false, true, Some("ship it"))),
+        );
+        endings.classify(
+            session.session_id,
+            session.live.agent_id,
+            GoalEndingInput::Record(&record(true, false, false, Some("ship it"))),
+        );
+    };
+    if recorded_set_before == Some(true) {
+        record_set();
+    }
+    let setting = set_goal_unanswered(&session).await;
+    if recorded_set_before == Some(false) {
+        record_set();
+    }
+
+    session.frame(&local_command_output("No goal set"));
+
+    assert_eq!(answer(setting).await, expected);
+}
+
 // A live session whose handshake lists `/goal`.
 async fn goal_session() -> Arc<ScriptedSession> {
     let session = ScriptedSession::new().await;
@@ -108,43 +147,4 @@ async fn set_goal_unanswered(
         .expect("the read-back carries its uuid");
     session.frame(&command_lifecycle(read_back_uuid, "started"));
     setting
-}
-
-// With no goal held before, a read-back showing none is `Applied` only where the conversation
-// file recorded the goal set after the command: Claude Code set it and met it before the
-// read-back ran. Killed by answering `Degraded` whenever the read-back shows the goal before,
-// and by reading a set recorded before the command as this one's.
-#[rstest]
-#[case::recorded_after_the_command(Some(false), DriverGoalResult::Applied {})]
-#[case::recorded_before_the_command(Some(true), degraded())]
-#[tokio::test(start_paused = true)]
-async fn an_unanswered_goal_met_before_the_read_back_is_applied_where_recorded_set(
-    #[case] recorded_set_before: Option<bool>,
-    #[case] expected: DriverGoalResult,
-) {
-    let session = goal_session().await;
-    let endings = Arc::clone(&session.parts.establishment.task_services.goal_endings);
-    let record_set = || {
-        endings.classify(
-            session.session_id,
-            session.live.agent_id,
-            GoalEndingInput::Record(&record(false, false, true, Some("ship it"))),
-        );
-        endings.classify(
-            session.session_id,
-            session.live.agent_id,
-            GoalEndingInput::Record(&record(true, false, false, Some("ship it"))),
-        );
-    };
-    if recorded_set_before == Some(true) {
-        record_set();
-    }
-    let setting = set_goal_unanswered(&session).await;
-    if recorded_set_before == Some(false) {
-        record_set();
-    }
-
-    session.frame(&local_command_output("No goal set"));
-
-    assert_eq!(answer(setting).await, expected);
 }

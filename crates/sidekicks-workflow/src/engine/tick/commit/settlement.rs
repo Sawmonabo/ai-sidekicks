@@ -44,6 +44,35 @@ use crate::runs::step_rows::{
     FailedStepRow, cancel_step, fail_step, succeed_step, wait_step_on_account, wait_step_on_person,
 };
 
+/// One run variable as a step's stored run variables hold it, one item each.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct StoredRunVariable {
+    /// The variable's name.
+    pub(crate) name: String,
+    /// Its value.
+    pub(crate) value: Value,
+    /// Whether later runs of the workflow read it too.
+    pub(crate) is_kept: bool,
+}
+
+/// The refs of a parked step's log lines and run variables, each `None` where it holds none.
+type ParkedRecordRefs = (Option<WorkflowPayloadRef>, Option<WorkflowPayloadRef>);
+
+/// A completed step's output ref, its log ref, its run variables' ref where it set any, and each
+/// variable it keeps by name beside the reference JSON a value above the inline cap is kept as and
+/// the artifact that names.
+type CompletedPayloads<'variables> = (
+    WorkflowPayloadRef,
+    WorkflowPayloadRef,
+    Option<WorkflowPayloadRef>,
+    Vec<(
+        &'variables str,
+        &'variables StepRunVariable,
+        Option<(Value, ArtifactId)>,
+    )>,
+);
+
 impl RunTurnCommit {
     /// Ends `step` at `at` as `settlement` says, for `reported`, and answers what the tick keeps.
     pub(super) async fn settle(
@@ -569,35 +598,6 @@ impl RunTurnCommit {
         Ok(payload)
     }
 }
-
-/// One run variable as a step's stored run variables hold it, one item each.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct StoredRunVariable {
-    /// The variable's name.
-    pub(crate) name: String,
-    /// Its value.
-    pub(crate) value: Value,
-    /// Whether later runs of the workflow read it too.
-    pub(crate) is_kept: bool,
-}
-
-/// The refs of a parked step's log lines and run variables, each `None` where it holds none.
-type ParkedRecordRefs = (Option<WorkflowPayloadRef>, Option<WorkflowPayloadRef>);
-
-/// A completed step's output ref, its log ref, its run variables' ref where it set any, and each
-/// variable it keeps by name beside the reference JSON a value above the inline cap is kept as and
-/// the artifact that names.
-type CompletedPayloads<'variables> = (
-    WorkflowPayloadRef,
-    WorkflowPayloadRef,
-    Option<WorkflowPayloadRef>,
-    Vec<(
-        &'variables str,
-        &'variables StepRunVariable,
-        Option<(Value, ArtifactId)>,
-    )>,
-);
 
 /// The `workflow.phase.suspended` of `step` waiting on the spent account `provider_account_id`,
 /// resuming at `resume_at` where one is armed, with the refs of the records the step kept.

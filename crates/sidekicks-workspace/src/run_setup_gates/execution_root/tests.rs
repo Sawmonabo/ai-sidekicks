@@ -198,37 +198,6 @@ enum WorkspaceNaming {
     Send,
 }
 
-fn session_id() -> SessionId {
-    SessionId::new(SESSION_ID).expect("the id is a UUID")
-}
-
-fn run_context(run_id: RunId, workspace_id: Option<WorkspaceId>) -> RunSetupContext {
-    RunSetupContext {
-        run_id,
-        session_id: session_id(),
-        opening_words: None,
-        workspace_id,
-        parent_run: None,
-        execution_posture: serde_json::from_value(json!({
-            "mode": "yolo",
-            "credentialPolicyRef": "curated-credentials",
-            "writableRoots": [],
-        }))
-        .expect("the posture reads"),
-    }
-}
-
-// The unresolved refusal the gate answers, checked for its code, and its cause's code.
-fn unresolved_cause_code(error: RunSetupGateError) -> Option<String> {
-    let RunSetupGateError::Refused(DomainError { code, detail, .. }) = error else {
-        panic!("the run is refused, not failed: {error}");
-    };
-    assert_eq!(code, RefusalCode::WorkspaceExecutionRootUnresolved);
-    detail
-        .and_then(|detail| detail.get("causeCode").cloned())
-        .and_then(|cause_code| cause_code.as_str().map(str::to_owned))
-}
-
 #[tokio::test]
 async fn a_run_whose_folder_holds_another_repository_is_refused_writing_no_context() {
     // Catches the common-folder compare dropped: the run would be bound in another repository's
@@ -455,4 +424,35 @@ async fn a_preparing_workspace_with_a_pending_move_binds_under_the_gates_one_hol
             .as_deref(),
         Some(person_tree.to_string_lossy().as_ref())
     );
+}
+
+fn session_id() -> SessionId {
+    SessionId::new(SESSION_ID).expect("the id is a UUID")
+}
+
+fn run_context(run_id: RunId, workspace_id: Option<WorkspaceId>) -> RunSetupContext {
+    RunSetupContext {
+        run_id,
+        session_id: session_id(),
+        opening_words: None,
+        workspace_id,
+        parent_run: None,
+        execution_posture: serde_json::from_value(json!({
+            "mode": "yolo",
+            "credentialPolicyRef": "curated-credentials",
+            "writableRoots": [],
+        }))
+        .expect("the posture reads"),
+    }
+}
+
+// The unresolved refusal the gate answers, checked for its code, and its cause's code.
+fn unresolved_cause_code(error: RunSetupGateError) -> Option<String> {
+    let RunSetupGateError::Refused(DomainError { code, detail, .. }) = error else {
+        panic!("the run is refused, not failed: {error}");
+    };
+    assert_eq!(code, RefusalCode::WorkspaceExecutionRootUnresolved);
+    detail
+        .and_then(|detail| detail.get("causeCode").cloned())
+        .and_then(|cause_code| cause_code.as_str().map(str::to_owned))
 }

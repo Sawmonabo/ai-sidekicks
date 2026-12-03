@@ -7,11 +7,6 @@
 //! question or a plan is refused. The pending requests are the session's open asks, which a
 //! `Send now` row waits out.
 
-pub(crate) mod answers;
-mod pending;
-mod plan_hold;
-mod question_prompts;
-
 use std::error::Error;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -84,6 +79,11 @@ use crate::port::question::{
 use crate::record_readers::read_non_empty_string;
 use crate::run::delivery::{DeliveryBinding, DeliveryOperation, InboundDelivery, InboundOutcome};
 
+pub(crate) mod answers;
+mod pending;
+mod plan_hold;
+mod question_prompts;
+
 // The decision reason of an ask an ask rule sent to the host.
 const CLAUDE_RULE_DECISION: &str = "rule";
 
@@ -150,21 +150,6 @@ pub(crate) enum ClaudeRequestAnswerError {
     /// The answer went, but the rule it made could not be kept.
     #[error(transparent)]
     RuleNotKept(#[from] ProviderRuleNotKeptError),
-}
-
-impl From<ClaudeRequestAnswerError> for DriverError {
-    /// An unwritable answer is the session's failure; a rule not kept stays its own error, which
-    /// the approval pipeline reads; anything else is the driver's.
-    fn from(error: ClaudeRequestAnswerError) -> Self {
-        match error {
-            ClaudeRequestAnswerError::Session(error) => error.into(),
-            ClaudeRequestAnswerError::RuleNotKept(error) => Self::Internal(Box::new(error)),
-            error @ (ClaudeRequestAnswerError::NotHeld { .. }
-            | ClaudeRequestAnswerError::KindMismatch
-            | ClaudeRequestAnswerError::Compose(_)
-            | ClaudeRequestAnswerError::WriteCut(_)) => Self::Internal(Box::new(error)),
-        }
-    }
 }
 
 /// Handles the requests a Claude Code process holds runs on, and answers them.
@@ -724,6 +709,21 @@ impl ClaudeInboundRequests {
 
     fn lock(&self) -> MutexGuard<'_, RequestTables> {
         lock(&self.tables)
+    }
+}
+
+impl From<ClaudeRequestAnswerError> for DriverError {
+    /// An unwritable answer is the session's failure; a rule not kept stays its own error, which
+    /// the approval pipeline reads; anything else is the driver's.
+    fn from(error: ClaudeRequestAnswerError) -> Self {
+        match error {
+            ClaudeRequestAnswerError::Session(error) => error.into(),
+            ClaudeRequestAnswerError::RuleNotKept(error) => Self::Internal(Box::new(error)),
+            error @ (ClaudeRequestAnswerError::NotHeld { .. }
+            | ClaudeRequestAnswerError::KindMismatch
+            | ClaudeRequestAnswerError::Compose(_)
+            | ClaudeRequestAnswerError::WriteCut(_)) => Self::Internal(Box::new(error)),
+        }
     }
 }
 

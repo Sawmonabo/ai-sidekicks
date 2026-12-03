@@ -24,13 +24,15 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio_util::task::TaskTracker;
 
-mod entries;
-pub mod environment;
-pub(crate) mod version;
-
 #[cfg(any(test, feature = "test-support"))]
 use environment::find_git_executable;
 use environment::git_environment;
+
+mod entries;
+pub mod environment;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_repository;
+pub(crate) mod version;
 
 /// The most one stream of a git call may print, sized for the largest: a `-z` listing of a whole
 /// worktree's paths. Passing it fails the call; nothing is cut.
@@ -833,7 +835,5 @@ impl Drop for StartedFileWatch {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_repository;
 #[cfg(test)]
 mod tests;

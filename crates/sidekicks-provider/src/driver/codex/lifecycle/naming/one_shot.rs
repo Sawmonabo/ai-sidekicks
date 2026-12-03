@@ -30,6 +30,28 @@ const TITLE_SCHEMA_FILE_NAME: &str = "title-schema.json";
 /// The file the one-shot pass writes its last answer to, beside the schema.
 const TITLE_ANSWER_FILE_NAME: &str = "title.json";
 
+/// A one-shot pass's `codex exec` that ran: the folder it ran in, which holds its answer, the
+/// model it ran on, `None` for the home's default, what came of the command, and its export.
+struct TitleExec {
+    /// The pass's own folder, dropped once its spend is filed and its answer read.
+    folder: tempfile::TempDir,
+    /// The model the pass set, `None` for the home's default.
+    model: Option<String>,
+    /// What the command printed, or why it failed.
+    ran: Result<String, CodexCommandError>,
+    /// Its export to the daemon, `None` for a pass that exports nowhere.
+    export: Option<CodexExecExport>,
+}
+
+// The one-shot pass's `codex exec` before it starts: its folder, the model it sets, its launch and
+// its export.
+struct TitleExecLaunch {
+    folder: tempfile::TempDir,
+    model: Option<String>,
+    native: CodexNativeLaunch,
+    export: Option<CodexExecExport>,
+}
+
 // One `codex exec` of the account's home, ephemeral and in an empty folder of its own, under the
 // title conversation's config with each MCP server the home lists disabled, its answer held to the
 // title's schema, all within `deadline`; its spend filed through `filing` before its answer is
@@ -110,28 +132,6 @@ pub(super) async fn name_in_one_shot(
             Ok(None)
         }
     }
-}
-
-/// A one-shot pass's `codex exec` that ran: the folder it ran in, which holds its answer, the
-/// model it ran on, `None` for the home's default, what came of the command, and its export.
-struct TitleExec {
-    /// The pass's own folder, dropped once its spend is filed and its answer read.
-    folder: tempfile::TempDir,
-    /// The model the pass set, `None` for the home's default.
-    model: Option<String>,
-    /// What the command printed, or why it failed.
-    ran: Result<String, CodexCommandError>,
-    /// Its export to the daemon, `None` for a pass that exports nowhere.
-    export: Option<CodexExecExport>,
-}
-
-// The one-shot pass's `codex exec` before it starts: its folder, the model it sets, its launch and
-// its export.
-struct TitleExecLaunch {
-    folder: tempfile::TempDir,
-    model: Option<String>,
-    native: CodexNativeLaunch,
-    export: Option<CodexExecExport>,
 }
 
 // The one-shot pass's `codex exec` on `provider_account_id`, run to its end within `deadline`;

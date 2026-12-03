@@ -2,11 +2,6 @@
 //! whose driver is a stand-in: the order a call is refused in, a resume whose answer never came,
 //! a run ended under the driver call, and the provider's reports held while a resume runs.
 
-mod held_for_undo;
-mod owed_continuation;
-mod unopened;
-mod waiting_messages;
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,165 +41,13 @@ use crate::run::engine::{InterruptRoute, RunEngine};
 use crate::run::refusals::RunRefusal;
 use crate::run::state_change::RunStateChange;
 
+mod held_for_undo;
+mod owed_continuation;
+mod unopened;
+mod waiting_messages;
+
 /// How long a call held behind a resume is watched to show it waits.
 const HELD_WATCH: Duration = Duration::from_millis(200);
-
-/// A run bound to the table's first provider, the engine that moves it and the control under test.
-struct Fixture {
-    database: TestDatabase,
-    engine: Arc<RunEngine>,
-    control: RunPauseControl,
-    session_id: SessionId,
-    run_id: RunId,
-    _log: TestLog,
-    _home: TempDir,
-}
-
-impl Fixture {
-    /// Sets the run's state and version as a writer outside the engine would.
-    fn set_run(&self, state: &str, version: i64) {
-        set_run(&self.database, self.run_id, state, version);
-    }
-
-    /// The run's state and version as stored.
-    fn run(&self) -> (String, i64) {
-        stored_run(&self.database, self.run_id)
-    }
-
-    /// Asks the control to resume the run, which the caller read at `version`.
-    async fn resume(
-        &self,
-        version: u64,
-        continued: &dyn ContinuedMessages,
-    ) -> Result<(), RunPauseError> {
-        self.control
-            .resume(
-                &AgentRunResumeRequest {
-                    target_run_id: self.run_id,
-                    expected_run_version: safe(version),
-                },
-                continued,
-            )
-            .await
-            .map(drop)
-    }
-
-    /// Reports the provider paused the run, as its event delivery does: only from `pausing`.
-    fn report_paused(&self) -> tokio::task::JoinHandle<bool> {
-        let engine = Arc::clone(&self.engine);
-        let change = RunStateChange {
-            expected_state: Some(RunState::Pausing),
-            ..RunStateChange::new(self.run_id, RunStateEntry::Paused)
-        };
-        tokio::spawn(async move {
-            engine
-                .apply_provider_state_change(change, None)
-                .await
-                .is_ok()
-        })
-    }
-}
-
-async fn fixture(mut driver: MockProviderDriver, state: &str) -> Fixture {
-    driver
-        .expect_message_handing()
-        .return_const(MessageHanding {
-            hands_at: HandMoment::AtOnce,
-            can_withdraw: true,
-            kept_by_process: false,
-            reads_priority_message: false,
-        });
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let home = tempfile::tempdir().expect("the test makes a home folder");
-    let session_id: SessionId = test_session_id();
-    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    insert_run(&database, session_id, run_id, "running");
-    bind_run_to_first_provider(&database, run_id);
-    set_run(&database, run_id, state, 1);
-    let engine = test_engine(&database, Arc::clone(&log.service), home.path());
-    let control = RunPauseControl::new(
-        Arc::new(DatabaseReadPool::new(
-            database.path(),
-            RUN_PAUSE_STATEMENT_CAPACITY,
-        )),
-        Arc::clone(&engine),
-        Arc::new(registry_of_first_provider(Arc::new(driver))),
-    );
-    Fixture {
-        database,
-        engine,
-        control,
-        session_id,
-        run_id,
-        _log: log,
-        _home: home,
-    }
-}
-
-fn set_run(database: &TestDatabase, run_id: RunId, state: &str, version: i64) {
-    database
-        .reader()
-        .execute(
-            "UPDATE runs SET state = ?2, run_version = ?3 WHERE run_id = ?1",
-            params![run_id.text().as_str(), state, version],
-        )
-        .expect("the test moves the run");
-}
-
-fn stored_run(database: &TestDatabase, run_id: RunId) -> (String, i64) {
-    database
-        .reader()
-        .query_row(
-            "SELECT state, run_version FROM runs WHERE run_id = ?1",
-            [run_id.text().as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("the test reads the run")
-}
-
-fn safe(version: u64) -> SafeInt<0> {
-    SafeInt::new(version).expect("the test's version is a safe integer")
-}
-
-/// A message waiting for the run.
-fn waiting_message() -> WaitingMessage {
-    WaitingMessage {
-        id: QueueItemId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is an item id"),
-        content: MessageText::new("carry on".to_owned()).expect("the words are a message"),
-        attachments: Vec::new(),
-        skills: Vec::new(),
-    }
-}
-
-/// A driver call the test holds: it signals when it starts, then waits for the test's answer.
-struct HeldCall {
-    started: oneshot::Receiver<()>,
-    answer: oneshot::Sender<Result<(), DriverError>>,
-}
-
-/// Has `driver`'s one resume wait for the test's answer.
-fn hold_resume(driver: &mut MockProviderDriver) -> HeldCall {
-    let (started_sender, started) = oneshot::channel();
-    let (answer, answered) = oneshot::channel::<Result<(), DriverError>>();
-    let held = Mutex::new(Some((started_sender, answered)));
-    driver.expect_resume_run().times(1).returning(move |_| {
-        let (started, answered) = held
-            .lock()
-            .expect("the held call reads")
-            .take()
-            .expect("the driver is resumed once");
-        started.send(()).expect("the test waits for the call");
-        async move {
-            answered
-                .await
-                .expect("the test answers the call")
-                .map(|()| ResumeRunOutcome::default())
-        }
-        .boxed()
-    });
-    HeldCall { started, answer }
-}
 
 /// How a refused resume answers.
 #[derive(Clone, Copy, Debug)]
@@ -508,4 +351,161 @@ async fn a_kept_message_whose_record_fails_ends_not_delivered_or_waits_for_the_n
             assert_eq!(messages.kept_messages(), vec![message]);
         }
     }
+}
+
+/// A run bound to the table's first provider, the engine that moves it and the control under test.
+struct Fixture {
+    database: TestDatabase,
+    engine: Arc<RunEngine>,
+    control: RunPauseControl,
+    session_id: SessionId,
+    run_id: RunId,
+    _log: TestLog,
+    _home: TempDir,
+}
+
+impl Fixture {
+    /// Sets the run's state and version as a writer outside the engine would.
+    fn set_run(&self, state: &str, version: i64) {
+        set_run(&self.database, self.run_id, state, version);
+    }
+
+    /// The run's state and version as stored.
+    fn run(&self) -> (String, i64) {
+        stored_run(&self.database, self.run_id)
+    }
+
+    /// Asks the control to resume the run, which the caller read at `version`.
+    async fn resume(
+        &self,
+        version: u64,
+        continued: &dyn ContinuedMessages,
+    ) -> Result<(), RunPauseError> {
+        self.control
+            .resume(
+                &AgentRunResumeRequest {
+                    target_run_id: self.run_id,
+                    expected_run_version: safe(version),
+                },
+                continued,
+            )
+            .await
+            .map(drop)
+    }
+
+    /// Reports the provider paused the run, as its event delivery does: only from `pausing`.
+    fn report_paused(&self) -> tokio::task::JoinHandle<bool> {
+        let engine = Arc::clone(&self.engine);
+        let change = RunStateChange {
+            expected_state: Some(RunState::Pausing),
+            ..RunStateChange::new(self.run_id, RunStateEntry::Paused)
+        };
+        tokio::spawn(async move {
+            engine
+                .apply_provider_state_change(change, None)
+                .await
+                .is_ok()
+        })
+    }
+}
+
+async fn fixture(mut driver: MockProviderDriver, state: &str) -> Fixture {
+    driver
+        .expect_message_handing()
+        .return_const(MessageHanding {
+            hands_at: HandMoment::AtOnce,
+            can_withdraw: true,
+            kept_by_process: false,
+            reads_priority_message: false,
+        });
+    let database = TestDatabase::new(schema_parts());
+    let log = open_log(&database, None).await;
+    let home = tempfile::tempdir().expect("the test makes a home folder");
+    let session_id: SessionId = test_session_id();
+    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+    insert_run(&database, session_id, run_id, "running");
+    bind_run_to_first_provider(&database, run_id);
+    set_run(&database, run_id, state, 1);
+    let engine = test_engine(&database, Arc::clone(&log.service), home.path());
+    let control = RunPauseControl::new(
+        Arc::new(DatabaseReadPool::new(
+            database.path(),
+            RUN_PAUSE_STATEMENT_CAPACITY,
+        )),
+        Arc::clone(&engine),
+        Arc::new(registry_of_first_provider(Arc::new(driver))),
+    );
+    Fixture {
+        database,
+        engine,
+        control,
+        session_id,
+        run_id,
+        _log: log,
+        _home: home,
+    }
+}
+
+fn set_run(database: &TestDatabase, run_id: RunId, state: &str, version: i64) {
+    database
+        .reader()
+        .execute(
+            "UPDATE runs SET state = ?2, run_version = ?3 WHERE run_id = ?1",
+            params![run_id.text().as_str(), state, version],
+        )
+        .expect("the test moves the run");
+}
+
+fn stored_run(database: &TestDatabase, run_id: RunId) -> (String, i64) {
+    database
+        .reader()
+        .query_row(
+            "SELECT state, run_version FROM runs WHERE run_id = ?1",
+            [run_id.text().as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the test reads the run")
+}
+
+fn safe(version: u64) -> SafeInt<0> {
+    SafeInt::new(version).expect("the test's version is a safe integer")
+}
+
+/// A message waiting for the run.
+fn waiting_message() -> WaitingMessage {
+    WaitingMessage {
+        id: QueueItemId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is an item id"),
+        content: MessageText::new("carry on".to_owned()).expect("the words are a message"),
+        attachments: Vec::new(),
+        skills: Vec::new(),
+    }
+}
+
+/// A driver call the test holds: it signals when it starts, then waits for the test's answer.
+struct HeldCall {
+    started: oneshot::Receiver<()>,
+    answer: oneshot::Sender<Result<(), DriverError>>,
+}
+
+/// Has `driver`'s one resume wait for the test's answer.
+fn hold_resume(driver: &mut MockProviderDriver) -> HeldCall {
+    let (started_sender, started) = oneshot::channel();
+    let (answer, answered) = oneshot::channel::<Result<(), DriverError>>();
+    let held = Mutex::new(Some((started_sender, answered)));
+    driver.expect_resume_run().times(1).returning(move |_| {
+        let (started, answered) = held
+            .lock()
+            .expect("the held call reads")
+            .take()
+            .expect("the driver is resumed once");
+        started.send(()).expect("the test waits for the call");
+        async move {
+            answered
+                .await
+                .expect("the test answers the call")
+                .map(|()| ResumeRunOutcome::default())
+        }
+        .boxed()
+    });
+    HeldCall { started, answer }
 }

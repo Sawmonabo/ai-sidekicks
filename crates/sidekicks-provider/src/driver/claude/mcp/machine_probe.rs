@@ -12,10 +12,6 @@
 //! Budget: one such process of about 140 to 150 MB at a time, run only when a refresh asks for a
 //! probe, each closed once its servers settle or its ceiling passes; nothing polls between probes.
 
-mod plugin_load;
-pub(crate) mod sent_entry;
-pub(super) mod variables;
-
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::ready;
@@ -53,6 +49,10 @@ use crate::driver::claude::tools::normalize_claude_mcp_status_reply;
 use crate::driver::contract::error::DriverError;
 use crate::driver::mcp_server::read::{McpProbeReading, McpProbeStart, McpProbeTarget};
 use crate::driver::mcp_server::status::{McpServerReading, bound_mcp_server_status_emission};
+
+mod plugin_load;
+pub(crate) mod sent_entry;
+pub(super) mod variables;
 
 // The environment variable naming Claude Code's startup timeout for every MCP server, in
 // milliseconds, and the timeout where it is unset.
@@ -140,6 +140,24 @@ pub(crate) enum ClaudeProbePlan {
     Probe(McpProbeTarget),
     /// The binding's reading without a process.
     Withheld(McpProbeReading),
+}
+
+// A plugin's server the probe sends where Claude Code loads its plugin: the name it is sent and
+// reported under, its plugin, and its entry as sent.
+struct ProbePluginServer<'plugins> {
+    name: String,
+    plugin: &'plugins ClaudePluginRoot,
+    entry: ClaudeToolServerEntry,
+}
+
+// How one probe process starts and what it is sent: its command line, the folder it runs in (the
+// daemon's empty folder where `None`), the servers sent with `mcp_set_servers` (none sent where
+// empty) and the plugins' servers, sent with them where their plugin loads.
+struct ProbeProcess<'plugins> {
+    arguments: Vec<String>,
+    working_folder: Option<PathBuf>,
+    servers: BTreeMap<String, ClaudeToolServerEntry>,
+    plugin_servers: Vec<ProbePluginServer<'plugins>>,
 }
 
 /// What the probe does with `binding` at the roots `roots` reads: a `project` binding its root
@@ -345,24 +363,6 @@ pub(crate) async fn probe_claude_mcp_servers(
         );
     }
     Ok(readings)
-}
-
-// A plugin's server the probe sends where Claude Code loads its plugin: the name it is sent and
-// reported under, its plugin, and its entry as sent.
-struct ProbePluginServer<'plugins> {
-    name: String,
-    plugin: &'plugins ClaudePluginRoot,
-    entry: ClaudeToolServerEntry,
-}
-
-// How one probe process starts and what it is sent: its command line, the folder it runs in (the
-// daemon's empty folder where `None`), the servers sent with `mcp_set_servers` (none sent where
-// empty) and the plugins' servers, sent with them where their plugin loads.
-struct ProbeProcess<'plugins> {
-    arguments: Vec<String>,
-    working_folder: Option<PathBuf>,
-    servers: BTreeMap<String, ClaudeToolServerEntry>,
-    plugin_servers: Vec<ProbePluginServer<'plugins>>,
 }
 
 // Starts `process` under `sources`' account, reads what becomes of each of `names` within

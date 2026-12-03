@@ -7,24 +7,6 @@ use sidekicks_provider::driver::run_control::ReattachedHelper;
 use super::read_helpers_to_reattach;
 use crate::agent_tree::read::tests::{NodeStart, SessionLog, at};
 
-fn helper(
-    run_id: RunId,
-    parent_run_id: RunId,
-    subagent_id: &str,
-    was_live: bool,
-) -> ReattachedHelper {
-    ReattachedHelper {
-        run_id,
-        parent_run_id,
-        subagent_id: SubagentId::new(subagent_id.to_owned()).expect("a helper id"),
-        parent_subagent_id: None,
-        start_call_id: None,
-        provider_path: None,
-        model_id: None,
-        was_live,
-    }
-}
-
 // A lead run L0, then L1. H1 first ran under L0 and runs again under L1; H2 runs under H1 and
 // started before it; P completed under L1 with the live child C; Q completed with nothing live
 // below it; X runs under L1 but is not in the list. Killed by a child before its parent, by P
@@ -84,4 +66,22 @@ fn live_helpers_come_with_their_ancestors_parents_first() {
             },
         ]
     );
+}
+
+fn helper(
+    run_id: RunId,
+    parent_run_id: RunId,
+    subagent_id: &str,
+    was_live: bool,
+) -> ReattachedHelper {
+    ReattachedHelper {
+        run_id,
+        parent_run_id,
+        subagent_id: SubagentId::new(subagent_id.to_owned()).expect("a helper id"),
+        parent_subagent_id: None,
+        start_call_id: None,
+        provider_path: None,
+        model_id: None,
+        was_live,
+    }
 }

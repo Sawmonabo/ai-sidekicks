@@ -11,6 +11,23 @@
 //! kernel is WSL's, the mark on a running program's path once its file is replaced, the volume
 //! holding a path: its top and its id, and the shells the live test opens on a folder.
 
+use std::ffi::OsString;
+use std::io::{self, ErrorKind};
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
+
+use sidekicks_contracts::workflow::run::failures::WorkflowStepValueMeasure;
+
+use crate::environment_value_limits::EnvironmentValueLimits;
+use crate::machine_name::{MachineNameError, require_machine_name};
+use crate::posix::argument_space::read_argument_space;
+use crate::posix::memory::page_bytes;
+#[cfg(any(test, feature = "test-support"))]
+use crate::posix::shell_folder_start::BASH_SHELL_FOLDER_PROBE;
+#[cfg(any(test, feature = "test-support"))]
+use crate::shell_folder_start::ShellFolderProbe;
+use crate::spawner::Spawner;
+
 pub(crate) mod address_opening;
 pub(crate) mod caller_process;
 pub(crate) mod descriptor_path;
@@ -36,23 +53,6 @@ pub(crate) mod wall_clock_timer;
 pub(crate) mod watch;
 pub(crate) mod windowless_app;
 
-use std::ffi::OsString;
-use std::io::{self, ErrorKind};
-use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
-
-use sidekicks_contracts::workflow::run::failures::WorkflowStepValueMeasure;
-
-use crate::environment_value_limits::EnvironmentValueLimits;
-use crate::machine_name::{MachineNameError, require_machine_name};
-use crate::posix::argument_space::read_argument_space;
-use crate::posix::memory::page_bytes;
-#[cfg(any(test, feature = "test-support"))]
-use crate::posix::shell_folder_start::BASH_SHELL_FOLDER_PROBE;
-#[cfg(any(test, feature = "test-support"))]
-use crate::shell_folder_start::ShellFolderProbe;
-use crate::spawner::Spawner;
-
 // The environment-style file systemd keeps the pretty host name in.
 const MACHINE_INFO_PATH: &str = "/etc/machine-info";
 
@@ -73,6 +73,15 @@ const FIRST_FIELD_AFTER_NAME: usize = 3;
 
 // The pages one argument string, its NUL included, may fill (`MAX_ARG_STRLEN`, execve(2)).
 const ARGUMENT_PAGES: usize = 32;
+
+/// Whether a reader that keeps a file open reads it through a memory map rather than by reads at
+/// an offset: no, since only macOS's footprint measures a mapped file smaller.
+pub const SHOULD_MEMORY_MAP_READS: bool = false;
+
+/// The shells the live test opens here, with no startup files and a prompt of its folder: Linux
+/// removes a folder a process sits in, so none leaves it first.
+#[cfg(any(test, feature = "test-support"))]
+pub const SHELL_FOLDER_PROBES: &[ShellFolderProbe] = &[BASH_SHELL_FOLDER_PROBE];
 
 /// The machine's pretty host name, from `PRETTY_HOSTNAME` in `/etc/machine-info`, or, when the file
 /// or the value is missing or empty, its host name. Fails with [`MachineNameError::Read`] when the
@@ -109,10 +118,6 @@ pub fn windows_drive_mounts() -> io::Result<Vec<PathBuf>> {
     let mount_table = std::fs::read(MOUNT_TABLE_PATH)?;
     Ok(drive_mounts_in(&kernel_release, &mount_table))
 }
-
-/// Whether a reader that keeps a file open reads it through a memory map rather than by reads at
-/// an offset: no, since only macOS's footprint measures a mapped file smaller.
-pub const SHOULD_MEMORY_MAP_READS: bool = false;
 
 /// A bound in bytes that no single argument a program can start with reaches: 32 pages, the
 /// kernel's limit on one argument string, which counts its NUL. Fails with the system's error when
@@ -204,11 +209,6 @@ pub(crate) fn read_process_file(process_id: u32, file: &str) -> io::Result<Optio
 pub(crate) fn is_gone(error: &io::Error) -> bool {
     error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
-
-/// The shells the live test opens here, with no startup files and a prompt of its folder: Linux
-/// removes a folder a process sits in, so none leaves it first.
-#[cfg(any(test, feature = "test-support"))]
-pub const SHELL_FOLDER_PROBES: &[ShellFolderProbe] = &[BASH_SHELL_FOLDER_PROBE];
 
 // The value of the first `PRETTY_HOSTNAME=` line in an environment-style file: `KEY=VALUE` lines,
 // `#` comments, and values that may be quoted, with backslash escapes inside double quotes.

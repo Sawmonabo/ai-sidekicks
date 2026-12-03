@@ -52,27 +52,6 @@ pub(crate) enum Answer {
     Detached(SubscriptionId),
 }
 
-impl Answer {
-    /// Settles the call with `error`.
-    fn fail(self, error: ClientError) {
-        match self {
-            Self::Call(sender) => deliver(sender, Err(error)),
-            Self::Subscribe(sender) => deliver(sender, Err(error)),
-            Self::Detached(_) => tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "A dropped stream's cancel failed"
-            ),
-        }
-    }
-}
-
-/// Hands `answer` to its caller; a caller that went away is no fault.
-fn deliver<T>(sender: oneshot::Sender<Result<T, ClientError>>, answer: Result<T, ClientError>) {
-    if sender.send(answer).is_err() {
-        tracing::debug!("A call's caller went away before its answer");
-    }
-}
-
 /// One call the client holds or has in flight.
 struct Call {
     method: &'static str,
@@ -113,6 +92,38 @@ struct ClientState {
     held: VecDeque<CallKey>,
     /// The slot-taking calls in flight on the open link.
     slots_in_use: usize,
+}
+
+/// The client's shared state: every handle and the link handles hold it strongly, the link tasks
+/// weakly, so the last handle's drop ends the open link and closes its socket.
+#[derive(Default)]
+pub(crate) struct ClientShared {
+    next_id: AtomicU64,
+    next_generation: AtomicU64,
+    state: Mutex<ClientState>,
+    /// The shells' write queues, one per shell, which every pane typing over this client shares.
+    pub(crate) shell_queues: ShellQueues,
+}
+
+impl Answer {
+    /// Settles the call with `error`.
+    fn fail(self, error: ClientError) {
+        match self {
+            Self::Call(sender) => deliver(sender, Err(error)),
+            Self::Subscribe(sender) => deliver(sender, Err(error)),
+            Self::Detached(_) => tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "A dropped stream's cancel failed"
+            ),
+        }
+    }
+}
+
+/// Hands `answer` to its caller; a caller that went away is no fault.
+fn deliver<T>(sender: oneshot::Sender<Result<T, ClientError>>, answer: Result<T, ClientError>) {
+    if sender.send(answer).is_err() {
+        tracing::debug!("A call's caller went away before its answer");
+    }
 }
 
 impl ClientState {
@@ -209,17 +220,6 @@ impl ClientState {
         }
         failed
     }
-}
-
-/// The client's shared state: every handle and the link handles hold it strongly, the link tasks
-/// weakly, so the last handle's drop ends the open link and closes its socket.
-#[derive(Default)]
-pub(crate) struct ClientShared {
-    next_id: AtomicU64,
-    next_generation: AtomicU64,
-    state: Mutex<ClientState>,
-    /// The shells' write queues, one per shell, which every pane typing over this client shares.
-    pub(crate) shell_queues: ShellQueues,
 }
 
 impl ClientShared {

@@ -33,24 +33,6 @@ pub(crate) enum CodexTurnWait {
     Idle,
 }
 
-impl CodexTurnWait {
-    // Whether the wait still waits on `record`.
-    fn is_owed(&self, record: &CodexSessionRecord) -> bool {
-        match self {
-            Self::End { turn_id } => {
-                record.active_turn_run(turn_id).is_some()
-                    || record.ending_turn_ids().contains(&turn_id.as_str())
-                    || record.delivery.unowned_turn_ids.contains(turn_id)
-            }
-            Self::StoppedTurns => {
-                !record.ending_turn_ids().is_empty() || !record.delivery.unowned_turn_ids.is_empty()
-            }
-            Self::TurnInFlight => !record.is_turn_in_flight(None),
-            Self::Idle => record.is_turn_in_flight(None),
-        }
-    }
-}
-
 /// How a record stopped being its session's: the session closed, or it goes on without the record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexRecordExit {
@@ -67,6 +49,13 @@ pub(crate) type CodexTurnWaitAnswer = Result<bool, CodexError>;
 #[derive(Default)]
 pub(crate) struct CodexTurnEndWaiters {
     waiters: Vec<(CodexTurnWait, oneshot::Sender<CodexTurnWaitAnswer>)>,
+}
+
+/// One bound on every wait of one act: its clock starts at the first wait that has something to
+/// wait for, so the bounds of several waits never add up.
+pub(crate) struct CodexTurnEndDeadline {
+    timeout: Duration,
+    at: OnceLock<Instant>,
 }
 
 impl CodexTurnEndWaiters {
@@ -115,13 +104,6 @@ impl CodexTurnEndWaiters {
     }
 }
 
-/// One bound on every wait of one act: its clock starts at the first wait that has something to
-/// wait for, so the bounds of several waits never add up.
-pub(crate) struct CodexTurnEndDeadline {
-    timeout: Duration,
-    at: OnceLock<Instant>,
-}
-
 impl CodexTurnEndDeadline {
     /// A deadline of `timeout`.
     pub(crate) fn new(timeout: Duration) -> Self {
@@ -160,5 +142,23 @@ impl CodexTurnEndDeadline {
 
     fn at(&self) -> Instant {
         *self.at.get_or_init(|| Instant::now() + self.timeout)
+    }
+}
+
+impl CodexTurnWait {
+    // Whether the wait still waits on `record`.
+    fn is_owed(&self, record: &CodexSessionRecord) -> bool {
+        match self {
+            Self::End { turn_id } => {
+                record.active_turn_run(turn_id).is_some()
+                    || record.ending_turn_ids().contains(&turn_id.as_str())
+                    || record.delivery.unowned_turn_ids.contains(turn_id)
+            }
+            Self::StoppedTurns => {
+                !record.ending_turn_ids().is_empty() || !record.delivery.unowned_turn_ids.is_empty()
+            }
+            Self::TurnInFlight => !record.is_turn_in_flight(None),
+            Self::Idle => record.is_turn_in_flight(None),
+        }
     }
 }

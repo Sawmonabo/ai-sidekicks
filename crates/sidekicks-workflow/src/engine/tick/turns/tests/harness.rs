@@ -1,10 +1,6 @@
 //! The tick loop's test harness: a loop over a test database, the kinds its tests run, and
 //! what the tests read back.
 
-pub(in crate::engine::tick::turns) mod ports;
-mod restart;
-mod scripted_kinds;
-
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -70,6 +66,10 @@ use crate::runs::gate_resolution::WorkflowGateAnswer;
 use crate::runs::gate_resolution::tests::with_card_answer;
 use crate::schema::schema_parts;
 use crate::test_rows::insert_workflow_version_body;
+
+pub(in crate::engine::tick::turns) mod ports;
+mod restart;
+mod scripted_kinds;
 
 /// How long a test waits for what the loop must write.
 pub(in crate::engine::tick::turns) const WAIT: Duration = Duration::from_secs(10);

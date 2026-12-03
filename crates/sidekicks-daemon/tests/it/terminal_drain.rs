@@ -70,6 +70,130 @@ struct ServiceWithShell {
     shell: PinnedProcess,
 }
 
+// The flag the drain sets is read by every later spawn, so a spawn asked for while the drain runs
+// is refused, and the drain then counts the shell it found as forced. Killed by the drain no
+// longer setting its flag; removing one of the spawn's two reads of it alone leaves the other
+// refusing.
+#[test]
+fn a_spawn_once_the_drain_began_is_refused() {
+    // The `shell` mode starts a shell only for a parent that is its own responsible process, as
+    // the daemon is.
+    run_test_as_own_root(
+        "terminal_drain::a_spawn_once_the_drain_began_is_refused",
+        || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("the test's runtime builds");
+            runtime.block_on(async {
+                let scratch = tempfile::tempdir().expect("a scratch folder");
+                let terminals = Terminals::new(
+                    spawner(),
+                    CommandLine {
+                        program: "console-helper".to_owned(),
+                        arguments: Vec::new(),
+                    },
+                );
+                let mut held = terminals
+                    .spawn(
+                        stop_ignoring_shell(scratch.path()),
+                        |_answers| NoListener,
+                        KeepAllOutput,
+                    )
+                    .await
+                    .expect("the first shell starts");
+                // The drain must find the shell already ignoring its stop.
+                tokio::time::timeout(WAIT_BOUND, async {
+                    let mut text = String::new();
+                    while !text.contains(STOP_IGNORED_MARK) {
+                        match held.output.next().await {
+                            Some(TerminalEvent::Output(chunk)) => {
+                                text.push_str(&String::from_utf8_lossy(&chunk));
+                            }
+                            other => panic!("the output ended before the mark: {other:?} {text:?}"),
+                        }
+                    }
+                })
+                .await
+                .expect("the shell ignores its stop in time");
+
+                let mut drain = pin!(terminals.drain(Duration::from_secs(2)));
+                // One poll runs the drain up to its first wait, which is past setting its flag.
+                assert!(
+                    futures::poll!(&mut drain).is_pending(),
+                    "the drain waits for the shell"
+                );
+                match terminals
+                    .spawn(
+                        stop_ignoring_shell(scratch.path()),
+                        |_answers| NoListener,
+                        KeepAllOutput,
+                    )
+                    .await
+                {
+                    Err(TerminalError::Draining) => {}
+                    Err(error) => panic!("the spawn failed otherwise: {error:?}"),
+                    Ok(started) => panic!("a shell started during the drain: {}", started.handle),
+                }
+                assert_eq!(
+                    drain.await,
+                    DrainResult {
+                        drained: 0,
+                        forced: 1
+                    }
+                );
+            });
+        },
+    );
+}
+
+// Closing the client leaves its shell running. A stop from a new connection still kills the
+// shell at the terminal drain bound, even when it ignores the graceful stop.
+#[tokio::test]
+async fn a_shell_survives_disconnect_and_is_killed_at_the_daemons_drain_bound() {
+    let ServiceWithShell {
+        _home: home,
+        service,
+        standard_error,
+        run_folder,
+        connection,
+        shell,
+    } = start_service_with_shell().await;
+
+    connection.close().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        shell.record().expect("the shell's record reads").is_some(),
+        "the shell ended when its client left"
+    );
+
+    let connection = DaemonConnection::connect(DaemonEndpoint::new(run_folder.clone()))
+        .await
+        .expect("a fresh client connects");
+    let asked = Instant::now();
+    connection
+        .client()
+        .call::<DaemonStop>(&EmptyPayload {})
+        .await
+        .expect("the stop is accepted");
+    let deadline =
+        asked + Duration::from_millis(DAEMON_STOP_TERMINAL_DRAIN_MS) + Duration::from_secs(1);
+    assert!(
+        has_ended_by(&shell, deadline).await,
+        "the shell outlived the terminals' drain bound"
+    );
+    ServiceWithShell {
+        _home: home,
+        service,
+        standard_error,
+        run_folder,
+        connection,
+        shell,
+    }
+    .wait_for_clean_exit()
+    .await;
+}
+
 impl ServiceWithShell {
     /// Waits for the service to end and answers its standard error; panics when it runs past its
     /// bound or exits other than 0.
@@ -259,128 +383,4 @@ fn stop_ignoring_shell(folder: &Path) -> SpawnRequest {
             arguments: vec![SHELL_MODE.to_owned(), std::process::id().to_string()],
         },
     }
-}
-
-// The flag the drain sets is read by every later spawn, so a spawn asked for while the drain runs
-// is refused, and the drain then counts the shell it found as forced. Killed by the drain no
-// longer setting its flag; removing one of the spawn's two reads of it alone leaves the other
-// refusing.
-#[test]
-fn a_spawn_once_the_drain_began_is_refused() {
-    // The `shell` mode starts a shell only for a parent that is its own responsible process, as
-    // the daemon is.
-    run_test_as_own_root(
-        "terminal_drain::a_spawn_once_the_drain_began_is_refused",
-        || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("the test's runtime builds");
-            runtime.block_on(async {
-                let scratch = tempfile::tempdir().expect("a scratch folder");
-                let terminals = Terminals::new(
-                    spawner(),
-                    CommandLine {
-                        program: "console-helper".to_owned(),
-                        arguments: Vec::new(),
-                    },
-                );
-                let mut held = terminals
-                    .spawn(
-                        stop_ignoring_shell(scratch.path()),
-                        |_answers| NoListener,
-                        KeepAllOutput,
-                    )
-                    .await
-                    .expect("the first shell starts");
-                // The drain must find the shell already ignoring its stop.
-                tokio::time::timeout(WAIT_BOUND, async {
-                    let mut text = String::new();
-                    while !text.contains(STOP_IGNORED_MARK) {
-                        match held.output.next().await {
-                            Some(TerminalEvent::Output(chunk)) => {
-                                text.push_str(&String::from_utf8_lossy(&chunk));
-                            }
-                            other => panic!("the output ended before the mark: {other:?} {text:?}"),
-                        }
-                    }
-                })
-                .await
-                .expect("the shell ignores its stop in time");
-
-                let mut drain = pin!(terminals.drain(Duration::from_secs(2)));
-                // One poll runs the drain up to its first wait, which is past setting its flag.
-                assert!(
-                    futures::poll!(&mut drain).is_pending(),
-                    "the drain waits for the shell"
-                );
-                match terminals
-                    .spawn(
-                        stop_ignoring_shell(scratch.path()),
-                        |_answers| NoListener,
-                        KeepAllOutput,
-                    )
-                    .await
-                {
-                    Err(TerminalError::Draining) => {}
-                    Err(error) => panic!("the spawn failed otherwise: {error:?}"),
-                    Ok(started) => panic!("a shell started during the drain: {}", started.handle),
-                }
-                assert_eq!(
-                    drain.await,
-                    DrainResult {
-                        drained: 0,
-                        forced: 1
-                    }
-                );
-            });
-        },
-    );
-}
-
-// Closing the client leaves its shell running. A stop from a new connection still kills the
-// shell at the terminal drain bound, even when it ignores the graceful stop.
-#[tokio::test]
-async fn a_shell_survives_disconnect_and_is_killed_at_the_daemons_drain_bound() {
-    let ServiceWithShell {
-        _home: home,
-        service,
-        standard_error,
-        run_folder,
-        connection,
-        shell,
-    } = start_service_with_shell().await;
-
-    connection.close().await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(
-        shell.record().expect("the shell's record reads").is_some(),
-        "the shell ended when its client left"
-    );
-
-    let connection = DaemonConnection::connect(DaemonEndpoint::new(run_folder.clone()))
-        .await
-        .expect("a fresh client connects");
-    let asked = Instant::now();
-    connection
-        .client()
-        .call::<DaemonStop>(&EmptyPayload {})
-        .await
-        .expect("the stop is accepted");
-    let deadline =
-        asked + Duration::from_millis(DAEMON_STOP_TERMINAL_DRAIN_MS) + Duration::from_secs(1);
-    assert!(
-        has_ended_by(&shell, deadline).await,
-        "the shell outlived the terminals' drain bound"
-    );
-    ServiceWithShell {
-        _home: home,
-        service,
-        standard_error,
-        run_folder,
-        connection,
-        shell,
-    }
-    .wait_for_clean_exit()
-    .await;
 }

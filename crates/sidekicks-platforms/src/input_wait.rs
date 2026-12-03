@@ -1,8 +1,9 @@
 //! Whether a command waits on its terminal's input: the terminal a wait is read on and the reading
 //! every platform answers; each platform's module reads it the way that platform shows it.
 
-use crate::terminal::{TerminalDevice, TerminalMasterReading};
 use std::time::Duration;
+
+use crate::terminal::{TerminalDevice, TerminalMasterReading};
 
 /// The cheap checks' delays after the last output; past the last, one comes every gap.
 const CHEAP_CHECK_DELAYS: [Duration; 3] = [
@@ -14,17 +15,6 @@ const CHEAP_CHECK_DELAYS: [Duration; 3] = [
 /// The gap between cheap checks past their delays.
 pub(crate) const CHEAP_INPUT_WAIT_GAP: Duration = Duration::from_millis(500);
 
-/// When the cheap check numbered `checks_done` comes after the last output: 50, 100 and 200 ms,
-/// then every 500 ms.
-pub fn cheap_input_check_delay(checks_done: usize) -> Duration {
-    if let Some(delay) = CHEAP_CHECK_DELAYS.get(checks_done) {
-        return *delay;
-    }
-    let past =
-        u32::try_from(checks_done.saturating_add(1) - CHEAP_CHECK_DELAYS.len()).unwrap_or(u32::MAX);
-    CHEAP_CHECK_DELAYS[CHEAP_CHECK_DELAYS.len() - 1] + CHEAP_INPUT_WAIT_GAP * past
-}
-
 /// The first gap after a positive cheap input check before reading threads in full.
 pub const FIRST_FULL_INPUT_WAIT_GAP: Duration = Duration::from_secs(1);
 
@@ -33,6 +23,12 @@ pub const FULL_INPUT_WAIT_WINDOW: Duration = Duration::from_secs(60);
 
 /// The maximum full input-wait reads per command in the rolling window.
 pub const FULL_INPUT_WAITS_PER_WINDOW: usize = 6;
+
+/// A Python reader the tests start, which prints `ready` and waits in `select` on the terminal; a
+/// POSIX shell line, run only where an inner terminal starts.
+#[cfg(any(test, feature = "test-support"))]
+pub const SELECT_READER_SCRIPT: &str = "exec python3 -c \"import select, sys; \
+     print('ready', flush=True); select.select([sys.stdin], [], [])\"";
 
 /// The terminal a command's wait is read on: the device of its program side and what its master
 /// shows, read by whoever holds the master.
@@ -72,8 +68,13 @@ pub struct InputWaitReading {
     pub is_echo_off: bool,
 }
 
-/// A Python reader the tests start, which prints `ready` and waits in `select` on the terminal; a
-/// POSIX shell line, run only where an inner terminal starts.
-#[cfg(any(test, feature = "test-support"))]
-pub const SELECT_READER_SCRIPT: &str = "exec python3 -c \"import select, sys; \
-     print('ready', flush=True); select.select([sys.stdin], [], [])\"";
+/// When the cheap check numbered `checks_done` comes after the last output: 50, 100 and 200 ms,
+/// then every 500 ms.
+pub fn cheap_input_check_delay(checks_done: usize) -> Duration {
+    if let Some(delay) = CHEAP_CHECK_DELAYS.get(checks_done) {
+        return *delay;
+    }
+    let past =
+        u32::try_from(checks_done.saturating_add(1) - CHEAP_CHECK_DELAYS.len()).unwrap_or(u32::MAX);
+    CHEAP_CHECK_DELAYS[CHEAP_CHECK_DELAYS.len() - 1] + CHEAP_INPUT_WAIT_GAP * past
+}

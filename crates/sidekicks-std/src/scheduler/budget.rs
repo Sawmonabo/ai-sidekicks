@@ -46,6 +46,40 @@ pub struct JobBudget<Unit: 'static> {
     terms: &'static [BudgetTerm<Unit>],
 }
 
+/// What one run did, in its budget's units; a unit not reported counts none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobWorkload<Unit> {
+    counts: Vec<(Unit, u64)>,
+}
+
+/// What a metered run ends with: the work it did in its budget's units, `None` when it did none,
+/// as a run its condition skipped.
+pub type MeteredJobOutcome<Unit> = Result<Option<JobWorkload<Unit>>, Box<dyn Error + Send + Sync>>;
+
+/// A run that failed after it did work: the work it did, which its processor time is still set
+/// against, and the failure the scheduler reports.
+#[derive(Debug, thiserror::Error)]
+#[error("the job failed after its work")]
+pub struct FailedAfterWork<Unit: Debug> {
+    /// The work the run did before it failed.
+    pub workload: JobWorkload<Unit>,
+    /// The failure.
+    #[source]
+    pub failure: Box<dyn Error + Send + Sync>,
+}
+
+/// A job's work as a metered job takes it: given the scheduler's stop, it runs with the run's
+/// meter as its task's task-local.
+pub(crate) type MeteredRun<Unit> =
+    Box<dyn FnMut(CancellationToken) -> BoxFuture<'static, MeteredJobOutcome<Unit>> + Send>;
+
+// A run's future, each poll measured on the thread that runs it: one poll runs one task on one
+// thread, so the difference is that task's processor time alone.
+struct MeteredPolls<Unit> {
+    future: BoxFuture<'static, MeteredJobOutcome<Unit>>,
+    meter: ProcessorMeter,
+}
+
 impl<Unit: Copy + Eq> JobBudget<Unit> {
     /// The budget summing `terms`; a term covering no units fails the build, since every budget is
     /// a constant.
@@ -73,12 +107,6 @@ impl<Unit: Copy + Eq> JobBudget<Unit> {
             .sum();
         Duration::from_nanos(u64::try_from(nanoseconds).unwrap_or(u64::MAX))
     }
-}
-
-/// What one run did, in its budget's units; a unit not reported counts none.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JobWorkload<Unit> {
-    counts: Vec<(Unit, u64)>,
 }
 
 impl<Unit: Copy + Eq> JobWorkload<Unit> {
@@ -208,27 +236,6 @@ pub async fn run_blocking<Answer: Send + 'static>(
     tokio::task::spawn_blocking(move || ProcessorMeter::measure_on(meter.as_ref(), work)).await
 }
 
-/// What a metered run ends with: the work it did in its budget's units, `None` when it did none,
-/// as a run its condition skipped.
-pub type MeteredJobOutcome<Unit> = Result<Option<JobWorkload<Unit>>, Box<dyn Error + Send + Sync>>;
-
-/// A run that failed after it did work: the work it did, which its processor time is still set
-/// against, and the failure the scheduler reports.
-#[derive(Debug, thiserror::Error)]
-#[error("the job failed after its work")]
-pub struct FailedAfterWork<Unit: Debug> {
-    /// The work the run did before it failed.
-    pub workload: JobWorkload<Unit>,
-    /// The failure.
-    #[source]
-    pub failure: Box<dyn Error + Send + Sync>,
-}
-
-/// A job's work as a metered job takes it: given the scheduler's stop, it runs with the run's
-/// meter as its task's task-local.
-pub(crate) type MeteredRun<Unit> =
-    Box<dyn FnMut(CancellationToken) -> BoxFuture<'static, MeteredJobOutcome<Unit>> + Send>;
-
 /// The job the scheduler runs for `run` under `budget`: each run is metered on its own threads,
 /// each poll of its future measured on the thread that polls it, its meter the task-local of the
 /// run's task, and its time is written to the program's log beside its budget, as a warning when
@@ -262,13 +269,6 @@ pub fn metered_job<Unit: Copy + Eq + Debug + Send + Sync + 'static>(
         }
         .boxed()
     }
-}
-
-// A run's future, each poll measured on the thread that runs it: one poll runs one task on one
-// thread, so the difference is that task's processor time alone.
-struct MeteredPolls<Unit> {
-    future: BoxFuture<'static, MeteredJobOutcome<Unit>>,
-    meter: ProcessorMeter,
 }
 
 impl<Unit> Future for MeteredPolls<Unit> {
@@ -358,7 +358,7 @@ mod tests {
     }
 
     // Blocking work a metered run starts is charged to the run's task-local meter from its own
-    // thread's clock: busy work counts, and a sleep counts almost nothing. The busy work spins until
+    // thread's clock: busy work counts, and a sleep counts almost nothing. Busy work spins until
     // its own thread's clock has moved, so a loaded machine that gives it less of the processor
     // only makes it run longer. Killed by a wall-clock reading and by the meter read on the
     // blocking thread, where no run is.

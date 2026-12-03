@@ -36,73 +36,6 @@ enum CutLog {
     StepThenSpend,
 }
 
-// Writes `cut_log` of `run_id` through a live engine whose interventions service records its rows.
-// Returns the engine and that service.
-async fn write_cut_log(
-    cut_log: CutLog,
-    database: &TestDatabase,
-    event_log: Arc<EventLogService>,
-    home: &Path,
-    session_id: SessionId,
-    run_id: RunId,
-) -> (Arc<RunEngine>, Arc<TestLimitInterrupter>) {
-    insert_run(database, session_id, run_id, "running");
-    let engine = test_engine(database, event_log, home);
-    let interventions = hand_limit_interrupter(&engine, 0);
-    interventions.record_rows_in(database);
-    append(
-        &engine,
-        session_id,
-        &turn_started_at(session_id, run_id, 1, 1),
-    )
-    .await;
-    engine
-        .stop_at_limit(run_id, step_stop(1))
-        .await
-        .expect("the step limit's interrupt is accepted");
-    match cut_log {
-        CutLog::TwoCutTurns => {
-            let ended = engine
-                .end_run_for_interrupt(run_id, 1, None, None, RunWriteCompanions::default())
-                .await
-                .expect("the person's interrupt ends the run");
-            assert!(ended);
-            engine
-                .continue_run(continue_request(run_id, started_turn))
-                .await
-                .expect("the continue runs the run again");
-            append(
-                &engine,
-                session_id,
-                &turn_started_at(session_id, run_id, 2, 3),
-            )
-            .await;
-            engine
-                .stop_at_token_limit(run_id, token_limit())
-                .await
-                .expect("the token limit's interrupt is accepted");
-        }
-        CutLog::StepThenSpend => {
-            engine
-                .stop_at_spend_limit(run_id)
-                .await
-                .expect("the spend limit's interrupt is accepted");
-        }
-    }
-    (engine, interventions)
-}
-
-// The run's turn ends in order, each with its cause.
-fn turn_end_causes(database: &TestDatabase, run_id: &RunId) -> Vec<(String, Option<String>)> {
-    stored_events(database, run_id)
-        .into_iter()
-        .filter(|(event_type, _, _)| {
-            event_type.starts_with("agent.turn.") && event_type != "agent.turn.started"
-        })
-        .map(|(event_type, cause, _origin)| (event_type, cause))
-        .collect()
-}
-
 // Killed by the restart giving a turn only the limit that settles the run, or none to a turn a
 // limit that a person's interrupt overtook cut: turn 1 then ends `daemonRestart` from the log where
 // the live path ends it `stepLimit` (`two_cut_turns`); and by either path keeping the first or the
@@ -272,4 +205,71 @@ async fn the_ended_runs_sweep_collects_its_failures_and_ends_no_turn_of_a_run_th
             ("agent.turn.started", None, None),
         ])
     );
+}
+
+// Writes `cut_log` of `run_id` through a live engine whose interventions service records its rows.
+// Returns the engine and that service.
+async fn write_cut_log(
+    cut_log: CutLog,
+    database: &TestDatabase,
+    event_log: Arc<EventLogService>,
+    home: &Path,
+    session_id: SessionId,
+    run_id: RunId,
+) -> (Arc<RunEngine>, Arc<TestLimitInterrupter>) {
+    insert_run(database, session_id, run_id, "running");
+    let engine = test_engine(database, event_log, home);
+    let interventions = hand_limit_interrupter(&engine, 0);
+    interventions.record_rows_in(database);
+    append(
+        &engine,
+        session_id,
+        &turn_started_at(session_id, run_id, 1, 1),
+    )
+    .await;
+    engine
+        .stop_at_limit(run_id, step_stop(1))
+        .await
+        .expect("the step limit's interrupt is accepted");
+    match cut_log {
+        CutLog::TwoCutTurns => {
+            let ended = engine
+                .end_run_for_interrupt(run_id, 1, None, None, RunWriteCompanions::default())
+                .await
+                .expect("the person's interrupt ends the run");
+            assert!(ended);
+            engine
+                .continue_run(continue_request(run_id, started_turn))
+                .await
+                .expect("the continue runs the run again");
+            append(
+                &engine,
+                session_id,
+                &turn_started_at(session_id, run_id, 2, 3),
+            )
+            .await;
+            engine
+                .stop_at_token_limit(run_id, token_limit())
+                .await
+                .expect("the token limit's interrupt is accepted");
+        }
+        CutLog::StepThenSpend => {
+            engine
+                .stop_at_spend_limit(run_id)
+                .await
+                .expect("the spend limit's interrupt is accepted");
+        }
+    }
+    (engine, interventions)
+}
+
+// The run's turn ends in order, each with its cause.
+fn turn_end_causes(database: &TestDatabase, run_id: &RunId) -> Vec<(String, Option<String>)> {
+    stored_events(database, run_id)
+        .into_iter()
+        .filter(|(event_type, _, _)| {
+            event_type.starts_with("agent.turn.") && event_type != "agent.turn.started"
+        })
+        .map(|(event_type, cause, _origin)| (event_type, cause))
+        .collect()
 }

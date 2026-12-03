@@ -15,6 +15,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::jsonrpc::issue::{IssuePathSegment, ShapeFault, reader_issue_path, shape_faults};
 use crate::schema::{ReceivedCheckError, received_check};
 
+thread_local! {
+    static INCOMING: RefCell<Option<Incoming>> = const { RefCell::new(None) };
+    static OUTGOING: RefCell<Option<Vec<ByteBuffer>>> = const { RefCell::new(None) };
+}
+
 /// Why a message's attachments do not match its JSON.
 #[derive(Debug, thiserror::Error)]
 pub enum AttachmentError {
@@ -36,11 +41,6 @@ struct Incoming {
     is_taken: Vec<bool>,
 }
 
-thread_local! {
-    static INCOMING: RefCell<Option<Incoming>> = const { RefCell::new(None) };
-    static OUTGOING: RefCell<Option<Vec<ByteBuffer>>> = const { RefCell::new(None) };
-}
-
 /// Restores the thread's previous attachment context when a parse or a write ends, a panic among
 /// the ways, so a nested or later call never reads another message's attachments.
 struct ContextGuard<T: 'static> {
@@ -54,47 +54,27 @@ enum PreviousContext<T> {
     Restored,
 }
 
-impl<T> ContextGuard<T> {
-    fn enter(cell: &'static std::thread::LocalKey<RefCell<Option<T>>>, context: T) -> Self {
-        let previous = cell.with(|slot| slot.replace(Some(context)));
-        Self {
-            cell,
-            previous: PreviousContext::Owed(previous),
-        }
-    }
-
-    fn take(mut self) -> Option<T> {
-        let previous = match std::mem::replace(&mut self.previous, PreviousContext::Restored) {
-            PreviousContext::Owed(previous) => previous,
-            PreviousContext::Restored => None,
-        };
-        self.cell.with(|slot| slot.replace(previous))
-    }
+/// The placeholder as JSON holds it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Placeholder {
+    #[serde(rename = "$bytes")]
+    index: u32,
 }
 
-impl<T> Drop for ContextGuard<T> {
-    fn drop(&mut self) {
-        if let PreviousContext::Owed(previous) =
-            std::mem::replace(&mut self.previous, PreviousContext::Restored)
-        {
-            self.cell.with(|slot| slot.replace(previous));
-        }
-    }
-}
+/// `MIN..=MAX` bytes, carried as an attachment of the message that holds them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bytes<const MIN: usize, const MAX: usize>(ByteBuffer);
 
-/// Parses one message's JSON with its attachments, as a client reads what a typed writer sent.
-/// Refuses a JSON the type refuses, a placeholder past the attachments or repeated, a size outside
-/// a member's bounds, and an attachment nothing references.
-pub fn parse<T: DeserializeOwned>(
-    json: &[u8],
-    attachments: Vec<ByteBuffer>,
-) -> Result<T, AttachmentError> {
-    read_with_attachments(attachments, || serde_json::from_slice::<T>(json)).map_err(|error| {
-        match error {
-            AttachmentReadError::Read(error) => AttachmentError::Json(error),
-            AttachmentReadError::Unreferenced { index } => AttachmentError::Unreferenced { index },
-        }
-    })
+/// The placeholder every byte member is written as, `$defs/Bytes` in the schemas; TypeScript reads
+/// the member as a `Uint8Array`.
+pub struct BytesPlaceholder;
+
+/// Why a read inside an attachment context failed: the reader's own refusal, or an attachment no
+/// placeholder took.
+enum AttachmentReadError<Read> {
+    Read(Read),
+    Unreferenced { index: usize },
 }
 
 /// Why a received message was refused. No arm's `Display` quotes the message; a source may.
@@ -143,6 +123,21 @@ pub enum ReceivedError {
     },
 }
 
+/// Parses one message's JSON with its attachments, as a client reads what a typed writer sent.
+/// Refuses a JSON the type refuses, a placeholder past the attachments or repeated, a size outside
+/// a member's bounds, and an attachment nothing references.
+pub fn parse<T: DeserializeOwned>(
+    json: &[u8],
+    attachments: Vec<ByteBuffer>,
+) -> Result<T, AttachmentError> {
+    read_with_attachments(attachments, || serde_json::from_slice::<T>(json)).map_err(|error| {
+        match error {
+            AttachmentReadError::Read(error) => AttachmentError::Json(error),
+            AttachmentReadError::Unreferenced { index } => AttachmentError::Unreferenced { index },
+        }
+    })
+}
+
 /// Parses a message a server received, a request's or a notification's params or an attachment
 /// message's body: the JSON is checked against `T`'s schema, then read by serde, then held to
 /// `T`'s garde rules, since serde alone reads a JSON array where an object belongs. Refuses what
@@ -188,13 +183,6 @@ where
     parse_received::<T>(json, attachments).map(drop)
 }
 
-/// Why a read inside an attachment context failed: the reader's own refusal, or an attachment no
-/// placeholder took.
-enum AttachmentReadError<Read> {
-    Read(Read),
-    Unreferenced { index: usize },
-}
-
 /// Runs `read` with `attachments` as the thread's attachment context, then refuses an attachment
 /// no placeholder took.
 fn read_with_attachments<T, Read>(
@@ -238,10 +226,6 @@ pub(crate) fn collect_attachments<R>(serialize: impl FnOnce() -> R) -> (R, Vec<B
     (written, attachments)
 }
 
-/// The placeholder every byte member is written as, `$defs/Bytes` in the schemas; TypeScript reads
-/// the member as a `Uint8Array`.
-pub struct BytesPlaceholder;
-
 impl JsonSchema for BytesPlaceholder {
     fn schema_name() -> Cow<'static, str> {
         "Bytes".into()
@@ -259,18 +243,6 @@ impl JsonSchema for BytesPlaceholder {
         })
     }
 }
-
-/// The placeholder as JSON holds it.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Placeholder {
-    #[serde(rename = "$bytes")]
-    index: u32,
-}
-
-/// `MIN..=MAX` bytes, carried as an attachment of the message that holds them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Bytes<const MIN: usize, const MAX: usize>(ByteBuffer);
 
 impl<const MIN: usize, const MAX: usize> Bytes<MIN, MAX> {
     /// `bytes` when their length lies in `MIN..=MAX`, else `None`.
@@ -349,6 +321,34 @@ impl<const MIN: usize, const MAX: usize> JsonSchema for Bytes<MIN, MAX> {
         schema.insert("maxBytes".into(), MAX.into());
         schema.insert("tsType".into(), "Uint8Array".into());
         schema
+    }
+}
+
+impl<T> ContextGuard<T> {
+    fn enter(cell: &'static std::thread::LocalKey<RefCell<Option<T>>>, context: T) -> Self {
+        let previous = cell.with(|slot| slot.replace(Some(context)));
+        Self {
+            cell,
+            previous: PreviousContext::Owed(previous),
+        }
+    }
+
+    fn take(mut self) -> Option<T> {
+        let previous = match std::mem::replace(&mut self.previous, PreviousContext::Restored) {
+            PreviousContext::Owed(previous) => previous,
+            PreviousContext::Restored => None,
+        };
+        self.cell.with(|slot| slot.replace(previous))
+    }
+}
+
+impl<T> Drop for ContextGuard<T> {
+    fn drop(&mut self) {
+        if let PreviousContext::Owed(previous) =
+            std::mem::replace(&mut self.previous, PreviousContext::Restored)
+        {
+            self.cell.with(|slot| slot.replace(previous));
+        }
     }
 }
 

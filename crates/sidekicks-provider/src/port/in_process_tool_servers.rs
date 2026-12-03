@@ -19,6 +19,46 @@ use crate::port::tool_server_route::ToolServerSpawn;
 #[error("the spawn's tool-server secret could not be minted")]
 pub struct ToolServerSecretError(#[source] pub getrandom::Error);
 
+/// Why an in-process server could not answer a message.
+#[derive(Debug, thiserror::Error)]
+pub enum InProcessToolServerError {
+    /// The spawn has no server of the name the message named.
+    #[error("the spawn has no tool server named {server_name}")]
+    ServerNotFound {
+        /// The name, as the provider sent it.
+        server_name: String,
+    },
+    /// The server, or the route to the provider, failed.
+    #[error("the tool server failed")]
+    Failed(#[source] Box<dyn Error + Send + Sync>),
+}
+
+#[derive(Deserialize)]
+struct MessageId {
+    #[serde(default)]
+    id: Option<Box<RawValue>>,
+}
+
+#[derive(Serialize)]
+struct JsonRpcReply<'reply> {
+    jsonrpc: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'reply RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<EmptyResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<JsonRpcError>,
+}
+
+#[derive(Serialize)]
+struct EmptyResult {}
+
+#[derive(Serialize)]
+struct JsonRpcError {
+    code: i32,
+    message: String,
+}
+
 /// The daemon's in-process tool servers, registered through a `PortRegistration`.
 pub trait InProcessToolServers: Send + Sync {
     /// Opens `spawn`'s servers under a secret minted for it, replacing any earlier spawn's of the
@@ -58,46 +98,6 @@ pub trait InProcessToolServerOutbound: Send + Sync {
         server_name: String,
         message: Box<RawValue>,
     ) -> BoxFuture<'_, Result<(), InProcessToolServerError>>;
-}
-
-/// Why an in-process server could not answer a message.
-#[derive(Debug, thiserror::Error)]
-pub enum InProcessToolServerError {
-    /// The spawn has no server of the name the message named.
-    #[error("the spawn has no tool server named {server_name}")]
-    ServerNotFound {
-        /// The name, as the provider sent it.
-        server_name: String,
-    },
-    /// The server, or the route to the provider, failed.
-    #[error("the tool server failed")]
-    Failed(#[source] Box<dyn Error + Send + Sync>),
-}
-
-#[derive(Deserialize)]
-struct MessageId {
-    #[serde(default)]
-    id: Option<Box<RawValue>>,
-}
-
-#[derive(Serialize)]
-struct JsonRpcReply<'reply> {
-    jsonrpc: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<&'reply RawValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<EmptyResult>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<JsonRpcError>,
-}
-
-#[derive(Serialize)]
-struct EmptyResult {}
-
-#[derive(Serialize)]
-struct JsonRpcError {
-    code: i32,
-    message: String,
 }
 
 /// The reply a provider reads for one message to an in-process server, always in band so the

@@ -31,14 +31,36 @@ const CLAUDE_MODEL_BLOCKED_TRIGGER: &str = "model_blocked";
 /// Text as long as a provider's words may run.
 pub(crate) type ClaudeProviderWords = FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>;
 
-// A member's words, cut to their cap.
-fn read_words(frame: &Map<String, Value>, key: &str) -> Option<ClaudeProviderWords> {
-    read_non_empty_string(frame, key).and_then(read_provider_words)
+/// How Claude Code dropped a message it was sent without starting it: `discarded` for one still
+/// queued as the session ends, `refused` on the same drop path's other arm and for a peer message
+/// the receiver's policy declined, and `cancelled` for one an interrupt sent with `cancel_queued`
+/// took back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeCommandDrop {
+    /// Still queued as the session ended.
+    Discarded,
+    /// Refused, by the drop path or the receiver's policy.
+    Refused,
+    /// Taken back by an interrupt.
+    Cancelled,
 }
 
-// A member as a bounded handle or label.
-fn read_text<const MAX: usize>(frame: &Map<String, Value>, key: &str) -> Option<FreeFormText<MAX>> {
-    read_non_empty_string(frame, key).and_then(|text| FreeFormText::new(text.to_owned()).ok())
+/// What a `command_lifecycle` frame says became of a message, named by the uuid it was sent
+/// under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeCommandLifecycle<'frame> {
+    /// Claude Code took the message off its input and started it.
+    Started {
+        /// The message's uuid.
+        command_uuid: &'frame str,
+    },
+    /// Claude Code dropped the message.
+    Dropped {
+        /// The message's uuid.
+        command_uuid: &'frame str,
+        /// How it was dropped.
+        state: ClaudeCommandDrop,
+    },
 }
 
 /// The model switch one of Claude Code's three switch frames reports on `run_id`: a safety
@@ -173,38 +195,6 @@ pub(crate) fn read_claude_worker_shutdown_reason(
     read_words(frame, "reason")
 }
 
-/// How Claude Code dropped a message it was sent without starting it: `discarded` for one still
-/// queued as the session ends, `refused` on the same drop path's other arm and for a peer message
-/// the receiver's policy declined, and `cancelled` for one an interrupt sent with `cancel_queued`
-/// took back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeCommandDrop {
-    /// Still queued as the session ended.
-    Discarded,
-    /// Refused, by the drop path or the receiver's policy.
-    Refused,
-    /// Taken back by an interrupt.
-    Cancelled,
-}
-
-/// What a `command_lifecycle` frame says became of a message, named by the uuid it was sent
-/// under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeCommandLifecycle<'frame> {
-    /// Claude Code took the message off its input and started it.
-    Started {
-        /// The message's uuid.
-        command_uuid: &'frame str,
-    },
-    /// Claude Code dropped the message.
-    Dropped {
-        /// The message's uuid.
-        command_uuid: &'frame str,
-        /// How it was dropped.
-        state: ClaudeCommandDrop,
-    },
-}
-
 /// Reads a `command_lifecycle` frame; `None` for one that names no message, or a state that is
 /// neither a start nor a drop.
 pub(crate) fn read_claude_command_lifecycle(
@@ -272,4 +262,13 @@ pub(crate) fn read_claude_helper_end(
         failure_category: is_failed.then_some(RunFailureCategory::ProviderFailure),
         ..RunStateReport::new(child_run_id, entry)
     })
+}
+// A member's words, cut to their cap.
+fn read_words(frame: &Map<String, Value>, key: &str) -> Option<ClaudeProviderWords> {
+    read_non_empty_string(frame, key).and_then(read_provider_words)
+}
+
+// A member as a bounded handle or label.
+fn read_text<const MAX: usize>(frame: &Map<String, Value>, key: &str) -> Option<FreeFormText<MAX>> {
+    read_non_empty_string(frame, key).and_then(|text| FreeFormText::new(text.to_owned()).ok())
 }

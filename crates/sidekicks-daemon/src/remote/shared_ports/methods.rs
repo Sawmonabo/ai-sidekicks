@@ -31,22 +31,6 @@ pub(crate) struct SharedPortMethodsDeps {
     pub(crate) shared_ports: Arc<SharedPorts>,
 }
 
-/// The refusal of a forward or a web address asked for `port`, which is not shared.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the port tunnel and the web address's ticket refuse an unlisted port with it"
-    )
-)]
-pub(crate) fn port_not_shared(port: Port) -> DomainError {
-    DomainError::new(
-        SharedPortConnectError::NotShared { port }.to_string(),
-        RefusalCode::PreviewPortNotShared,
-    )
-    .with_detail(PreviewPortRefusalDetails { port })
-}
-
 /// Registers `preview.portShare.add`, `preview.portShare.remove` and
 /// `preview.portShare.subscribe`. A port shared already is refused with
 /// `preview.portShare.alreadyExists`; a table that cannot be written fails the call with nothing
@@ -108,6 +92,22 @@ pub(crate) fn register_shared_port_methods(
             .boxed()
         },
     )
+}
+
+/// The refusal of a forward or a web address asked for `port`, which is not shared.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the port tunnel and the web address's ticket refuse an unlisted port with it"
+    )
+)]
+pub(crate) fn port_not_shared(port: Port) -> DomainError {
+    DomainError::new(
+        SharedPortConnectError::NotShared { port }.to_string(),
+        RefusalCode::PreviewPortNotShared,
+    )
+    .with_detail(PreviewPortRefusalDetails { port })
 }
 
 fn add_failure(error: SharedPortAddError) -> HandlerError {

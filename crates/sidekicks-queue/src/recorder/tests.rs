@@ -52,144 +52,6 @@ struct Fixture {
     run_id: RunId,
 }
 
-async fn fixture() -> Fixture {
-    let database = TestDatabase::new(schema_parts());
-    let log = open_log(&database, None).await;
-    let session_id = test_session_id();
-    insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
-    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-    insert_run(&database, session_id, run_id, "running");
-    let signals = Arc::new(QueueChangeSignals::new());
-    let recorder = QueueRecorder::new(QueueRecorderDeps {
-        event_log: log.service,
-        writer: log.writer,
-        pool: Arc::new(DatabaseReadPool::new(
-            database.path(),
-            READ_STATEMENT_CAPACITY,
-        )),
-        signals: Arc::clone(&signals),
-    });
-    Fixture {
-        database,
-        recorder,
-        signals,
-        session_id,
-        run_id,
-    }
-}
-
-fn device_id() -> DeviceId {
-    DeviceId::new("test-device".to_owned()).expect("a test device id")
-}
-
-/// A message to the fixture's lead run under a fresh key.
-fn new_item(fixture: &Fixture) -> NewQueueItem {
-    let mut item = test_queue_item(
-        fixture.session_id,
-        fixture.run_id,
-        QueueItemBody::Message(words("Look again")),
-    );
-    item.device_id = Some(device_id());
-    item
-}
-
-/// Sends `item` into the fixture's live run, retrying `retries` when it is given.
-fn live_send(item: NewQueueItem, retries: Option<QueueItemRecord>) -> RecordedSend {
-    RecordedSend {
-        item,
-        route: SendRoute::LiveRun,
-        retries,
-        attachment_kinds: Vec::new(),
-    }
-}
-
-async fn record(fixture: &Fixture, item: NewQueueItem) -> QueueItemRecord {
-    fixture
-        .recorder
-        .record_send(live_send(item, None))
-        .await
-        .expect("the test's send is recorded")
-}
-
-fn lead_queue(fixture: &Fixture) -> QueueKey {
-    QueueKey {
-        session_id: fixture.session_id,
-        child_handle: None,
-    }
-}
-
-fn end_run(fixture: &Fixture) {
-    fixture
-        .database
-        .reader()
-        .execute(
-            "UPDATE runs SET state = ?2 WHERE run_id = ?1",
-            params![
-                fixture.run_id.text().as_str(),
-                <&'static str>::from(RunState::Completed)
-            ],
-        )
-        .expect("the test ends the run");
-}
-
-/// The queue rows and the session events stored.
-fn stored_counts(database: &TestDatabase) -> (i64, i64) {
-    database
-        .reader()
-        .query_row(
-            "SELECT (SELECT COUNT(*) FROM queue_items), (SELECT COUNT(*) FROM session_events)",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("the test counts the stored rows")
-}
-
-fn summary_id(summary: &QueueItemSummary) -> QueueItemId {
-    match summary {
-        QueueItemSummary::Message(
-            QueueMessageSummary::Queued { id, .. }
-            | QueueMessageSummary::Admitted { id, .. }
-            | QueueMessageSummary::Superseded { id, .. }
-            | QueueMessageSummary::Canceled { id, .. }
-            | QueueMessageSummary::NotDelivered { id, .. },
-        ) => *id,
-        QueueItemSummary::Review(_) | QueueItemSummary::PlanMessage(_) => {
-            panic!("the recorder's tests queue only the person's messages")
-        }
-    }
-}
-
-/// The session's newest sequence, or the start of the log while it holds none.
-fn session_head(fixture: &Fixture) -> i64 {
-    SessionEventReads::new(&fixture.database.reader(), |_: &SessionId| None)
-        .read_head(&fixture.session_id)
-        .expect("the test reads the session's head")
-        .unwrap_or(START_OF_LOG_POSITION)
-}
-
-/// Writes a row of `event_type` at `sequence` on the fixture's session, raw, with `payload` as
-/// stored text, so a case can store one the typed append refuses.
-fn write_raw_row(fixture: &Fixture, sequence: i64, event_type: SessionEventType, payload: &str) {
-    fixture
-        .database
-        .reader()
-        .execute(
-            "INSERT INTO session_events
-               (id, session_id, sequence, occurred_at, monotonic_ns, category, type, payload)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)",
-            params![
-                mint_uuid_v7().to_string(),
-                fixture.session_id.text().as_str(),
-                sequence,
-                WireInstant::now().as_str(),
-                event_type.category().as_str(),
-                event_type.as_str(),
-                payload,
-            ],
-        )
-        .expect("the test writes its raw row");
-}
-
 /// The guard a case leaves stale before its send.
 #[derive(Clone, Copy, Debug)]
 enum StaleGuard {
@@ -379,4 +241,142 @@ async fn a_read_over_a_damaged_log_reads_only_its_readable_changes() {
     .map(|change| summary_id(&change.stream_change.item))
     .collect();
     assert_eq!(read, [good.id]);
+}
+
+async fn fixture() -> Fixture {
+    let database = TestDatabase::new(schema_parts());
+    let log = open_log(&database, None).await;
+    let session_id = test_session_id();
+    insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
+    let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+    insert_run(&database, session_id, run_id, "running");
+    let signals = Arc::new(QueueChangeSignals::new());
+    let recorder = QueueRecorder::new(QueueRecorderDeps {
+        event_log: log.service,
+        writer: log.writer,
+        pool: Arc::new(DatabaseReadPool::new(
+            database.path(),
+            READ_STATEMENT_CAPACITY,
+        )),
+        signals: Arc::clone(&signals),
+    });
+    Fixture {
+        database,
+        recorder,
+        signals,
+        session_id,
+        run_id,
+    }
+}
+
+fn device_id() -> DeviceId {
+    DeviceId::new("test-device".to_owned()).expect("a test device id")
+}
+
+/// A message to the fixture's lead run under a fresh key.
+fn new_item(fixture: &Fixture) -> NewQueueItem {
+    let mut item = test_queue_item(
+        fixture.session_id,
+        fixture.run_id,
+        QueueItemBody::Message(words("Look again")),
+    );
+    item.device_id = Some(device_id());
+    item
+}
+
+/// Sends `item` into the fixture's live run, retrying `retries` when it is given.
+fn live_send(item: NewQueueItem, retries: Option<QueueItemRecord>) -> RecordedSend {
+    RecordedSend {
+        item,
+        route: SendRoute::LiveRun,
+        retries,
+        attachment_kinds: Vec::new(),
+    }
+}
+
+async fn record(fixture: &Fixture, item: NewQueueItem) -> QueueItemRecord {
+    fixture
+        .recorder
+        .record_send(live_send(item, None))
+        .await
+        .expect("the test's send is recorded")
+}
+
+fn lead_queue(fixture: &Fixture) -> QueueKey {
+    QueueKey {
+        session_id: fixture.session_id,
+        child_handle: None,
+    }
+}
+
+fn end_run(fixture: &Fixture) {
+    fixture
+        .database
+        .reader()
+        .execute(
+            "UPDATE runs SET state = ?2 WHERE run_id = ?1",
+            params![
+                fixture.run_id.text().as_str(),
+                <&'static str>::from(RunState::Completed)
+            ],
+        )
+        .expect("the test ends the run");
+}
+
+/// The queue rows and the session events stored.
+fn stored_counts(database: &TestDatabase) -> (i64, i64) {
+    database
+        .reader()
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM queue_items), (SELECT COUNT(*) FROM session_events)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the test counts the stored rows")
+}
+
+fn summary_id(summary: &QueueItemSummary) -> QueueItemId {
+    match summary {
+        QueueItemSummary::Message(
+            QueueMessageSummary::Queued { id, .. }
+            | QueueMessageSummary::Admitted { id, .. }
+            | QueueMessageSummary::Superseded { id, .. }
+            | QueueMessageSummary::Canceled { id, .. }
+            | QueueMessageSummary::NotDelivered { id, .. },
+        ) => *id,
+        QueueItemSummary::Review(_) | QueueItemSummary::PlanMessage(_) => {
+            panic!("the recorder's tests queue only the person's messages")
+        }
+    }
+}
+
+/// The session's newest sequence, or the start of the log while it holds none.
+fn session_head(fixture: &Fixture) -> i64 {
+    SessionEventReads::new(&fixture.database.reader(), |_: &SessionId| None)
+        .read_head(&fixture.session_id)
+        .expect("the test reads the session's head")
+        .unwrap_or(START_OF_LOG_POSITION)
+}
+
+/// Writes a row of `event_type` at `sequence` on the fixture's session, raw, with `payload` as
+/// stored text, so a case can store one the typed append refuses.
+fn write_raw_row(fixture: &Fixture, sequence: i64, event_type: SessionEventType, payload: &str) {
+    fixture
+        .database
+        .reader()
+        .execute(
+            "INSERT INTO session_events
+               (id, session_id, sequence, occurred_at, monotonic_ns, category, type, payload)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)",
+            params![
+                mint_uuid_v7().to_string(),
+                fixture.session_id.text().as_str(),
+                sequence,
+                WireInstant::now().as_str(),
+                event_type.category().as_str(),
+                event_type.as_str(),
+                payload,
+            ],
+        )
+        .expect("the test writes its raw row");
 }

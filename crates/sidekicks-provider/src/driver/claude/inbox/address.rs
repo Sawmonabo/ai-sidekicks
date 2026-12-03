@@ -72,6 +72,14 @@ pub(crate) struct ClaudeSessionInboxAddresser {
     folders: Vec<(Option<Place>, String)>,
 }
 
+/// Claude Code's inbox addresses over the places the daemon's start registers, composed once they
+/// are; a POSIX place carries the user id its socket folder names, a native Windows place's pipe
+/// needs none.
+pub(crate) struct ClaudeRegisteredPlacesAddresser {
+    places: Arc<PortRegistration<Arc<[SessionPlace]>>>,
+    addresser: OnceLock<ClaudeSessionInboxAddresser>,
+}
+
 impl ClaudeSessionInboxAddresser {
     /// The addresser for `places`, each POSIX place with its environment; a native Windows place
     /// needs none, since its inbox is a pipe.
@@ -181,14 +189,6 @@ fn socket_folder(environment: &PlaceInboxEnvironment<'_>) -> String {
         "{TEMPORARY_FOLDER}/{SOCKET_FOLDER_NAME}-{}",
         environment.user_id
     )
-}
-
-/// Claude Code's inbox addresses over the places the daemon's start registers, composed once they
-/// are; a POSIX place carries the user id its socket folder names, a native Windows place's pipe
-/// needs none.
-pub(crate) struct ClaudeRegisteredPlacesAddresser {
-    places: Arc<PortRegistration<Arc<[SessionPlace]>>>,
-    addresser: OnceLock<ClaudeSessionInboxAddresser>,
 }
 
 impl ClaudeRegisteredPlacesAddresser {

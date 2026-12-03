@@ -14,36 +14,10 @@ use crate::wire::AnyValue;
 /// The one member name a record refuses, since a JavaScript object reads it as its prototype.
 pub(crate) const PROTOTYPE_KEY: &str = "__proto__";
 
-/// The `propertyNames` rule of an object that refuses the member `__proto__`.
-pub(crate) fn prototype_free_names() -> serde_json::Value {
-    serde_json::json!({ "not": { "const": PROTOTYPE_KEY } })
-}
-
-/// Reads an object of any members but `__proto__`, for a map whose members a peer names
-/// (`deserialize_with`); its schema states [`prototype_free_names`].
-pub(crate) fn prototype_free<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<serde_json::Map<String, serde_json::Value>, D::Error> {
-    let members = serde_json::Map::deserialize(deserializer)?;
-    if members.contains_key(PROTOTYPE_KEY) {
-        Err(D::Error::custom(
-            "an object here never holds the member __proto__",
-        ))
-    } else {
-        Ok(members)
-    }
-}
-
 /// A record's member name, which can say whether it is the one name a record refuses.
 pub trait RecordKey {
     /// Whether the name is `__proto__`.
     fn is_prototype_key(&self) -> bool;
-}
-
-impl<T: AsRef<str>> RecordKey for T {
-    fn is_prototype_key(&self) -> bool {
-        self.as_ref() == PROTOTYPE_KEY
-    }
 }
 
 /// An object whose member names are `K` and whose values are `V`, in key order; the member
@@ -51,6 +25,9 @@ impl<T: AsRef<str>> RecordKey for T {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct Record<K: Ord, V>(BTreeMap<K, V>);
+
+/// An object of any members but `__proto__`, each read by a contract of its receiver's own.
+pub type JsonRecord = Record<String, AnyValue>;
 
 impl<K: Ord + RecordKey, V> Record<K, V> {
     /// The record of `members`, or `None` when a member is named `__proto__`.
@@ -69,6 +46,12 @@ impl<K: Ord, V> Record<K, V> {
     /// The members by name, consuming the record.
     pub fn into_map(self) -> BTreeMap<K, V> {
         self.0
+    }
+}
+
+impl<T: AsRef<str>> RecordKey for T {
+    fn is_prototype_key(&self) -> bool {
+        self.as_ref() == PROTOTYPE_KEY
     }
 }
 
@@ -127,5 +110,22 @@ impl<K: Ord + JsonSchema, V: JsonSchema> JsonSchema for Record<K, V> {
     }
 }
 
-/// An object of any members but `__proto__`, each read by a contract of its receiver's own.
-pub type JsonRecord = Record<String, AnyValue>;
+/// The `propertyNames` rule of an object that refuses the member `__proto__`.
+pub(crate) fn prototype_free_names() -> serde_json::Value {
+    serde_json::json!({ "not": { "const": PROTOTYPE_KEY } })
+}
+
+/// Reads an object of any members but `__proto__`, for a map whose members a peer names
+/// (`deserialize_with`); its schema states [`prototype_free_names`].
+pub(crate) fn prototype_free<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<serde_json::Map<String, serde_json::Value>, D::Error> {
+    let members = serde_json::Map::deserialize(deserializer)?;
+    if members.contains_key(PROTOTYPE_KEY) {
+        Err(D::Error::custom(
+            "an object here never holds the member __proto__",
+        ))
+    } else {
+        Ok(members)
+    }
+}

@@ -11,6 +11,16 @@ use writeable::Writeable;
 // Full case folding from ICU's compiled data, built at compile time.
 const CASE_MAPPER: CaseMapperBorrowed<'static> = CaseMapper::new();
 
+/// The places of a text's tokens a query's phrase can reach across a page's edge: a phrase of `t`
+/// tokens takes at least `2t - 1` code points, one character a token and one between each, so the
+/// longest find query holds a phrase of half its code points rounded up, and a phrase across an
+/// edge keeps at least one of them on each side.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the longest query's phrase is a few thousand tokens"
+)]
+pub(crate) const EDGE_PLACES: u32 = (TRANSCRIPT_SEARCH_TEXT_MAX_LEN.div_ceil(2) - 1) as u32;
+
 /// One token of a text: its folded form as the index holds it and where it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TextToken {
@@ -23,16 +33,6 @@ pub(crate) struct TextToken {
     /// One past the token's last UTF-16 code unit in the source text.
     pub(crate) end: u32,
 }
-
-/// The places of a text's tokens a query's phrase can reach across a page's edge: a phrase of `t`
-/// tokens takes at least `2t - 1` code points, one character a token and one between each, so the
-/// longest find query holds a phrase of half its code points rounded up, and a phrase across an
-/// edge keeps at least one of them on each side.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the longest query's phrase is a few thousand tokens"
-)]
-pub(crate) const EDGE_PLACES: u32 = (TRANSCRIPT_SEARCH_TEXT_MAX_LEN.div_ceil(2) - 1) as u32;
 
 /// Splits `text` into folded tokens in order. A token starts at a letter or a digit and runs
 /// through letters, digits and combining marks, so a decomposed accent stays inside its word. A
@@ -119,32 +119,6 @@ pub fn find_tail_start(text: &str) -> usize {
     0
 }
 
-// Whether a character of `group` starts a token: a letter or a digit.
-fn is_token_start(group: GeneralCategoryGroup) -> bool {
-    matches!(
-        group,
-        GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number
-    )
-}
-
-fn close_token(
-    tokens: &mut Vec<TextToken>,
-    position: &mut u32,
-    folded: String,
-    start: u32,
-    end: u32,
-) {
-    if !folded.is_empty() && folded.len() <= MAX_TOKEN_LEN {
-        tokens.push(TextToken {
-            folded,
-            position: *position,
-            start,
-            end,
-        });
-    }
-    *position += 1;
-}
-
 /// Appends `character` to `folded` after canonical decomposition, diacritics removed, then full
 /// case folding; folding can itself produce a letter with a diacritic, which is decomposed and
 /// dropped the same way. `scratch` is a buffer the caller reuses across calls.
@@ -194,4 +168,30 @@ pub(crate) fn prefix_of(token: &str, length: usize) -> Option<&str> {
         Some((end, _)) => Some(&token[..end]),
         None => (token.chars().count() == length).then_some(token),
     }
+}
+
+// Whether a character of `group` starts a token: a letter or a digit.
+fn is_token_start(group: GeneralCategoryGroup) -> bool {
+    matches!(
+        group,
+        GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number
+    )
+}
+
+fn close_token(
+    tokens: &mut Vec<TextToken>,
+    position: &mut u32,
+    folded: String,
+    start: u32,
+    end: u32,
+) {
+    if !folded.is_empty() && folded.len() <= MAX_TOKEN_LEN {
+        tokens.push(TextToken {
+            folded,
+            position: *position,
+            start,
+            end,
+        });
+    }
+    *position += 1;
 }

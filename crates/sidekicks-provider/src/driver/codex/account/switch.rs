@@ -115,31 +115,6 @@ pub(crate) async fn wait_for_move(
     }
 }
 
-// Starts the switching service where it is not up and hands it `to`'s tokens for `actor`, telling
-// `accepted` once the switch is held; at the answer the service's readings start afresh and each
-// session on it, each of `named` among them, takes its move in its queue.
-async fn switch_service(
-    legs: &CodexAccountLegs,
-    to: ProviderAccountId,
-    named: Vec<CodexNamedMove>,
-    actor: DeviceId,
-    accepted: SwitchMovesAccepted,
-) -> Result<CodexSwitchLanding, CodexError> {
-    let service = legs
-        .registry
-        .switching_service()
-        .await
-        .map_err(CodexError::Driver)?;
-    service
-        .ensure_started(legs.dependencies.startup_timeout)
-        .await?;
-    service
-        .dependencies()
-        .switching
-        .hand_switch(&service, to, named, actor, accepted)
-        .await
-}
-
 /// Hands the switching service the tokens in `codex_home` again where it carries
 /// `provider_account_id`'s account and a limits read there left that home's access token renewed.
 /// A switching service not up takes the home's tokens at its next start, so it is handed nothing.
@@ -164,6 +139,31 @@ pub(super) async fn hand_switching_service_again(
         .hand_again_if_renewed(&connection, provider_account_id, codex_home)
         .await?;
     Ok(())
+}
+
+// Starts the switching service where it is not up and hands it `to`'s tokens for `actor`, telling
+// `accepted` once the switch is held; at the answer the service's readings start afresh and each
+// session on it, each of `named` among them, takes its move in its queue.
+async fn switch_service(
+    legs: &CodexAccountLegs,
+    to: ProviderAccountId,
+    named: Vec<CodexNamedMove>,
+    actor: DeviceId,
+    accepted: SwitchMovesAccepted,
+) -> Result<CodexSwitchLanding, CodexError> {
+    let service = legs
+        .registry
+        .switching_service()
+        .await
+        .map_err(CodexError::Driver)?;
+    service
+        .ensure_started(legs.dependencies.startup_timeout)
+        .await?;
+    service
+        .dependencies()
+        .switching
+        .hand_switch(&service, to, named, actor, accepted)
+        .await
 }
 
 #[cfg(test)]

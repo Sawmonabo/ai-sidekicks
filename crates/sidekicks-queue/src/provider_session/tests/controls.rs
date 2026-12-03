@@ -281,95 +281,6 @@ async fn a_report_during_a_move_is_followed_after_it() {
     );
 }
 
-// Stores `level` as the session's, as a move before the test would have.
-fn store_level(opening: &Opening, level: PermissionLevel) {
-    opening
-        .database
-        .reader()
-        .execute(
-            "UPDATE sessions SET permission_level = ?1 WHERE id = ?2",
-            params![
-                <&'static str>::from(level),
-                opening.session_id.text().as_str()
-            ],
-        )
-        .expect("the test stores the level");
-}
-
-// Stores Plan as the session's mode, as a move before the test would have.
-fn store_plan_mode(opening: &Opening) {
-    opening
-        .database
-        .reader()
-        .execute(
-            "INSERT INTO session_console_state (session_id, session_mode, updated_at)
-              VALUES (?1, 'plan', ?2)",
-            params![
-                opening.session_id.text().as_str(),
-                WireInstant::now().as_str()
-            ],
-        )
-        .expect("the test stores the mode");
-}
-
-// Every notice the session's log holds, in log order.
-fn posted_notices(opening: &Opening) -> Vec<SessionNoticePostedPayload> {
-    opening
-        .database
-        .reader()
-        .prepare(
-            "SELECT payload FROM session_events WHERE session_id = ?1 AND type = ?2
-              ORDER BY sequence",
-        )
-        .expect("the test reads the log")
-        .query_map(
-            params![
-                opening.session_id.text().as_str(),
-                SessionEventType::SessionNoticePosted.as_str()
-            ],
-            |row| row.get::<_, String>(0),
-        )
-        .expect("the log reads")
-        .map(|payload| {
-            serde_json::from_str(&payload.expect("a payload reads")).expect("a notice reads")
-        })
-        .collect()
-}
-
-// The notice of the session moved to `level`, its mode the stored Build.
-fn level_moved(opening: &Opening, level: PermissionLevel) -> SessionNoticePostedPayload {
-    controls_moved(opening, level, SessionMode::Build)
-}
-
-// The notice of the session standing at `level` and `session_mode` after a move.
-fn controls_moved(
-    opening: &Opening,
-    level: PermissionLevel,
-    session_mode: SessionMode,
-) -> SessionNoticePostedPayload {
-    SessionNoticePostedPayload::Notice(SessionNotice::LevelMoved {
-        session_id: opening.session_id,
-        level,
-        session_mode,
-    })
-}
-
-// The run gate's context for `run_id` of the opening's session, requested at `level` over `/`.
-fn gated_at(opening: &Opening, run_id: RunId, level: PermissionLevel) -> RunSetupContext {
-    RunSetupContext {
-        run_id,
-        session_id: opening.session_id,
-        opening_words: None,
-        workspace_id: None,
-        parent_run: None,
-        execution_posture: compose_execution_posture(level, slash()),
-    }
-}
-
-fn slash() -> FilesystemPath {
-    FilesystemPath::new("/".to_owned()).expect("the root is a path")
-}
-
 // A level move whose store fails moves the driver back, and a run gated while it moves back runs
 // at the stored level, as the session's live run does: no run holds a posture its session never
 // stored. Killed by moving the session's runs before the store.
@@ -494,4 +405,93 @@ async fn a_down_process_takes_the_level_stored_meanwhile() {
         .opened_execution_posture(&opening.session_id)
         .expect("the down process stays opened");
     assert_eq!(opened.permission_level(), PermissionLevel::Yolo);
+}
+
+// Stores `level` as the session's, as a move before the test would have.
+fn store_level(opening: &Opening, level: PermissionLevel) {
+    opening
+        .database
+        .reader()
+        .execute(
+            "UPDATE sessions SET permission_level = ?1 WHERE id = ?2",
+            params![
+                <&'static str>::from(level),
+                opening.session_id.text().as_str()
+            ],
+        )
+        .expect("the test stores the level");
+}
+
+// Stores Plan as the session's mode, as a move before the test would have.
+fn store_plan_mode(opening: &Opening) {
+    opening
+        .database
+        .reader()
+        .execute(
+            "INSERT INTO session_console_state (session_id, session_mode, updated_at)
+              VALUES (?1, 'plan', ?2)",
+            params![
+                opening.session_id.text().as_str(),
+                WireInstant::now().as_str()
+            ],
+        )
+        .expect("the test stores the mode");
+}
+
+// Every notice the session's log holds, in log order.
+fn posted_notices(opening: &Opening) -> Vec<SessionNoticePostedPayload> {
+    opening
+        .database
+        .reader()
+        .prepare(
+            "SELECT payload FROM session_events WHERE session_id = ?1 AND type = ?2
+              ORDER BY sequence",
+        )
+        .expect("the test reads the log")
+        .query_map(
+            params![
+                opening.session_id.text().as_str(),
+                SessionEventType::SessionNoticePosted.as_str()
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .expect("the log reads")
+        .map(|payload| {
+            serde_json::from_str(&payload.expect("a payload reads")).expect("a notice reads")
+        })
+        .collect()
+}
+
+// The notice of the session moved to `level`, its mode the stored Build.
+fn level_moved(opening: &Opening, level: PermissionLevel) -> SessionNoticePostedPayload {
+    controls_moved(opening, level, SessionMode::Build)
+}
+
+// The notice of the session standing at `level` and `session_mode` after a move.
+fn controls_moved(
+    opening: &Opening,
+    level: PermissionLevel,
+    session_mode: SessionMode,
+) -> SessionNoticePostedPayload {
+    SessionNoticePostedPayload::Notice(SessionNotice::LevelMoved {
+        session_id: opening.session_id,
+        level,
+        session_mode,
+    })
+}
+
+// The run gate's context for `run_id` of the opening's session, requested at `level` over `/`.
+fn gated_at(opening: &Opening, run_id: RunId, level: PermissionLevel) -> RunSetupContext {
+    RunSetupContext {
+        run_id,
+        session_id: opening.session_id,
+        opening_words: None,
+        workspace_id: None,
+        parent_run: None,
+        execution_posture: compose_execution_posture(level, slash()),
+    }
+}
+
+fn slash() -> FilesystemPath {
+    FilesystemPath::new("/".to_owned()).expect("the root is a path")
 }

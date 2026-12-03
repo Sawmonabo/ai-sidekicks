@@ -85,66 +85,6 @@ pub struct UsageAxisCounts {
     pub total: Option<u64>,
 }
 
-impl UsageAxisCounts {
-    /// The count on `axis`, if carried.
-    pub(crate) const fn get(&self, axis: UsageTokenAxis) -> Option<u64> {
-        match axis {
-            UsageTokenAxis::Input => self.input,
-            UsageTokenAxis::CachedInput => self.cached_input,
-            UsageTokenAxis::CacheWriteInput => self.cache_write_input,
-            UsageTokenAxis::Output => self.output,
-            UsageTokenAxis::ReasoningOutput => self.reasoning_output,
-            UsageTokenAxis::Total => self.total,
-        }
-    }
-
-    fn set(&mut self, axis: UsageTokenAxis, count: u64) {
-        let slot = match axis {
-            UsageTokenAxis::Input => &mut self.input,
-            UsageTokenAxis::CachedInput => &mut self.cached_input,
-            UsageTokenAxis::CacheWriteInput => &mut self.cache_write_input,
-            UsageTokenAxis::Output => &mut self.output,
-            UsageTokenAxis::ReasoningOutput => &mut self.reasoning_output,
-            UsageTokenAxis::Total => &mut self.total,
-        };
-        *slot = Some(count);
-    }
-
-    /// Each axis summed, saturating, present where either side carries it.
-    pub(crate) fn added(self, other: Self) -> Self {
-        self.combined(other, u64::saturating_add)
-    }
-
-    /// Each axis's larger count, present where either side carries it.
-    pub(crate) fn larger(self, other: Self) -> Self {
-        self.combined(other, u64::max)
-    }
-
-    fn combined(self, other: Self, combine: fn(u64, u64) -> u64) -> Self {
-        let axis = |left, right| combine_count(left, right, combine);
-        Self {
-            input: axis(self.input, other.input),
-            cached_input: axis(self.cached_input, other.cached_input),
-            cache_write_input: axis(self.cache_write_input, other.cache_write_input),
-            output: axis(self.output, other.output),
-            reasoning_output: axis(self.reasoning_output, other.reasoning_output),
-            total: axis(self.total, other.total),
-        }
-    }
-}
-
-/// One count combined by `combine`, present where either side carries it.
-pub(crate) fn combine_count(
-    left: Option<u64>,
-    right: Option<u64>,
-    combine: fn(u64, u64) -> u64,
-) -> Option<u64> {
-    match (left, right) {
-        (Some(left), Some(right)) => Some(combine(left, right)),
-        (left, right) => left.or(right),
-    }
-}
-
 /// One cumulative usage reading, as a driver read it off a usage frame. `named_turn_id` is the
 /// turn the frame names, `None` where the wire names none; `declared_per_turn` is the wire's own
 /// per-turn figure, used only as a cross-check.
@@ -222,46 +162,6 @@ pub struct MeteredUsageDelta {
     pub sighting: Option<UsageSighting>,
 }
 
-impl MeteredUsageDelta {
-    /// Whether every count the row would carry is zero or absent: the axes, the longer-lifetime
-    /// cache write and the searches, since a change of either of the last two alone is still spend.
-    pub(crate) fn is_unchanged(&self) -> bool {
-        let axes = &self.axis_deltas;
-        [
-            axes.input,
-            axes.cached_input,
-            axes.cache_write_input,
-            axes.output,
-            axes.reasoning_output,
-            axes.total,
-            self.request.cache_write_extended_tokens,
-            self.request.web_search_requests,
-        ]
-        .into_iter()
-        .all(|count| count.unwrap_or(0) == 0)
-    }
-
-    /// The delta's counts as a usage row carries them, each absent where the reading carried none;
-    /// `None` when one passes the wire's integer range.
-    pub fn row_figures(&self) -> Option<UsageRowFigures> {
-        let figure = |figure: Option<u64>| match figure {
-            Some(figure) => SafeInt::new(figure).map(Some),
-            None => Some(None),
-        };
-        let axes = &self.axis_deltas;
-        Some(UsageRowFigures {
-            total: figure(axes.total)?,
-            input: figure(axes.input.map(|_| self.normalized_input_tokens))?,
-            output: figure(axes.output.map(|_| self.normalized_output_tokens))?,
-            cache_read: figure(axes.cached_input)?,
-            cache_write: figure(axes.cache_write_input)?,
-            reasoning: figure(axes.reasoning_output)?,
-            cache_write_extended: figure(self.request.cache_write_extended_tokens)?,
-            web_searches: figure(self.request.web_search_requests)?,
-        })
-    }
-}
-
 /// A delta's counts as the wire's integers, the one reading the stored and the priced row share;
 /// each is absent where the reading carried none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,6 +205,30 @@ pub(crate) struct UsageDeltaAccountant {
     // The turn each thread last reported a failed containment identity on, so a turn's every
     // reading after the first logs none.
     containment_reported_turn_by_thread_id: HashMap<String, Option<String>>,
+}
+
+/// Window telemetry for one update. The counts travel both or neither, since a lone numerator or
+/// denominator is an emitter bug; the source and `exceeded` are on every update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowTelemetry {
+    /// The provider reported both counts.
+    Counted {
+        /// Where the figures came from.
+        window_source: ContextWindowSource,
+        /// Whether the used count reached the window.
+        exceeded: bool,
+        /// The tokens the conversation fills, as the provider reports them.
+        window_used_tokens: u64,
+        /// The window's ceiling.
+        window_max_tokens: u64,
+    },
+    /// The frame carried at most one of the counts, so neither travels.
+    CountsAbsent {
+        /// Where the figures came from.
+        window_source: ContextWindowSource,
+        /// The wire's own limit signal.
+        exceeded: bool,
+    },
 }
 
 impl UsageDeltaAccountant {
@@ -518,6 +442,106 @@ impl UsageDeltaAccountant {
     }
 }
 
+impl UsageAxisCounts {
+    /// The count on `axis`, if carried.
+    pub(crate) const fn get(&self, axis: UsageTokenAxis) -> Option<u64> {
+        match axis {
+            UsageTokenAxis::Input => self.input,
+            UsageTokenAxis::CachedInput => self.cached_input,
+            UsageTokenAxis::CacheWriteInput => self.cache_write_input,
+            UsageTokenAxis::Output => self.output,
+            UsageTokenAxis::ReasoningOutput => self.reasoning_output,
+            UsageTokenAxis::Total => self.total,
+        }
+    }
+
+    fn set(&mut self, axis: UsageTokenAxis, count: u64) {
+        let slot = match axis {
+            UsageTokenAxis::Input => &mut self.input,
+            UsageTokenAxis::CachedInput => &mut self.cached_input,
+            UsageTokenAxis::CacheWriteInput => &mut self.cache_write_input,
+            UsageTokenAxis::Output => &mut self.output,
+            UsageTokenAxis::ReasoningOutput => &mut self.reasoning_output,
+            UsageTokenAxis::Total => &mut self.total,
+        };
+        *slot = Some(count);
+    }
+
+    /// Each axis summed, saturating, present where either side carries it.
+    pub(crate) fn added(self, other: Self) -> Self {
+        self.combined(other, u64::saturating_add)
+    }
+
+    /// Each axis's larger count, present where either side carries it.
+    pub(crate) fn larger(self, other: Self) -> Self {
+        self.combined(other, u64::max)
+    }
+
+    fn combined(self, other: Self, combine: fn(u64, u64) -> u64) -> Self {
+        let axis = |left, right| combine_count(left, right, combine);
+        Self {
+            input: axis(self.input, other.input),
+            cached_input: axis(self.cached_input, other.cached_input),
+            cache_write_input: axis(self.cache_write_input, other.cache_write_input),
+            output: axis(self.output, other.output),
+            reasoning_output: axis(self.reasoning_output, other.reasoning_output),
+            total: axis(self.total, other.total),
+        }
+    }
+}
+
+/// One count combined by `combine`, present where either side carries it.
+pub(crate) fn combine_count(
+    left: Option<u64>,
+    right: Option<u64>,
+    combine: fn(u64, u64) -> u64,
+) -> Option<u64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(combine(left, right)),
+        (left, right) => left.or(right),
+    }
+}
+
+impl MeteredUsageDelta {
+    /// Whether every count the row would carry is zero or absent: the axes, the longer-lifetime
+    /// cache write and the searches, since a change of either of the last two alone is still spend.
+    pub(crate) fn is_unchanged(&self) -> bool {
+        let axes = &self.axis_deltas;
+        [
+            axes.input,
+            axes.cached_input,
+            axes.cache_write_input,
+            axes.output,
+            axes.reasoning_output,
+            axes.total,
+            self.request.cache_write_extended_tokens,
+            self.request.web_search_requests,
+        ]
+        .into_iter()
+        .all(|count| count.unwrap_or(0) == 0)
+    }
+
+    /// The delta's counts as a usage row carries them, each absent where the reading carried none;
+    /// `None` when one passes the wire's integer range.
+    pub fn row_figures(&self) -> Option<UsageRowFigures> {
+        let figure = |figure: Option<u64>| match figure {
+            Some(figure) => SafeInt::new(figure).map(Some),
+            None => Some(None),
+        };
+        let axes = &self.axis_deltas;
+        Some(UsageRowFigures {
+            total: figure(axes.total)?,
+            input: figure(axes.input.map(|_| self.normalized_input_tokens))?,
+            output: figure(axes.output.map(|_| self.normalized_output_tokens))?,
+            cache_read: figure(axes.cached_input)?,
+            cache_write: figure(axes.cache_write_input)?,
+            reasoning: figure(axes.reasoning_output)?,
+            cache_write_extended: figure(self.request.cache_write_extended_tokens)?,
+            web_searches: figure(self.request.web_search_requests)?,
+        })
+    }
+}
+
 /// One reading of `counts` on `provider`'s `thread_id`, metered from a zero base with `request` as
 /// what prices it: the delta of spend no running sum holds, its input normalized as a session's
 /// usage rows are.
@@ -623,30 +647,6 @@ fn whole_usd_micros(usd_micros: f64) -> Option<UsdMicros> {
     )]
     let whole = rounded as u64;
     SafeInt::new(whole).map(UsdMicros)
-}
-
-/// Window telemetry for one update. The counts travel both or neither, since a lone numerator or
-/// denominator is an emitter bug; the source and `exceeded` are on every update.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WindowTelemetry {
-    /// The provider reported both counts.
-    Counted {
-        /// Where the figures came from.
-        window_source: ContextWindowSource,
-        /// Whether the used count reached the window.
-        exceeded: bool,
-        /// The tokens the conversation fills, as the provider reports them.
-        window_used_tokens: u64,
-        /// The window's ceiling.
-        window_max_tokens: u64,
-    },
-    /// The frame carried at most one of the counts, so neither travels.
-    CountsAbsent {
-        /// Where the figures came from.
-        window_source: ContextWindowSource,
-        /// The wire's own limit signal.
-        exceeded: bool,
-    },
 }
 
 /// Derives one window-telemetry update. The used count is carried as reported, with nothing

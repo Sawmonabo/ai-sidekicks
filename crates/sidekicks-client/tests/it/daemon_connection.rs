@@ -42,13 +42,6 @@ const TICK_SLACK: Duration = Duration::from_millis(5);
 /// The token the in-memory daemon wrote.
 const TOKEN: &str = "token";
 
-/// Reads `connection.initialize`, checks the token it presents and answers its id.
-async fn read_initialize(daemon: &mut ScriptedDaemon<Stream>, token: &str) -> serde_json::Value {
-    let request = daemon.next_message().await;
-    assert_eq!(request["params"]["sessionToken"], token);
-    request["id"].clone()
-}
-
 #[tokio::test]
 async fn a_refused_token_is_read_again_and_retried_once_only_when_the_file_changed() {
     let folder = tempfile::tempdir().expect("a temporary folder");
@@ -125,138 +118,6 @@ async fn a_run_folder_that_is_not_a_private_folder_is_refused_before_any_byte_is
         "{:?}",
         refused.err()
     );
-}
-
-/// When each attempt to open a stream started.
-type AttemptTimes = Arc<Mutex<Vec<Instant>>>;
-
-/// A daemon the client reaches over in-memory streams: each attempt is timed and hands the test the
-/// daemon's half, or, while nobody listens, fails at once as a daemon that is not running does.
-#[derive(Clone)]
-struct MemoryConnector {
-    attempts: mpsc::UnboundedSender<DuplexStream>,
-    is_listening: Arc<AtomicBool>,
-    attempted_at: AttemptTimes,
-}
-
-impl DaemonConnector for MemoryConnector {
-    type Stream = DuplexStream;
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the in-memory daemon answers at once, where the real connector awaits a socket"
-    )]
-    async fn open_stream(&self) -> Result<DuplexStream, ClientError> {
-        lock(&self.attempted_at).push(Instant::now());
-        let not_listening = || ClientError::Unavailable {
-            reason: ConnectionUnavailableReason::NotListening,
-            cause: LinkFault::PeerClosed,
-        };
-        if !self.is_listening.load(Ordering::SeqCst) {
-            return Err(not_listening());
-        }
-        let (client_side, daemon_side) = tokio::io::duplex(1 << 20);
-        if self.attempts.send(daemon_side).is_err() {
-            return Err(not_listening());
-        }
-        Ok(client_side)
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the test's token is a constant, where the real connector reads a file"
-    )]
-    async fn read_token(&self) -> Result<Option<NegotiationText>, ClientError> {
-        Ok(Some(
-            NegotiationText::new(TOKEN.to_owned()).expect("the test's token is a token"),
-        ))
-    }
-}
-
-/// The test's side of a [`MemoryConnector`]: the attempts it accepts, whether anyone listens, and
-/// when the client made each attempt.
-struct MemoryDaemons {
-    attempts: mpsc::UnboundedReceiver<DuplexStream>,
-    is_listening: Arc<AtomicBool>,
-    attempted_at: AttemptTimes,
-}
-
-impl MemoryDaemons {
-    /// Accepts the client's next attempt and answers when it came.
-    async fn accept(&mut self) -> (ScriptedDaemon<DuplexStream>, Instant) {
-        let stream = tokio::time::timeout(SCHEDULE_PATIENCE, self.attempts.recv())
-            .await
-            .expect("the client tries again")
-            .expect("the connector is held");
-        (ScriptedDaemon::new(stream), Instant::now())
-    }
-
-    fn listen(&self, is_listening: bool) {
-        self.is_listening.store(is_listening, Ordering::SeqCst);
-    }
-
-    /// When each attempt the client made started, the first connect's among them.
-    fn attempted_at(&self) -> Vec<Instant> {
-        lock(&self.attempted_at).clone()
-    }
-}
-
-fn memory_daemons() -> (MemoryConnector, MemoryDaemons) {
-    let (sender, receiver) = mpsc::unbounded_channel();
-    let is_listening = Arc::new(AtomicBool::new(true));
-    let attempted_at = AttemptTimes::default();
-    let connector = MemoryConnector {
-        attempts: sender,
-        is_listening: Arc::clone(&is_listening),
-        attempted_at: Arc::clone(&attempted_at),
-    };
-    let daemons = MemoryDaemons {
-        attempts: receiver,
-        is_listening,
-        attempted_at,
-    };
-    (connector, daemons)
-}
-
-/// Connects over `connector` and answers the handshake; answers the connection, its daemon and
-/// when the link opened.
-async fn connect(
-    connector: MemoryConnector,
-    daemons: &mut MemoryDaemons,
-) -> (DaemonConnection, ScriptedDaemon<DuplexStream>, Instant) {
-    let connecting = tokio::spawn(DaemonConnection::connect(connector));
-    let (mut daemon, opened_at) = daemons.accept().await;
-    daemon.answer_initialize_with_token(TOKEN).await;
-    let connection = connecting
-        .await
-        .expect("the connect task runs")
-        .expect("the link opens");
-    (connection, daemon, opened_at)
-}
-
-/// Asserts that `elapsed` is `expected`, give or take the timer's ticks.
-fn assert_waited(elapsed: Duration, expected: Duration) {
-    assert!(
-        elapsed >= expected && elapsed < expected + TICK_SLACK,
-        "waited {elapsed:?}, not {expected:?}"
-    );
-}
-
-async fn wait_for_state(states: &mut watch::Receiver<ConnectionState>, state: ConnectionState) {
-    tokio::time::timeout(SCHEDULE_PATIENCE, states.wait_for(|now| *now == state))
-        .await
-        .expect("the connection reaches the state")
-        .expect("the supervisor runs");
-}
-
-/// Reads the client's next `daemon.ping` and answers its id and how long after `since` it came.
-async fn next_ping(
-    daemon: &mut ScriptedDaemon<DuplexStream>,
-    since: Instant,
-) -> (serde_json::Value, Duration) {
-    let ping = daemon.next_message().await;
-    assert_eq!(ping["method"], "daemon.ping");
-    (ping["id"].clone(), since.elapsed())
 }
 
 #[tokio::test(start_paused = true)]
@@ -500,4 +361,143 @@ async fn each_repairing_answer_moves_the_handshake_wait_deadline_on() {
     );
     assert_waited(refused_at.elapsed(), HANDSHAKE_DEADLINE);
     assert_eq!(*lock(&handed), vec![progress]);
+}
+
+/// When each attempt to open a stream started.
+type AttemptTimes = Arc<Mutex<Vec<Instant>>>;
+
+/// A daemon the client reaches over in-memory streams: each attempt is timed and hands the test the
+/// daemon's half, or, while nobody listens, fails at once as a daemon that is not running does.
+#[derive(Clone)]
+struct MemoryConnector {
+    attempts: mpsc::UnboundedSender<DuplexStream>,
+    is_listening: Arc<AtomicBool>,
+    attempted_at: AttemptTimes,
+}
+
+/// The test's side of a [`MemoryConnector`]: the attempts it accepts, whether anyone listens, and
+/// when the client made each attempt.
+struct MemoryDaemons {
+    attempts: mpsc::UnboundedReceiver<DuplexStream>,
+    is_listening: Arc<AtomicBool>,
+    attempted_at: AttemptTimes,
+}
+
+/// Reads `connection.initialize`, checks the token it presents and answers its id.
+async fn read_initialize(daemon: &mut ScriptedDaemon<Stream>, token: &str) -> serde_json::Value {
+    let request = daemon.next_message().await;
+    assert_eq!(request["params"]["sessionToken"], token);
+    request["id"].clone()
+}
+
+impl DaemonConnector for MemoryConnector {
+    type Stream = DuplexStream;
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the in-memory daemon answers at once, where the real connector awaits a socket"
+    )]
+    async fn open_stream(&self) -> Result<DuplexStream, ClientError> {
+        lock(&self.attempted_at).push(Instant::now());
+        let not_listening = || ClientError::Unavailable {
+            reason: ConnectionUnavailableReason::NotListening,
+            cause: LinkFault::PeerClosed,
+        };
+        if !self.is_listening.load(Ordering::SeqCst) {
+            return Err(not_listening());
+        }
+        let (client_side, daemon_side) = tokio::io::duplex(1 << 20);
+        if self.attempts.send(daemon_side).is_err() {
+            return Err(not_listening());
+        }
+        Ok(client_side)
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the test's token is a constant, where the real connector reads a file"
+    )]
+    async fn read_token(&self) -> Result<Option<NegotiationText>, ClientError> {
+        Ok(Some(
+            NegotiationText::new(TOKEN.to_owned()).expect("the test's token is a token"),
+        ))
+    }
+}
+
+impl MemoryDaemons {
+    /// Accepts the client's next attempt and answers when it came.
+    async fn accept(&mut self) -> (ScriptedDaemon<DuplexStream>, Instant) {
+        let stream = tokio::time::timeout(SCHEDULE_PATIENCE, self.attempts.recv())
+            .await
+            .expect("the client tries again")
+            .expect("the connector is held");
+        (ScriptedDaemon::new(stream), Instant::now())
+    }
+
+    fn listen(&self, is_listening: bool) {
+        self.is_listening.store(is_listening, Ordering::SeqCst);
+    }
+
+    /// When each attempt the client made started, the first connect's among them.
+    fn attempted_at(&self) -> Vec<Instant> {
+        lock(&self.attempted_at).clone()
+    }
+}
+
+fn memory_daemons() -> (MemoryConnector, MemoryDaemons) {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let is_listening = Arc::new(AtomicBool::new(true));
+    let attempted_at = AttemptTimes::default();
+    let connector = MemoryConnector {
+        attempts: sender,
+        is_listening: Arc::clone(&is_listening),
+        attempted_at: Arc::clone(&attempted_at),
+    };
+    let daemons = MemoryDaemons {
+        attempts: receiver,
+        is_listening,
+        attempted_at,
+    };
+    (connector, daemons)
+}
+
+/// Connects over `connector` and answers the handshake; answers the connection, its daemon and
+/// when the link opened.
+async fn connect(
+    connector: MemoryConnector,
+    daemons: &mut MemoryDaemons,
+) -> (DaemonConnection, ScriptedDaemon<DuplexStream>, Instant) {
+    let connecting = tokio::spawn(DaemonConnection::connect(connector));
+    let (mut daemon, opened_at) = daemons.accept().await;
+    daemon.answer_initialize_with_token(TOKEN).await;
+    let connection = connecting
+        .await
+        .expect("the connect task runs")
+        .expect("the link opens");
+    (connection, daemon, opened_at)
+}
+
+/// Asserts that `elapsed` is `expected`, give or take the timer's ticks.
+fn assert_waited(elapsed: Duration, expected: Duration) {
+    assert!(
+        elapsed >= expected && elapsed < expected + TICK_SLACK,
+        "waited {elapsed:?}, not {expected:?}"
+    );
+}
+
+async fn wait_for_state(states: &mut watch::Receiver<ConnectionState>, state: ConnectionState) {
+    tokio::time::timeout(SCHEDULE_PATIENCE, states.wait_for(|now| *now == state))
+        .await
+        .expect("the connection reaches the state")
+        .expect("the supervisor runs");
+}
+
+/// Reads the client's next `daemon.ping` and answers its id and how long after `since` it came.
+async fn next_ping(
+    daemon: &mut ScriptedDaemon<DuplexStream>,
+    since: Instant,
+) -> (serde_json::Value, Duration) {
+    let ping = daemon.next_message().await;
+    assert_eq!(ping["method"], "daemon.ping");
+    (ping["id"].clone(), since.elapsed())
 }

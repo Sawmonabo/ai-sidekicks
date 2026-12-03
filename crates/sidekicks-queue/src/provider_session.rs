@@ -78,8 +78,6 @@ pub mod resume;
 pub mod resumed_runs;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_opening;
-#[cfg(test)]
-mod tests;
 
 /// The statements the provider sessions' reads prepare: a session's state, its live runs and their
 /// open turns, their bindings, its mode, its level, its kept schedules and its place, and the read
@@ -169,30 +167,6 @@ pub struct ProviderSessionsDeps {
     /// The answers to questions kept while no process held their session, which a held lead's
     /// continue carries.
     pub orphaned_questions: Arc<dyn OrphanedAnswerSource<QuestionId>>,
-}
-
-/// Closes the process `driver` opened for `session_id` whose binding was not recorded, so none runs
-/// under a binding with no row, and answers `recorded`, or `UnrecordedNotClosed` carrying both when
-/// the close fails. The caller holds no lock the driver's close appends under.
-pub(crate) async fn close_unrecorded(
-    driver: &dyn ProviderDriver,
-    session_id: SessionId,
-    recorded: ProviderSessionError,
-) -> ProviderSessionError {
-    match driver
-        .close_session(CloseSessionParams {
-            session_id,
-            cause: SessionCloseCause::UnrecordedOpening,
-        })
-        .await
-    {
-        Ok(()) => recorded,
-        Err(closed) => ProviderSessionError::UnrecordedNotClosed {
-            session_id,
-            recorded: Box::new(recorded),
-            closed,
-        },
-    }
 }
 
 // A session this daemon opened, where its process stands as the driver answers, and that driver.
@@ -798,3 +772,30 @@ fn spawn_config_of(params: &CreateSessionParams) -> RuntimeBindingSpawnConfig {
         is_account_pinned: params.account_pin == SessionAccountPin::Pinned,
     }
 }
+
+/// Closes the process `driver` opened for `session_id` whose binding was not recorded, so none runs
+/// under a binding with no row, and answers `recorded`, or `UnrecordedNotClosed` carrying both when
+/// the close fails. The caller holds no lock the driver's close appends under.
+pub(crate) async fn close_unrecorded(
+    driver: &dyn ProviderDriver,
+    session_id: SessionId,
+    recorded: ProviderSessionError,
+) -> ProviderSessionError {
+    match driver
+        .close_session(CloseSessionParams {
+            session_id,
+            cause: SessionCloseCause::UnrecordedOpening,
+        })
+        .await
+    {
+        Ok(()) => recorded,
+        Err(closed) => ProviderSessionError::UnrecordedNotClosed {
+            session_id,
+            recorded: Box::new(recorded),
+            closed,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests;

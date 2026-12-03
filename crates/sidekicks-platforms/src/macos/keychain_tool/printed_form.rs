@@ -18,6 +18,14 @@ pub(crate) struct ListedItem {
     pub(crate) account: String,
 }
 
+// One item's lines in a dump, as far as they are read.
+#[derive(Default)]
+struct PrintedItem {
+    is_generic_password: bool,
+    service: Option<Zeroizing<Vec<u8>>>,
+    account: Option<Zeroizing<Vec<u8>>>,
+}
+
 /// The item's bytes from the password line on `errors`, the tool's standard error, the last such
 /// line where several are; `None` where no line reads as a printed value.
 pub(crate) fn password_from_errors(errors: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
@@ -47,14 +55,6 @@ pub(crate) fn listed_items(dump: &[u8]) -> Vec<ListedItem> {
     }
     items.extend(item.listed());
     items
-}
-
-// One item's lines in a dump, as far as they are read.
-#[derive(Default)]
-struct PrintedItem {
-    is_generic_password: bool,
-    service: Option<Zeroizing<Vec<u8>>>,
-    account: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl PrintedItem {

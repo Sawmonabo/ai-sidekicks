@@ -91,18 +91,6 @@ pub(crate) struct ClaudeAccountFolders {
     pub(crate) credential_store_folder: String,
 }
 
-impl From<&ProviderAccountFolders> for ClaudeAccountFolders {
-    fn from(folders: &ProviderAccountFolders) -> Self {
-        Self {
-            config_folder: folders.configuration_folder.to_string_lossy().into_owned(),
-            credential_store_folder: folders
-                .credential_store_folder
-                .to_string_lossy()
-                .into_owned(),
-        }
-    }
-}
-
 /// The Claude Code home one process runs on.
 pub(crate) enum ClaudeProcessHome<'a> {
     /// An account's folders, its configuration home possibly the one a switch left its
@@ -274,9 +262,23 @@ pub(crate) fn without_interrupted_turn_resume(
         .collect()
 }
 
+impl From<&ProviderAccountFolders> for ClaudeAccountFolders {
+    fn from(folders: &ProviderAccountFolders) -> Self {
+        Self {
+            config_folder: folders.configuration_folder.to_string_lossy().into_owned(),
+            credential_store_folder: folders
+                .credential_store_folder
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    use sidekicks_platforms::PathRules;
 
     use super::{
         CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
@@ -286,7 +288,6 @@ mod tests {
         OAUTH_TOKEN_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE,
     };
     use crate::spawn_environment::{ReservedEnvironmentNames, SessionEnvironment};
-    use sidekicks_platforms::PathRules;
 
     // Killed by either token variable left off the withheld names: a shell's own token would beat
     // the account's, and a shell's empty or stale descriptor would reach Claude Code, which only

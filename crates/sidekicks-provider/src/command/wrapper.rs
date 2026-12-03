@@ -34,13 +34,10 @@ use crate::command::channel::party::{
 use crate::command::channel::{DaemonRequest, PARTY_SECRET_VARIABLE, PartyRecord};
 use crate::driver::shell_prefix_command_of;
 
+mod terminal;
+
 /// The name of the link a provider runs every shell command through, which reaches this mode.
 pub const COMMAND_WRAPPER_PROGRAM_NAME: &str = "sidekicks-command-wrapper";
-
-/// The command wrapper's link in `program_link_folder`, the folder of the daemon's mode links.
-pub fn command_wrapper_program_path(program_link_folder: &Path) -> PathBuf {
-    program_link_folder.join(format!("{COMMAND_WRAPPER_PROGRAM_NAME}{EXE_SUFFIX}"))
-}
 
 /// The variable naming the provider whose shell prefix the wrapper serves, so it reads that
 /// provider's line shape.
@@ -87,51 +84,31 @@ enum WrapperForm {
     },
 }
 
-/// Reads the wrapper's form from its own arguments; `None` for any other arguments.
-fn read_form(arguments: &[OsString]) -> Option<WrapperForm> {
-    let first = arguments.first()?;
-    if first == CONVERSATION_FLAG || first == INNER_FLAG {
-        let is_inner = first == INNER_FLAG;
-        let mut process = None;
-        let mut arg0 = None;
-        let mut is_tty = false;
-        let mut rest = arguments.iter().skip(1);
-        if !is_inner {
-            // The conversation's folder, which the relay names for a reader of the arguments.
-            rest.next()?;
-        }
-        loop {
-            let flag = rest.next()?;
-            if flag == WORDS_SEPARATOR {
-                break;
-            }
-            if flag == ARG0_FLAG {
-                arg0 = Some(rest.next()?.clone());
-            } else if flag == TTY_FLAG && !is_inner {
-                is_tty = true;
-            } else if flag == PROCESS_FLAG && !is_inner {
-                process = Some(rest.next()?.to_str()?.to_owned());
-            } else {
-                return None;
-            }
-        }
-        let words: Vec<OsString> = rest.cloned().collect();
-        words.first()?;
-        return Some(if is_inner {
-            WrapperForm::Inner { arg0, words }
-        } else {
-            WrapperForm::Relayed {
-                process: process?,
-                arg0,
-                is_tty,
-                words,
-            }
-        });
-    }
-    match arguments {
-        [line] => Some(WrapperForm::Line(line.clone())),
-        _ => None,
-    }
+/// Where the wrapper's command is, which the signal thread, the daemon's stop and the wait read
+/// under one lock, so a stop or a signal never reaches a reaped command's reused id and `Stopped`
+/// is sent before `Exited`.
+enum CommandState {
+    /// Not started yet: a stop signal ends the wrapper as that signal would.
+    NotStarted,
+    /// Running, leading the process group `group`.
+    Running { group: u32 },
+    /// Reaped.
+    Reaped,
+}
+
+type SharedState = Arc<Mutex<CommandState>>;
+
+/// How the wrapper's wait for the daemon's `go` ended.
+enum GoWait {
+    /// The command runs: covered where the daemon answered `go`.
+    Go { is_covered: bool },
+    /// The daemon's stop came first, so the command never runs.
+    Stopped,
+}
+
+/// The command wrapper's link in `program_link_folder`, the folder of the daemon's mode links.
+pub fn command_wrapper_program_path(program_link_folder: &Path) -> PathBuf {
+    program_link_folder.join(format!("{COMMAND_WRAPPER_PROGRAM_NAME}{EXE_SUFFIX}"))
 }
 
 /// Runs the wrapper with this process's own arguments, answering the exit code its command ended
@@ -208,6 +185,132 @@ pub(crate) fn run_command_wrapper_with(
                 Err(error) => exec_failed(&error),
             }
         }
+    }
+}
+
+/// Runs a provider's line for an agent's `command` with `shell`: its signals passed on from the
+/// start, told to the daemon, started once the daemon answers `go`, or uncovered where no
+/// acknowledgment comes within [`GO_WAIT`], and its end told; the daemon's stop before `go` ends
+/// the wrapper unrun, and once the command runs kills its process group.
+fn run_line_command(
+    process_arguments: &[OsString],
+    shell: &Path,
+    line: &OsStr,
+    command: String,
+) -> ExitCode {
+    let (records, mut requests) = join_channel(process_arguments, false);
+    let state = Arc::new(Mutex::new(CommandState::NotStarted));
+    pass_signals_to_group(&state, &records);
+    let stdout_path = read_descriptor_path(io::stdout()).ok();
+    send_record(
+        &records,
+        &PartyRecord::Starting {
+            command,
+            stdout_path,
+            process: None,
+        },
+    );
+    if let Some(requests) = requests.as_mut() {
+        match wait_for_go(requests, &records) {
+            GoWait::Go { is_covered } => {
+                send_record(&records, &PartyRecord::Began { is_covered });
+            }
+            GoWait::Stopped => {
+                // Held while it ends, so a signal's `Exited` never follows the `Stopped`.
+                let _state = lock(&state);
+                send_record(&records, &PartyRecord::Stopped {});
+                return end_as_stopped();
+            }
+        }
+    }
+    run_child(shell_line(shell, line), &state, &records, requests)
+}
+
+/// Reports a relayed command by its process handle, then runs it in the requested terminal or
+/// directly as the wrapper's child.
+fn run_relayed_command(
+    process_arguments: &[OsString],
+    inner_program: fn() -> io::Result<PathBuf>,
+    process: &str,
+    arg0: Option<&OsStr>,
+    is_tty: bool,
+    words: &[OsString],
+) -> ExitCode {
+    let (records, requests) = join_channel(process_arguments, is_tty);
+    let state = (!is_tty).then(|| {
+        let state = Arc::new(Mutex::new(CommandState::NotStarted));
+        pass_signals_to_group(&state, &records);
+        state
+    });
+    send_record(
+        &records,
+        &PartyRecord::Starting {
+            command: words
+                .iter()
+                .map(|word| word.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" "),
+            stdout_path: None,
+            process: Some(process.to_owned()),
+        },
+    );
+    match state {
+        Some(state) => run_child(word_command(arg0, words), &state, &records, requests),
+        None => run_in_terminal(
+            process_arguments,
+            inner_program,
+            arg0,
+            words,
+            &records,
+            requests,
+        ),
+    }
+}
+
+/// Reads the wrapper's form from its own arguments; `None` for any other arguments.
+fn read_form(arguments: &[OsString]) -> Option<WrapperForm> {
+    let first = arguments.first()?;
+    if first == CONVERSATION_FLAG || first == INNER_FLAG {
+        let is_inner = first == INNER_FLAG;
+        let mut process = None;
+        let mut arg0 = None;
+        let mut is_tty = false;
+        let mut rest = arguments.iter().skip(1);
+        if !is_inner {
+            // The conversation's folder, which the relay names for a reader of the arguments.
+            rest.next()?;
+        }
+        loop {
+            let flag = rest.next()?;
+            if flag == WORDS_SEPARATOR {
+                break;
+            }
+            if flag == ARG0_FLAG {
+                arg0 = Some(rest.next()?.clone());
+            } else if flag == TTY_FLAG && !is_inner {
+                is_tty = true;
+            } else if flag == PROCESS_FLAG && !is_inner {
+                process = Some(rest.next()?.to_str()?.to_owned());
+            } else {
+                return None;
+            }
+        }
+        let words: Vec<OsString> = rest.cloned().collect();
+        words.first()?;
+        return Some(if is_inner {
+            WrapperForm::Inner { arg0, words }
+        } else {
+            WrapperForm::Relayed {
+                process: process?,
+                arg0,
+                is_tty,
+                words,
+            }
+        });
+    }
+    match arguments {
+        [line] => Some(WrapperForm::Line(line.clone())),
+        _ => None,
     }
 }
 
@@ -349,20 +452,6 @@ fn end_as_command_ended(status: ExitStatus) -> ExitCode {
     code
 }
 
-/// Where the wrapper's command is, which the signal thread, the daemon's stop and the wait read
-/// under one lock, so a stop or a signal never reaches a reaped command's reused id and `Stopped`
-/// is sent before `Exited`.
-enum CommandState {
-    /// Not started yet: a stop signal ends the wrapper as that signal would.
-    NotStarted,
-    /// Running, leading the process group `group`.
-    Running { group: u32 },
-    /// Reaped.
-    Reaped,
-}
-
-type SharedState = Arc<Mutex<CommandState>>;
-
 /// Hands each stop signal the wrapper receives to its command's process group from now on: before
 /// the command starts, the signal's end is told and taken as the wrapper's own.
 fn pass_signals_to_group(state: &SharedState, records: &SharedRecords) {
@@ -396,52 +485,6 @@ fn pass_signals_to_group(state: &SharedState, records: &SharedRecords) {
             "sidekicks-command-wrapper cannot pass its signals on: {error}"
         ));
     }
-}
-
-/// Runs a provider's line for an agent's `command` with `shell`: its signals passed on from the
-/// start, told to the daemon, started once the daemon answers `go`, or uncovered where no
-/// acknowledgment comes within [`GO_WAIT`], and its end told; the daemon's stop before `go` ends
-/// the wrapper unrun, and once the command runs kills its process group.
-fn run_line_command(
-    process_arguments: &[OsString],
-    shell: &Path,
-    line: &OsStr,
-    command: String,
-) -> ExitCode {
-    let (records, mut requests) = join_channel(process_arguments, false);
-    let state = Arc::new(Mutex::new(CommandState::NotStarted));
-    pass_signals_to_group(&state, &records);
-    let stdout_path = read_descriptor_path(io::stdout()).ok();
-    send_record(
-        &records,
-        &PartyRecord::Starting {
-            command,
-            stdout_path,
-            process: None,
-        },
-    );
-    if let Some(requests) = requests.as_mut() {
-        match wait_for_go(requests, &records) {
-            GoWait::Go { is_covered } => {
-                send_record(&records, &PartyRecord::Began { is_covered });
-            }
-            GoWait::Stopped => {
-                // Held while it ends, so a signal's `Exited` never follows the `Stopped`.
-                let _state = lock(&state);
-                send_record(&records, &PartyRecord::Stopped {});
-                return end_as_stopped();
-            }
-        }
-    }
-    run_child(shell_line(shell, line), &state, &records, requests)
-}
-
-/// How the wrapper's wait for the daemon's `go` ended.
-enum GoWait {
-    /// The command runs: covered where the daemon answered `go`.
-    Go { is_covered: bool },
-    /// The daemon's stop came first, so the command never runs.
-    Stopped,
 }
 
 /// Waits for the daemon's `go` in `requests`: up to [`GO_WAIT`] until its acknowledgment comes,
@@ -539,47 +582,6 @@ fn run_child(
     }
 }
 
-/// Reports a relayed command by its process handle, then runs it in the requested terminal or
-/// directly as the wrapper's child.
-fn run_relayed_command(
-    process_arguments: &[OsString],
-    inner_program: fn() -> io::Result<PathBuf>,
-    process: &str,
-    arg0: Option<&OsStr>,
-    is_tty: bool,
-    words: &[OsString],
-) -> ExitCode {
-    let (records, requests) = join_channel(process_arguments, is_tty);
-    let state = (!is_tty).then(|| {
-        let state = Arc::new(Mutex::new(CommandState::NotStarted));
-        pass_signals_to_group(&state, &records);
-        state
-    });
-    send_record(
-        &records,
-        &PartyRecord::Starting {
-            command: words
-                .iter()
-                .map(|word| word.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" "),
-            stdout_path: None,
-            process: Some(process.to_owned()),
-        },
-    );
-    match state {
-        Some(state) => run_child(word_command(arg0, words), &state, &records, requests),
-        None => run_in_terminal(
-            process_arguments,
-            inner_program,
-            arg0,
-            words,
-            &records,
-            requests,
-        ),
-    }
-}
-
 /// Follows the daemon's requests on a thread of its own, running `stop` at each `Stop`; a request
 /// that cannot be read is told to the daemon through `records`.
 fn follow_stops(
@@ -630,8 +632,6 @@ fn follow_stops(
         ));
     }
 }
-
-mod terminal;
 
 #[cfg(test)]
 mod tests;

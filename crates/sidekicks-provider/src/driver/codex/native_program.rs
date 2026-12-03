@@ -48,19 +48,6 @@ enum PackageManager {
     VitePlus,
 }
 
-impl PackageManager {
-    // The variable the launcher sets to `1` for this package manager.
-    fn environment_name(self) -> &'static str {
-        let [npm, bun, pnpm, vite_plus] = PACKAGE_MANAGER_ENVIRONMENT_NAMES;
-        match self {
-            Self::Npm => npm,
-            Self::Bun => bun,
-            Self::Pnpm => pnpm,
-            Self::VitePlus => vite_plus,
-        }
-    }
-}
-
 /// The native Codex program a start runs, and what Codex's npm launcher would set on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexNativeProgram {
@@ -191,6 +178,19 @@ pub(crate) fn resolve_codex_native_program(
             ),
         ],
     })
+}
+
+impl PackageManager {
+    // The variable the launcher sets to `1` for this package manager.
+    fn environment_name(self) -> &'static str {
+        let [npm, bun, pnpm, vite_plus] = PACKAGE_MANAGER_ENVIRONMENT_NAMES;
+        match self {
+            Self::Npm => npm,
+            Self::Bun => bun,
+            Self::Pnpm => pnpm,
+            Self::VitePlus => vite_plus,
+        }
+    }
 }
 
 // Node's word and the target triple's processor part for `arch`.

@@ -23,6 +23,15 @@ use tokio::sync::Notify;
 
 use crate::binding::store::{McpBindingKey, McpStoredBinding, McpStoredBindings};
 
+/// The scopes a session in no project root loads its servers from, in the order a name two of them
+/// declare resolves: an administrator's first, as both providers rank it above the person's.
+const ROOT_FREE_SCOPES: [McpBindingScope; 4] = [
+    McpBindingScope::Managed,
+    McpBindingScope::User,
+    McpBindingScope::Plugin,
+    McpBindingScope::Connector,
+];
+
 /// One binding as the inventory lists it: the driver's declaration, under the binding it is
 /// served as, and what the store keeps for it.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +42,76 @@ pub(crate) struct McpBindingRow {
     /// What the store keeps for the binding, the default where it has no row yet; `None` when the
     /// store did not answer.
     pub(crate) stored: Option<McpStoredBinding>,
+}
+
+/// Which binding each server name a session reports resolves to, per provider and project root:
+/// what the provider loads there by its own config, and for a session in no root, the provider's
+/// root-free bindings; a session's own set of tool servers is read by its status producer first.
+/// It also keeps the declarations each provider's own config made, which a session's set is
+/// composed from. It sits behind a lock taken only for a lookup or a replacement, never across an
+/// await, so a status producer reads it without waiting. Each read that replaces it is stamped
+/// before its driver read, so an older read that finishes later replaces nothing but, where it
+/// asked the accounts and no later read that asked them has replaced their bindings, those; a leg
+/// holding a report no name resolved waits on it and is handed each replacement; an opening waits
+/// on a provider's first fill before it composes a session's set from it.
+#[derive(Debug, Default)]
+pub struct McpAttributionTable {
+    roots: Mutex<McpAttributionRoots>,
+    next_read_stamp: AtomicU64,
+    waiting_legs: McpWaitingLegs,
+    fills: Notify,
+}
+
+/// How a provider's first fill of the table ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpFirstFill {
+    /// A read replaced the provider's declarations.
+    Filled,
+    /// The fill's read of the provider failed and no read has replaced its declarations since.
+    Failed,
+}
+
+/// A leg holding reports whose names resolved to no binding, handed each replacement of the table
+/// to resolve them again.
+pub(crate) trait McpUnresolvedReports: Send + Sync {
+    /// Resolves the held reports against the table again, applying each that resolves now.
+    fn resolve_again(&self);
+}
+
+// The legs waiting on the table's next replacement, each held weakly so a retired leg goes.
+#[derive(Default)]
+struct McpWaitingLegs(Mutex<Vec<Weak<dyn McpUnresolvedReports>>>);
+
+/// The table's bindings, per provider, root and server name.
+#[derive(Debug, Default)]
+struct McpAttributionRoots {
+    /// What the provider loads at each root by its own config, as its last inventory read said.
+    provider_loaded:
+        HashMap<ProviderId, HashMap<PlacedPath, HashMap<McpServerName, McpServerBindingRef>>>,
+    /// The provider's bindings in no project root (managed, user, plugin and connector), from its
+    /// own and its accounts' declared bindings, which a session in no root loads.
+    root_free: HashMap<ProviderId, HashMap<McpServerName, McpServerBindingRef>>,
+    /// The declarations each provider's own config made at the newest read that replaced them.
+    config_declarations: HashMap<ProviderId, Vec<McpServerDeclaration>>,
+    /// The bindings each provider's accounts declared at the newest read that asked them.
+    account_declared: HashMap<ProviderId, Vec<McpServerBindingRef>>,
+    /// The stamp of the newest read that replaced each provider's bindings.
+    applied_stamps: HashMap<ProviderId, u64>,
+    /// The stamp of the newest read that asked each provider's accounts and replaced their
+    /// bindings.
+    applied_account_stamps: HashMap<ProviderId, u64>,
+    /// The providers whose fill's read failed before any read replaced their declarations.
+    failed_first_fills: HashSet<ProviderId>,
+}
+
+/// Whether a reading asked the provider's accounts, which decides where the table takes the
+/// accounts' bindings from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum McpAccountsAsked {
+    /// The reading's own account servers replace the accounts' bindings.
+    Asked,
+    /// The reading asked no account, so the accounts' bindings the last asking read left stand.
+    NotAsked,
 }
 
 impl McpBindingRow {
@@ -138,29 +217,6 @@ pub(crate) fn resolve_declared_rows(
     rows
 }
 
-// Whether a declaration's own `enabled` is off, as the user entry of an emulated `local` binding is
-// written.
-fn is_off_by_default(config: &McpServerConfigView) -> bool {
-    match config {
-        McpServerConfigView::Stdio { enabled, .. }
-        | McpServerConfigView::Http { enabled, .. }
-        | McpServerConfigView::Sse { enabled, .. } => *enabled == Some(false),
-        McpServerConfigView::Ws { .. } => false,
-    }
-}
-
-fn is_local_of(
-    binding: &McpServerBindingRef,
-    provider: &ProviderId,
-    server_name: &McpServerName,
-) -> bool {
-    matches!(
-        binding,
-        McpServerBindingRef::Local { provider: local_provider, server_name: local_name, .. }
-            if local_provider == provider && local_name == server_name
-    )
-}
-
 /// An attached project's root as a driver's read takes it: its path, and the WSL 2 distribution
 /// it is in, none on Windows itself or outside Windows. Fails with the path's [`TextError`] when
 /// the stored root is empty, holds a NUL or passes the path cap.
@@ -172,105 +228,6 @@ pub(crate) fn attached_root_path(root: &AttachedProjectRoot) -> Result<PlacedPat
 /// attached one. Fails with the path's [`TextError`] as that read fails.
 pub(crate) fn detached_root_path(root: &DetachedProjectRoot) -> Result<PlacedPath, TextError> {
     placed_root_path(&root.canonical_root, root.place.as_ref())
-}
-
-// A project root at `canonical_root`, in `place`, as a driver's read takes it.
-fn placed_root_path(canonical_root: &Path, place: Option<&Place>) -> Result<PlacedPath, TextError> {
-    Ok(PlacedPath {
-        path: FilesystemPath::new(canonical_root.to_string_lossy().into_owned())?,
-        place: match place {
-            Some(Place::Wsl(place)) => Some(place.clone()),
-            Some(Place::Windows(_)) | None => None,
-        },
-    })
-}
-
-/// The scopes a session in no project root loads its servers from, in the order a name two of them
-/// declare resolves: an administrator's first, as both providers rank it above the person's.
-const ROOT_FREE_SCOPES: [McpBindingScope; 4] = [
-    McpBindingScope::Managed,
-    McpBindingScope::User,
-    McpBindingScope::Plugin,
-    McpBindingScope::Connector,
-];
-
-/// Which binding each server name a session reports resolves to, per provider and project root:
-/// what the provider loads there by its own config, and for a session in no root, the provider's
-/// root-free bindings; a session's own set of tool servers is read by its status producer first.
-/// It also keeps the declarations each provider's own config made, which a session's set is
-/// composed from. It sits behind a lock taken only for a lookup or a replacement, never across an
-/// await, so a status producer reads it without waiting. Each read that replaces it is stamped
-/// before its driver read, so an older read that finishes later replaces nothing but, where it
-/// asked the accounts and no later read that asked them has replaced their bindings, those; a leg
-/// holding a report no name resolved waits on it and is handed each replacement; an opening waits
-/// on a provider's first fill before it composes a session's set from it.
-#[derive(Debug, Default)]
-pub struct McpAttributionTable {
-    roots: Mutex<McpAttributionRoots>,
-    next_read_stamp: AtomicU64,
-    waiting_legs: McpWaitingLegs,
-    fills: Notify,
-}
-
-/// How a provider's first fill of the table ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum McpFirstFill {
-    /// A read replaced the provider's declarations.
-    Filled,
-    /// The fill's read of the provider failed and no read has replaced its declarations since.
-    Failed,
-}
-
-/// A leg holding reports whose names resolved to no binding, handed each replacement of the table
-/// to resolve them again.
-pub(crate) trait McpUnresolvedReports: Send + Sync {
-    /// Resolves the held reports against the table again, applying each that resolves now.
-    fn resolve_again(&self);
-}
-
-// The legs waiting on the table's next replacement, each held weakly so a retired leg goes.
-#[derive(Default)]
-struct McpWaitingLegs(Mutex<Vec<Weak<dyn McpUnresolvedReports>>>);
-
-impl fmt::Debug for McpWaitingLegs {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("McpWaitingLegs")
-            .field("count", &lock(&self.0).len())
-            .finish()
-    }
-}
-
-/// The table's bindings, per provider, root and server name.
-#[derive(Debug, Default)]
-struct McpAttributionRoots {
-    /// What the provider loads at each root by its own config, as its last inventory read said.
-    provider_loaded:
-        HashMap<ProviderId, HashMap<PlacedPath, HashMap<McpServerName, McpServerBindingRef>>>,
-    /// The provider's bindings in no project root (managed, user, plugin and connector), from its
-    /// own and its accounts' declared bindings, which a session in no root loads.
-    root_free: HashMap<ProviderId, HashMap<McpServerName, McpServerBindingRef>>,
-    /// The declarations each provider's own config made at the newest read that replaced them.
-    config_declarations: HashMap<ProviderId, Vec<McpServerDeclaration>>,
-    /// The bindings each provider's accounts declared at the newest read that asked them.
-    account_declared: HashMap<ProviderId, Vec<McpServerBindingRef>>,
-    /// The stamp of the newest read that replaced each provider's bindings.
-    applied_stamps: HashMap<ProviderId, u64>,
-    /// The stamp of the newest read that asked each provider's accounts and replaced their
-    /// bindings.
-    applied_account_stamps: HashMap<ProviderId, u64>,
-    /// The providers whose fill's read failed before any read replaced their declarations.
-    failed_first_fills: HashSet<ProviderId>,
-}
-
-/// Whether a reading asked the provider's accounts, which decides where the table takes the
-/// accounts' bindings from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum McpAccountsAsked {
-    /// The reading's own account servers replace the accounts' bindings.
-    Asked,
-    /// The reading asked no account, so the accounts' bindings the last asking read left stand.
-    NotAsked,
 }
 
 impl McpAttributionTable {
@@ -423,6 +380,49 @@ impl McpAttributionTable {
             None => roots.root_free.get(provider)?.get(server_name),
         }
         .cloned()
+    }
+}
+
+// A project root at `canonical_root`, in `place`, as a driver's read takes it.
+fn placed_root_path(canonical_root: &Path, place: Option<&Place>) -> Result<PlacedPath, TextError> {
+    Ok(PlacedPath {
+        path: FilesystemPath::new(canonical_root.to_string_lossy().into_owned())?,
+        place: match place {
+            Some(Place::Wsl(place)) => Some(place.clone()),
+            Some(Place::Windows(_)) | None => None,
+        },
+    })
+}
+
+// Whether a declaration's own `enabled` is off, as the user entry of an emulated `local` binding is
+// written.
+fn is_off_by_default(config: &McpServerConfigView) -> bool {
+    match config {
+        McpServerConfigView::Stdio { enabled, .. }
+        | McpServerConfigView::Http { enabled, .. }
+        | McpServerConfigView::Sse { enabled, .. } => *enabled == Some(false),
+        McpServerConfigView::Ws { .. } => false,
+    }
+}
+
+fn is_local_of(
+    binding: &McpServerBindingRef,
+    provider: &ProviderId,
+    server_name: &McpServerName,
+) -> bool {
+    matches!(
+        binding,
+        McpServerBindingRef::Local { provider: local_provider, server_name: local_name, .. }
+            if local_provider == provider && local_name == server_name
+    )
+}
+
+impl fmt::Debug for McpWaitingLegs {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("McpWaitingLegs")
+            .field("count", &lock(&self.0).len())
+            .finish()
     }
 }
 

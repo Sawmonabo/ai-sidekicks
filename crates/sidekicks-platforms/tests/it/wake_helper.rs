@@ -32,58 +32,6 @@ struct ScriptedPowerEvents {
     held: Vec<i64>,
 }
 
-impl PowerEvents for ScriptedPowerEvents {
-    fn schedule_wake(&mut self, wake_at: i64) -> Result<(), i32> {
-        self.calls
-            .borrow_mut()
-            .push(PowerEventCall::Schedule(wake_at));
-        Ok(())
-    }
-
-    fn cancel_wake(&mut self, wake_at: i64) -> Result<(), i32> {
-        self.calls
-            .borrow_mut()
-            .push(PowerEventCall::Cancel(wake_at));
-        Ok(())
-    }
-
-    fn booked_wakes(&self) -> Vec<i64> {
-        self.held.clone()
-    }
-}
-
-fn now() -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(NOW)
-}
-
-fn ahead(seconds: i64) -> i64 {
-    i64::try_from(NOW).expect("now fits") + seconds
-}
-
-// Sends `request` over a real socket from this process and returns the helper's reply line, the
-// helper taking `console_user` as the user at the Mac's screen.
-fn send_over_socket(
-    request: &str,
-    console_user: Option<u32>,
-    bookings: &mut WakeBookings<ScriptedPowerEvents>,
-) -> String {
-    let folder = tempfile::tempdir().expect("a scratch folder is made");
-    let socket_path = folder.path().join("wake.sock");
-    let listener = UnixListener::bind(&socket_path).expect("the socket binds");
-    let mut client = UnixStream::connect(&socket_path).expect("the client connects");
-    client
-        .write_all(request.as_bytes())
-        .expect("the request is sent");
-    let (server, _) = listener.accept().expect("the helper accepts");
-    answer_wake_connection(&server, console_user, bookings, now()).expect("the helper answers");
-    drop(server);
-    let mut reply = String::new();
-    client
-        .read_to_string(&mut reply)
-        .expect("the reply is read");
-    reply
-}
-
 // Fails when the helper admits a process whose user, read from the socket, is not the user at the
 // Mac's screen. Mutation: drop the `getpeereid` comparison in `answer_wake_connection`.
 #[test]
@@ -210,38 +158,6 @@ fn the_system_wake_queue_lists_a_booked_wake_back_at_its_second() {
     assert!(!events.booked_wakes().contains(&wake_at));
 }
 
-// Whole seconds since 1970, `seconds` past the clock's now.
-fn ahead_of_the_clock(seconds: i64) -> i64 {
-    let since_1970 = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .expect("the clock is past 1970")
-        .as_secs();
-    i64::try_from(since_1970).expect("now fits") + seconds
-}
-
-// Sends one request line to the installed helper's socket and returns its reply line.
-fn send_to_installed_helper(request: &str) -> String {
-    let mut helper = UnixStream::connect(sidekicks_platforms::WAKE_HELPER_SOCKET_PATH)
-        .expect("the installed helper answers on its socket");
-    helper
-        .write_all(request.as_bytes())
-        .expect("the request is sent");
-    let mut reply = String::new();
-    helper
-        .read_to_string(&mut reply)
-        .expect("the reply is read");
-    reply
-}
-
-// The wakes the system has booked, as `pmset` lists them.
-fn read_booked_wakes() -> String {
-    let output = std::process::Command::new("/usr/bin/pmset")
-        .args(["-g", "sched"])
-        .output()
-        .expect("pmset runs");
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
 // Fails when the installed helper's booking does not reach the system's power-event queue under
 // the app's identifier, or its cancel does not remove it with the date it booked. Needs the helper
 // installed, which takes an administrator prompt.
@@ -305,4 +221,88 @@ async fn the_wake_helper_installs_and_uninstalls_behind_one_prompt() {
         helper.status().expect("the status reads"),
         sidekicks_platforms::WakeHelperStatus::Missing
     );
+}
+
+impl PowerEvents for ScriptedPowerEvents {
+    fn schedule_wake(&mut self, wake_at: i64) -> Result<(), i32> {
+        self.calls
+            .borrow_mut()
+            .push(PowerEventCall::Schedule(wake_at));
+        Ok(())
+    }
+
+    fn cancel_wake(&mut self, wake_at: i64) -> Result<(), i32> {
+        self.calls
+            .borrow_mut()
+            .push(PowerEventCall::Cancel(wake_at));
+        Ok(())
+    }
+
+    fn booked_wakes(&self) -> Vec<i64> {
+        self.held.clone()
+    }
+}
+
+fn now() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(NOW)
+}
+
+fn ahead(seconds: i64) -> i64 {
+    i64::try_from(NOW).expect("now fits") + seconds
+}
+
+// Sends `request` over a real socket from this process and returns the helper's reply line, the
+// helper taking `console_user` as the user at the Mac's screen.
+fn send_over_socket(
+    request: &str,
+    console_user: Option<u32>,
+    bookings: &mut WakeBookings<ScriptedPowerEvents>,
+) -> String {
+    let folder = tempfile::tempdir().expect("a scratch folder is made");
+    let socket_path = folder.path().join("wake.sock");
+    let listener = UnixListener::bind(&socket_path).expect("the socket binds");
+    let mut client = UnixStream::connect(&socket_path).expect("the client connects");
+    client
+        .write_all(request.as_bytes())
+        .expect("the request is sent");
+    let (server, _) = listener.accept().expect("the helper accepts");
+    answer_wake_connection(&server, console_user, bookings, now()).expect("the helper answers");
+    drop(server);
+    let mut reply = String::new();
+    client
+        .read_to_string(&mut reply)
+        .expect("the reply is read");
+    reply
+}
+
+// Whole seconds since 1970, `seconds` past the clock's now.
+fn ahead_of_the_clock(seconds: i64) -> i64 {
+    let since_1970 = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("the clock is past 1970")
+        .as_secs();
+    i64::try_from(since_1970).expect("now fits") + seconds
+}
+
+// Sends one request line to the installed helper's socket and returns its reply line.
+fn send_to_installed_helper(request: &str) -> String {
+    let mut helper = UnixStream::connect(sidekicks_platforms::WAKE_HELPER_SOCKET_PATH)
+        .expect("the installed helper answers on its socket");
+    helper
+        .write_all(request.as_bytes())
+        .expect("the request is sent");
+    let mut reply = String::new();
+    helper
+        .read_to_string(&mut reply)
+        .expect("the reply is read");
+    reply
+}
+
+// The wakes the system has booked, as `pmset` lists them.
+fn read_booked_wakes() -> String {
+    let output = std::process::Command::new("/usr/bin/pmset")
+        .args(["-g", "sched"])
+        .output()
+        .expect("pmset runs");
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }

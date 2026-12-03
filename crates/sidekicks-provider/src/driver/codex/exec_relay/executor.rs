@@ -13,13 +13,6 @@
 //! can wait on it, the answer to a client's request where the relay keeps something for it, and
 //! what each connection is owed at the executor's end kept until the relay settles it.
 
-mod connection_ids;
-mod connection_queue;
-mod detached;
-mod missing_watches;
-mod policy_requests;
-mod routing;
-
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,10 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::connection_ids::{ConnectionIds, IdMint, UNKNOWN_ID};
 use self::connection_queue::ConnectionQueue;
-#[cfg(test)]
-pub(super) use self::connection_queue::QUEUE_STALL_BOUND;
 use self::detached::DetachedConnections;
-pub(super) use self::detached::{ConnectionHold, DETACHED_CONNECTION_HOLD};
 use self::missing_watches::MissingWatches;
 use self::policy_requests::{PolicyRequests, deny_answer};
 use crate::driver::codex::exec_relay::executor_end::{
@@ -57,6 +47,17 @@ use crate::driver::codex::exec_relay::methods::{
     RelayIdKind,
 };
 use crate::driver::codex::session::errors::CodexError;
+
+mod connection_ids;
+mod connection_queue;
+mod detached;
+mod missing_watches;
+mod policy_requests;
+mod routing;
+
+#[cfg(test)]
+pub(super) use self::connection_queue::QUEUE_STALL_BOUND;
+pub(super) use self::detached::{ConnectionHold, DETACHED_CONNECTION_HOLD};
 
 /// What opens the id of every request the relay sends itself, so its answer is told apart from an
 /// answer to the client's own requests.
@@ -121,19 +122,6 @@ struct ClientRequest {
     method: ClientMethod,
     relay_id: Option<String>,
     streams: bool,
-}
-
-impl ClientRequest {
-    // Whether the request is kept past its connection's forget: a file open, whose answer closes
-    // the handle no one holds, and a process start, whose answer ends the process no one owns.
-    // Nothing joins them once the connection is forgotten, and each goes at its answer or at the
-    // executor's end, so what is kept is at most the starts and opens in flight at the forget.
-    fn outlives_its_connection(&self) -> bool {
-        matches!(
-            self.method,
-            ClientMethod::FileOpen | ClientMethod::ProcessStart
-        )
-    }
 }
 
 /// What a connection's detach leaves: the hold of the session it opened, for its resume, or, for
@@ -320,12 +308,6 @@ impl CodexExecutor {
         Some(connection)
     }
 
-    /// How many connections are attached, which a test reads.
-    #[cfg(test)]
-    pub(super) fn connection_count(&self) -> usize {
-        lock(&self.clients).len()
-    }
-
     /// Lets the connection `connection` go, closing its queue, denying every policy ask it had
     /// not answered and closing its open files on the executor; a file still opening is closed at
     /// its open's answer. A connection that opened a session keeps its processes under the hold
@@ -354,13 +336,6 @@ impl CodexExecutor {
             .map(|handle| self.compose_file_close(&handle));
         self.send_own_lines(denies.chain(closes).collect());
         detached
-    }
-
-    // Forgets the requests in flight of `connection`, which went away, but those that outlive it.
-    fn forget_requests_of(&self, connection: RelayConnectionId) {
-        lock(&self.client_requests).retain(|_relay_id, request| {
-            request.connection != connection || request.outlives_its_connection()
-        });
     }
 
     /// Whether the connection `connection`'s answer under `id` to one of the executor's requests
@@ -457,15 +432,6 @@ impl CodexExecutor {
             },
         );
         Ok((relayed, is_minted))
-    }
-
-    // The table of `kind`'s ids.
-    fn ids_of(&self, kind: RelayIdKind) -> &Mutex<ConnectionIds> {
-        match kind {
-            RelayIdKind::Process => &self.process_ids,
-            RelayIdKind::FileHandle => &self.file_handles,
-            RelayIdKind::HttpRequest => &self.http_requests,
-        }
     }
 
     /// Hands each attached connection what the executor's end owes it, under its own ids: an
@@ -599,6 +565,34 @@ impl CodexExecutor {
         }
     }
 
+    /// The `process/terminate` of the process the relay runs under `relay_id`, under a relay
+    /// request id no one waits on, whose answer is dropped.
+    pub(super) fn compose_process_terminate(&self, relay_id: &str) -> String {
+        self.compose_own_request(PROCESS_TERMINATE_METHOD, &json!({ "processId": relay_id }))
+    }
+
+    /// How many connections are attached, which a test reads.
+    #[cfg(test)]
+    pub(super) fn connection_count(&self) -> usize {
+        lock(&self.clients).len()
+    }
+
+    // Forgets the requests in flight of `connection`, which went away, but those that outlive it.
+    fn forget_requests_of(&self, connection: RelayConnectionId) {
+        lock(&self.client_requests).retain(|_relay_id, request| {
+            request.connection != connection || request.outlives_its_connection()
+        });
+    }
+
+    // The table of `kind`'s ids.
+    fn ids_of(&self, kind: RelayIdKind) -> &Mutex<ConnectionIds> {
+        match kind {
+            RelayIdKind::Process => &self.process_ids,
+            RelayIdKind::FileHandle => &self.file_handles,
+            RelayIdKind::HttpRequest => &self.http_requests,
+        }
+    }
+
     // A new id for a request of the relay's own.
     fn next_relay_request_id(&self) -> String {
         format!(
@@ -611,12 +605,6 @@ impl CodexExecutor {
     // dropped; a close cannot fail and runs on the executor's control lane, so none is awaited.
     fn compose_file_close(&self, handle: &str) -> String {
         self.compose_own_request(FS_CLOSE_METHOD, &json!({ "handleId": handle }))
-    }
-
-    /// The `process/terminate` of the process the relay runs under `relay_id`, under a relay
-    /// request id no one waits on, whose answer is dropped.
-    pub(super) fn compose_process_terminate(&self, relay_id: &str) -> String {
-        self.compose_own_request(PROCESS_TERMINATE_METHOD, &json!({ "processId": relay_id }))
     }
 
     // The relay's own request of `method` with `params` under a relay request id no one waits on.
@@ -680,6 +668,19 @@ impl CodexExecutor {
         }
         lock(&self.file_handles).clear();
         lock(&self.policy_requests).clear();
+    }
+}
+
+impl ClientRequest {
+    // Whether the request is kept past its connection's forget: a file open, whose answer closes
+    // the handle no one holds, and a process start, whose answer ends the process no one owns.
+    // Nothing joins them once the connection is forgotten, and each goes at its answer or at the
+    // executor's end, so what is kept is at most the starts and opens in flight at the forget.
+    fn outlives_its_connection(&self) -> bool {
+        matches!(
+            self.method,
+            ClientMethod::FileOpen | ClientMethod::ProcessStart
+        )
     }
 }
 

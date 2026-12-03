@@ -85,8 +85,6 @@ use crate::trust_envelope::{
 
 mod list;
 pub(crate) mod preparation;
-#[cfg(test)]
-mod tests;
 
 /// The statements the service's reads keep prepared on each read connection: a session's live
 /// workspace, the attached mount, the managed folder hold, the attached roots, the mount's live
@@ -209,33 +207,6 @@ pub enum WorkspaceServiceError {
     /// The folder a workspace is written into could not be resolved (a permission refusal).
     #[error("the folder a workspace is written into could not be resolved")]
     Folder(#[source] io::Error),
-}
-
-impl From<WorkspaceRefusal> for WorkspaceServiceError {
-    fn from(refusal: WorkspaceRefusal) -> Self {
-        Self::Refused(refusal.into())
-    }
-}
-
-impl From<RepoRefusal> for WorkspaceServiceError {
-    fn from(refusal: RepoRefusal) -> Self {
-        Self::Refused(refusal.into())
-    }
-}
-
-impl From<WorkspaceServiceError> for HandlerError {
-    /// A refusal is answered with its code; every other failure is a fault.
-    fn from(error: WorkspaceServiceError) -> Self {
-        match error {
-            WorkspaceServiceError::Refused(refusal) => Self::Refused(refusal),
-            fault @ (WorkspaceServiceError::Invariant(_)
-            | WorkspaceServiceError::Read(_)
-            | WorkspaceServiceError::Row(_)
-            | WorkspaceServiceError::HealthProjection(_)
-            | WorkspaceServiceError::Append(_)
-            | WorkspaceServiceError::Folder(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
 }
 
 /// What the workspace service is built from.
@@ -792,6 +763,33 @@ impl WorkspaceService {
     }
 }
 
+impl From<WorkspaceRefusal> for WorkspaceServiceError {
+    fn from(refusal: WorkspaceRefusal) -> Self {
+        Self::Refused(refusal.into())
+    }
+}
+
+impl From<RepoRefusal> for WorkspaceServiceError {
+    fn from(refusal: RepoRefusal) -> Self {
+        Self::Refused(refusal.into())
+    }
+}
+
+impl From<WorkspaceServiceError> for HandlerError {
+    /// A refusal is answered with its code; every other failure is a fault.
+    fn from(error: WorkspaceServiceError) -> Self {
+        match error {
+            WorkspaceServiceError::Refused(refusal) => Self::Refused(refusal),
+            fault @ (WorkspaceServiceError::Invariant(_)
+            | WorkspaceServiceError::Read(_)
+            | WorkspaceServiceError::Row(_)
+            | WorkspaceServiceError::HealthProjection(_)
+            | WorkspaceServiceError::Append(_)
+            | WorkspaceServiceError::Folder(_)) => Self::Internal(Box::new(fault)),
+        }
+    }
+}
+
 /// The linkage of an event whose one prelude statement writes its row.
 pub(crate) fn prelude(statement: WriteStatement) -> SessionEventLinkage {
     SessionEventLinkage {
@@ -872,3 +870,6 @@ pub(crate) fn read_paths(
 pub(crate) fn wire_path(path: &Path) -> Result<FilesystemPath, TextError> {
     FilesystemPath::new(path.to_string_lossy().into_owned())
 }
+
+#[cfg(test)]
+mod tests;

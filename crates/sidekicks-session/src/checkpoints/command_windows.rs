@@ -5,9 +5,6 @@
 //! content before the command under the session's newest checkpoint. A window it could not capture
 //! closes uncovered, and one a stop left open closes uncovered at the next start.
 
-mod close;
-pub mod versions;
-
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -59,6 +56,12 @@ use crate::checkpoints::store::{
     newest_checkpoint, open_command_window_statement, open_windows,
 };
 use crate::run::checkout::{RunCheckout, read_run_checkout};
+
+mod close;
+pub mod versions;
+
+#[cfg(test)]
+pub(crate) mod test_fixture;
 
 /// The statements the command windows prepare on a pooled connection: the run's checkout, the
 /// session's working folder, its newest checkpoint, the paths a checkpoint records, the session's
@@ -746,8 +749,5 @@ fn push_taken_shadow(
 fn capture_failed(failure: WindowFailure) -> CommandWindowOpenError {
     CommandWindowOpenError::CaptureFailed(Box::new(failure))
 }
-
-#[cfg(test)]
-pub(crate) mod test_fixture;
 #[cfg(test)]
 mod tests;

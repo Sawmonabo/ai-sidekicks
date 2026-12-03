@@ -3,12 +3,6 @@
 //! its session is kept; a message's words, and a plan message's, ride its payload beside its
 //! `user.message.sent` row.
 
-pub mod plan_message;
-pub mod send_now;
-pub mod summary;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_items;
-
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
@@ -48,6 +42,231 @@ use sidekicks_store::database::stored_column::{
 use crate::agent_tree::store::read_child_handle;
 use crate::directory::lookups::ENDED_SESSION_STATES_SQL;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
+
+pub mod plan_message;
+pub mod send_now;
+pub mod summary;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_items;
+
+/// The columns every read of an item selects, in the order `record_of` reads them.
+pub const COLUMNS: &str = "id, session_id, state, not_delivered_reason, payload, \
+    target_run_id, child_handle, position, client_idempotency_key, created_at, updated_at, \
+    send_now_id, not_delivered_words";
+
+/// The columns `COLUMNS` names; a read's own column follows them.
+pub const COLUMN_COUNT: usize = 13;
+
+/// An item's order within its queue: by place, and an edit's superseded item after its
+/// replacement.
+pub const QUEUE_ORDER: &str = "ORDER BY position, created_at DESC, id";
+
+// Changes no row when the send's key was already spent in the session, so the write that carries
+// it is refused and nothing saved is replaced; an item with no key never conflicts. Only a
+// person's send, a review and a plan message reach here, so the queue is the lead's.
+static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO queue_items
+    (id, session_id, state, payload, target_run_id, device_id, child_handle, position,
+     client_idempotency_key, created_at, updated_at)
+  VALUES (@id, @session_id, '{}', @payload, @target_run_id, @device_id, NULL,
+    COALESCE(
+      (SELECT position FROM queue_items WHERE id = @replaces_id),
+      (SELECT MAX(position) + 1 FROM queue_items
+        WHERE session_id = @session_id AND child_handle IS NULL),
+      0),
+    @client_idempotency_key, @now, @now)
+  ON CONFLICT (session_id, client_idempotency_key) DO NOTHING",
+        <&'static str>::from(QueueItemState::Queued)
+    )
+});
+
+static LEAVE_QUEUED_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE queue_items
+    SET state = @to, not_delivered_reason = @reason, not_delivered_words = @words,
+      updated_at = @now
+  WHERE id = @id AND state = '{}'",
+        <&'static str>::from(QueueItemState::Queued)
+    )
+});
+
+// A message read not delivered that the agent took after all.
+static ADMIT_UNDELIVERED_SQL: LazyLock<String> =
+    LazyLock::new(|| leave_not_delivered_sql(QueueItemState::Admitted));
+
+// A message read not delivered that a retry sends again.
+static SUPERSEDE_UNDELIVERED_SQL: LazyLock<String> =
+    LazyLock::new(|| leave_not_delivered_sql(QueueItemState::Superseded));
+
+// A message read not delivered and withdrawn once what it carried out ended.
+static CANCEL_UNDELIVERED_SQL: LazyLock<String> =
+    LazyLock::new(|| leave_not_delivered_sql(QueueItemState::Canceled));
+
+static RETARGET_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE queue_items SET target_run_id = @run_id, updated_at = @now
+  WHERE id = @id AND state = '{}'",
+        <&'static str>::from(QueueItemState::Queued)
+    )
+});
+
+static PLACE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE queue_items SET position = @position, updated_at = @now
+  WHERE id = @id AND state = '{}'",
+        <&'static str>::from(QueueItemState::Queued)
+    )
+});
+
+static RUN_LIVE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM runs WHERE run_id = @run_id AND state NOT IN ({})",
+        *RUN_TERMINAL_STATES_SQL
+    )
+});
+
+// Matches the session while it takes messages: neither closed nor being purged.
+static SESSION_TAKES_MESSAGES_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM sessions WHERE id = @session_id AND state NOT IN ({})",
+        *ENDED_SESSION_STATES_SQL
+    )
+});
+
+// Matches the session's lead runs that have not ended; a send that starts one expects none.
+static LIVE_LEAD_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM runs
+  WHERE session_id = @session_id AND {}
+    AND state NOT IN ({})",
+        compose_lead_run_predicate("runs"),
+        *RUN_TERMINAL_STATES_SQL
+    )
+});
+
+// The sessions with a lead message waiting for a run that ended or has not started.
+static SESSIONS_WITH_UNSTARTED_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT DISTINCT queue_items.session_id
+  FROM queue_items JOIN runs ON runs.run_id = queue_items.target_run_id
+  WHERE queue_items.state = '{}' AND queue_items.child_handle IS NULL
+    AND runs.state IN ('{}', {})",
+        <&'static str>::from(QueueItemState::Queued),
+        <&'static str>::from(RunState::Queued),
+        *RUN_TERMINAL_STATES_SQL
+    )
+});
+
+// The session's current lead run, whatever its state: its newest but those whose start failed. Run
+// ids are minted in time order.
+static CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT run_id, state FROM runs
+  WHERE session_id = ? AND {} AND {}
+  ORDER BY run_id DESC LIMIT 1",
+        compose_lead_run_predicate("runs"),
+        compose_current_lead_run_predicate("runs")
+    )
+});
+
+// No lead run of the session of the `runs` row is newer and counts as current.
+static NO_NEWER_CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM runs AS newer
+      WHERE newer.session_id = runs.session_id AND {}
+        AND newer.run_id > runs.run_id AND {})",
+        compose_lead_run_predicate("newer"),
+        compose_current_lead_run_predicate("newer")
+    )
+});
+
+// The interrupted lead run a send continues, while it is its session's current lead run.
+static CURRENT_INTERRUPTED_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM runs
+  WHERE run_id = @run_id AND state = '{}' AND {}
+    AND {}",
+        <&'static str>::from(RunState::Interrupted),
+        compose_lead_run_predicate("runs"),
+        *NO_NEWER_CURRENT_LEAD_RUN_SQL
+    )
+});
+
+// A lead message waiting for the session's current lead run while it rests interrupted, which the
+// run's continue takes as the session's next turn.
+static CONTINUE_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM queue_items JOIN runs ON runs.run_id = queue_items.target_run_id
+  WHERE queue_items.session_id = @session_id AND queue_items.child_handle IS NULL
+    AND queue_items.state = '{}' AND runs.state = '{}'
+    AND {}
+    AND {}
+  LIMIT 1",
+        <&'static str>::from(QueueItemState::Queued),
+        <&'static str>::from(RunState::Interrupted),
+        compose_lead_run_predicate("runs"),
+        *NO_NEWER_CURRENT_LEAD_RUN_SQL
+    )
+});
+
+// Points the lead messages waiting for the session's interrupted lead runs at the run that takes
+// over from them; their places, and so their order, stay as they are.
+static TAKE_OVER_INTERRUPTED_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE queue_items
+    SET target_run_id = @run_id, updated_at = @now
+  WHERE session_id = @session_id AND child_handle IS NULL AND state = '{}'
+    AND target_run_id IN (SELECT run_id FROM runs
+      WHERE session_id = @session_id AND {}
+        AND state = '{}')",
+        <&'static str>::from(QueueItemState::Queued),
+        compose_lead_run_predicate("runs"),
+        <&'static str>::from(RunState::Interrupted)
+    )
+});
+
+// The session's newest lead run that has not ended.
+static LIVE_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT run_id FROM runs
+  WHERE session_id = ? AND {}
+    AND state NOT IN ({})
+  ORDER BY run_id DESC LIMIT 1",
+        compose_lead_run_predicate("runs"),
+        *RUN_TERMINAL_STATES_SQL
+    )
+});
+
+static SELECT_BY_ID_SQL: LazyLock<String> =
+    LazyLock::new(|| format!("SELECT {COLUMNS} FROM queue_items WHERE id = ?"));
+
+static SELECT_BY_KEY_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!("SELECT {COLUMNS} FROM queue_items WHERE session_id = ? AND client_idempotency_key = ?")
+});
+
+static SELECT_QUEUE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {COLUMNS} FROM queue_items
+  WHERE session_id = @session_id AND child_handle IS @child_handle
+    AND (state = @state OR (@state IS NULL AND state IN ({})))
+  {QUEUE_ORDER}",
+        sql_list_of(
+            [QueueItemState::Queued, QueueItemState::NotDelivered].map(<&'static str>::from)
+        )
+    )
+});
+
+/// The queued messages that target one run, bound to its id at the one `?`, in queue order; a
+/// write that must find none uses it as its guard.
+pub(crate) static SELECT_WAITING_FOR_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {COLUMNS} FROM queue_items
+  WHERE target_run_id = ? AND state = '{}'
+  {QUEUE_ORDER}",
+        <&'static str>::from(QueueItemState::Queued)
+    )
+});
 
 /// What a queued item carries, as its payload stores it under its `kind`: a person's message, a
 /// review of the session's changes, or a message the daemon sends for a plan's verdict; a review
@@ -229,255 +448,6 @@ pub struct CurrentLeadRun {
     /// Its state.
     pub state: RunState,
 }
-
-/// The columns every read of an item selects, in the order `record_of` reads them.
-pub const COLUMNS: &str = "id, session_id, state, not_delivered_reason, payload, \
-    target_run_id, child_handle, position, client_idempotency_key, created_at, updated_at, \
-    send_now_id, not_delivered_words";
-
-/// The columns `COLUMNS` names; a read's own column follows them.
-pub const COLUMN_COUNT: usize = 13;
-
-/// An item's order within its queue: by place, and an edit's superseded item after its
-/// replacement.
-pub const QUEUE_ORDER: &str = "ORDER BY position, created_at DESC, id";
-
-// Changes no row when the send's key was already spent in the session, so the write that carries
-// it is refused and nothing saved is replaced; an item with no key never conflicts. Only a
-// person's send, a review and a plan message reach here, so the queue is the lead's.
-static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "INSERT INTO queue_items
-    (id, session_id, state, payload, target_run_id, device_id, child_handle, position,
-     client_idempotency_key, created_at, updated_at)
-  VALUES (@id, @session_id, '{}', @payload, @target_run_id, @device_id, NULL,
-    COALESCE(
-      (SELECT position FROM queue_items WHERE id = @replaces_id),
-      (SELECT MAX(position) + 1 FROM queue_items
-        WHERE session_id = @session_id AND child_handle IS NULL),
-      0),
-    @client_idempotency_key, @now, @now)
-  ON CONFLICT (session_id, client_idempotency_key) DO NOTHING",
-        <&'static str>::from(QueueItemState::Queued)
-    )
-});
-
-static LEAVE_QUEUED_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "UPDATE queue_items
-    SET state = @to, not_delivered_reason = @reason, not_delivered_words = @words,
-      updated_at = @now
-  WHERE id = @id AND state = '{}'",
-        <&'static str>::from(QueueItemState::Queued)
-    )
-});
-
-// A message read not delivered that the agent took after all.
-static ADMIT_UNDELIVERED_SQL: LazyLock<String> =
-    LazyLock::new(|| leave_not_delivered_sql(QueueItemState::Admitted));
-
-// A message read not delivered that a retry sends again.
-static SUPERSEDE_UNDELIVERED_SQL: LazyLock<String> =
-    LazyLock::new(|| leave_not_delivered_sql(QueueItemState::Superseded));
-
-// A message read not delivered and withdrawn once what it carried out ended.
-static CANCEL_UNDELIVERED_SQL: LazyLock<String> =
-    LazyLock::new(|| leave_not_delivered_sql(QueueItemState::Canceled));
-
-static RETARGET_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "UPDATE queue_items SET target_run_id = @run_id, updated_at = @now
-  WHERE id = @id AND state = '{}'",
-        <&'static str>::from(QueueItemState::Queued)
-    )
-});
-
-static PLACE_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "UPDATE queue_items SET position = @position, updated_at = @now
-  WHERE id = @id AND state = '{}'",
-        <&'static str>::from(QueueItemState::Queued)
-    )
-});
-
-// Moves an item read not delivered to `to`, clearing its reason.
-fn leave_not_delivered_sql(to: QueueItemState) -> String {
-    format!(
-        "UPDATE queue_items
-    SET state = '{}', not_delivered_reason = NULL, not_delivered_words = NULL, updated_at = @now
-  WHERE id = @id AND state = '{}'",
-        <&'static str>::from(to),
-        <&'static str>::from(QueueItemState::NotDelivered)
-    )
-}
-
-static RUN_LIVE_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM runs WHERE run_id = @run_id AND state NOT IN ({})",
-        *RUN_TERMINAL_STATES_SQL
-    )
-});
-
-// Matches the session while it takes messages: neither closed nor being purged.
-static SESSION_TAKES_MESSAGES_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM sessions WHERE id = @session_id AND state NOT IN ({})",
-        *ENDED_SESSION_STATES_SQL
-    )
-});
-
-// The condition that the run `alias` names is a lead run: no run started it.
-fn compose_lead_run_predicate(alias: &str) -> String {
-    format!("{alias}.parent_run_id IS NULL")
-}
-
-// Matches the session's lead runs that have not ended; a send that starts one expects none.
-static LIVE_LEAD_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM runs
-  WHERE session_id = @session_id AND {}
-    AND state NOT IN ({})",
-        compose_lead_run_predicate("runs"),
-        *RUN_TERMINAL_STATES_SQL
-    )
-});
-
-// The sessions with a lead message waiting for a run that ended or has not started.
-static SESSIONS_WITH_UNSTARTED_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT DISTINCT queue_items.session_id
-  FROM queue_items JOIN runs ON runs.run_id = queue_items.target_run_id
-  WHERE queue_items.state = '{}' AND queue_items.child_handle IS NULL
-    AND runs.state IN ('{}', {})",
-        <&'static str>::from(QueueItemState::Queued),
-        <&'static str>::from(RunState::Queued),
-        *RUN_TERMINAL_STATES_SQL
-    )
-});
-
-// The condition that the lead run `alias` names counts as its session's current one: any but one
-// whose start failed before it ever ran, such as the run of a turn a provider started itself that
-// failed to open, which never stood in for the run before it.
-fn compose_current_lead_run_predicate(alias: &str) -> String {
-    format!(
-        "({alias}.state <> '{}'
-    OR EXISTS (SELECT 1 FROM session_events
-      WHERE session_events.session_id = {alias}.session_id AND session_events.type = '{}'
-        AND session_events.run_id = {alias}.run_id))",
-        <&'static str>::from(RunState::Failed),
-        SessionEventType::AgentRunRunning.as_str()
-    )
-}
-
-// The session's current lead run, whatever its state: its newest but those whose start failed. Run
-// ids are minted in time order.
-static CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT run_id, state FROM runs
-  WHERE session_id = ? AND {} AND {}
-  ORDER BY run_id DESC LIMIT 1",
-        compose_lead_run_predicate("runs"),
-        compose_current_lead_run_predicate("runs")
-    )
-});
-
-// No lead run of the session of the `runs` row is newer and counts as current.
-static NO_NEWER_CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "NOT EXISTS (SELECT 1 FROM runs AS newer
-      WHERE newer.session_id = runs.session_id AND {}
-        AND newer.run_id > runs.run_id AND {})",
-        compose_lead_run_predicate("newer"),
-        compose_current_lead_run_predicate("newer")
-    )
-});
-
-// The interrupted lead run a send continues, while it is its session's current lead run.
-static CURRENT_INTERRUPTED_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM runs
-  WHERE run_id = @run_id AND state = '{}' AND {}
-    AND {}",
-        <&'static str>::from(RunState::Interrupted),
-        compose_lead_run_predicate("runs"),
-        *NO_NEWER_CURRENT_LEAD_RUN_SQL
-    )
-});
-
-// A lead message waiting for the session's current lead run while it rests interrupted, which the
-// run's continue takes as the session's next turn.
-static CONTINUE_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM queue_items JOIN runs ON runs.run_id = queue_items.target_run_id
-  WHERE queue_items.session_id = @session_id AND queue_items.child_handle IS NULL
-    AND queue_items.state = '{}' AND runs.state = '{}'
-    AND {}
-    AND {}
-  LIMIT 1",
-        <&'static str>::from(QueueItemState::Queued),
-        <&'static str>::from(RunState::Interrupted),
-        compose_lead_run_predicate("runs"),
-        *NO_NEWER_CURRENT_LEAD_RUN_SQL
-    )
-});
-
-// Points the lead messages waiting for the session's interrupted lead runs at the run that takes
-// over from them; their places, and so their order, stay as they are.
-static TAKE_OVER_INTERRUPTED_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "UPDATE queue_items
-    SET target_run_id = @run_id, updated_at = @now
-  WHERE session_id = @session_id AND child_handle IS NULL AND state = '{}'
-    AND target_run_id IN (SELECT run_id FROM runs
-      WHERE session_id = @session_id AND {}
-        AND state = '{}')",
-        <&'static str>::from(QueueItemState::Queued),
-        compose_lead_run_predicate("runs"),
-        <&'static str>::from(RunState::Interrupted)
-    )
-});
-
-// The session's newest lead run that has not ended.
-static LIVE_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT run_id FROM runs
-  WHERE session_id = ? AND {}
-    AND state NOT IN ({})
-  ORDER BY run_id DESC LIMIT 1",
-        compose_lead_run_predicate("runs"),
-        *RUN_TERMINAL_STATES_SQL
-    )
-});
-
-static SELECT_BY_ID_SQL: LazyLock<String> =
-    LazyLock::new(|| format!("SELECT {COLUMNS} FROM queue_items WHERE id = ?"));
-
-static SELECT_BY_KEY_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!("SELECT {COLUMNS} FROM queue_items WHERE session_id = ? AND client_idempotency_key = ?")
-});
-
-static SELECT_QUEUE_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT {COLUMNS} FROM queue_items
-  WHERE session_id = @session_id AND child_handle IS @child_handle
-    AND (state = @state OR (@state IS NULL AND state IN ({})))
-  {QUEUE_ORDER}",
-        sql_list_of(
-            [QueueItemState::Queued, QueueItemState::NotDelivered].map(<&'static str>::from)
-        )
-    )
-});
-
-/// The queued messages that target one run, bound to its id at the one `?`, in queue order; a
-/// write that must find none uses it as its guard.
-pub(crate) static SELECT_WAITING_FOR_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT {COLUMNS} FROM queue_items
-  WHERE target_run_id = ? AND state = '{}'
-  {QUEUE_ORDER}",
-        <&'static str>::from(QueueItemState::Queued)
-    )
-});
 
 /// The statement that inserts `item` as `queued`; refused when its key was already spent.
 pub fn insert_queue_item_statement(item: &NewQueueItem) -> WriteStatement {
@@ -859,4 +829,33 @@ fn session_statement(
         )]),
         expected_row_count: Some(expected_row_count),
     }
+}
+// The condition that the lead run `alias` names counts as its session's current one: any but one
+// whose start failed before it ever ran, such as the run of a turn a provider started itself that
+// failed to open, which never stood in for the run before it.
+fn compose_current_lead_run_predicate(alias: &str) -> String {
+    format!(
+        "({alias}.state <> '{}'
+    OR EXISTS (SELECT 1 FROM session_events
+      WHERE session_events.session_id = {alias}.session_id AND session_events.type = '{}'
+        AND session_events.run_id = {alias}.run_id))",
+        <&'static str>::from(RunState::Failed),
+        SessionEventType::AgentRunRunning.as_str()
+    )
+}
+
+// The condition that the run `alias` names is a lead run: no run started it.
+fn compose_lead_run_predicate(alias: &str) -> String {
+    format!("{alias}.parent_run_id IS NULL")
+}
+
+// Moves an item read not delivered to `to`, clearing its reason.
+fn leave_not_delivered_sql(to: QueueItemState) -> String {
+    format!(
+        "UPDATE queue_items
+    SET state = '{}', not_delivered_reason = NULL, not_delivered_words = NULL, updated_at = @now
+  WHERE id = @id AND state = '{}'",
+        <&'static str>::from(to),
+        <&'static str>::from(QueueItemState::NotDelivered)
+    )
 }

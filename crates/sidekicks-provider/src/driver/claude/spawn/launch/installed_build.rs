@@ -64,6 +64,11 @@ use crate::spawned_version::{
     resolve_provider_executable, to_binding_version_carriers,
 };
 
+// Each capability probe sent on a process that keeps nothing, its reply in the wire's own shape.
+struct ClaudeProbeExchange<'a> {
+    channel: &'a dyn ClaudeProcessChannel,
+}
+
 /// A session's process brought up, with what it declared and the build that runs it.
 pub(crate) struct ClaudeStartedSession {
     /// The process.
@@ -583,11 +588,6 @@ async fn read_version_text(channel: &dyn ClaudeProcessChannel) -> Result<String,
         ReportedVersionReading::UnreadableReply(text) if !text.is_empty() => text,
         ReportedVersionReading::UnreadableReply(_) => reply.to_string(),
     })
-}
-
-// Each capability probe sent on a process that keeps nothing, its reply in the wire's own shape.
-struct ClaudeProbeExchange<'a> {
-    channel: &'a dyn ClaudeProcessChannel,
 }
 
 impl CapabilityProbeExchange for ClaudeProbeExchange<'_> {

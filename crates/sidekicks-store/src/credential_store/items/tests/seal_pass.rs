@@ -22,6 +22,17 @@ use crate::credential_store::os::TestStoreAccess;
 use crate::credential_store::seal::{TestSeal, TestSealAnswer};
 use crate::credential_store::service::KeychainService;
 
+// How a case's pass is refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PassRefusal {
+    // systemd's credential service refuses the item's seal.
+    ItemSeal,
+    // The file cannot be read once the probe passes.
+    FileRead,
+    // The items' seals come back weaker than the probe's.
+    Weaker,
+}
+
 /// A pass sealing a plain file keeps running once its caller stops waiting, and a later call waits
 /// for it and is served from the sealed file, one pass having run.
 /// Mutation: run the pass inside the call's time, so each call drops it and starts it over.
@@ -120,17 +131,6 @@ async fn a_seal_with_no_answer_ends_the_pass_and_lets_the_file_go() {
         read_text(&folder.path().join(RECORD)).as_deref(),
         Some(NO_SEAL_SERVICE)
     );
-}
-
-// How a case's pass is refused.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PassRefusal {
-    // systemd's credential service refuses the item's seal.
-    ItemSeal,
-    // The file cannot be read once the probe passes.
-    FileRead,
-    // The items' seals come back weaker than the probe's.
-    Weaker,
 }
 
 /// A pass the service or the file refuses, or that comes back weaker, starts no other this run: at

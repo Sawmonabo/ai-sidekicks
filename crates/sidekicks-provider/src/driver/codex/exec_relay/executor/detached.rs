@@ -38,16 +38,6 @@ pub(in crate::driver::codex::exec_relay) struct InitializeRefusal {
     pub(in crate::driver::codex::exec_relay) message: String,
 }
 
-impl InitializeRefusal {
-    /// The refusal of a request the executor cannot take, under `message`.
-    pub(super) fn invalid(message: String) -> Self {
-        Self {
-            code: i64::from(JsonRpcErrorCode::InvalidRequest.code()),
-            message,
-        }
-    }
-}
-
 /// One dropped connection's hold, told apart from a later hold of the same session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::driver::codex::exec_relay) struct ConnectionHold {
@@ -69,6 +59,15 @@ pub(super) struct DetachedConnections {
     sessions: HashMap<String, ConnectionSession>,
     session_of: HashMap<RelayConnectionId, String>,
     holds: u64,
+}
+
+/// A connection's `initialize` the relay took: the answer's result, naming the session it opened
+/// or resumed, and the live processes of the holds a fresh open ended, by their relay ids.
+pub(in crate::driver::codex::exec_relay) struct InitializedConnection {
+    /// The result the connection's `initialize` is answered with.
+    pub(in crate::driver::codex::exec_relay) result: Value,
+    /// The processes the ended holds kept.
+    pub(in crate::driver::codex::exec_relay) released_processes: Vec<String>,
 }
 
 impl DetachedConnections {
@@ -175,13 +174,14 @@ impl DetachedConnections {
     }
 }
 
-/// A connection's `initialize` the relay took: the answer's result, naming the session it opened
-/// or resumed, and the live processes of the holds a fresh open ended, by their relay ids.
-pub(in crate::driver::codex::exec_relay) struct InitializedConnection {
-    /// The result the connection's `initialize` is answered with.
-    pub(in crate::driver::codex::exec_relay) result: Value,
-    /// The processes the ended holds kept.
-    pub(in crate::driver::codex::exec_relay) released_processes: Vec<String>,
+impl InitializeRefusal {
+    /// The refusal of a request the executor cannot take, under `message`.
+    pub(super) fn invalid(message: String) -> Self {
+        Self {
+            code: i64::from(JsonRpcErrorCode::InvalidRequest.code()),
+            message,
+        }
+    }
 }
 
 impl CodexExecutor {

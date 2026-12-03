@@ -5,9 +5,8 @@
 
 use std::collections::HashSet;
 
-use sidekicks_contracts::free_form_string::FilesystemPath;
-
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 
 use crate::driver::claude::event_normalizer::ClaudeSubagentLifecycleSignal;
@@ -81,38 +80,6 @@ pub(crate) struct ClaudeInitializeDeclaration {
     pub(crate) commands: Vec<String>,
     /// The agents the process offers, in its order, each with its description.
     pub(crate) agents: Vec<ProviderAgent>,
-}
-
-impl ClaudeInitializeDeclaration {
-    /// The offered model `model` names: compared lowercase, with a window suffix such as `-1m`
-    /// read as `[1m]` and never dropped, first against each `value`, then against each full id.
-    pub(crate) fn offered_model(&self, model: &str) -> Option<&ClaudeOfferedModel> {
-        let model = canonical_model_id(model);
-        self.models
-            .iter()
-            .find(|offered| canonical_model_id(&offered.value) == model)
-            .or_else(|| {
-                self.models.iter().find(|offered| {
-                    offered
-                        .resolved_model
-                        .as_deref()
-                        .is_some_and(|resolved| canonical_model_id(resolved) == model)
-                })
-            })
-    }
-}
-
-// `model` trimmed and lowercased, a window suffix such as `-1m` spelled `[1m]` as Claude Code's
-// own ids spell it.
-fn canonical_model_id(model: &str) -> String {
-    let model = model.trim().to_lowercase();
-    let window = model
-        .rsplit_once('-')
-        .filter(|(_, suffix)| suffix.strip_suffix('m').is_some_and(is_digits));
-    match window {
-        Some((base, suffix)) => format!("{base}[{suffix}]"),
-        None => model,
-    }
 }
 
 /// One frame's cumulative token readings; the driver differences them, the reader never does.
@@ -211,4 +178,35 @@ pub(crate) struct ClaudeInboundFrameObservation {
     /// A `result`'s spend per model since the process's previous result; `None` on a `result`
     /// carrying no figures and on any other frame, while an empty list states nothing spent.
     pub(crate) model_costs: Option<Vec<ClaudeModelCost>>,
+}
+impl ClaudeInitializeDeclaration {
+    /// The offered model `model` names: compared lowercase, with a window suffix such as `-1m`
+    /// read as `[1m]` and never dropped, first against each `value`, then against each full id.
+    pub(crate) fn offered_model(&self, model: &str) -> Option<&ClaudeOfferedModel> {
+        let model = canonical_model_id(model);
+        self.models
+            .iter()
+            .find(|offered| canonical_model_id(&offered.value) == model)
+            .or_else(|| {
+                self.models.iter().find(|offered| {
+                    offered
+                        .resolved_model
+                        .as_deref()
+                        .is_some_and(|resolved| canonical_model_id(resolved) == model)
+                })
+            })
+    }
+}
+
+// `model` trimmed and lowercased, a window suffix such as `-1m` spelled `[1m]` as Claude Code's
+// own ids spell it.
+fn canonical_model_id(model: &str) -> String {
+    let model = model.trim().to_lowercase();
+    let window = model
+        .rsplit_once('-')
+        .filter(|(_, suffix)| suffix.strip_suffix('m').is_some_and(is_digits));
+    match window {
+        Some((base, suffix)) => format!("{base}[{suffix}]"),
+        None => model,
+    }
 }

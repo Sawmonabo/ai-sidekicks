@@ -50,6 +50,50 @@ pub struct DpopKey {
     thumbprint: String,
 }
 
+/// An authorization server's whole answer to a signed request, its body read to the end.
+pub struct AuthorizationServerResponse {
+    /// The response's status.
+    pub status: StatusCode,
+    /// The response's headers.
+    pub headers: HeaderMap,
+    /// The response's body, at most 1 MiB.
+    pub body: Bytes,
+}
+
+/// Why a signed request to an authorization server got no response.
+#[derive(Debug, thiserror::Error)]
+pub enum DpopSendError {
+    /// The request's proof could not be made.
+    #[error("the request's DPoP proof could not be made")]
+    Proof(#[from] DpopProofError),
+    /// The request failed on the network, or its body could not be read; the error holds no
+    /// address, whose query may carry a credential.
+    #[error("the request to the authorization server failed")]
+    Http(#[source] reqwest::Error),
+    /// The response's body is past the bound.
+    #[error("the authorization server's response body is past {max_bytes} bytes")]
+    BodyTooLarge {
+        /// The bound, in bytes.
+        max_bytes: usize,
+    },
+}
+
+/// Why kept bytes are no `DPoP` key: they are not a P-256 scalar.
+#[derive(Debug, thiserror::Error)]
+#[error("the kept DPoP key is not a P-256 scalar")]
+pub struct DpopKeyError(#[source] p256::ecdsa::Error);
+
+/// Why a proof could not be made.
+#[derive(Debug, thiserror::Error)]
+pub enum DpopProofError {
+    /// The system clock reads before 1970, so the proof's `iat` cannot be written.
+    #[error("the system clock reads before 1970, so a DPoP proof's time cannot be written")]
+    Clock(#[from] SystemTimeError),
+    /// The system gave no random bytes for the proof's `jti`.
+    #[error("the system gave no random bytes for a DPoP proof's id")]
+    Random(#[from] getrandom::Error),
+}
+
 impl DpopKey {
     /// A fresh key from the system's secure random source.
     pub fn generate() -> Self {
@@ -91,22 +135,6 @@ impl DpopKey {
             thumbprint: public_key.jwk_thumbprint(),
         }
     }
-}
-
-/// Why kept bytes are no `DPoP` key: they are not a P-256 scalar.
-#[derive(Debug, thiserror::Error)]
-#[error("the kept DPoP key is not a P-256 scalar")]
-pub struct DpopKeyError(#[source] p256::ecdsa::Error);
-
-/// Why a proof could not be made.
-#[derive(Debug, thiserror::Error)]
-pub enum DpopProofError {
-    /// The system clock reads before 1970, so the proof's `iat` cannot be written.
-    #[error("the system clock reads before 1970, so a DPoP proof's time cannot be written")]
-    Clock(#[from] SystemTimeError),
-    /// The system gave no random bytes for the proof's `jti`.
-    #[error("the system gave no random bytes for a DPoP proof's id")]
-    Random(#[from] getrandom::Error),
 }
 
 /// The proof for one request of `method` to `target`, signed with `key`: `htu` is `target` with
@@ -151,41 +179,6 @@ pub fn make_proof(
         "{signed}.{}",
         URL_SAFE_NO_PAD.encode(signature.to_bytes())
     ))
-}
-
-/// An authorization server's whole answer to a signed request, its body read to the end.
-pub struct AuthorizationServerResponse {
-    /// The response's status.
-    pub status: StatusCode,
-    /// The response's headers.
-    pub headers: HeaderMap,
-    /// The response's body, at most 1 MiB.
-    pub body: Bytes,
-}
-
-/// Why a signed request to an authorization server got no response.
-#[derive(Debug, thiserror::Error)]
-pub enum DpopSendError {
-    /// The request's proof could not be made.
-    #[error("the request's DPoP proof could not be made")]
-    Proof(#[from] DpopProofError),
-    /// The request failed on the network, or its body could not be read; the error holds no
-    /// address, whose query may carry a credential.
-    #[error("the request to the authorization server failed")]
-    Http(#[source] reqwest::Error),
-    /// The response's body is past the bound.
-    #[error("the authorization server's response body is past {max_bytes} bytes")]
-    BodyTooLarge {
-        /// The bound, in bytes.
-        max_bytes: usize,
-    },
-}
-
-impl From<reqwest::Error> for DpopSendError {
-    /// The network failure with its address dropped.
-    fn from(error: reqwest::Error) -> Self {
-        Self::Http(error.without_url())
-    }
 }
 
 /// Sends a request of `method` to `target` over `http` with a proof signed by `key` and bound to
@@ -244,6 +237,13 @@ pub(crate) async fn read_response(
         headers,
         body: Bytes::from(body),
     })
+}
+
+impl From<reqwest::Error> for DpopSendError {
+    /// The network failure with its address dropped.
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
 }
 
 // Whether `response` is a 400 whose JSON body's `error` is `use_dpop_nonce` (RFC 9449 §8).

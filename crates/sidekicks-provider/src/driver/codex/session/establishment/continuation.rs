@@ -518,6 +518,36 @@ pub(super) fn answer_continued_runs(
     }
 }
 
+/// `run`'s cut turns: each of its open turns Codex knows by id the service's end cut, listed
+/// interrupted with no end time, which a cold load gives a turn that was running, or not listed.
+/// A turn listed running, finished, failed, or stopped with its end time answers none.
+pub(super) fn read_cut_turns(
+    run: &LiveRunResume,
+    listed_turns: &[CodexListedTurn],
+) -> Option<CutTurns> {
+    let mut cut = CutTurns {
+        turn_numbers: Vec::new(),
+        root_turn_id: None,
+    };
+    for turn in &run.open_turns {
+        let Some(turn_id) = turn.provider_turn_id.as_ref().map(ProviderTurnId::as_str) else {
+            continue;
+        };
+        cut.root_turn_id = match listed_turns.iter().find(|listed| listed.id == turn_id) {
+            Some(listed) => {
+                let state = read_codex_listed_turn(&listed.turn);
+                if state.status != Some(CodexTurnStatus::Interrupted) || state.has_completed_at {
+                    return None;
+                }
+                state.root_turn_id
+            }
+            None => None,
+        };
+        cut.turn_numbers.push(turn.turn_number);
+    }
+    (!cut.turn_numbers.is_empty()).then_some(cut)
+}
+
 // Codex's continuation words, followed by the person's answers where `held_run_continue` is set.
 fn compose_continuation_words(held_run_continue: Option<&HeldRunContinue>) -> String {
     held_run_continue.map_or_else(
@@ -573,36 +603,6 @@ fn find_cut_turns(
         return None;
     }
     read_cut_turns(run, listed_turns)
-}
-
-/// `run`'s cut turns: each of its open turns Codex knows by id the service's end cut, listed
-/// interrupted with no end time, which a cold load gives a turn that was running, or not listed.
-/// A turn listed running, finished, failed, or stopped with its end time answers none.
-pub(super) fn read_cut_turns(
-    run: &LiveRunResume,
-    listed_turns: &[CodexListedTurn],
-) -> Option<CutTurns> {
-    let mut cut = CutTurns {
-        turn_numbers: Vec::new(),
-        root_turn_id: None,
-    };
-    for turn in &run.open_turns {
-        let Some(turn_id) = turn.provider_turn_id.as_ref().map(ProviderTurnId::as_str) else {
-            continue;
-        };
-        cut.root_turn_id = match listed_turns.iter().find(|listed| listed.id == turn_id) {
-            Some(listed) => {
-                let state = read_codex_listed_turn(&listed.turn);
-                if state.status != Some(CodexTurnStatus::Interrupted) || state.has_completed_at {
-                    return None;
-                }
-                state.root_turn_id
-            }
-            None => None,
-        };
-        cut.turn_numbers.push(turn.turn_number);
-    }
-    (!cut.turn_numbers.is_empty()).then_some(cut)
 }
 
 // The turn Codex continued `run`'s `cut` turns in: the resume's newest turn, where it is none of

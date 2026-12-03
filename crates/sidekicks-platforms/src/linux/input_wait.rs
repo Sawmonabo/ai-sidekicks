@@ -63,6 +63,41 @@ const EVENT_DESCRIPTOR_TARGETS: [&str; 4] = [
 // Names the weaker reading in the service log once, the first time Yama refuses the reads.
 static WEAKER_READING_NOTED: Once = Once::new();
 
+// What one process of the group shows.
+struct ProcessReading {
+    process_id: u32,
+    threads: Vec<ThreadReading>,
+    // Whether the kernel refused its descriptors, so its threads' calls cannot be read either.
+    is_refused: bool,
+    // The descriptors open for reading on the terminal.
+    terminal_reads: Vec<i32>,
+    // The epoll sets, whose `fdinfo` lists what they wait on.
+    epoll_sets: Vec<i32>,
+    // Whether a socket, inotify or fanotify descriptor is open, a read of which sleeps where the
+    // line discipline's does.
+    holds_other_wait_source: bool,
+    // Whether a pipe or FIFO is open for reading, or an eventfd, timerfd, signalfd or pidfd is
+    // open, which a `select` or `poll` may wait on instead; read only where wait channels are.
+    holds_select_source: bool,
+}
+
+// One thread of a process.
+struct ThreadReading {
+    thread_id: u32,
+    // The state letter of its `stat`.
+    state: char,
+}
+
+// Where one thread waits.
+enum ThreadWait {
+    OnTerminal,
+    // Where `select` and `poll` sleep, with the terminal the one source its process could wait on.
+    InSelect,
+    Elsewhere,
+    // The kernel refused the reads that tell.
+    Refused,
+}
+
 /// Whether the terminal's foreground group waits on `terminal`'s input, takes input, and has echo
 /// off, read from `/proc` with no program started, so the spawner goes unused; a process or thread
 /// that ends during the reads is left out. Fails with the system's error when `/proc` refuses a
@@ -76,8 +111,8 @@ pub async fn read_input_wait(
     // of the group running or stopped, and a thread blocked in `read`, `readv` or `pread64` on the
     // terminal, in a `splice` reading the terminal, in an epoll wait on its input, or in
     // `select`, `pselect6`, `poll` or `ppoll` with the terminal in its read set. Where Yama refuses
-    // those reads, a thread sleeping where the line discipline or an epoll wait sleeps counts instead,
-    // and one sleeping where `select` and `poll` sleep with no other source to wait on is marked
+    // those reads, a thread sleeping where the line discipline or an epoll wait sleeps counts
+    // instead, and one sleeping where `select` and `poll` sleep with no other source is marked
     // as a `select` wait; a program whose descriptors or calls the daemon may not read, as `sudo`,
     // waits when the terminal is set as a password prompt and a member sleeps.
     let is_wait_channel_read = is_ptrace_admin_only()?;
@@ -153,39 +188,29 @@ pub async fn may_wait_for_input(spawner: &Spawner, terminal: &InputTerminal) -> 
     Ok(reading.is_waiting || reading.is_waiting_in_select)
 }
 
-// What one process of the group shows.
-struct ProcessReading {
-    process_id: u32,
-    threads: Vec<ThreadReading>,
-    // Whether the kernel refused its descriptors, so its threads' calls cannot be read either.
-    is_refused: bool,
-    // The descriptors open for reading on the terminal.
-    terminal_reads: Vec<i32>,
-    // The epoll sets, whose `fdinfo` lists what they wait on.
-    epoll_sets: Vec<i32>,
-    // Whether a socket, inotify or fanotify descriptor is open, a read of which sleeps where the
-    // line discipline's does.
-    holds_other_wait_source: bool,
-    // Whether a pipe or FIFO is open for reading, or an eventfd, timerfd, signalfd or pidfd is
-    // open, which a `select` or `poll` may wait on instead; read only where wait channels are.
-    holds_select_source: bool,
+// What a descriptor of a process leads to, among the kinds a wait on the terminal tells apart.
+enum DescriptorKind {
+    // The terminal: a character device of its device number, or `/dev/tty` in a process whose
+    // controlling terminal it is.
+    Terminal,
+    // A pipe or a FIFO.
+    Fifo,
+    // Anything else, or a descriptor closed since the listing.
+    Other,
 }
 
-// One thread of a process.
-struct ThreadReading {
-    thread_id: u32,
-    // The state letter of its `stat`.
-    state: char,
-}
-
-// Where one thread waits.
-enum ThreadWait {
-    OnTerminal,
-    // Where `select` and `poll` sleep, with the terminal the one source its process could wait on.
-    InSelect,
-    Elsewhere,
-    // The kernel refused the reads that tell.
-    Refused,
+// The kinds of system call a terminal's reader blocks in.
+enum SystemCall {
+    // `read`, `readv` or `pread64`, whose first argument is the descriptor.
+    Read,
+    // `splice`: the source descriptor first, with input and output waits distinguished by channel.
+    Splice,
+    // An epoll wait, whose first argument is the set's descriptor.
+    EpollWait,
+    // `select` or `pselect6`: the descriptor count, then the read set's address.
+    Select,
+    // `poll` or `ppoll`: the descriptors' address, then their count.
+    Poll,
 }
 
 // What `member` shows of its threads and descriptors, the sources a `select` may wait on only when
@@ -266,17 +291,6 @@ fn read_process(
         }
     }
     Ok(Some(process))
-}
-
-// What a descriptor of a process leads to, among the kinds a wait on the terminal tells apart.
-enum DescriptorKind {
-    // The terminal: a character device of its device number, or `/dev/tty` in a process whose
-    // controlling terminal it is.
-    Terminal,
-    // A pipe or a FIFO.
-    Fifo,
-    // Anything else, or a descriptor closed since the listing.
-    Other,
 }
 
 // The kind of the descriptor at `path`, open on `target`, of `member`.
@@ -396,20 +410,6 @@ fn thread_wait(
     } else {
         ThreadWait::Elsewhere
     })
-}
-
-// The kinds of system call a terminal's reader blocks in.
-enum SystemCall {
-    // `read`, `readv` or `pread64`, whose first argument is the descriptor.
-    Read,
-    // `splice`: the source descriptor first, with input and output waits distinguished by channel.
-    Splice,
-    // An epoll wait, whose first argument is the set's descriptor.
-    EpollWait,
-    // `select` or `pselect6`: the descriptor count, then the read set's address.
-    Select,
-    // `poll` or `ppoll`: the descriptors' address, then their count.
-    Poll,
 }
 
 // The kind of system call `number` is on this processor; `restart_syscall` and every other call
@@ -661,7 +661,8 @@ mod tests {
         let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts");
         let splice = |fill| {
             format!(
-                r#"exec python3 -c 'import fcntl, os; read_end, write_end = os.pipe(); {fill}print("ready", flush=True); os.splice(0, write_end, 4096)'"#
+                "exec python3 -c 'import fcntl, os; read_end, write_end = os.pipe(); \
+                 {fill}print(\"ready\", flush=True); os.splice(0, write_end, 4096)'"
             )
         };
         let empty_pipe = splice("");

@@ -23,6 +23,19 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 
+// The run's next sequence is counted inside the insert; the one writer runs it alone, and
+// `UNIQUE(workflow_run_id, sequence)` refuses a second row at the same place.
+const INSERT_GATE_RESOLUTION_SQL: &str = "INSERT INTO workflow_gate_resolutions (
+    id, workflow_run_id, sequence, node_id, gate_kind, approval_category, approval_request_id,
+    outcome, device_id, resolved_at, decision_context
+  ) VALUES (
+    @id, @workflow_run_id,
+    (SELECT COALESCE(MAX(sequence), 0) + 1 FROM workflow_gate_resolutions
+      WHERE workflow_run_id = @workflow_run_id),
+    @node_id, @gate_kind, @approval_category, @approval_request_id, @outcome, @device_id,
+    @resolved_at, @decision_context
+  )";
+
 /// One answer to a gate of a run, as the approval side hands it over: every member of its row but
 /// the sequence, which the row's statement counts.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,19 +88,6 @@ pub(crate) struct RunEventKeys {
     /// The version it pins.
     pub(crate) workflow_version_id: WorkflowVersionId,
 }
-
-// The run's next sequence is counted inside the insert; the one writer runs it alone, and
-// `UNIQUE(workflow_run_id, sequence)` refuses a second row at the same place.
-const INSERT_GATE_RESOLUTION_SQL: &str = "INSERT INTO workflow_gate_resolutions (
-    id, workflow_run_id, sequence, node_id, gate_kind, approval_category, approval_request_id,
-    outcome, device_id, resolved_at, decision_context
-  ) VALUES (
-    @id, @workflow_run_id,
-    (SELECT COALESCE(MAX(sequence), 0) + 1 FROM workflow_gate_resolutions
-      WHERE workflow_run_id = @workflow_run_id),
-    @node_id, @gate_kind, @approval_category, @approval_request_id, @outcome, @device_id,
-    @resolved_at, @decision_context
-  )";
 
 /// The statement that appends `answer`'s row as its run's next answer, counted from 1; it expects
 /// one row, and the row's check refuses an approval answer without its node or a chain's with one.

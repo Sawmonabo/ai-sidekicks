@@ -74,22 +74,6 @@ pub(crate) enum SessionGoalError {
     Wake(#[source] Box<dyn Error + Send + Sync>),
 }
 
-impl From<SessionGoalError> for HandlerError {
-    /// A refusal answers by its code and a driver's failure as the driver's own conversion does;
-    /// a failed read or wake is a fault inside the daemon.
-    fn from(error: SessionGoalError) -> Self {
-        match error {
-            SessionGoalError::Refused(refusal) => Self::Refused(refusal),
-            SessionGoalError::Driver(error) => error.into(),
-            fault @ (SessionGoalError::Read(_)
-            | SessionGoalError::Query(_)
-            | SessionGoalError::Lead(_)
-            | SessionGoalError::Leg(_)
-            | SessionGoalError::Wake(_)) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
 impl SessionGoals {
     /// Sets `request`'s goal on its agent and echoes it once the provider took it. Refused
     /// `session.notFound`, `agent.notFound`, `provider.capability.unsupported` for an agent other
@@ -187,6 +171,22 @@ impl SessionGoals {
                     .ok_or_else(|| agent_not_found(&agent_id).into())
             })
             .await
+    }
+}
+
+impl From<SessionGoalError> for HandlerError {
+    /// A refusal answers by its code and a driver's failure as the driver's own conversion does;
+    /// a failed read or wake is a fault inside the daemon.
+    fn from(error: SessionGoalError) -> Self {
+        match error {
+            SessionGoalError::Refused(refusal) => Self::Refused(refusal),
+            SessionGoalError::Driver(error) => error.into(),
+            fault @ (SessionGoalError::Read(_)
+            | SessionGoalError::Query(_)
+            | SessionGoalError::Lead(_)
+            | SessionGoalError::Leg(_)
+            | SessionGoalError::Wake(_)) => Self::Internal(Box::new(fault)),
+        }
     }
 }
 

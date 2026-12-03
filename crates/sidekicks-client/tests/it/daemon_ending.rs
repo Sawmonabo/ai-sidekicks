@@ -36,143 +36,6 @@ const KILL_GRACE: Duration = Duration::from_millis(300);
 /// How long the stop may take to cross the socket after the client noted its send.
 const TRANSIT_SLACK: Duration = Duration::from_millis(50);
 
-/// The process the stand-in daemon runs as: this test program, run again on the ignored test
-/// below, which only waits. Killed and reaped when dropped, whether the test passed or not.
-struct StandInProcess {
-    child: Child,
-}
-
-impl StandInProcess {
-    fn start() -> Self {
-        let program = std::env::current_exe().expect("the test program's path");
-        let child = Command::new(program)
-            .args([
-                "--exact",
-                "daemon_ending::a_daemon_process_that_never_exits",
-                "--ignored",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the stand-in process starts");
-        Self { child }
-    }
-
-    /// The process's identity as the daemon would report it.
-    fn identity(&self) -> Value {
-        let identity = sidekicks_platforms::process_identity(self.child.id())
-            .expect("the stand-in's identity reads")
-            .expect("the stand-in runs");
-        serde_json::to_value(identity).expect("an identity writes as JSON")
-    }
-
-    fn is_running(&mut self) -> bool {
-        self.child
-            .try_wait()
-            .expect("the stand-in's state reads")
-            .is_none()
-    }
-}
-
-impl Drop for StandInProcess {
-    fn drop(&mut self) {
-        // A stand-in the ending already ended cannot be killed again, and needs nothing more.
-        match self.child.kill().and_then(|()| self.child.wait()) {
-            Ok(_) | Err(_) => {}
-        }
-    }
-}
-
-#[test]
-#[ignore = "the process a stand-in daemon runs as, which the ending tests start"]
-fn a_daemon_process_that_never_exits() {
-    std::thread::sleep(Duration::from_secs(60));
-}
-
-/// One call of the ending: when, which process and with which grace.
-struct EndCall {
-    at: Instant,
-    process_id: u32,
-    grace: Duration,
-}
-
-/// The test's bounds, and the real ending of the daemon's process with each call recorded.
-fn recording_terms() -> (DaemonEndingTerms, Arc<Mutex<Vec<EndCall>>>) {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&calls);
-    let terms = DaemonEndingTerms {
-        flush_wait: PATIENCE,
-        drain_bound: DRAIN_BOUND,
-        kill_grace: KILL_GRACE,
-        end_process: Arc::new(move |process: &PinnedProcess, grace| {
-            lock(&recorded).push(EndCall {
-                at: Instant::now(),
-                process_id: process.id(),
-                grace,
-            });
-            process.stop_sparing_lasting_sessions(grace)
-        }),
-    };
-    (terms, calls)
-}
-
-/// A private run folder in a temporary folder, its token written.
-fn stand_in_run_folder(folder: &tempfile::TempDir) -> DaemonRunFolder {
-    let private = folder.path().join("run");
-    sidekicks_platforms::create_private_folder(&private).expect("the run folder is made private");
-    let run_folder = run_folder(&private, &private);
-    std::fs::write(&run_folder.token_path, TOKEN).expect("the token is written");
-    run_folder
-}
-
-fn start_stop(
-    run_folder: &DaemonRunFolder,
-    terms: &DaemonEndingTerms,
-) -> JoinHandle<Result<DaemonEnd, DaemonEndingError>> {
-    let endpoint = DaemonEndpoint::new(run_folder.clone());
-    let terms = terms.clone();
-    tokio::spawn(async move { end_daemon(endpoint, DaemonEndingVerb::Stop, &terms).await })
-}
-
-async fn ended(ending: JoinHandle<Result<DaemonEnd, DaemonEndingError>>) -> DaemonEnd {
-    tokio::time::timeout(PATIENCE, ending)
-        .await
-        .expect("the ending ends")
-        .expect("the ending task runs")
-        .expect("the ending succeeds")
-}
-
-/// Answers the status read with `status`, after checking it is the next call.
-async fn answer_status(daemon: &mut ScriptedDaemon<Stream>, status: Value) {
-    let request = daemon.next_message().await;
-    assert_eq!(request["method"], "daemon.status.read");
-    daemon.answer(&request["id"], status).await;
-}
-
-/// Serves a compatible daemon that names `identity`, flushes and takes the stop, never exiting;
-/// answers when the stop arrived.
-async fn take_stop(daemon: &mut ScriptedDaemon<Stream>, identity: Value) -> Instant {
-    daemon.answer_initialize_with_token(TOKEN).await;
-    answer_status(daemon, json!({ "processIdentity": identity })).await;
-    let flush = daemon.next_message().await;
-    assert_eq!(flush["method"], "daemon.flush");
-    daemon
-        .answer(&flush["id"], json!({ "flushed": true }))
-        .await;
-    let stop = daemon.next_message().await;
-    let stop_at = Instant::now();
-    assert_eq!(stop["method"], "daemon.stop");
-    daemon
-        .answer(&stop["id"], json!({ "accepted": true }))
-        .await;
-    stop_at
-}
-
-fn take_calls(calls: &Mutex<Vec<EndCall>>) -> Vec<EndCall> {
-    std::mem::take(&mut *lock(calls))
-}
-
 #[tokio::test]
 async fn a_daemon_that_takes_the_stop_and_stays_is_ended_after_the_drain_and_only_by_identity() {
     let folder = tempfile::tempdir().expect("a temporary folder");
@@ -311,18 +174,6 @@ async fn a_repairing_daemon_s_stop_ends_only_once_its_socket_stops_answering() {
     assert_eq!(end, DaemonEnd::StoppedWhileRepairing);
 }
 
-/// A `stopping` record naming `identity`, begun long before now.
-fn stopping_record(identity: &Value) -> String {
-    json!({
-        "stopping": {
-            "step": "searchIndex",
-            "stopStarted": "2026-11-03T23:00:00.000Z",
-            "process": identity,
-        }
-    })
-    .to_string()
-}
-
 // Fails when a `stopping` record outlives the process it names, which a reader would show as a
 // stop under way forever, or when the record of a process still running is removed.
 #[tokio::test]
@@ -360,4 +211,153 @@ async fn the_ending_removes_a_stopping_record_only_once_its_process_has_ended() 
         !run_folder.status_path.exists(),
         "the record of a process that has ended was kept"
     );
+}
+
+/// The process the stand-in daemon runs as: this test program, run again on the ignored test
+/// below, which only waits. Killed and reaped when dropped, whether the test passed or not.
+struct StandInProcess {
+    child: Child,
+}
+
+/// One call of the ending: when, which process and with which grace.
+struct EndCall {
+    at: Instant,
+    process_id: u32,
+    grace: Duration,
+}
+
+impl StandInProcess {
+    fn start() -> Self {
+        let program = std::env::current_exe().expect("the test program's path");
+        let child = Command::new(program)
+            .args([
+                "--exact",
+                "daemon_ending::a_daemon_process_that_never_exits",
+                "--ignored",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the stand-in process starts");
+        Self { child }
+    }
+
+    /// The process's identity as the daemon would report it.
+    fn identity(&self) -> Value {
+        let identity = sidekicks_platforms::process_identity(self.child.id())
+            .expect("the stand-in's identity reads")
+            .expect("the stand-in runs");
+        serde_json::to_value(identity).expect("an identity writes as JSON")
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.child
+            .try_wait()
+            .expect("the stand-in's state reads")
+            .is_none()
+    }
+}
+
+impl Drop for StandInProcess {
+    fn drop(&mut self) {
+        // A stand-in the ending already ended cannot be killed again, and needs nothing more.
+        match self.child.kill().and_then(|()| self.child.wait()) {
+            Ok(_) | Err(_) => {}
+        }
+    }
+}
+
+#[test]
+#[ignore = "the process a stand-in daemon runs as, which the ending tests start"]
+fn a_daemon_process_that_never_exits() {
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// The test's bounds, and the real ending of the daemon's process with each call recorded.
+fn recording_terms() -> (DaemonEndingTerms, Arc<Mutex<Vec<EndCall>>>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let terms = DaemonEndingTerms {
+        flush_wait: PATIENCE,
+        drain_bound: DRAIN_BOUND,
+        kill_grace: KILL_GRACE,
+        end_process: Arc::new(move |process: &PinnedProcess, grace| {
+            lock(&recorded).push(EndCall {
+                at: Instant::now(),
+                process_id: process.id(),
+                grace,
+            });
+            process.stop_sparing_lasting_sessions(grace)
+        }),
+    };
+    (terms, calls)
+}
+
+/// A private run folder in a temporary folder, its token written.
+fn stand_in_run_folder(folder: &tempfile::TempDir) -> DaemonRunFolder {
+    let private = folder.path().join("run");
+    sidekicks_platforms::create_private_folder(&private).expect("the run folder is made private");
+    let run_folder = run_folder(&private, &private);
+    std::fs::write(&run_folder.token_path, TOKEN).expect("the token is written");
+    run_folder
+}
+
+fn start_stop(
+    run_folder: &DaemonRunFolder,
+    terms: &DaemonEndingTerms,
+) -> JoinHandle<Result<DaemonEnd, DaemonEndingError>> {
+    let endpoint = DaemonEndpoint::new(run_folder.clone());
+    let terms = terms.clone();
+    tokio::spawn(async move { end_daemon(endpoint, DaemonEndingVerb::Stop, &terms).await })
+}
+
+async fn ended(ending: JoinHandle<Result<DaemonEnd, DaemonEndingError>>) -> DaemonEnd {
+    tokio::time::timeout(PATIENCE, ending)
+        .await
+        .expect("the ending ends")
+        .expect("the ending task runs")
+        .expect("the ending succeeds")
+}
+
+/// Answers the status read with `status`, after checking it is the next call.
+async fn answer_status(daemon: &mut ScriptedDaemon<Stream>, status: Value) {
+    let request = daemon.next_message().await;
+    assert_eq!(request["method"], "daemon.status.read");
+    daemon.answer(&request["id"], status).await;
+}
+
+/// Serves a compatible daemon that names `identity`, flushes and takes the stop, never exiting;
+/// answers when the stop arrived.
+async fn take_stop(daemon: &mut ScriptedDaemon<Stream>, identity: Value) -> Instant {
+    daemon.answer_initialize_with_token(TOKEN).await;
+    answer_status(daemon, json!({ "processIdentity": identity })).await;
+    let flush = daemon.next_message().await;
+    assert_eq!(flush["method"], "daemon.flush");
+    daemon
+        .answer(&flush["id"], json!({ "flushed": true }))
+        .await;
+    let stop = daemon.next_message().await;
+    let stop_at = Instant::now();
+    assert_eq!(stop["method"], "daemon.stop");
+    daemon
+        .answer(&stop["id"], json!({ "accepted": true }))
+        .await;
+    stop_at
+}
+
+fn take_calls(calls: &Mutex<Vec<EndCall>>) -> Vec<EndCall> {
+    std::mem::take(&mut *lock(calls))
+}
+
+/// A `stopping` record naming `identity`, begun long before now.
+fn stopping_record(identity: &Value) -> String {
+    json!({
+        "stopping": {
+            "step": "searchIndex",
+            "stopStarted": "2026-11-03T23:00:00.000Z",
+            "process": identity,
+        }
+    })
+    .to_string()
 }

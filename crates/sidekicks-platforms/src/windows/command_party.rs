@@ -54,6 +54,9 @@ const PARTY_EXIT_VARIABLE: &str = "SIDEKICKS_COMMAND_PARTY_EXIT_HANDLE";
 
 const STANDARD_HANDLES: [STD_HANDLE; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
 
+/// The protected terminal wrapper's single report to its bootstrap about the command's exit.
+pub(crate) struct CommandPartyExitReporter(File);
+
 /// The Windows account that must be able to verify the command party's process identity.
 pub fn command_party_monitor() -> io::Result<Option<OsString>> {
     read_user_sid_text().map(|sid| Some(OsString::from(sid)))
@@ -134,6 +137,55 @@ pub fn restart_with_secret(
             }
             error
         }
+    }
+}
+
+/// Claims the private exit writer when this wrapper has one, clearing its inheritance before
+/// any other program can start. Fails when the advertised pipe cannot be claimed.
+pub(crate) fn take_command_party_exit_reporter() -> io::Result<Option<CommandPartyExitReporter>> {
+    take_inherited_pipe(PARTY_EXIT_VARIABLE).map(|pipe| pipe.map(CommandPartyExitReporter))
+}
+
+/// Removes the variable naming an inherited anonymous pipe, reads its buffered key and closes it.
+/// Rejects missing, standard or non-inherited handles, and messages outside the bounded handoff.
+pub fn take_inherited_secret(variable: &str) -> io::Result<SecretBox<[u8]>> {
+    let mut reader = take_inherited_pipe(variable)?
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party secret named"))?;
+    let mut available = 0;
+    // SAFETY: no data buffer is requested. The call writes the live size variable.
+    if unsafe {
+        PeekNamedPipe(
+            reader.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            &raw mut available,
+            ptr::null_mut(),
+        )
+    } == FALSE
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let available = usize::try_from(available).expect("a u32 fits a usize");
+    if !(1..=SECRET_LIMIT).contains(&available) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid command party key length",
+        ));
+    }
+    let mut secret = SecretBox::new(vec![0_u8; available].into_boxed_slice());
+    // The bootstrap buffers the entire message and closes its writer before the child starts.
+    reader.read_exact(secret.expose_secret_mut())?;
+    Ok(secret)
+}
+
+impl CommandPartyExitReporter {
+    /// Reports the complete exit code, then closes the pipe. Fails with the write's error.
+    pub(crate) fn report(mut self, status: ExitStatus) -> io::Result<()> {
+        let code = status
+            .code()
+            .expect("a Windows exit always carries its code");
+        self.0.write_all(&code.cast_unsigned().to_le_bytes())
     }
 }
 
@@ -260,58 +312,6 @@ fn early_status(mut reader: File) -> io::Result<Option<ExitStatus>> {
         }
         Err(error) => Err(error),
     }
-}
-
-/// The protected terminal wrapper's single report to its bootstrap about the command's exit.
-pub(crate) struct CommandPartyExitReporter(File);
-
-impl CommandPartyExitReporter {
-    /// Reports the complete exit code, then closes the pipe. Fails with the write's error.
-    pub(crate) fn report(mut self, status: ExitStatus) -> io::Result<()> {
-        let code = status
-            .code()
-            .expect("a Windows exit always carries its code");
-        self.0.write_all(&code.cast_unsigned().to_le_bytes())
-    }
-}
-
-/// Claims the private exit writer when this wrapper has one, clearing its inheritance before
-/// any other program can start. Fails when the advertised pipe cannot be claimed.
-pub(crate) fn take_command_party_exit_reporter() -> io::Result<Option<CommandPartyExitReporter>> {
-    take_inherited_pipe(PARTY_EXIT_VARIABLE).map(|pipe| pipe.map(CommandPartyExitReporter))
-}
-
-/// Removes the variable naming an inherited anonymous pipe, reads its buffered key and closes it.
-/// Rejects missing, standard or non-inherited handles, and messages outside the bounded handoff.
-pub fn take_inherited_secret(variable: &str) -> io::Result<SecretBox<[u8]>> {
-    let mut reader = take_inherited_pipe(variable)?
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party secret named"))?;
-    let mut available = 0;
-    // SAFETY: no data buffer is requested. The call writes the live size variable.
-    if unsafe {
-        PeekNamedPipe(
-            reader.as_raw_handle(),
-            ptr::null_mut(),
-            0,
-            ptr::null_mut(),
-            &raw mut available,
-            ptr::null_mut(),
-        )
-    } == FALSE
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let available = usize::try_from(available).expect("a u32 fits a usize");
-    if !(1..=SECRET_LIMIT).contains(&available) {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "invalid command party key length",
-        ));
-    }
-    let mut secret = SecretBox::new(vec![0_u8; available].into_boxed_slice());
-    // The bootstrap buffers the entire message and closes its writer before the child starts.
-    reader.read_exact(secret.expose_secret_mut())?;
-    Ok(secret)
 }
 
 fn take_inherited_pipe(variable: &str) -> io::Result<Option<File>> {

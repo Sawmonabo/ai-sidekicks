@@ -45,14 +45,6 @@ pub(crate) struct CodexHeldThreadFrame {
     pub(crate) thread_id: String,
 }
 
-impl PartialEq for CodexHeldThreadFrame {
-    fn eq(&self, other: &Self) -> bool {
-        self.method == other.method
-            && self.params.get() == other.params.get()
-            && self.thread_id == other.thread_id
-    }
-}
-
 // A thread the service released and the session it was bound to.
 struct CodexReleasedThread {
     thread: String,
@@ -93,6 +85,15 @@ pub(crate) struct CodexServiceThreads {
     expiry: watch::Sender<Option<Instant>>,
     /// Bumped at every registration, so a reader waiting on a thread's owner wakes to look again.
     registrations: watch::Sender<u64>,
+}
+
+/// An open claim on one service's thread index, closed when dropped. Dropping the last open claim
+/// reports the frames held past the timeout; it locks the index, so it is never dropped while
+/// that lock is held.
+#[must_use = "the claim closes as soon as it is dropped"]
+pub(crate) struct ThreadClaim {
+    threads: Arc<Mutex<CodexServiceThreads>>,
+    report_unclaimed: UnclaimedThreadFrameReport,
 }
 
 impl CodexServiceThreads {
@@ -324,13 +325,12 @@ impl CodexServiceThreads {
     }
 }
 
-/// An open claim on one service's thread index, closed when dropped. Dropping the last open claim
-/// reports the frames held past the timeout; it locks the index, so it is never dropped while
-/// that lock is held.
-#[must_use = "the claim closes as soon as it is dropped"]
-pub(crate) struct ThreadClaim {
-    threads: Arc<Mutex<CodexServiceThreads>>,
-    report_unclaimed: UnclaimedThreadFrameReport,
+impl PartialEq for CodexHeldThreadFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.method == other.method
+            && self.params.get() == other.params.get()
+            && self.thread_id == other.thread_id
+    }
 }
 
 impl Drop for ThreadClaim {

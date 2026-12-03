@@ -25,68 +25,21 @@ use crate::kinds::{StepAdmissionNeed, uncoded_step_error};
 use crate::schema::schema_parts;
 use crate::secrets::redaction::RunRedaction;
 
-/// A dispatch over `database` of the agent kind, `test.step`, whose agent runs `runner` makes,
-/// with the receiving end of its report channel.
-fn agent_dispatch(
-    database: &TestDatabase,
-    runner: &Arc<ScriptedAgentRunner>,
-) -> (StepDispatch, mpsc::Receiver<StepReport>) {
-    let probe = Arc::new(ExecutorProbe::default());
-    let kinds = vec![scripted_kind(
-        Script::AskAgentRun,
-        StepAdmissionNeed::OwnRun,
-        &probe,
-        false,
-    )];
-    let (mut dispatch, received) = test_dispatch(database, kinds);
-    dispatch.ports.agent_steps = Arc::clone(runner) as Arc<dyn AgentStepRunner>;
-    (dispatch, received)
-}
-
-/// The agent step's node, whose `prompt` is its item's name.
-fn agent_node() -> WorkflowNode {
-    test_node(&json!({ "params": { "prompt": "={{ $json.name }}" } }))
-}
-
 /// The account every test run is billed to.
 const ACCOUNT: &str = "account-a";
-
-/// What a test run cost.
-fn test_cost() -> WorkflowCost {
-    serde_json::from_value(json!({ "usdMicros": 1500, "providerAccountId": ACCOUNT }))
-        .expect("the test's cost reads")
-}
-
-/// A run that completed with one item, `{ answer: 1 }`, and the test's cost.
-fn completed_run() -> AgentStepOutcome {
-    AgentStepOutcome::Completed {
-        items: vec![
-            serde_json::from_value(json!({ "json": { "answer": 1 } }))
-                .expect("the test's item reads"),
-        ],
-        cost: Some(test_cost()),
-    }
-}
-
-/// A run whose account is spent until the test's reset instant.
-fn spent_run() -> AgentStepOutcome {
-    AgentStepOutcome::AccountSpent {
-        provider_account_id: serde_json::from_value(json!(ACCOUNT))
-            .expect("the test's account id reads"),
-        resets_at: Some(
-            WireInstant::try_from(RESETS_AT.to_owned()).expect("the test's instant reads"),
-        ),
-    }
-}
 
 /// When the test's spent account resets.
 const RESETS_AT: &str = "2026-10-02T05:00:00.000Z";
 
-/// The `Started` an agent step sends, carrying `permission_level`.
-fn started_at(permission_level: &Value) -> Value {
-    json!({ "started": {
-        "inputRef": { "kind": "inline", "items": [] }, "permissionLevel": permission_level,
-    } })
+/// Where an agent step is when its cancel comes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelPoint {
+    /// Waiting for its turn in the entry line, its run not yet created.
+    InLine,
+    /// Its run held at the gate.
+    AtGate,
+    /// Its run started.
+    Running,
 }
 
 /// An agent step whose run left the gate's line unadmitted reports no admission and fails
@@ -170,17 +123,6 @@ async fn an_agent_runs_items_reach_the_tick_masked() {
         .expect("the step settles");
     assert!(settlement.get("completed").is_some(), "{settlement}");
     assert_masked(&settlement);
-}
-
-/// Where an agent step is when its cancel comes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CancelPoint {
-    /// Waiting for its turn in the entry line, its run not yet created.
-    InLine,
-    /// Its run held at the gate.
-    AtGate,
-    /// Its run started.
-    Running,
 }
 
 /// A canceled agent step creates no run while it waits in the line, and once its run exists
@@ -269,4 +211,61 @@ async fn a_canceled_agent_step_stops_its_run_and_settles_once_the_run_has_ended(
     let request_count = usize::from(point != CancelPoint::InLine);
     assert_eq!(runner.requests().len(), request_count);
     drop(earlier_turn);
+}
+/// A dispatch over `database` of the agent kind, `test.step`, whose agent runs `runner` makes,
+/// with the receiving end of its report channel.
+fn agent_dispatch(
+    database: &TestDatabase,
+    runner: &Arc<ScriptedAgentRunner>,
+) -> (StepDispatch, mpsc::Receiver<StepReport>) {
+    let probe = Arc::new(ExecutorProbe::default());
+    let kinds = vec![scripted_kind(
+        Script::AskAgentRun,
+        StepAdmissionNeed::OwnRun,
+        &probe,
+        false,
+    )];
+    let (mut dispatch, received) = test_dispatch(database, kinds);
+    dispatch.ports.agent_steps = Arc::clone(runner) as Arc<dyn AgentStepRunner>;
+    (dispatch, received)
+}
+
+/// The agent step's node, whose `prompt` is its item's name.
+fn agent_node() -> WorkflowNode {
+    test_node(&json!({ "params": { "prompt": "={{ $json.name }}" } }))
+}
+
+/// What a test run cost.
+fn test_cost() -> WorkflowCost {
+    serde_json::from_value(json!({ "usdMicros": 1500, "providerAccountId": ACCOUNT }))
+        .expect("the test's cost reads")
+}
+
+/// A run that completed with one item, `{ answer: 1 }`, and the test's cost.
+fn completed_run() -> AgentStepOutcome {
+    AgentStepOutcome::Completed {
+        items: vec![
+            serde_json::from_value(json!({ "json": { "answer": 1 } }))
+                .expect("the test's item reads"),
+        ],
+        cost: Some(test_cost()),
+    }
+}
+
+/// A run whose account is spent until the test's reset instant.
+fn spent_run() -> AgentStepOutcome {
+    AgentStepOutcome::AccountSpent {
+        provider_account_id: serde_json::from_value(json!(ACCOUNT))
+            .expect("the test's account id reads"),
+        resets_at: Some(
+            WireInstant::try_from(RESETS_AT.to_owned()).expect("the test's instant reads"),
+        ),
+    }
+}
+
+/// The `Started` an agent step sends, carrying `permission_level`.
+fn started_at(permission_level: &Value) -> Value {
+    json!({ "started": {
+        "inputRef": { "kind": "inline", "items": [] }, "permissionLevel": permission_level,
+    } })
 }

@@ -44,70 +44,10 @@ const APP_SERVER_STAND_IN: &str =
 /// The conversation the session whose turn runs is on.
 const BUSY_THREAD: &str = "thread-busy";
 
-// Listens as Codex does, answering the second service's start. Skips unless the test's script
-// started it.
-#[tokio::test]
-#[ignore = "run only as the build move test's Codex service"]
-async fn an_app_server_stand_in() {
-    serve_as_codex_service_stand_in().await;
-}
-
-// Waits until the run engine took a session notice of a build move from `from_version` to
-// `to_version`.
-async fn wait_for_build_notice(engine: &RecordingRunEngine, from_version: &str, to_version: &str) {
-    engine
-        .wait_until(|calls| {
-            calls
-                .iter()
-                .any(|call| {
-                    matches!(call, EngineCall::Deliver(delivery)
-                    if delivery.kind == "sessionNotice"
-                        && delivery.payload.as_ref().is_some_and(|payload| {
-                            let payload = payload.to_string();
-                            payload.contains(from_version) && payload.contains(to_version)
-                        }))
-                })
-                .then_some(())
-        })
-        .await;
-}
-
-// A build move from `from_version` to `to_version`.
-fn build_change(from_version: &str, to_version: &str) -> ProviderBuildChange {
-    ProviderBuildChange {
-        from_version: from_version.to_owned(),
-        to_version: to_version.to_owned(),
-    }
-}
-
-// The session relaunch port, registered with a listener that hears each relaunch step on the
-// receiver.
-fn relaunch_listener() -> (
-    Arc<PortRegistration<Arc<dyn SessionRelaunchListener>>>,
-    mpsc::UnboundedReceiver<String>,
-) {
-    let (heard, relaunches) = mpsc::unbounded_channel();
-    let session_relaunched = Arc::new(PortRegistration::new("session relaunched"));
-    let relaunched: Arc<dyn SessionRelaunchListener> = Arc::new(TakenRelaunches {
-        heard: Box::new(move |step| {
-            let _unheard = heard.send(step);
-        }),
-        refused: RefusedRelaunchStep::Nothing,
-        legs: ResumeFunctionLegs::default(),
-    });
-    session_relaunched
-        .register(relaunched)
-        .expect("the port registers once");
-    (session_relaunched, relaunches)
-}
-
-// Waits for the next relaunch the listener heard.
-async fn next_relaunch(relaunches: &mut mpsc::UnboundedReceiver<String>) {
-    while let Some(step) = relaunches.recv().await {
-        if step.starts_with("relaunched") {
-            return;
-        }
-    }
+// What the session whose turn runs reads as.
+struct BusyReading {
+    service: Arc<CodexService>,
+    posture: ExecutionPosture,
 }
 
 // Killed by a move whose target is fixed when it begins: the session whose turn runs through two
@@ -227,10 +167,70 @@ async fn a_session_busy_through_two_build_moves_moves_to_the_newest_service_once
     );
 }
 
-// What the session whose turn runs reads as.
-struct BusyReading {
-    service: Arc<CodexService>,
-    posture: ExecutionPosture,
+// Listens as Codex does, answering the second service's start. Skips unless the test's script
+// started it.
+#[tokio::test]
+#[ignore = "run only as the build move test's Codex service"]
+async fn an_app_server_stand_in() {
+    serve_as_codex_service_stand_in().await;
+}
+
+// Waits until the run engine took a session notice of a build move from `from_version` to
+// `to_version`.
+async fn wait_for_build_notice(engine: &RecordingRunEngine, from_version: &str, to_version: &str) {
+    engine
+        .wait_until(|calls| {
+            calls
+                .iter()
+                .any(|call| {
+                    matches!(call, EngineCall::Deliver(delivery)
+                    if delivery.kind == "sessionNotice"
+                        && delivery.payload.as_ref().is_some_and(|payload| {
+                            let payload = payload.to_string();
+                            payload.contains(from_version) && payload.contains(to_version)
+                        }))
+                })
+                .then_some(())
+        })
+        .await;
+}
+
+// A build move from `from_version` to `to_version`.
+fn build_change(from_version: &str, to_version: &str) -> ProviderBuildChange {
+    ProviderBuildChange {
+        from_version: from_version.to_owned(),
+        to_version: to_version.to_owned(),
+    }
+}
+
+// The session relaunch port, registered with a listener that hears each relaunch step on the
+// receiver.
+fn relaunch_listener() -> (
+    Arc<PortRegistration<Arc<dyn SessionRelaunchListener>>>,
+    mpsc::UnboundedReceiver<String>,
+) {
+    let (heard, relaunches) = mpsc::unbounded_channel();
+    let session_relaunched = Arc::new(PortRegistration::new("session relaunched"));
+    let relaunched: Arc<dyn SessionRelaunchListener> = Arc::new(TakenRelaunches {
+        heard: Box::new(move |step| {
+            let _unheard = heard.send(step);
+        }),
+        refused: RefusedRelaunchStep::Nothing,
+        legs: ResumeFunctionLegs::default(),
+    });
+    session_relaunched
+        .register(relaunched)
+        .expect("the port registers once");
+    (session_relaunched, relaunches)
+}
+
+// Waits for the next relaunch the listener heard.
+async fn next_relaunch(relaunches: &mut mpsc::UnboundedReceiver<String>) {
+    while let Some(step) = relaunches.recv().await {
+        if step.starts_with("relaunched") {
+            return;
+        }
+    }
 }
 
 // Runs the session whose turn runs while `is_turn_running` holds: each read says whether a turn

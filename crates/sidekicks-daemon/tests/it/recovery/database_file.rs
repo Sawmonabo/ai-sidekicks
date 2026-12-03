@@ -12,6 +12,7 @@ use rusqlite::Connection;
 use rusqlite::config::DbConfig;
 use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint};
 use sidekicks_contracts::daemon::lifecycle::DaemonStop;
+use sidekicks_contracts::daemon::service_status::DaemonCannotStart::SavedSessionsUnrepaired;
 use sidekicks_contracts::daemon::service_status::{DaemonCannotStart, ServiceStatusFile};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_daemon::daemon::schema::schema_parts;
@@ -44,26 +45,50 @@ use crate::helpers::{
     start_ready_service,
 };
 
-// The folders the store's files are copied into, each a copy.
-fn aside_copies(data_folder: &Path) -> Vec<PathBuf> {
-    match fs::read_dir(data_folder.join("damaged")) {
-        Ok(entries) => entries
-            .map(|entry| entry.expect("an entry reads").path())
-            .collect(),
-        Err(error) => {
-            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
-            Vec::new()
-        }
-    }
+// A text value `.recover` writes raw, which a text-mode read on Windows would take as the input's
+// end, and a line break it escapes.
+const RAW_VALUE: &str = "before\u{1a}after\r\nnext line";
+
+// How many session events the fixture writes, and how many of the marks that point at them.
+const WRITTEN_EVENTS: i64 = 2_000;
+
+// Each event's sequence, run columns, three join columns, tool call and patch part place.
+type StoredStamps = (
+    i64,
+    String,
+    i64,
+    i64,
+    String,
+    Option<i64>,
+    String,
+    String,
+    i64,
+    i64,
+);
+
+// The newest backup's copy beside the fresh file: this build's, another build's, or no database.
+#[derive(Clone, Copy, Debug)]
+enum BackupCopy {
+    ThisBuild,
+    AnotherBuild,
+    Unreadable,
 }
 
-fn row_count(database: &Path, table: &str) -> i64 {
-    Connection::open(database)
-        .expect("the database opens")
-        .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-            row.get(0)
-        })
-        .expect("the rows count")
+// What breaks a fresh file: an object of the schema it lacks, one the schema does not hold, or an
+// index whose entries do not match its rows.
+#[derive(Clone, Copy, Debug)]
+enum FreshFileFault {
+    MissingIndex,
+    ExtraTable,
+    SwappedIndexes,
+}
+
+// What an earlier repair left where the newest backup's copy goes: the copy, or a folder no
+// removal of a file takes.
+#[derive(Clone, Copy, Debug)]
+enum EarlierBackupCopy {
+    File,
+    Folder,
 }
 
 #[tokio::test]
@@ -171,72 +196,6 @@ async fn a_stop_leaves_no_copy() {
     assert_eq!(aside_copies(data_folder.path()), Vec::<PathBuf>::new());
 }
 
-// A text value `.recover` writes raw, which a text-mode read on Windows would take as the input's
-// end, and a line break it escapes.
-const RAW_VALUE: &str = "before\u{1a}after\r\nnext line";
-
-// How many session events the fixture writes, and how many of the marks that point at them.
-const WRITTEN_EVENTS: i64 = 2_000;
-
-// The fixture's database: session events, each with a mark pointing at it under a foreign key,
-// then one page in the middle of the events overwritten, so the events on it are lost while every
-// mark survives, which only a writer with foreign keys off can keep. The events' table keeps its
-// real name, since the repair counts the rows it recovers into that table.
-fn write_damaged_database(database_path: &Path) {
-    let writer = Connection::open(database_path).expect("the database opens");
-    writer
-        .execute_batch(
-            "PRAGMA foreign_keys = ON;
-             CREATE TABLE session_events (sequence INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
-        )
-        .expect("the events' table is made");
-    writer
-        .execute("INSERT INTO session_events VALUES (1, ?1)", [RAW_VALUE])
-        .expect("the raw value is written");
-    writer
-        .execute_batch(&format!(
-            "WITH RECURSIVE counter(n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM counter
-               WHERE n < {WRITTEN_EVENTS})
-             INSERT INTO session_events SELECT n, printf('%.200c', 'x') FROM counter;"
-        ))
-        .expect("the events are written");
-    let events_end: i64 = writer
-        .query_row("PRAGMA page_count", [], |row| row.get(0))
-        .expect("the page count reads");
-    writer
-        .execute_batch(
-            "CREATE TABLE event_marks (
-               id INTEGER PRIMARY KEY,
-               sequence INTEGER NOT NULL REFERENCES session_events (sequence)
-             );
-             INSERT INTO event_marks SELECT sequence, sequence FROM session_events;",
-        )
-        .expect("the marks are written");
-    let page_size: i64 = writer
-        .query_row("PRAGMA page_size", [], |row| row.get(0))
-        .expect("the page size reads");
-    writer
-        .close()
-        .map_err(|(_, error)| error)
-        .expect("the database closes");
-    // The events' pages follow the schema's first page; one in their middle is overwritten.
-    let damaged_page = events_end / 2;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .open(database_path)
-        .expect("the file opens to be damaged");
-    file.seek(SeekFrom::Start(
-        u64::try_from((damaged_page - 1) * page_size).expect("the offset is positive"),
-    ))
-    .expect("the page is found");
-    file.write_all(&vec![
-        0xA5;
-        usize::try_from(page_size).expect("a page size fits")
-    ])
-    .expect("the page is overwritten");
-    file.sync_all().expect("the damage is on disk");
-}
-
 #[tokio::test]
 async fn a_damaged_file_is_found_and_recovered_through_the_shell_mode() {
     let data_folder = tempfile::tempdir().expect("a data folder");
@@ -283,88 +242,6 @@ async fn a_damaged_file_is_found_and_recovered_through_the_shell_mode() {
     assert!(events > 0 && events < WRITTEN_EVENTS, "{events}");
     assert_eq!(marks, WRITTEN_EVENTS);
     assert_eq!(raw_value.as_bytes(), RAW_VALUE.as_bytes());
-}
-
-// A database file with `schema` and its fingerprint, as the daemon creates one.
-fn schema_file(path: &Path, schema: &DatabaseSchema) -> Connection {
-    let connection = Connection::open(path).expect("the database opens");
-    connection
-        .execute_batch(schema.sql())
-        .expect("the schema is made");
-    connection
-        .pragma_update(None, "user_version", schema.fingerprint())
-        .expect("the fingerprint is written");
-    connection
-}
-
-// Writes `count` events of `session_id` from sequence 0, each in run `run-1` at its own run version
-// and turn, each a piece of the row the first one starts, under one join key, filed under `run-2`
-// too, naming a tool call and placed as a stored patch part, so a copy shows every column the
-// append stamps.
-fn write_events(connection: &Connection, session_id: &str, count: i64) {
-    for sequence in 0..count {
-        connection
-            .execute(
-                "INSERT INTO session_events (id, session_id, sequence, occurred_at, monotonic_ns,
-                   category, type, payload, run_id, run_version, turn_number, join_key,
-                   joins_sequence, target_run_id, tool_call_id, patch_file_index,
-                   patch_text_offset)
-                 VALUES (?1, ?2, ?3, '2026-10-19T09:00:00.000Z', ?3, 'session', 'session.pinned',
-                   '{}', 'run-1', ?3, ?3, 'key-1', NULLIF(0, ?3), 'run-2', 'call-1', ?3, ?3)",
-                (format!("{session_id}-{sequence}"), session_id, sequence),
-            )
-            .expect("the event is written");
-    }
-}
-
-// Each event's sequence, run columns, three join columns, tool call and patch part place.
-type StoredStamps = (
-    i64,
-    String,
-    i64,
-    i64,
-    String,
-    Option<i64>,
-    String,
-    String,
-    i64,
-    i64,
-);
-
-fn session_events(connection: &Connection, session_id: &str) -> Vec<StoredStamps> {
-    let mut statement = connection
-        .prepare(
-            "SELECT sequence, run_id, run_version, turn_number, join_key, joins_sequence,
-                    target_run_id, tool_call_id, patch_file_index, patch_text_offset
-               FROM session_events WHERE session_id = ? ORDER BY sequence",
-        )
-        .expect("the read prepares");
-    statement
-        .query_map([session_id], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-                row.get(9)?,
-            ))
-        })
-        .expect("the events read")
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .expect("every event reads")
-}
-
-// The newest backup's copy beside the fresh file: this build's, another build's, or no database.
-#[derive(Clone, Copy, Debug)]
-enum BackupCopy {
-    ThisBuild,
-    AnotherBuild,
-    Unreadable,
 }
 
 // A session the backup holds more readable events of takes its events with their run and join
@@ -522,15 +399,6 @@ async fn a_readied_fresh_file_rebuilds_every_session_and_carries_the_fingerprint
     assert_eq!(fingerprint, schema.fingerprint());
 }
 
-// What breaks a fresh file: an object of the schema it lacks, one the schema does not hold, or an
-// index whose entries do not match its rows.
-#[derive(Clone, Copy, Debug)]
-enum FreshFileFault {
-    MissingIndex,
-    ExtraTable,
-    SwappedIndexes,
-}
-
 // A fresh file that is not this build's or not sound is refused, naming why.
 #[rstest]
 #[case::lacking_an_index(FreshFileFault::MissingIndex)]
@@ -675,14 +543,6 @@ async fn a_stop_before_the_aside_copy_leaves_the_damaged_file_as_it_was() {
     }
 }
 
-// What an earlier repair left where the newest backup's copy goes: the copy, or a folder no
-// removal of a file takes.
-#[derive(Clone, Copy, Debug)]
-enum EarlierBackupCopy {
-    File,
-    Folder,
-}
-
 // A repair a stop or a crash cut short may leave the newest backup's copy beside the database
 // file; the next repair removes it before any work, and one it cannot remove ends the repair
 // before the work, naming the file that stayed.
@@ -769,9 +629,7 @@ async fn a_start_on_a_file_its_repair_cannot_heal_fails_naming_the_copy_aside() 
             .expect("the status file is written"),
     )
     .expect("the status file reads");
-    let ServiceStatusFile::CannotStart(DaemonCannotStart::SavedSessionsUnrepaired { aside_folder }) =
-        status
-    else {
+    let ServiceStatusFile::CannotStart(SavedSessionsUnrepaired { aside_folder }) = status else {
         panic!("the status file says {status:?}");
     };
     assert_eq!(
@@ -787,19 +645,6 @@ async fn a_start_on_a_file_its_repair_cannot_heal_fails_naming_the_copy_aside() 
         before,
         "the file is as it was"
     );
-}
-
-// The ids of the sessions the database at `database` holds, in order.
-fn session_ids(database: &Path) -> Vec<String> {
-    let connection = Connection::open(database).expect("the database opens");
-    let mut statement = connection
-        .prepare("SELECT id FROM sessions ORDER BY id")
-        .expect("the read prepares");
-    statement
-        .query_map([], |row| row.get(0))
-        .expect("the sessions read")
-        .collect::<rusqlite::Result<Vec<String>>>()
-        .expect("every session reads")
 }
 
 // A start on a damaged file its repair heals copies the file aside, serves the fresh file with
@@ -863,4 +708,158 @@ async fn a_start_on_a_file_its_repair_heals_serves_the_fresh_file_beside_the_cop
         !run_folder.status_path.exists(),
         "the earlier start's status file is left"
     );
+}
+
+// The folders the store's files are copied into, each a copy.
+fn aside_copies(data_folder: &Path) -> Vec<PathBuf> {
+    match fs::read_dir(data_folder.join("damaged")) {
+        Ok(entries) => entries
+            .map(|entry| entry.expect("an entry reads").path())
+            .collect(),
+        Err(error) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+            Vec::new()
+        }
+    }
+}
+
+fn row_count(database: &Path, table: &str) -> i64 {
+    Connection::open(database)
+        .expect("the database opens")
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .expect("the rows count")
+}
+
+// The fixture's database: session events, each with a mark pointing at it under a foreign key,
+// then one page in the middle of the events overwritten, so the events on it are lost while every
+// mark survives, which only a writer with foreign keys off can keep. The events' table keeps its
+// real name, since the repair counts the rows it recovers into that table.
+fn write_damaged_database(database_path: &Path) {
+    let writer = Connection::open(database_path).expect("the database opens");
+    writer
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE session_events (sequence INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
+        )
+        .expect("the events' table is made");
+    writer
+        .execute("INSERT INTO session_events VALUES (1, ?1)", [RAW_VALUE])
+        .expect("the raw value is written");
+    writer
+        .execute_batch(&format!(
+            "WITH RECURSIVE counter(n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM counter
+               WHERE n < {WRITTEN_EVENTS})
+             INSERT INTO session_events SELECT n, printf('%.200c', 'x') FROM counter;"
+        ))
+        .expect("the events are written");
+    let events_end: i64 = writer
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .expect("the page count reads");
+    writer
+        .execute_batch(
+            "CREATE TABLE event_marks (
+               id INTEGER PRIMARY KEY,
+               sequence INTEGER NOT NULL REFERENCES session_events (sequence)
+             );
+             INSERT INTO event_marks SELECT sequence, sequence FROM session_events;",
+        )
+        .expect("the marks are written");
+    let page_size: i64 = writer
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .expect("the page size reads");
+    writer
+        .close()
+        .map_err(|(_, error)| error)
+        .expect("the database closes");
+    // The events' pages follow the schema's first page; one in their middle is overwritten.
+    let damaged_page = events_end / 2;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(database_path)
+        .expect("the file opens to be damaged");
+    file.seek(SeekFrom::Start(
+        u64::try_from((damaged_page - 1) * page_size).expect("the offset is positive"),
+    ))
+    .expect("the page is found");
+    file.write_all(&vec![
+        0xA5;
+        usize::try_from(page_size).expect("a page size fits")
+    ])
+    .expect("the page is overwritten");
+    file.sync_all().expect("the damage is on disk");
+}
+
+// A database file with `schema` and its fingerprint, as the daemon creates one.
+fn schema_file(path: &Path, schema: &DatabaseSchema) -> Connection {
+    let connection = Connection::open(path).expect("the database opens");
+    connection
+        .execute_batch(schema.sql())
+        .expect("the schema is made");
+    connection
+        .pragma_update(None, "user_version", schema.fingerprint())
+        .expect("the fingerprint is written");
+    connection
+}
+
+// Writes `count` events of `session_id` from sequence 0, each in run `run-1` at its own run version
+// and turn, each a piece of the row the first one starts, under one join key, filed under `run-2`
+// too, naming a tool call and placed as a stored patch part, so a copy shows every column the
+// append stamps.
+fn write_events(connection: &Connection, session_id: &str, count: i64) {
+    for sequence in 0..count {
+        connection
+            .execute(
+                "INSERT INTO session_events (id, session_id, sequence, occurred_at, monotonic_ns,
+                   category, type, payload, run_id, run_version, turn_number, join_key,
+                   joins_sequence, target_run_id, tool_call_id, patch_file_index,
+                   patch_text_offset)
+                 VALUES (?1, ?2, ?3, '2026-10-19T09:00:00.000Z', ?3, 'session', 'session.pinned',
+                   '{}', 'run-1', ?3, ?3, 'key-1', NULLIF(0, ?3), 'run-2', 'call-1', ?3, ?3)",
+                (format!("{session_id}-{sequence}"), session_id, sequence),
+            )
+            .expect("the event is written");
+    }
+}
+
+fn session_events(connection: &Connection, session_id: &str) -> Vec<StoredStamps> {
+    let mut statement = connection
+        .prepare(
+            "SELECT sequence, run_id, run_version, turn_number, join_key, joins_sequence,
+                    target_run_id, tool_call_id, patch_file_index, patch_text_offset
+               FROM session_events WHERE session_id = ? ORDER BY sequence",
+        )
+        .expect("the read prepares");
+    statement
+        .query_map([session_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+            ))
+        })
+        .expect("the events read")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("every event reads")
+}
+
+// The ids of the sessions the database at `database` holds, in order.
+fn session_ids(database: &Path) -> Vec<String> {
+    let connection = Connection::open(database).expect("the database opens");
+    let mut statement = connection
+        .prepare("SELECT id FROM sessions ORDER BY id")
+        .expect("the read prepares");
+    statement
+        .query_map([], |row| row.get(0))
+        .expect("the sessions read")
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .expect("every session reads")
 }

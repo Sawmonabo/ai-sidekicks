@@ -29,32 +29,6 @@ pub(super) struct OutputRing {
     start: u64,
 }
 
-impl OutputRing {
-    pub(super) fn push(&mut self, data: &str) {
-        self.tail.push_str(data);
-        if self.tail.len() > OUTPUT_TAIL_BYTES {
-            let mut cut = self.tail.len() - OUTPUT_TAIL_BYTES;
-            while !self.tail.is_char_boundary(cut) {
-                cut += 1;
-            }
-            self.tail.drain(..cut);
-            self.start += cut as u64;
-        }
-    }
-
-    fn end(&self) -> u64 {
-        self.start + self.tail.len() as u64
-    }
-
-    // The output from `cursor` on; a cursor that fell off the tail's start resumes there.
-    fn read_from(&self, cursor: u64) -> &str {
-        let from = cursor
-            .saturating_sub(self.start)
-            .min(self.tail.len() as u64);
-        &self.tail[usize::try_from(from).expect("a tail's offset fits in memory")..]
-    }
-}
-
 /// One subscriber's running-commands feed; dropping it ends the subscription.
 pub struct RunningCommandFeed {
     sessions: Arc<Mutex<HashMap<SessionId, SessionCommands>>>,
@@ -150,6 +124,32 @@ pub(crate) async fn next_sent_set_where(
         {
             return commands.as_slice().to_vec();
         }
+    }
+}
+
+impl OutputRing {
+    pub(super) fn push(&mut self, data: &str) {
+        self.tail.push_str(data);
+        if self.tail.len() > OUTPUT_TAIL_BYTES {
+            let mut cut = self.tail.len() - OUTPUT_TAIL_BYTES;
+            while !self.tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.tail.drain(..cut);
+            self.start += cut as u64;
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.start + self.tail.len() as u64
+    }
+
+    // The output from `cursor` on; a cursor that fell off the tail's start resumes there.
+    fn read_from(&self, cursor: u64) -> &str {
+        let from = cursor
+            .saturating_sub(self.start)
+            .min(self.tail.len() as u64);
+        &self.tail[usize::try_from(from).expect("a tail's offset fits in memory")..]
     }
 }
 

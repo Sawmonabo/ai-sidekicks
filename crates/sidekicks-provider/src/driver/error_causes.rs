@@ -34,54 +34,6 @@ pub(crate) static UNSPECIFIED_PROVIDER_FAILURE_DETAIL: LazyLock<
         .expect("the fallback is non-blank and within the cap")
 });
 
-/// A provider failure's refusal with `code` and `message`: the provider and the failure's words,
-/// bounded as `providerFailureDetail`, as its fields, and the failure kept as its source.
-pub(crate) fn provider_failure_refusal(
-    provider: &ProviderId,
-    message: &str,
-    code: RefusalCode,
-    error: impl Error + Send + Sync + 'static,
-) -> DomainError {
-    let provider_failure_detail = bound_failure_detail(
-        &describe_error(&error),
-        UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
-    );
-    DomainError::new(message, code)
-        .with_detail(json!({
-            "providerId": provider.as_str(),
-            "providerFailureDetail": provider_failure_detail.as_str(),
-        }))
-        .with_source(error)
-}
-
-/// The refusal of a run on a session whose provider process is down, or did not come back within
-/// the bound its caller set: `provider.unavailable`, which a later send may clear.
-pub fn session_process_unavailable(session_id: SessionId) -> DomainError {
-    DomainError::new(
-        "The session's provider process is not running",
-        RefusalCode::ProviderUnavailable,
-    )
-    .with_detail(json!({ "sessionId": session_id }))
-}
-
-/// The refusal of a side question the model refused: `session.sideQuestion.refused`, naming the
-/// session and the question, with the refusal as the driver read it as `cause`.
-pub(crate) fn side_question_refusal(
-    session_id: SessionId,
-    side_question_id: SideQuestionId,
-    cause: &RunFailureCause,
-) -> DomainError {
-    DomainError::new(
-        "The model refused the side question",
-        RefusalCode::SessionSideQuestionRefused,
-    )
-    .with_detail(json!({
-        "sessionId": session_id,
-        "sideQuestionId": side_question_id,
-        "cause": cause,
-    }))
-}
-
 /// The configured provider command names no runnable build, or one whose real path cannot be
 /// read. It carries the command as the person configured it, never a path they did not type.
 #[derive(Debug, thiserror::Error)]
@@ -128,6 +80,84 @@ pub struct ProviderAxisInvalid {
     pub axis: ProviderAxis,
     /// The value as the request set it.
     pub(crate) value: Value,
+}
+
+/// The request members that set a provider axis, named as the request names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
+#[strum(serialize_all = "camelCase")]
+pub enum ProviderAxis {
+    /// The provider.
+    ProviderName,
+    /// The model.
+    ModelId,
+    /// The model's larger context window.
+    LargerWindow,
+    /// The reasoning effort.
+    Effort,
+    /// The output speed.
+    OutputSpeed,
+    /// A session option.
+    Options,
+}
+
+/// The request went out to the provider and no answer came back: its deadline passed or the link
+/// broke first, so the provider may still act on it. Only the driver knows the request was
+/// written; a caller holding what the request carried keeps it until the provider's own record
+/// says what became of it, and never sends it again blind.
+#[derive(Debug, thiserror::Error)]
+#[error("the provider got the request and no answer came")]
+pub struct RequestUnanswered {
+    /// The refusal the call answers with, `provider.timeout` or `provider.unavailable`.
+    #[source]
+    pub refusal: DomainError,
+}
+
+/// A provider failure's refusal with `code` and `message`: the provider and the failure's words,
+/// bounded as `providerFailureDetail`, as its fields, and the failure kept as its source.
+pub(crate) fn provider_failure_refusal(
+    provider: &ProviderId,
+    message: &str,
+    code: RefusalCode,
+    error: impl Error + Send + Sync + 'static,
+) -> DomainError {
+    let provider_failure_detail = bound_failure_detail(
+        &describe_error(&error),
+        UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
+    );
+    DomainError::new(message, code)
+        .with_detail(json!({
+            "providerId": provider.as_str(),
+            "providerFailureDetail": provider_failure_detail.as_str(),
+        }))
+        .with_source(error)
+}
+
+/// The refusal of a run on a session whose provider process is down, or did not come back within
+/// the bound its caller set: `provider.unavailable`, which a later send may clear.
+pub fn session_process_unavailable(session_id: SessionId) -> DomainError {
+    DomainError::new(
+        "The session's provider process is not running",
+        RefusalCode::ProviderUnavailable,
+    )
+    .with_detail(json!({ "sessionId": session_id }))
+}
+
+/// The refusal of a side question the model refused: `session.sideQuestion.refused`, naming the
+/// session and the question, with the refusal as the driver read it as `cause`.
+pub(crate) fn side_question_refusal(
+    session_id: SessionId,
+    side_question_id: SideQuestionId,
+    cause: &RunFailureCause,
+) -> DomainError {
+    DomainError::new(
+        "The model refused the side question",
+        RefusalCode::SessionSideQuestionRefused,
+    )
+    .with_detail(json!({
+        "sessionId": session_id,
+        "sideQuestionId": side_question_id,
+        "cause": cause,
+    }))
 }
 
 impl ProviderAxisInvalid {
@@ -219,24 +249,6 @@ impl ProviderAxisInvalid {
     }
 }
 
-/// The request members that set a provider axis, named as the request names them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
-#[strum(serialize_all = "camelCase")]
-pub enum ProviderAxis {
-    /// The provider.
-    ProviderName,
-    /// The model.
-    ModelId,
-    /// The model's larger context window.
-    LargerWindow,
-    /// The reasoning effort.
-    Effort,
-    /// The output speed.
-    OutputSpeed,
-    /// A session option.
-    Options,
-}
-
 impl ExecutableUnresolvable {
     /// Whether the provider is not installed: a bare command name no search found, as against a
     /// typed path that does not run or a build found that the system cannot resolve or start.
@@ -265,18 +277,6 @@ impl ExecutableUnresolvable {
             }))
             .with_source(self)
     }
-}
-
-/// The request went out to the provider and no answer came back: its deadline passed or the link
-/// broke first, so the provider may still act on it. Only the driver knows the request was
-/// written; a caller holding what the request carried keeps it until the provider's own record
-/// says what became of it, and never sends it again blind.
-#[derive(Debug, thiserror::Error)]
-#[error("the provider got the request and no answer came")]
-pub struct RequestUnanswered {
-    /// The refusal the call answers with, `provider.timeout` or `provider.unavailable`.
-    #[source]
-    pub refusal: DomainError,
 }
 
 /// The driver's answer when the request went out and no answer came, as tests hand it back.

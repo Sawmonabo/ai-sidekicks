@@ -36,6 +36,27 @@ pub(super) struct Round {
     pub(super) lineage: StepLineage,
 }
 
+/// For one wired slot of a node, the open rounds a feed may enter, by run index.
+#[derive(Default)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
+pub(super) struct SlotOpenings {
+    /// The rounds whose slot nothing has fed.
+    pub(super) unfilled: BTreeSet<u64>,
+    /// The rounds whose slot was settled empty, which a feed with items replaces.
+    pub(super) empty: BTreeSet<u64>,
+}
+
+/// One node's rounds: the open ones by run index and the run index the next one takes.
+#[derive(Default)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
+pub(super) struct NodeRounds {
+    /// The open rounds by run index.
+    pub(super) open: BTreeMap<u64, Round>,
+    /// The run index the node's next round takes.
+    pub(super) next_run_index: u64,
+    /// Per slot, the open rounds a feed may enter.
+    pub(super) openings: Vec<SlotOpenings>,
+}
 impl Round {
     /// Whether a first-to-arrive node's step already ran on the round.
     #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
@@ -101,26 +122,4 @@ impl Round {
             })
             .collect()
     }
-}
-
-/// For one wired slot of a node, the open rounds a feed may enter, by run index.
-#[derive(Default)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
-pub(super) struct SlotOpenings {
-    /// The rounds whose slot nothing has fed.
-    pub(super) unfilled: BTreeSet<u64>,
-    /// The rounds whose slot was settled empty, which a feed with items replaces.
-    pub(super) empty: BTreeSet<u64>,
-}
-
-/// One node's rounds: the open ones by run index and the run index the next one takes.
-#[derive(Default)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
-pub(super) struct NodeRounds {
-    /// The open rounds by run index.
-    pub(super) open: BTreeMap<u64, Round>,
-    /// The run index the node's next round takes.
-    pub(super) next_run_index: u64,
-    /// Per slot, the open rounds a feed may enter.
-    pub(super) openings: Vec<SlotOpenings>,
 }

@@ -49,13 +49,6 @@ struct RecordedCall {
     completion: CancellationToken,
 }
 
-impl Drop for RecordedCall {
-    fn drop(&mut self) {
-        lock(&self.calls).running.remove(&self.id);
-        self.completion.cancel();
-    }
-}
-
 impl InFlightMutations {
     /// The gate over `next`; `registry` is the frozen registry whose entries say which method
     /// mutates.
@@ -131,6 +124,13 @@ impl Dispatch for InFlightMutations {
             call.await
         }
         .boxed()
+    }
+}
+
+impl Drop for RecordedCall {
+    fn drop(&mut self) {
+        lock(&self.calls).running.remove(&self.id);
+        self.completion.cancel();
     }
 }
 

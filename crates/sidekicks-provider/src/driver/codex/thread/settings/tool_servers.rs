@@ -118,6 +118,22 @@ impl CodexDaemonToolServers {
         )
     }
 
+    /// The callback tools the session asked for.
+    pub(crate) fn callback_tools(&self) -> &[SessionCallbackTool] {
+        &self.callback_tools
+    }
+
+    /// The spawn's entries.
+    pub(crate) fn route(&self) -> &OpenedToolServerRoute {
+        &self.route
+    }
+
+    /// Lets go of a spawn that never established: its entries leave and the installation it
+    /// replaced answers again.
+    pub(crate) fn rollback(self) {
+        self.binding.rollback();
+    }
+
     // Installs `callback_tools` for a new spawn and opens its entries on the route through
     // `open_entries`, its hook rows answered by `hook_tools`.
     fn open_on(
@@ -160,22 +176,6 @@ impl CodexDaemonToolServers {
             route,
             binding,
         }))
-    }
-
-    /// The callback tools the session asked for.
-    pub(crate) fn callback_tools(&self) -> &[SessionCallbackTool] {
-        &self.callback_tools
-    }
-
-    /// The spawn's entries.
-    pub(crate) fn route(&self) -> &OpenedToolServerRoute {
-        &self.route
-    }
-
-    /// Lets go of a spawn that never established: its entries leave and the installation it
-    /// replaced answers again.
-    pub(crate) fn rollback(self) {
-        self.binding.rollback();
     }
 }
 

@@ -105,14 +105,15 @@ fn warn_unrenewed(session_id: SessionId, error: &ScheduleError) {
 mod tests {
     use std::time::{Duration, SystemTime};
 
+    use serde_json::{Value, json};
+    use sidekicks_contracts::run::id::RunId;
+
     use super::HOLD_RENEWAL_JOB;
     use crate::driver::claude::hooks::pause::HELD_HELPER_RENEWAL_REASON;
     use crate::driver::claude::hooks::registration::CLAUDE_HOOK_HOLD_RENEWAL_AFTER;
     use crate::driver::claude::session::scripted::{ScriptedSession, settle};
     use crate::driver::run_control::PauseRunParams;
     use crate::run::state_entry::RunStateEntry;
-    use serde_json::{Value, json};
-    use sidekicks_contracts::run::id::RunId;
 
     // The helper `agent_id`'s pre-tool callback `tool_use_id` for `tool_name`, through the hook
     // `callback_id`.

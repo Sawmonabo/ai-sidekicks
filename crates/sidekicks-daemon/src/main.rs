@@ -23,6 +23,10 @@ unsafe extern "C" {
     fn sqlite3_shell_main(argc: c_int, argv: *mut *mut c_char) -> c_int;
 }
 
+fn main() -> ExitCode {
+    sidekicks_daemon::program::run_daemon_program(run_sqlite_shell)
+}
+
 /// Runs SQLite's shell with `arguments`, its first the program's name.
 fn run_sqlite_shell(arguments: &[CString]) -> c_int {
     let mut argv = sidekicks_platforms::null_terminated_pointers(arguments);
@@ -30,8 +34,4 @@ fn run_sqlite_shell(arguments: &[CString]) -> c_int {
     // SAFETY: `argv` holds `argc` pointers to NUL-terminated strings that outlive the call, then a
     // null, as C's `main` takes them; the shell may rewrite the array but writes through no string.
     unsafe { sqlite3_shell_main(argc, argv.as_mut_ptr()) }
-}
-
-fn main() -> ExitCode {
-    sidekicks_daemon::program::run_daemon_program(run_sqlite_shell)
 }

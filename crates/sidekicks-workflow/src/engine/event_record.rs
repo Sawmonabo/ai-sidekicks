@@ -224,6 +224,46 @@ pub(crate) struct EngineRecorder {
     sequences: Mutex<HashMap<WorkflowRunId, Arc<AtomicU64>>>,
 }
 
+/// The faults of runs that record nothing more in this life, a start's that wrote no row and a
+/// finished or rowless run's the restart's sweep found: each run's go through one record, so they
+/// carry one sequence, and each run's sequence is forgotten once, when this is dropped.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the run start's held start and the restart's leftover sweep"
+    )
+)]
+pub(crate) struct EndedRunFaults<'recorder> {
+    /// The recorder the records come from and whose sequences are forgotten.
+    recorder: &'recorder EngineRecorder,
+    /// The record of each run a fault was recorded under.
+    records: HashMap<WorkflowRunId, RunEngineRecord>,
+}
+
+/// One run's record within one daemon life; a copy writes on the same sequence, after the run's end
+/// too.
+#[derive(Clone)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the tick, its dispatch, the waits and the run start"
+    )
+)]
+pub(crate) struct RunEngineRecord {
+    /// Where the lines go.
+    sink: Arc<dyn EngineRecordSink>,
+    /// The daemon life's id.
+    life_id: UuidTextForm,
+    /// The run.
+    run_id: WorkflowRunId,
+    /// The run's redaction, which every string passes.
+    redaction: Arc<RunRedaction>,
+    /// The next line's sequence, shared with every record of the run in this life.
+    sequence: Arc<AtomicU64>,
+}
+
 impl EngineRecorder {
     /// A recorder writing to `sink` under a fresh life id.
     #[cfg_attr(
@@ -304,23 +344,6 @@ impl EngineRecorder {
     }
 }
 
-/// The faults of runs that record nothing more in this life, a start's that wrote no row and a
-/// finished or rowless run's the restart's sweep found: each run's go through one record, so they
-/// carry one sequence, and each run's sequence is forgotten once, when this is dropped.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the run start's held start and the restart's leftover sweep"
-    )
-)]
-pub(crate) struct EndedRunFaults<'recorder> {
-    /// The recorder the records come from and whose sequences are forgotten.
-    recorder: &'recorder EngineRecorder,
-    /// The record of each run a fault was recorded under.
-    records: HashMap<WorkflowRunId, RunEngineRecord>,
-}
-
 impl EndedRunFaults<'_> {
     /// Records `fault` and its `error` under `run_id`, after the run's earlier faults here.
     #[cfg_attr(
@@ -351,29 +374,6 @@ impl Drop for EndedRunFaults<'_> {
             self.recorder.end_run(*run_id);
         }
     }
-}
-
-/// One run's record within one daemon life; a copy writes on the same sequence, after the run's end
-/// too.
-#[derive(Clone)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick, its dispatch, the waits and the run start"
-    )
-)]
-pub(crate) struct RunEngineRecord {
-    /// Where the lines go.
-    sink: Arc<dyn EngineRecordSink>,
-    /// The daemon life's id.
-    life_id: UuidTextForm,
-    /// The run.
-    run_id: WorkflowRunId,
-    /// The run's redaction, which every string passes.
-    redaction: Arc<RunRedaction>,
-    /// The next line's sequence, shared with every record of the run in this life.
-    sequence: Arc<AtomicU64>,
 }
 
 impl RunEngineRecord {

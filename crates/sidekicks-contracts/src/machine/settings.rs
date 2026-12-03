@@ -600,22 +600,6 @@ impl Default for MachineSettings {
     }
 }
 
-/// Lays what the file holds over the defaults, member by member and group by group, so a key the
-/// file lacks reads as its default. A key the defaults do not know is carried over, so the strict
-/// read refuses it.
-fn over_defaults(defaults: &mut Map<String, Value>, stored: Map<String, Value>) {
-    for (key, stored_value) in stored {
-        match (defaults.get_mut(&key), stored_value) {
-            (Some(Value::Object(default_group)), Value::Object(stored_group)) => {
-                over_defaults(default_group, stored_group);
-            }
-            (_, stored_value) => {
-                defaults.insert(key, stored_value);
-            }
-        }
-    }
-}
-
 /// Why the machine's settings file was refused whole.
 #[derive(Debug, thiserror::Error)]
 pub enum MachineSettingsFileFault {
@@ -644,6 +628,22 @@ pub fn parse_machine_settings_file(
     };
     garde::Validate::validate(&settings)?;
     Ok(settings)
+}
+
+/// Lays what the file holds over the defaults, member by member and group by group, so a key the
+/// file lacks reads as its default. A key the defaults do not know is carried over, so the strict
+/// read refuses it.
+fn over_defaults(defaults: &mut Map<String, Value>, stored: Map<String, Value>) {
+    for (key, stored_value) in stored {
+        match (defaults.get_mut(&key), stored_value) {
+            (Some(Value::Object(default_group)), Value::Object(stored_group)) => {
+                over_defaults(default_group, stored_group);
+            }
+            (_, stored_value) => {
+                defaults.insert(key, stored_value);
+            }
+        }
+    }
 }
 
 /// One change to the file: exactly one top-level member, with its whole value. A group such as

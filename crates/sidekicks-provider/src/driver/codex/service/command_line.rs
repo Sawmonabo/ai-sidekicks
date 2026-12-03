@@ -45,23 +45,6 @@ pub(crate) struct CodexHookCommands {
     pub(crate) post_tool_use: String,
 }
 
-impl CodexHookCommands {
-    // Each event's name and its command line.
-    fn events(&self) -> [(&'static str, &str); 2] {
-        [
-            (PRE_TOOL_USE_EVENT, &self.pre_tool_use),
-            (POST_TOOL_USE_EVENT, &self.post_tool_use),
-        ]
-    }
-
-    /// The `-c` switches, one per event, that the terminal service starts with beside the ones
-    /// [`compose_codex_service_arguments`] composes.
-    pub(crate) fn config_overrides(&self) -> [String; 2] {
-        self.events()
-            .map(|(event_name, command)| compose_hook_override(event_name, command))
-    }
-}
-
 /// The hooks the daemon starts the terminal service with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TerminalServiceHooks {
@@ -106,6 +89,35 @@ pub(crate) enum HookCommandError {
     /// The system could not name the daemon's own program.
     #[error("the daemon's own program could not be read")]
     ProgramUnread(#[source] io::Error),
+}
+
+/// What one service start carries beyond the switches every service the daemon starts shares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodexServiceCommandLineInput {
+    /// The kind of service it is, which decides the switches every conversation on it shares.
+    pub(crate) kind: CodexServiceKind,
+    /// `unix://` for the home's own control socket, or `unix://<path>` for a second service that
+    /// starts beside the first on one home.
+    pub(crate) listen_address: String,
+    /// More `key=value` switches another part of the daemon adds, such as the telemetry export or
+    /// the terminal service's hooks.
+    pub(crate) additional_config_overrides: Vec<String>,
+}
+
+/// One matcher group of a hook event, as Codex's `hooks` table reads it.
+#[derive(Serialize)]
+struct CodexHookMatcher<'command> {
+    matcher: &'static str,
+    hooks: [CodexCommandHook<'command>; 1],
+}
+
+/// One command hook, whose line Codex runs on every system.
+#[derive(Serialize)]
+struct CodexCommandHook<'command> {
+    #[serde(rename = "type")]
+    hook_type: &'static str,
+    command: &'command str,
+    timeout: i64,
 }
 
 /// The terminal service's hook commands that run `daemon_program`, the daemon's own program as it
@@ -179,60 +191,6 @@ pub(crate) fn compare_daemon_hook_commands(
     }
 }
 
-// One event's command, every word quoted for a shell of `shell_kind`: single-quoted for zsh, bash
-// and sh, a PowerShell string after its call operator, which runs a quoted program, and cmd's
-// quotes. One command per event, so Codex lists and trusts each, and the program knows its event
-// even when its input is unread.
-fn compose_daemon_hook_command(
-    program: &str,
-    event_name: &str,
-    shell_kind: CodexShellKind,
-) -> Result<String, ShellWordRefused> {
-    let words = [program, "hook", "provider", "--event", event_name].into_iter();
-    let quoted = match shell_kind {
-        CodexShellKind::Zsh | CodexShellKind::Bash | CodexShellKind::Sh => words
-            .map(|word| PathRules::Posix.quote_shell_word(word))
-            .collect::<Result<Vec<_>, _>>()?,
-        CodexShellKind::PowerShell => ["&".to_owned()]
-            .into_iter()
-            .chain(words.map(quote_powershell_literal))
-            .collect(),
-        CodexShellKind::Cmd => words
-            .map(|word| PathRules::Windows.quote_shell_word(word))
-            .collect::<Result<Vec<_>, _>>()?,
-    };
-    Ok(quoted.join(" "))
-}
-
-/// What one service start carries beyond the switches every service the daemon starts shares.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CodexServiceCommandLineInput {
-    /// The kind of service it is, which decides the switches every conversation on it shares.
-    pub(crate) kind: CodexServiceKind,
-    /// `unix://` for the home's own control socket, or `unix://<path>` for a second service that
-    /// starts beside the first on one home.
-    pub(crate) listen_address: String,
-    /// More `key=value` switches another part of the daemon adds, such as the telemetry export or
-    /// the terminal service's hooks.
-    pub(crate) additional_config_overrides: Vec<String>,
-}
-
-/// One matcher group of a hook event, as Codex's `hooks` table reads it.
-#[derive(Serialize)]
-struct CodexHookMatcher<'command> {
-    matcher: &'static str,
-    hooks: [CodexCommandHook<'command>; 1],
-}
-
-/// One command hook, whose line Codex runs on every system.
-#[derive(Serialize)]
-struct CodexCommandHook<'command> {
-    #[serde(rename = "type")]
-    hook_type: &'static str,
-    command: &'command str,
-    timeout: i64,
-}
-
 /// The arguments after the Codex command for one service the daemon starts: the switches every
 /// service shares, Codex's own browser tool off on a service of a kind that turns it off, then
 /// the input's. A conversation on a managed account home gets its hooks from its own start, so no
@@ -282,6 +240,48 @@ pub(crate) fn write_config_override(key: &str, value: &impl Serialize) -> String
         .serialize(toml::ser::ValueSerializer::new(&mut written))
         .expect("a config override's value is a TOML value");
     format!("{key}={written}")
+}
+
+impl CodexHookCommands {
+    // Each event's name and its command line.
+    fn events(&self) -> [(&'static str, &str); 2] {
+        [
+            (PRE_TOOL_USE_EVENT, &self.pre_tool_use),
+            (POST_TOOL_USE_EVENT, &self.post_tool_use),
+        ]
+    }
+
+    /// The `-c` switches, one per event, that the terminal service starts with beside the ones
+    /// [`compose_codex_service_arguments`] composes.
+    pub(crate) fn config_overrides(&self) -> [String; 2] {
+        self.events()
+            .map(|(event_name, command)| compose_hook_override(event_name, command))
+    }
+}
+
+// One event's command, every word quoted for a shell of `shell_kind`: single-quoted for zsh, bash
+// and sh, a PowerShell string after its call operator, which runs a quoted program, and cmd's
+// quotes. One command per event, so Codex lists and trusts each, and the program knows its event
+// even when its input is unread.
+fn compose_daemon_hook_command(
+    program: &str,
+    event_name: &str,
+    shell_kind: CodexShellKind,
+) -> Result<String, ShellWordRefused> {
+    let words = [program, "hook", "provider", "--event", event_name].into_iter();
+    let quoted = match shell_kind {
+        CodexShellKind::Zsh | CodexShellKind::Bash | CodexShellKind::Sh => words
+            .map(|word| PathRules::Posix.quote_shell_word(word))
+            .collect::<Result<Vec<_>, _>>()?,
+        CodexShellKind::PowerShell => ["&".to_owned()]
+            .into_iter()
+            .chain(words.map(quote_powershell_literal))
+            .collect(),
+        CodexShellKind::Cmd => words
+            .map(|word| PathRules::Windows.quote_shell_word(word))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    Ok(quoted.join(" "))
 }
 
 /// One hook event's switch, its value written by [`write_config_override`].

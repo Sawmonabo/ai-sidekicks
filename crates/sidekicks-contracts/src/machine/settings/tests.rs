@@ -9,27 +9,6 @@ use super::{
 };
 use crate::project::ProjectEnvironmentUpdateRequest;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EnvironmentNameCase {
-    name: String,
-    refusal: Option<EnvironmentNameRefusalReason>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SettingsFileCase {
-    file: Value,
-    settings: Option<Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct MachineSettingsCases {
-    environment_names: Vec<EnvironmentNameCase>,
-    settings_files: Vec<SettingsFileCase>,
-}
-
 #[test]
 fn settings_files_and_environment_names_are_read_as_in_typescript() {
     let cases: MachineSettingsCases = serde_json::from_str(include_str!(
@@ -80,4 +59,25 @@ fn a_row_whose_whole_entry_passes_the_bound_is_refused() {
         .expect("each field fits its own cap");
         assert_eq!(garde::Validate::validate(&project).is_ok(), is_accepted);
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvironmentNameCase {
+    name: String,
+    refusal: Option<EnvironmentNameRefusalReason>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsFileCase {
+    file: Value,
+    settings: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MachineSettingsCases {
+    environment_names: Vec<EnvironmentNameCase>,
+    settings_files: Vec<SettingsFileCase>,
 }

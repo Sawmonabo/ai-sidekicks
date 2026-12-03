@@ -1,10 +1,5 @@
 //! The `data` commands, which act on everything the background service keeps for the person.
 
-pub(crate) mod erase;
-pub(crate) mod export;
-pub(crate) mod offline_mode;
-pub(crate) mod restore;
-
 use std::io::Write;
 
 use clap::Subcommand;
@@ -14,6 +9,11 @@ use crate::commands::data::erase::{EraseArgs, erase_data};
 use crate::commands::data::export::{ExportArgs, export_data};
 use crate::commands::data::restore::{RestoreArgs, restore_data};
 use crate::exit_codes::ExitCode;
+
+pub(crate) mod erase;
+pub(crate) mod export;
+pub(crate) mod offline_mode;
+pub(crate) mod restore;
 
 /// The `data` commands.
 #[derive(Debug, Subcommand)]

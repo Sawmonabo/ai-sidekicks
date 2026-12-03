@@ -3,9 +3,6 @@
 //! or its provider starts on a session itself, the turns a process left as it exited or its session
 //! closed, and a session's stored leg.
 
-#[cfg(test)]
-pub(crate) mod test_host;
-
 use std::error::Error;
 
 use futures::future::BoxFuture;
@@ -20,6 +17,9 @@ use crate::run::start_request::DaemonTurnStartRequest;
 use crate::run::state_entry::ProviderProcessExit;
 use crate::run::turn_end::{ProviderTurnEnd, StartedTurn, TurnOutcome};
 use crate::runtime_binding::store::RuntimeBinding;
+
+#[cfg(test)]
+pub(crate) mod test_host;
 
 /// A failure the run engine reports to a driver, kept whole.
 pub type RunHostError = Box<dyn Error + Send + Sync>;
@@ -40,7 +40,8 @@ pub trait RunHost: Send + Sync {
     /// the first of the person's messages the turn took as one command, which may be a steer
     /// kept past the turn before; `None` for a turn the provider or the daemon started without
     /// one, as a turn started with only the messages kept past the turn before is. A steer taken
-    /// mid-turn never opens one. Answers `None` once the run ended. Fails as the turn's start is not written.
+    /// mid-turn never opens one. Answers `None` once the run ended. Fails as the turn's start is
+    /// not written.
     fn start_turn(
         &self,
         run_id: RunId,

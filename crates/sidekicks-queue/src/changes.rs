@@ -29,6 +29,85 @@ use sidekicks_store::events::session::read::{
 };
 use tokio::sync::watch;
 
+// The order mark no queue holds: every queue's mark lies past it.
+const BEHIND_EVERY_ORDER_MARK: u64 = 0;
+
+static QUEUE_ITEM_EVENT_TYPES_SQL: LazyLock<String> = LazyLock::new(|| {
+    sql_list_of(
+        [
+            SessionEventType::AgentQueueItemCreated,
+            SessionEventType::AgentQueueItemAdmitted,
+            SessionEventType::AgentQueueItemSuperseded,
+            SessionEventType::AgentQueueItemCanceled,
+            SessionEventType::AgentQueueItemNotDelivered,
+        ]
+        .map(SessionEventType::as_str),
+    )
+});
+
+// The items a readable `agent.queueItem.*` event changed after a sequence, one row per item at its
+// newest such sequence. A row past a damaged session's last good point or in a range it skipped
+// may hold a payload that is not JSON, which would fail every read, so none is read.
+static CHANGED_ITEMS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT json_extract(event.payload, '$.queueItemId') AS queue_item_id,
+           MAX(event.sequence) AS sequence
+      FROM session_events AS event
+     WHERE event.session_id = @session_id AND event.sequence > @after
+       AND event.type IN ({}) AND {}
+     GROUP BY queue_item_id",
+        *QUEUE_ITEM_EVENT_TYPES_SQL,
+        readable_event_sql("event")
+    )
+});
+
+// A queue's changed items, oldest change first.
+static CHANGED_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {COLUMNS}, changed.sequence
+  FROM ({}) AS changed
+  JOIN queue_items ON queue_items.id = changed.queue_item_id
+  WHERE queue_items.session_id = @session_id AND queue_items.child_handle IS @child_handle
+  ORDER BY changed.sequence
+  LIMIT @limit",
+        *CHANGED_ITEMS_SQL
+    )
+});
+
+// A queue's waiting items that no event changed after a sequence: the read sends those at their
+// events' cursors. The changed items are grouped once per read, not looked up once per item.
+static WAITING_UNCHANGED_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {COLUMNS} FROM queue_items
+  LEFT JOIN ({}) AS changed ON changed.queue_item_id = queue_items.id
+  WHERE queue_items.session_id = @session_id AND queue_items.child_handle IS @child_handle
+    AND queue_items.state = '{}' AND changed.queue_item_id IS NULL",
+        *CHANGED_ITEMS_SQL,
+        <&'static str>::from(QueueItemState::Queued)
+    )
+});
+
+static WAITING_FROM_FIRST_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}
+  {QUEUE_ORDER}
+  LIMIT @limit",
+        *WAITING_UNCHANGED_SQL
+    )
+});
+
+// The waiting items after a place, by the keyset of the queue's order.
+static WAITING_AFTER_PLACE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}
+    AND (position > @position OR (position = @position
+      AND (created_at < @created_at OR (created_at = @created_at AND id > @id))))
+  {QUEUE_ORDER}
+  LIMIT @limit",
+        *WAITING_UNCHANGED_SQL
+    )
+});
+
 /// One queue: the lead's of a session, or a child's by its handle.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct QueueKey {
@@ -110,9 +189,6 @@ pub enum QueueChangeReadError {
     #[error(transparent)]
     NewestCursor(#[from] EventCursorPositionOutOfRange),
 }
-
-// The order mark no queue holds: every queue's mark lies past it.
-const BEHIND_EVERY_ORDER_MARK: u64 = 0;
 
 /// The change signals of the queues that have a reader: per queue a count raised once per
 /// committed change, and an order mark moved by each change no `agent.queueItem.*` event
@@ -208,82 +284,6 @@ impl QueueChangeSignals {
         lock(&self.table)
     }
 }
-
-static QUEUE_ITEM_EVENT_TYPES_SQL: LazyLock<String> = LazyLock::new(|| {
-    sql_list_of(
-        [
-            SessionEventType::AgentQueueItemCreated,
-            SessionEventType::AgentQueueItemAdmitted,
-            SessionEventType::AgentQueueItemSuperseded,
-            SessionEventType::AgentQueueItemCanceled,
-            SessionEventType::AgentQueueItemNotDelivered,
-        ]
-        .map(SessionEventType::as_str),
-    )
-});
-
-// The items a readable `agent.queueItem.*` event changed after a sequence, one row per item at its
-// newest such sequence. A row past a damaged session's last good point or in a range it skipped
-// may hold a payload that is not JSON, which would fail every read, so none is read.
-static CHANGED_ITEMS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT json_extract(event.payload, '$.queueItemId') AS queue_item_id,
-           MAX(event.sequence) AS sequence
-      FROM session_events AS event
-     WHERE event.session_id = @session_id AND event.sequence > @after
-       AND event.type IN ({}) AND {}
-     GROUP BY queue_item_id",
-        *QUEUE_ITEM_EVENT_TYPES_SQL,
-        readable_event_sql("event")
-    )
-});
-
-// A queue's changed items, oldest change first.
-static CHANGED_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT {COLUMNS}, changed.sequence
-  FROM ({}) AS changed
-  JOIN queue_items ON queue_items.id = changed.queue_item_id
-  WHERE queue_items.session_id = @session_id AND queue_items.child_handle IS @child_handle
-  ORDER BY changed.sequence
-  LIMIT @limit",
-        *CHANGED_ITEMS_SQL
-    )
-});
-
-// A queue's waiting items that no event changed after a sequence: the read sends those at their
-// events' cursors. The changed items are grouped once per read, not looked up once per item.
-static WAITING_UNCHANGED_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT {COLUMNS} FROM queue_items
-  LEFT JOIN ({}) AS changed ON changed.queue_item_id = queue_items.id
-  WHERE queue_items.session_id = @session_id AND queue_items.child_handle IS @child_handle
-    AND queue_items.state = '{}' AND changed.queue_item_id IS NULL",
-        *CHANGED_ITEMS_SQL,
-        <&'static str>::from(QueueItemState::Queued)
-    )
-});
-
-static WAITING_FROM_FIRST_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "{}
-  {QUEUE_ORDER}
-  LIMIT @limit",
-        *WAITING_UNCHANGED_SQL
-    )
-});
-
-// The waiting items after a place, by the keyset of the queue's order.
-static WAITING_AFTER_PLACE_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "{}
-    AND (position > @position OR (position = @position
-      AND (created_at < @created_at OR (created_at = @created_at AND id > @id))))
-  {QUEUE_ORDER}
-  LIMIT @limit",
-        *WAITING_UNCHANGED_SQL
-    )
-});
 
 /// The cursor a subscription without a catch-up cursor starts at, read on `reader`: the session's
 /// newest sequence and `queue`'s current order mark, so it follows from now. The reader takes

@@ -94,6 +94,12 @@ const USAGE_TURN_EVENT_TYPES: [SessionEventType; 2] = [
     SessionEventType::UsageCostUpdated,
 ];
 
+/// The `provider_account_usage_turns` rows of each session's usage events, as a rebuild replaces
+/// them, each with no daemon start, so the repricing reads it. Its fold keeps no state, so the
+/// projection is its own fold.
+#[derive(Clone, Copy, Debug)]
+pub struct UsageTurnsProjection;
+
 /// The statements that write a usage event's rows in the append's own write: the row of a
 /// `usage.tokenCount.recorded` event, marked with `daemon_started_at`, the running daemon's start
 /// in the stored form, with the link of the sighting record its write opened to the event, the
@@ -126,11 +132,80 @@ pub fn usage_turn_projection_statements(
     Ok(Vec::new())
 }
 
-/// The `provider_account_usage_turns` rows of each session's usage events, as a rebuild replaces
-/// them, each with no daemon start, so the repricing reads it. Its fold keeps no state, so the
-/// projection is its own fold.
-#[derive(Clone, Copy, Debug)]
-pub struct UsageTurnsProjection;
+/// A new id for a turn no session owns, which its row is keyed by.
+pub fn mint_sessionless_turn_id() -> FreeFormText<EVENT_FIELD_MAX_LEN> {
+    FreeFormText::new(mint_uuid_v7().to_string()).expect("a UUID is a usage row id")
+}
+
+/// The statement that writes the turn `turn_id` no session owns, `spend` at its model and tier
+/// with `web_search_requests` hosted searches on `provider_account_id`'s account at `occurred_at`
+/// under the daemon start `daemon_started_at`, processed in `processing_region`: held from the
+/// write, as a whole request, and charged to the account's generation as its row stands at the
+/// write. An account being removed or not registered writes no row, which its row count reads,
+/// and so does a `sighting` passed over, as [`sightings::sessionless_sighting_statements`] then
+/// decides it; the statement is never refused.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one column of the row, and a struct for them would be built at its one call"
+)]
+pub fn sessionless_usage_turn_statement(
+    turn_id: &FreeFormText<EVENT_FIELD_MAX_LEN>,
+    provider_account_id: &ProviderAccountId,
+    occurred_at: &WireInstant,
+    daemon_started_at: &WireInstant,
+    spend: &WindowTurnSpend,
+    web_search_requests: Option<SafeInt<0>>,
+    processing_region: Option<&BoundedText<1, EVENT_FIELD_MAX_LEN>>,
+    sighting: Option<&UsageSighting>,
+) -> WriteStatement {
+    let mut bindings = vec![
+        text_binding("@turn_id", turn_id.as_str()),
+        text_binding("@account_id", provider_account_id.as_str()),
+        text_binding("@occurred_at", occurred_at.as_str()),
+        model_binding(spend.model_id.as_ref()),
+        count_binding("@input_tokens", spend.input_tokens),
+        count_binding("@output_tokens", spend.output_tokens),
+        count_binding("@cache_read_tokens", spend.cache_read_tokens),
+        count_binding("@cache_write_tokens", spend.cache_write_tokens),
+        count_binding("@reasoning_tokens", spend.reasoning_tokens),
+        nullable_text_binding("@speed", spend.speed.as_ref().map(BoundedText::as_str)),
+        nullable_text_binding(
+            "@processing_region",
+            processing_region.map(BoundedText::as_str),
+        ),
+        count_binding("@web_search_requests", web_search_requests),
+        text_binding("@daemon_started_at", daemon_started_at.as_str()),
+    ];
+    let Some(sighting) = sighting else {
+        return WriteStatement {
+            sql: Cow::Borrowed(INSERT_SESSIONLESS_USAGE_TURN_SQL),
+            bindings: StatementBindings::Named(bindings),
+            expected_row_count: None,
+        };
+    };
+    bindings.extend(sightings::sighting_bindings(sighting));
+    WriteStatement {
+        sql: Cow::Borrowed(INSERT_SIGHTED_SESSIONLESS_USAGE_TURN_SQL.as_str()),
+        bindings: StatementBindings::Named(bindings),
+        expected_row_count: None,
+    }
+}
+
+/// The statement that sets the figure of the turn `turn_id` no session owns, as the repricing
+/// prices it directly: in whole micro-dollars, from `cost_source`. A turn already priced keeps its
+/// figure, and one its account's removal took is gone, so neither is refused.
+pub fn sessionless_usage_cost_statement(
+    turn_id: &str,
+    cost_usd_micros: UsdMicros,
+    cost_source: UsageCostSource,
+) -> WriteStatement {
+    usage_cost_statement(
+        SET_SESSIONLESS_USAGE_TURN_COST_SQL,
+        turn_id,
+        cost_usd_micros,
+        cost_source,
+    )
+}
 
 impl SessionProjection for UsageTurnsProjection {
     fn name(&self) -> &'static str {
@@ -241,81 +316,6 @@ fn insert_usage_turn_statement(
         ]),
         expected_row_count: None,
     }
-}
-
-/// A new id for a turn no session owns, which its row is keyed by.
-pub fn mint_sessionless_turn_id() -> FreeFormText<EVENT_FIELD_MAX_LEN> {
-    FreeFormText::new(mint_uuid_v7().to_string()).expect("a UUID is a usage row id")
-}
-
-/// The statement that writes the turn `turn_id` no session owns, `spend` at its model and tier
-/// with `web_search_requests` hosted searches on `provider_account_id`'s account at `occurred_at`
-/// under the daemon start `daemon_started_at`, processed in `processing_region`: held from the
-/// write, as a whole request, and charged to the account's generation as its row stands at the
-/// write. An account being removed or not registered writes no row, which its row count reads,
-/// and so does a `sighting` passed over, as [`sightings::sessionless_sighting_statements`] then
-/// decides it; the statement is never refused.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each is one column of the row, and a struct for them would be built at its one call"
-)]
-pub fn sessionless_usage_turn_statement(
-    turn_id: &FreeFormText<EVENT_FIELD_MAX_LEN>,
-    provider_account_id: &ProviderAccountId,
-    occurred_at: &WireInstant,
-    daemon_started_at: &WireInstant,
-    spend: &WindowTurnSpend,
-    web_search_requests: Option<SafeInt<0>>,
-    processing_region: Option<&BoundedText<1, EVENT_FIELD_MAX_LEN>>,
-    sighting: Option<&UsageSighting>,
-) -> WriteStatement {
-    let mut bindings = vec![
-        text_binding("@turn_id", turn_id.as_str()),
-        text_binding("@account_id", provider_account_id.as_str()),
-        text_binding("@occurred_at", occurred_at.as_str()),
-        model_binding(spend.model_id.as_ref()),
-        count_binding("@input_tokens", spend.input_tokens),
-        count_binding("@output_tokens", spend.output_tokens),
-        count_binding("@cache_read_tokens", spend.cache_read_tokens),
-        count_binding("@cache_write_tokens", spend.cache_write_tokens),
-        count_binding("@reasoning_tokens", spend.reasoning_tokens),
-        nullable_text_binding("@speed", spend.speed.as_ref().map(BoundedText::as_str)),
-        nullable_text_binding(
-            "@processing_region",
-            processing_region.map(BoundedText::as_str),
-        ),
-        count_binding("@web_search_requests", web_search_requests),
-        text_binding("@daemon_started_at", daemon_started_at.as_str()),
-    ];
-    let Some(sighting) = sighting else {
-        return WriteStatement {
-            sql: Cow::Borrowed(INSERT_SESSIONLESS_USAGE_TURN_SQL),
-            bindings: StatementBindings::Named(bindings),
-            expected_row_count: None,
-        };
-    };
-    bindings.extend(sightings::sighting_bindings(sighting));
-    WriteStatement {
-        sql: Cow::Borrowed(INSERT_SIGHTED_SESSIONLESS_USAGE_TURN_SQL.as_str()),
-        bindings: StatementBindings::Named(bindings),
-        expected_row_count: None,
-    }
-}
-
-/// The statement that sets the figure of the turn `turn_id` no session owns, as the repricing
-/// prices it directly: in whole micro-dollars, from `cost_source`. A turn already priced keeps its
-/// figure, and one its account's removal took is gone, so neither is refused.
-pub fn sessionless_usage_cost_statement(
-    turn_id: &str,
-    cost_usd_micros: UsdMicros,
-    cost_source: UsageCostSource,
-) -> WriteStatement {
-    usage_cost_statement(
-        SET_SESSIONLESS_USAGE_TURN_COST_SQL,
-        turn_id,
-        cost_usd_micros,
-        cost_source,
-    )
 }
 
 // One statement per token event the cost names, setting that row's own share once.

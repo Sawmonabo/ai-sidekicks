@@ -4,6 +4,8 @@
 //! `apply`, `merge_segments` and `close` block on disk writes and merges, so the daemon calls them
 //! off its async runtime.
 
+use tantivy::TantivyError;
+
 mod collector;
 mod cursor;
 mod directory;
@@ -16,13 +18,9 @@ mod phrase;
 mod schema;
 mod scorer;
 mod tags;
-#[cfg(test)]
-mod tests;
 mod tokenizer;
 mod version;
 mod view;
-
-use tantivy::TantivyError;
 
 pub use self::engine::SearchIndex;
 pub use self::find::mark_matches;
@@ -166,3 +164,6 @@ pub struct SessionFind {
     /// Each row's match count, in `row_keys` order, counted as `mark_matches` marks the row.
     pub match_counts: Vec<u32>,
 }
+
+#[cfg(test)]
+mod tests;

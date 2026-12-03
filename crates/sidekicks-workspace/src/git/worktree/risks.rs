@@ -33,6 +33,17 @@ pub enum RemovalRiskReadError {
     },
 }
 
+/// What the risk read shows in a tree, and a digest of every entry and commit behind it.
+#[derive(Clone, Debug)]
+pub(crate) struct RemovalRiskReading {
+    /// What removing the tree would lose.
+    pub(crate) risks: WorktreeRemovalRisks,
+    /// Equal for two reads that show the same uncommitted and ignored entries, the same `HEAD` and
+    /// the same count of unpushed commits; a change inside a file git already lists leaves it
+    /// equal. SHA-256 in lowercase hex.
+    pub(crate) digest: String,
+}
+
 /// The tree's risks as git reads them now, with the sessions standing in it. Uncommitted entries
 /// are counted file by file, each untracked file on its own; ignored entries are counted as the
 /// ignore rules match them, a wholly ignored folder once, so the read stays bounded on a tree with
@@ -52,17 +63,6 @@ pub(crate) async fn read_removal_risks(
         unpushed_commit_count,
         occupying_session_ids,
     ))
-}
-
-/// What the risk read shows in a tree, and a digest of every entry and commit behind it.
-#[derive(Clone, Debug)]
-pub(crate) struct RemovalRiskReading {
-    /// What removing the tree would lose.
-    pub(crate) risks: WorktreeRemovalRisks,
-    /// Equal for two reads that show the same uncommitted and ignored entries, the same `HEAD` and
-    /// the same count of unpushed commits; a change inside a file git already lists leaves it
-    /// equal. SHA-256 in lowercase hex.
-    pub(crate) digest: String,
 }
 
 /// The risk read with its digest, for a tree no session stands in. Fails with the first git read's

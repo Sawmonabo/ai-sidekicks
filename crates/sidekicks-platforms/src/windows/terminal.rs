@@ -17,9 +17,6 @@ use std::sync::Once;
 use std::time::Instant;
 
 use alacritty_terminal::event::{OnResize, WindowSize};
-/// A shell's pseudo console (`ConPTY`) and the program started in it; dropping it closes the
-/// console, which ends every process on it.
-pub use alacritty_terminal::tty::Pty;
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
 use polling::{Event, Events, PollMode};
 use tokio::process::Command;
@@ -54,8 +51,58 @@ use crate::terminal::{
 use crate::windows::child_command::prepare_child_command;
 use crate::windows::known_folder::system_folder;
 
+/// A shell's pseudo console (`ConPTY`) and the program started in it; dropping it closes the
+/// console, which ends every process on it.
+pub use alacritty_terminal::tty::Pty;
+
 /// How many process ids the first console process list read makes room for.
 const CONSOLE_PROCESS_LIST_START_LENGTH: usize = 16;
+
+/// Whether a terminal's paused read holds the program's input back too: yes on Windows, whose
+/// console stops taking input while its output pipe is full. A write the terminal takes at once
+/// may still wait in `ConPTY`'s own pipe, so any write since the pause counts as waiting until a
+/// read finds the output empty.
+pub const DOES_PAUSED_READ_HOLD_INPUT: bool = true;
+
+/// Whether the system counts the input waiting on a shell's console, which the console helper
+/// reads: yes on Windows.
+pub const DOES_CONSOLE_COUNT_WAITING_INPUT: bool = true;
+
+/// Whether a background process that ignores its hangup keeps a terminal open past its session
+/// leader's exit: no on Windows, which has no session leader and no hangup.
+#[cfg(any(test, feature = "test-support"))]
+pub const DOES_TERMINAL_OUTLIVE_ITS_LEADER: bool = false;
+
+/// Whether [`start_inner_terminal`] starts a command: not on Windows, whose `ConPTY` makes no
+/// session.
+#[cfg(any(test, feature = "test-support"))]
+pub const CAN_START_AN_INNER_TERMINAL: bool = false;
+
+/// What a terminal's read loop waits on: the terminal's output and input, the program's exit, its
+/// waker and a deadline.
+pub struct TerminalWatch {
+    pty: Pty,
+    waker: TerminalWaker,
+    /// Set while the terminal's input pipe can take none of a waiting write.
+    input_refusal: TerminalInputRefusal,
+    events: Events,
+    /// The interest the PTY is registered with, `None` before the first wait registers it.
+    interest: Option<Event>,
+    /// Whether the next wait answers [`TerminalWake::ChildEvent`] at once, since the program may
+    /// have exited before the PTY was registered, which leaves no event to wake the wait.
+    is_child_event_pending: bool,
+}
+
+/// The observer's temporary attachment to the command's console, which must end before it idles.
+pub(crate) struct ConsoleAttachment {
+    is_attached: bool,
+}
+
+/// The attached console's input mode and how many input events wait on it unread.
+struct ConsoleInput {
+    mode: CONSOLE_MODE,
+    waiting_events: u32,
+}
 
 /// How `signal` reaches a shell's program on Windows, which has no signal a program answers: an
 /// interrupt is Ctrl+C typed into the terminal, a terminate or hangup a console break, a kill the
@@ -73,21 +120,6 @@ pub fn terminal_signal_route(signal: TerminalSignal) -> TerminalSignalRoute {
 pub fn terminal_ending_route(_signal: TerminalSignal) -> TerminalSignalRoute {
     TerminalSignalRoute::EndTree
 }
-
-/// Whether a terminal's paused read holds the program's input back too: yes on Windows, whose
-/// console stops taking input while its output pipe is full. A write the terminal takes at once
-/// may still wait in `ConPTY`'s own pipe, so any write since the pause counts as waiting until a
-/// read finds the output empty.
-pub const DOES_PAUSED_READ_HOLD_INPUT: bool = true;
-
-/// Whether the system counts the input waiting on a shell's console, which the console helper
-/// reads: yes on Windows.
-pub const DOES_CONSOLE_COUNT_WAITING_INPUT: bool = true;
-
-/// Whether a background process that ignores its hangup keeps a terminal open past its session
-/// leader's exit: no on Windows, which has no session leader and no hangup.
-#[cfg(any(test, feature = "test-support"))]
-pub const DOES_TERMINAL_OUTLIVE_ITS_LEADER: bool = false;
 
 /// Sends a POSIX signal, which Windows has none of: always fails with `Unsupported`.
 pub fn send_signal(_pid: u32, _signal: TerminalSignal) -> io::Result<()> {
@@ -137,15 +169,6 @@ pub async fn run_console_helper(
             "the console helper exited with {status}"
         )))
     }
-}
-
-/// Starts `command` on `spawner`'s thread and waits for its exit up to
-/// [`HELPER_PROGRAM_TIME_LIMIT`]; a run past it is ended as its child is dropped.
-async fn run_bounded(spawner: &Spawner, mut command: Command) -> io::Result<ExitStatus> {
-    let mut child = spawner.run(move || command.spawn()).await??;
-    tokio::time::timeout(HELPER_PROGRAM_TIME_LIMIT, child.wait())
-        .await
-        .map_err(|elapsed| io::Error::new(ErrorKind::TimedOut, elapsed))?
 }
 
 /// Runs the console helper `program` with `arguments`, [`CONSOLE_WAITING_INPUT_ARGUMENT`] and then
@@ -233,11 +256,6 @@ pub fn read_terminal_master(
     ))
 }
 
-/// Whether [`start_inner_terminal`] starts a command: not on Windows, whose `ConPTY` makes no
-/// session.
-#[cfg(any(test, feature = "test-support"))]
-pub const CAN_START_AN_INNER_TERMINAL: bool = false;
-
 /// The inner terminal's stand-in, which has no terminal to take, since a `ConPTY` has no
 /// controlling terminal. Always answers `Unsupported`.
 #[cfg(any(test, feature = "test-support"))]
@@ -254,13 +272,6 @@ pub fn start_inner_terminal(
     _window_size: WindowSize,
 ) -> io::Result<InnerTerminal> {
     Err(no_session())
-}
-
-fn no_session() -> io::Error {
-    io::Error::new(
-        ErrorKind::Unsupported,
-        "a pseudo console makes no session for its command",
-    )
 }
 
 /// Makes the program load libraries only from the system's own folder, so `ConPTY` comes from
@@ -343,21 +354,6 @@ pub fn run_terminal_loop(
 pub fn release_terminal(pty: Pty, mark_exited: impl FnOnce()) {
     mark_exited();
     drop(pty);
-}
-
-/// What a terminal's read loop waits on: the terminal's output and input, the program's exit, its
-/// waker and a deadline.
-pub struct TerminalWatch {
-    pty: Pty,
-    waker: TerminalWaker,
-    /// Set while the terminal's input pipe can take none of a waiting write.
-    input_refusal: TerminalInputRefusal,
-    events: Events,
-    /// The interest the PTY is registered with, `None` before the first wait registers it.
-    interest: Option<Event>,
-    /// Whether the next wait answers [`TerminalWake::ChildEvent`] at once, since the program may
-    /// have exited before the PTY was registered, which leaves no event to wake the wait.
-    is_child_event_pending: bool,
 }
 
 impl TerminalWatch {
@@ -552,6 +548,22 @@ fn transfer(
     Ok(None)
 }
 
+fn no_session() -> io::Error {
+    io::Error::new(
+        ErrorKind::Unsupported,
+        "a pseudo console makes no session for its command",
+    )
+}
+
+/// Starts `command` on `spawner`'s thread and waits for its exit up to
+/// [`HELPER_PROGRAM_TIME_LIMIT`]; a run past it is ended as its child is dropped.
+async fn run_bounded(spawner: &Spawner, mut command: Command) -> io::Result<ExitStatus> {
+    let mut child = spawner.run(move || command.spawn()).await??;
+    tokio::time::timeout(HELPER_PROGRAM_TIME_LIMIT, child.wait())
+        .await
+        .map_err(|elapsed| io::Error::new(ErrorKind::TimedOut, elapsed))?
+}
+
 /// A command for a console program that opens no window (the daemon has no console of its own),
 /// with no standard streams, ended if its run is dropped.
 fn hidden_command(program: impl AsRef<OsStr>) -> Command {
@@ -576,11 +588,6 @@ fn attach_to_console(pid: u32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-/// The observer's temporary attachment to the command's console, which must end before it idles.
-pub(crate) struct ConsoleAttachment {
-    is_attached: bool,
 }
 
 impl ConsoleAttachment {
@@ -653,12 +660,6 @@ pub(crate) fn console_process_ids(start_process_id: Option<u32>) -> io::Result<V
         *process_id != helper_process_id && Some(*process_id) != start_process_id
     });
     Ok(process_ids)
-}
-
-/// The attached console's input mode and how many input events wait on it unread.
-struct ConsoleInput {
-    mode: CONSOLE_MODE,
-    waiting_events: u32,
 }
 
 /// Whether input echo is off on the attached console. Fails when its input mode cannot be read.

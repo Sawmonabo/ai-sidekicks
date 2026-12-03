@@ -29,6 +29,16 @@ pub(crate) enum ClientSecretMethod {
     Post,
 }
 
+/// A confidential client's id and secret, and the method one endpoint takes them by.
+pub(crate) struct ClientSecretAuthentication<'a> {
+    /// The client's id.
+    pub(crate) client_id: &'a str,
+    /// The secret the server issued the client.
+    pub(crate) client_secret: &'a SecretString,
+    /// How the endpoint takes the secret.
+    pub(crate) method: ClientSecretMethod,
+}
+
 impl ClientSecretMethod {
     /// The method the metadata's `field`, a list of method names in `additional_fields`, gives:
     /// `client_secret_post` only where the list names it and not `client_secret_basic`, as rmcp
@@ -46,16 +56,6 @@ impl ClientSecretMethod {
             Self::Basic
         }
     }
-}
-
-/// A confidential client's id and secret, and the method one endpoint takes them by.
-pub(crate) struct ClientSecretAuthentication<'a> {
-    /// The client's id.
-    pub(crate) client_id: &'a str,
-    /// The secret the server issued the client.
-    pub(crate) client_secret: &'a SecretString,
-    /// How the endpoint takes the secret.
-    pub(crate) method: ClientSecretMethod,
 }
 
 impl ClientSecretAuthentication<'_> {

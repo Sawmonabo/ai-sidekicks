@@ -42,9 +42,6 @@ use crate::client::tasks::{
 };
 use crate::command_receipts::{CommandOutcome, InFlightReceipt};
 
-#[cfg(test)]
-mod tests;
-
 impl McpToolDispatch {
     /// Resumes `receipt`, which the daemon's restart left in flight, over `standing`, with the
     /// marks and the race of [`Self::call`]: a plain call's end, or a stdio server's task's, reads
@@ -270,3 +267,6 @@ async fn wait_for_connection(
         Some(McpReplacement::ClientStopping) => Err(CallRace::ClientStopping),
     }
 }
+
+#[cfg(test)]
+mod tests;

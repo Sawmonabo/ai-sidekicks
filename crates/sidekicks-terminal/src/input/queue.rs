@@ -49,53 +49,6 @@ pub(crate) struct QueuedWrite {
     signal_key: Option<Arc<SignalKeyClaim>>,
 }
 
-impl QueuedWrite {
-    /// A write whose caller waits until the queue takes it, answered through `taken`.
-    pub(crate) fn awaiting_take(bytes: Bytes, taken: WriteAnswer) -> Self {
-        Self {
-            bytes,
-            taken: Some(taken),
-            written: None,
-            answer_bytes: None,
-            signal_key: None,
-        }
-    }
-
-    /// A write whose caller waits until its last byte is written, answered through `written`.
-    pub(crate) fn awaiting_written(bytes: Bytes, written: WriteAnswer) -> Self {
-        Self {
-            bytes,
-            taken: None,
-            written: Some(written),
-            answer_bytes: None,
-            signal_key: None,
-        }
-    }
-
-    /// An answer to the program, whose bytes count against the answers' bound until written.
-    pub(crate) fn answer(bytes: Bytes, answer_bytes: AnswerBytes) -> Self {
-        Self {
-            bytes,
-            taken: None,
-            written: None,
-            answer_bytes: Some(answer_bytes),
-            signal_key: None,
-        }
-    }
-
-    /// The one-byte write `key` in its place in line, which `claim` answers: written there unless
-    /// the read loop sends it as its signal first.
-    pub(crate) fn signal_key(key: u8, claim: Arc<SignalKeyClaim>) -> Self {
-        Self {
-            bytes: Bytes::from(vec![key]),
-            taken: None,
-            written: None,
-            answer_bytes: None,
-            signal_key: Some(claim),
-        }
-    }
-}
-
 /// Where a key that may go as a signal stands.
 enum SignalKeyState {
     /// Not yet written: the take's answer until the queue takes the key or it goes as its signal,
@@ -117,84 +70,6 @@ enum SignalKeyState {
 /// reaches a program that reads none of its input; otherwise it is written in its place in line.
 pub(crate) struct SignalKeyClaim {
     state: Mutex<SignalKeyState>,
-}
-
-impl SignalKeyClaim {
-    /// A claim whose take is answered through `taken`.
-    pub(crate) fn new(taken: WriteAnswer) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(SignalKeyState::Unwritten {
-                taken: Some(taken),
-                may_signal: true,
-            }),
-        })
-    }
-
-    /// Sends the key as its signal through `send` while it is not yet written, answering its take
-    /// unless the queue already took it. A key `send` does not turn into a signal stays in line,
-    /// and so does one whose signal failed, logged and never tried again.
-    pub(crate) fn send_as_signal(&self, send: impl FnOnce() -> io::Result<bool>) {
-        let mut state = self.lock_state();
-        let SignalKeyState::Unwritten { taken, may_signal } = &mut *state else {
-            return;
-        };
-        if !*may_signal {
-            return;
-        }
-        match send() {
-            Ok(false) => {}
-            Ok(true) => {
-                if let Some(taken) = taken.take() {
-                    answer_write(taken, Ok(()));
-                }
-                *state = SignalKeyState::Signaled;
-            }
-            Err(error) => {
-                *may_signal = false;
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "a key could not be sent as its signal, so it is written in line"
-                );
-            }
-        }
-    }
-
-    /// Whether the key was written or went as its signal, so nothing more is decided for it.
-    pub(crate) fn is_settled(&self) -> bool {
-        !matches!(*self.lock_state(), SignalKeyState::Unwritten { .. })
-    }
-
-    /// The queue taking the key in its place in line.
-    fn take_in_line(&self) -> KeyInLine {
-        match &mut *self.lock_state() {
-            SignalKeyState::Unwritten { taken, .. } => KeyInLine::Waiting(taken.take()),
-            SignalKeyState::Signaled | SignalKeyState::Written | SignalKeyState::Refused => {
-                KeyInLine::Settled
-            }
-        }
-    }
-
-    fn is_signaled(&self) -> bool {
-        matches!(*self.lock_state(), SignalKeyState::Signaled)
-    }
-
-    fn mark_written(&self) {
-        *self.lock_state() = SignalKeyState::Written;
-    }
-
-    /// Settles a key the queue drops unwritten, unless it already went as its signal.
-    fn mark_refused(&self) {
-        let mut state = self.lock_state();
-        if matches!(*state, SignalKeyState::Unwritten { .. }) {
-            *state = SignalKeyState::Refused;
-        }
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, SignalKeyState> {
-        self.state
-            .lock()
-            .expect("no panic holds a key's claim, since a panic ends the daemon")
-    }
 }
 
 /// What the queue finds when it reaches a signal key in line.
@@ -220,15 +95,6 @@ struct PendingWrite {
 enum WriteStop {
     Closed,
     Ended,
-}
-
-impl WriteStop {
-    fn error(self) -> TerminalWriteError {
-        match self {
-            Self::Closed => TerminalWriteError::Closed,
-            Self::Ended => TerminalWriteError::Ended,
-        }
-    }
 }
 
 /// A terminal's writes in order, the head the one in flight; each is answered once all its bytes
@@ -392,6 +258,140 @@ impl WriteQueue {
             if let Some(answer) = write.answer {
                 answer_write(answer, Err(error()));
             }
+        }
+    }
+}
+
+impl QueuedWrite {
+    /// A write whose caller waits until the queue takes it, answered through `taken`.
+    pub(crate) fn awaiting_take(bytes: Bytes, taken: WriteAnswer) -> Self {
+        Self {
+            bytes,
+            taken: Some(taken),
+            written: None,
+            answer_bytes: None,
+            signal_key: None,
+        }
+    }
+
+    /// A write whose caller waits until its last byte is written, answered through `written`.
+    pub(crate) fn awaiting_written(bytes: Bytes, written: WriteAnswer) -> Self {
+        Self {
+            bytes,
+            taken: None,
+            written: Some(written),
+            answer_bytes: None,
+            signal_key: None,
+        }
+    }
+
+    /// An answer to the program, whose bytes count against the answers' bound until written.
+    pub(crate) fn answer(bytes: Bytes, answer_bytes: AnswerBytes) -> Self {
+        Self {
+            bytes,
+            taken: None,
+            written: None,
+            answer_bytes: Some(answer_bytes),
+            signal_key: None,
+        }
+    }
+
+    /// The one-byte write `key` in its place in line, which `claim` answers: written there unless
+    /// the read loop sends it as its signal first.
+    pub(crate) fn signal_key(key: u8, claim: Arc<SignalKeyClaim>) -> Self {
+        Self {
+            bytes: Bytes::from(vec![key]),
+            taken: None,
+            written: None,
+            answer_bytes: None,
+            signal_key: Some(claim),
+        }
+    }
+}
+
+impl SignalKeyClaim {
+    /// A claim whose take is answered through `taken`.
+    pub(crate) fn new(taken: WriteAnswer) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SignalKeyState::Unwritten {
+                taken: Some(taken),
+                may_signal: true,
+            }),
+        })
+    }
+
+    /// Sends the key as its signal through `send` while it is not yet written, answering its take
+    /// unless the queue already took it. A key `send` does not turn into a signal stays in line,
+    /// and so does one whose signal failed, logged and never tried again.
+    pub(crate) fn send_as_signal(&self, send: impl FnOnce() -> io::Result<bool>) {
+        let mut state = self.lock_state();
+        let SignalKeyState::Unwritten { taken, may_signal } = &mut *state else {
+            return;
+        };
+        if !*may_signal {
+            return;
+        }
+        match send() {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Some(taken) = taken.take() {
+                    answer_write(taken, Ok(()));
+                }
+                *state = SignalKeyState::Signaled;
+            }
+            Err(error) => {
+                *may_signal = false;
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "a key could not be sent as its signal, so it is written in line"
+                );
+            }
+        }
+    }
+
+    /// Whether the key was written or went as its signal, so nothing more is decided for it.
+    pub(crate) fn is_settled(&self) -> bool {
+        !matches!(*self.lock_state(), SignalKeyState::Unwritten { .. })
+    }
+
+    /// The queue taking the key in its place in line.
+    fn take_in_line(&self) -> KeyInLine {
+        match &mut *self.lock_state() {
+            SignalKeyState::Unwritten { taken, .. } => KeyInLine::Waiting(taken.take()),
+            SignalKeyState::Signaled | SignalKeyState::Written | SignalKeyState::Refused => {
+                KeyInLine::Settled
+            }
+        }
+    }
+
+    fn is_signaled(&self) -> bool {
+        matches!(*self.lock_state(), SignalKeyState::Signaled)
+    }
+
+    fn mark_written(&self) {
+        *self.lock_state() = SignalKeyState::Written;
+    }
+
+    /// Settles a key the queue drops unwritten, unless it already went as its signal.
+    fn mark_refused(&self) {
+        let mut state = self.lock_state();
+        if matches!(*state, SignalKeyState::Unwritten { .. }) {
+            *state = SignalKeyState::Refused;
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, SignalKeyState> {
+        self.state
+            .lock()
+            .expect("no panic holds a key's claim, since a panic ends the daemon")
+    }
+}
+
+impl WriteStop {
+    fn error(self) -> TerminalWriteError {
+        match self {
+            Self::Closed => TerminalWriteError::Closed,
+            Self::Ended => TerminalWriteError::Ended,
         }
     }
 }

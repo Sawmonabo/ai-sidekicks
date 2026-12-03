@@ -47,6 +47,38 @@ const SCOPE_FLAG: &str = "--scope";
 /// What the daemon's words for a write that no command could make begin with.
 const UNWRITTEN_CONTEXT: &str = "Claude Code's MCP config was not written";
 
+/// What one write does to Claude Code's config.
+enum ClaudeMcpChange<'write> {
+    /// Writes the entry, added where the config holds none or in place of the one observed.
+    Edit(&'write McpServerEntry),
+    /// Removes the server.
+    Remove,
+}
+
+/// Where a write of one binding runs its commands.
+struct ClaudeMcpWritePlace<'binding> {
+    /// The server's name.
+    server_name: &'binding McpServerName,
+    /// The scope Claude Code's commands name.
+    scope: &'static str,
+    /// The project's root for a `project` or `local` binding, the person's home folder for a
+    /// `user` one.
+    working_folder: PathBuf,
+}
+
+/// One `claude mcp` command of a write: the build it runs, the folder it runs in and the deadline
+/// the whole write runs under.
+struct ClaudeMcpCommand<'write> {
+    /// The daemon's services the command starts from.
+    sources: &'write ClaudeSpawnSources,
+    /// The person's Claude Code build, in the person's environment.
+    executable: &'write ResolvedProviderExecutable,
+    /// The folder the command runs in.
+    working_folder: &'write Path,
+    /// When the write gives up on the command.
+    deadline: Instant,
+}
+
 impl ClaudeDriver {
     /// The person's own Claude Code config files and the daemon's plugin home for Claude Code,
     /// where every binding's entry is read.
@@ -154,25 +186,6 @@ impl ClaudeDriver {
     }
 }
 
-/// What one write does to Claude Code's config.
-enum ClaudeMcpChange<'write> {
-    /// Writes the entry, added where the config holds none or in place of the one observed.
-    Edit(&'write McpServerEntry),
-    /// Removes the server.
-    Remove,
-}
-
-/// Where a write of one binding runs its commands.
-struct ClaudeMcpWritePlace<'binding> {
-    /// The server's name.
-    server_name: &'binding McpServerName,
-    /// The scope Claude Code's commands name.
-    scope: &'static str,
-    /// The project's root for a `project` or `local` binding, the person's home folder for a
-    /// `user` one.
-    working_folder: PathBuf,
-}
-
 impl<'binding> ClaudeMcpWritePlace<'binding> {
     /// The place of `binding`, whose commands run in `home` where it names no project.
     fn of(binding: &'binding McpWritableBindingRef, home: &Path) -> Self {
@@ -224,19 +237,6 @@ async fn edit_target(
             path: Path::new(scope_ref.as_str()).join(SERVERS_FILE),
         },
     })
-}
-
-/// One `claude mcp` command of a write: the build it runs, the folder it runs in and the deadline
-/// the whole write runs under.
-struct ClaudeMcpCommand<'write> {
-    /// The daemon's services the command starts from.
-    sources: &'write ClaudeSpawnSources,
-    /// The person's Claude Code build, in the person's environment.
-    executable: &'write ResolvedProviderExecutable,
-    /// The folder the command runs in.
-    working_folder: &'write Path,
-    /// When the write gives up on the command.
-    deadline: Instant,
 }
 
 impl ClaudeMcpCommand<'_> {

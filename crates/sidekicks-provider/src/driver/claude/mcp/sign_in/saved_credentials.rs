@@ -19,6 +19,50 @@ use crate::driver::contract::sign_in::{BEARER_TOKEN_TYPE, ProviderSignInTakeover
 use crate::driver::mcp_server::address::names_server_at;
 use crate::driver::saved_secret::read_optional_secret;
 
+/// One saved MCP sign-in as Claude Code writes it in its stored credentials, each member read
+/// leniently, since a stub for another server may lack any of them. It derives no `Debug`, since
+/// it holds tokens.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClaudeSavedSignIn {
+    #[serde(default)]
+    server_name: Option<String>,
+    #[serde(default)]
+    server_url: Option<String>,
+    #[serde(default, deserialize_with = "read_optional_secret")]
+    access_token: Option<SecretString>,
+    #[serde(default, deserialize_with = "read_optional_secret")]
+    refresh_token: Option<SecretString>,
+    #[serde(default)]
+    expires_at: Option<f64>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default, deserialize_with = "read_optional_secret")]
+    client_secret: Option<SecretString>,
+    #[serde(default)]
+    issuer: Option<String>,
+    #[serde(default)]
+    discovery_state: Option<ClaudeDiscoveryState>,
+}
+
+// What Claude Code kept of the authorization server it found.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeDiscoveryState {
+    #[serde(default)]
+    authorization_server_url: Option<String>,
+}
+
+/// A saved sign-in read back, its client id where Claude Code kept one.
+pub(super) struct ClaudeSavedSignInReading {
+    /// The credentials, their client id empty where Claude Code kept none.
+    pub(super) takeover: ProviderSignInTakeover,
+    /// Whether the saved sign-in named its client.
+    has_client_id: bool,
+}
+
 /// Whether `stored` holds a sign-in with an access token for `name`.
 pub(super) fn holds_sign_in_for(stored: &ClaudeStoredCredentials, name: &McpServerName) -> bool {
     stored.mcp_oauth.values().any(|sign_in| {
@@ -73,50 +117,6 @@ pub(super) async fn read_saved_sign_in(
             removal,
         }),
     }
-}
-
-/// One saved MCP sign-in as Claude Code writes it in its stored credentials, each member read
-/// leniently, since a stub for another server may lack any of them. It derives no `Debug`, since
-/// it holds tokens.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ClaudeSavedSignIn {
-    #[serde(default)]
-    server_name: Option<String>,
-    #[serde(default)]
-    server_url: Option<String>,
-    #[serde(default, deserialize_with = "read_optional_secret")]
-    access_token: Option<SecretString>,
-    #[serde(default, deserialize_with = "read_optional_secret")]
-    refresh_token: Option<SecretString>,
-    #[serde(default)]
-    expires_at: Option<f64>,
-    #[serde(default)]
-    scope: Option<String>,
-    #[serde(default)]
-    client_id: Option<String>,
-    #[serde(default, deserialize_with = "read_optional_secret")]
-    client_secret: Option<SecretString>,
-    #[serde(default)]
-    issuer: Option<String>,
-    #[serde(default)]
-    discovery_state: Option<ClaudeDiscoveryState>,
-}
-
-// What Claude Code kept of the authorization server it found.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudeDiscoveryState {
-    #[serde(default)]
-    authorization_server_url: Option<String>,
-}
-
-/// A saved sign-in read back, its client id where Claude Code kept one.
-pub(super) struct ClaudeSavedSignInReading {
-    /// The credentials, their client id empty where Claude Code kept none.
-    pub(super) takeover: ProviderSignInTakeover,
-    /// Whether the saved sign-in named its client.
-    has_client_id: bool,
 }
 
 /// The sign-in `stored` holds for the server `name` at `address`, matched by the saved name and

@@ -11,27 +11,6 @@ use crate::helpers::{
     DaemonEnding, PrivateFolders, STOP_GRACE, path_text, read_process_identity, text,
 };
 
-/// Ends the process whose id the stand-in wrote to `pid_file`, where it still runs, when it drops.
-struct StandInEnding {
-    pid_file: PathBuf,
-}
-
-impl Drop for StandInEnding {
-    fn drop(&mut self) {
-        let Some(pid) = read_pid(&self.pid_file) else {
-            return;
-        };
-        if let Some(process) = pin_running_process(pid).expect("the stand-in's process reads") {
-            process.stop(STOP_GRACE).expect("the stand-in is stopped");
-        }
-    }
-}
-
-fn read_pid(pid_file: &Path) -> Option<u32> {
-    let text = fs::read_to_string(pid_file).ok()?;
-    Some(text.trim().parse().expect("the stand-in wrote its id"))
-}
-
 // Fails when the already-running check is dropped, since the second start then runs the stand-in,
 // which leaves its mark, and reports a start.
 #[test]
@@ -108,4 +87,25 @@ fn a_started_program_that_never_answers_is_ended_and_the_start_exits_69() {
             .is_none(),
         "the program that never answered still runs"
     );
+}
+
+/// Ends the process whose id the stand-in wrote to `pid_file`, where it still runs, when it drops.
+struct StandInEnding {
+    pid_file: PathBuf,
+}
+
+impl Drop for StandInEnding {
+    fn drop(&mut self) {
+        let Some(pid) = read_pid(&self.pid_file) else {
+            return;
+        };
+        if let Some(process) = pin_running_process(pid).expect("the stand-in's process reads") {
+            process.stop(STOP_GRACE).expect("the stand-in is stopped");
+        }
+    }
+}
+
+fn read_pid(pid_file: &Path) -> Option<u32> {
+    let text = fs::read_to_string(pid_file).ok()?;
+    Some(text.trim().parse().expect("the stand-in wrote its id"))
 }

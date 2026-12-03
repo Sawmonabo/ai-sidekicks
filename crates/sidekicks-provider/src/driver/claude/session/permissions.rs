@@ -51,18 +51,6 @@ pub(crate) enum ClaudePermissionsError {
     ProjectRuleRemoval(ClaudeRulesError),
 }
 
-impl From<ClaudePermissionsError> for DriverError {
-    /// Claude Code's refusal or silence keeps its own answer; every other failure is internal.
-    fn from(error: ClaudePermissionsError) -> Self {
-        match error {
-            ClaudePermissionsError::Session(error) => error.into(),
-            error @ (ClaudePermissionsError::Compose(_)
-            | ClaudePermissionsError::ProjectRuleWrite(_)
-            | ClaudePermissionsError::ProjectRuleRemoval(_)) => Self::Internal(Box::new(error)),
-        }
-    }
-}
-
 /// Where a project rule an answer made is written: every working folder of the project, each with
 /// what Claude Code reads to place its local settings, and the session's own among them.
 pub(crate) struct ClaudeProjectRuleFolders<'a> {
@@ -221,5 +209,16 @@ pub(crate) async fn revoke_claude_project_rule(
     {
         Ok(()) | Err(ClaudeRulesError::RuleNotFound) => Ok(()),
         Err(failure) => Err(ClaudePermissionsError::ProjectRuleRemoval(failure)),
+    }
+}
+impl From<ClaudePermissionsError> for DriverError {
+    /// Claude Code's refusal or silence keeps its own answer; every other failure is internal.
+    fn from(error: ClaudePermissionsError) -> Self {
+        match error {
+            ClaudePermissionsError::Session(error) => error.into(),
+            error @ (ClaudePermissionsError::Compose(_)
+            | ClaudePermissionsError::ProjectRuleWrite(_)
+            | ClaudePermissionsError::ProjectRuleRemoval(_)) => Self::Internal(Box::new(error)),
+        }
     }
 }

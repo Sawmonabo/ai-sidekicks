@@ -35,117 +35,6 @@ use crate::run::state_change::{RunWriteCompanions, RunWriteError};
 // is not held back opens well within it.
 const HELD_OPENING_BOUND: Duration = Duration::from_millis(500);
 
-/// One run of a session at version 1, in the state a test sets, and the engine that writes it.
-struct Fixture {
-    database: TestDatabase,
-    engine: Arc<RunEngine>,
-    session_id: SessionId,
-    run_id: RunId,
-    _home: TempDir,
-}
-
-impl Fixture {
-    async fn new(state: RunState) -> Self {
-        // The checkpoint table takes the row a turn's start writes.
-        let database = TestDatabase::new(schema_parts().with_parts(checkpoint_schema_parts()));
-        let log = open_log(&database, None).await;
-        let home = tempfile::tempdir().expect("the test makes a home folder");
-        let session_id = test_session_id();
-        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        insert_run(&database, session_id, run_id, "running");
-        database
-            .reader()
-            .execute(
-                "UPDATE runs SET state = ?1 WHERE run_id = ?2",
-                params![<&'static str>::from(state), run_id.text().as_str()],
-            )
-            .expect("the test sets the run's state");
-        let engine = test_engine(&database, Arc::clone(&log.service), home.path());
-        Self {
-            database,
-            engine,
-            session_id,
-            run_id,
-            _home: home,
-        }
-    }
-
-    /// Rolls the run back to turn 3 under the session's append lock, with `companions`.
-    async fn roll_back(
-        &self,
-        companions: RunWriteCompanions,
-    ) -> Result<RunRollback, RunEngineError> {
-        let mut rollbacks = self.roll_back_with(Vec::new(), companions).await?;
-        Ok(rollbacks.pop().expect("one cut writes one rollback"))
-    }
-
-    /// Rolls the run back to turn 3 and each of `later_cuts` with it under the session's append
-    /// lock, with `companions`.
-    async fn roll_back_with(
-        &self,
-        later_cuts: Vec<RunCut>,
-        companions: RunWriteCompanions,
-    ) -> Result<Vec<RunRollback>, RunEngineError> {
-        let hold = SESSION_APPEND_LOCK.acquire(self.session_id).await;
-        let cut = RunCut {
-            run_id: self.run_id,
-            target_position: point(),
-        };
-        self.engine
-            .roll_back(cut, later_cuts, companions, &hold)
-            .await
-    }
-
-    /// Appends the turn event `event_type` of `run_id`'s turn 1.
-    async fn append_turn_event(&self, run_id: RunId, event_type: &str) {
-        let event: SessionEvent = serde_json::from_value(json!({
-            "type": event_type,
-            "payload": {
-                "sessionId": self.session_id,
-                "runId": run_id,
-                "runVersion": 1,
-                "turnNumber": 1,
-            },
-        }))
-        .expect("the test writes a turn event");
-        append(&self.engine, self.session_id, &event).await;
-    }
-
-    /// The types of the session's stored events, in order.
-    fn event_types(&self) -> Vec<String> {
-        let reader = self.database.reader();
-        let mut statement = reader
-            .prepare("SELECT type FROM session_events WHERE session_id = ?1 ORDER BY sequence")
-            .expect("the test reads the log");
-        statement
-            .query_map([self.session_id.text().as_str()], |row| row.get(0))
-            .expect("the test reads the log")
-            .collect::<Result<_, _>>()
-            .expect("each type reads as text")
-    }
-
-    /// The draft of the run's recovery question settled by undoing to where both agree.
-    fn recovery_resolved(&self) -> SessionEventDraft {
-        recovery_resolved(self.session_id, self.run_id)
-    }
-}
-
-fn point() -> SourcePosition {
-    SourcePosition(SafeInt::new(3).expect("a small turn"))
-}
-
-fn recovery_resolved(session_id: SessionId, run_id: RunId) -> SessionEventDraft {
-    SessionEventDraft::of_session(
-        session_id,
-        &SessionEvent::AgentRunRecoveryResolved(AgentRunRecoveryResolvedPayload {
-            session_id,
-            run_id,
-            choice: RunRecoveryChoice::UndoToAgreed,
-        }),
-    )
-    .expect("the event passes its checks")
-}
-
 // Killed by the companions written apart from the rollback, so a refused statement leaves the
 // rollback or the companion event behind, by the refusal not propagated, and by the companion
 // event appended after the rollback or its statement run before the version's advance.
@@ -312,4 +201,115 @@ async fn a_turn_opened_during_an_undos_write_opens_after_it() {
         fixture.event_types(),
         ["agent.run.rolledBack", "agent.turn.started"]
     );
+}
+
+/// One run of a session at version 1, in the state a test sets, and the engine that writes it.
+struct Fixture {
+    database: TestDatabase,
+    engine: Arc<RunEngine>,
+    session_id: SessionId,
+    run_id: RunId,
+    _home: TempDir,
+}
+
+impl Fixture {
+    async fn new(state: RunState) -> Self {
+        // The checkpoint table takes the row a turn's start writes.
+        let database = TestDatabase::new(schema_parts().with_parts(checkpoint_schema_parts()));
+        let log = open_log(&database, None).await;
+        let home = tempfile::tempdir().expect("the test makes a home folder");
+        let session_id = test_session_id();
+        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+        insert_run(&database, session_id, run_id, "running");
+        database
+            .reader()
+            .execute(
+                "UPDATE runs SET state = ?1 WHERE run_id = ?2",
+                params![<&'static str>::from(state), run_id.text().as_str()],
+            )
+            .expect("the test sets the run's state");
+        let engine = test_engine(&database, Arc::clone(&log.service), home.path());
+        Self {
+            database,
+            engine,
+            session_id,
+            run_id,
+            _home: home,
+        }
+    }
+
+    /// Rolls the run back to turn 3 under the session's append lock, with `companions`.
+    async fn roll_back(
+        &self,
+        companions: RunWriteCompanions,
+    ) -> Result<RunRollback, RunEngineError> {
+        let mut rollbacks = self.roll_back_with(Vec::new(), companions).await?;
+        Ok(rollbacks.pop().expect("one cut writes one rollback"))
+    }
+
+    /// Rolls the run back to turn 3 and each of `later_cuts` with it under the session's append
+    /// lock, with `companions`.
+    async fn roll_back_with(
+        &self,
+        later_cuts: Vec<RunCut>,
+        companions: RunWriteCompanions,
+    ) -> Result<Vec<RunRollback>, RunEngineError> {
+        let hold = SESSION_APPEND_LOCK.acquire(self.session_id).await;
+        let cut = RunCut {
+            run_id: self.run_id,
+            target_position: point(),
+        };
+        self.engine
+            .roll_back(cut, later_cuts, companions, &hold)
+            .await
+    }
+
+    /// Appends the turn event `event_type` of `run_id`'s turn 1.
+    async fn append_turn_event(&self, run_id: RunId, event_type: &str) {
+        let event: SessionEvent = serde_json::from_value(json!({
+            "type": event_type,
+            "payload": {
+                "sessionId": self.session_id,
+                "runId": run_id,
+                "runVersion": 1,
+                "turnNumber": 1,
+            },
+        }))
+        .expect("the test writes a turn event");
+        append(&self.engine, self.session_id, &event).await;
+    }
+
+    /// The types of the session's stored events, in order.
+    fn event_types(&self) -> Vec<String> {
+        let reader = self.database.reader();
+        let mut statement = reader
+            .prepare("SELECT type FROM session_events WHERE session_id = ?1 ORDER BY sequence")
+            .expect("the test reads the log");
+        statement
+            .query_map([self.session_id.text().as_str()], |row| row.get(0))
+            .expect("the test reads the log")
+            .collect::<Result<_, _>>()
+            .expect("each type reads as text")
+    }
+
+    /// The draft of the run's recovery question settled by undoing to where both agree.
+    fn recovery_resolved(&self) -> SessionEventDraft {
+        recovery_resolved(self.session_id, self.run_id)
+    }
+}
+
+fn point() -> SourcePosition {
+    SourcePosition(SafeInt::new(3).expect("a small turn"))
+}
+
+fn recovery_resolved(session_id: SessionId, run_id: RunId) -> SessionEventDraft {
+    SessionEventDraft::of_session(
+        session_id,
+        &SessionEvent::AgentRunRecoveryResolved(AgentRunRecoveryResolvedPayload {
+            session_id,
+            run_id,
+            choice: RunRecoveryChoice::UndoToAgreed,
+        }),
+    )
+    .expect("the event passes its checks")
 }

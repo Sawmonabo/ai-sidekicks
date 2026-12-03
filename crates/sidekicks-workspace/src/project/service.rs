@@ -9,7 +9,6 @@
 //! - A finished attach and a detach each write one service-log line; nothing about a project is a
 //!   session event.
 
-pub(crate) mod clone_record;
 use std::borrow::Cow;
 use std::error::Error;
 use std::io;
@@ -59,6 +58,8 @@ use crate::repo::errors::RepoRefusal;
 use crate::repo::mount::service::detach::DetachRepoMount;
 use crate::repo::mount::service::{RepoMountService, RepoMountServiceError, ResolvedFolder};
 use crate::schema::CloneOutcome;
+
+pub(crate) mod clone_record;
 
 const INSERT_PROJECT_SQL: &str = "INSERT INTO projects (
     id, name, slug, folder_path, state, clone_url, clone_outcome, setup, environment_rows,
@@ -181,27 +182,6 @@ pub enum ProjectServiceError {
         #[source]
         source: SettleFailures<ForgottenSessionNotArchived>,
     },
-}
-
-impl From<ProjectServiceError> for HandlerError {
-    /// A refusal is answered with its code; every other failure is a fault.
-    fn from(error: ProjectServiceError) -> Self {
-        match error {
-            ProjectServiceError::Refused(refusal)
-            | ProjectServiceError::Mount(RepoMountServiceError::Refused(refusal)) => {
-                Self::Refused(refusal.into())
-            }
-            ProjectServiceError::InputRefused(refusal) => Self::Refused(refusal),
-            other @ (ProjectServiceError::Mount(_)
-            | ProjectServiceError::Read(_)
-            | ProjectServiceError::Write(_)
-            | ProjectServiceError::Git(_)
-            | ProjectServiceError::MachineSettings(_)
-            | ProjectServiceError::SlugFolder(_)
-            | ProjectServiceError::MountRoot(_)
-            | ProjectServiceError::SessionsNotArchived { .. }) => Self::Internal(Box::new(other)),
-        }
-    }
 }
 
 // A new project's row: a folder's starts `active`, a clone's `cloning` with its address.
@@ -685,6 +665,27 @@ pub fn project_name_of(folder: &Path) -> ProjectName {
             ProjectName::new(slug_base_of(&folder_name))
                 .expect("a slug is never blank, holds no NUL and fits a project name")
         })
+}
+
+impl From<ProjectServiceError> for HandlerError {
+    /// A refusal is answered with its code; every other failure is a fault.
+    fn from(error: ProjectServiceError) -> Self {
+        match error {
+            ProjectServiceError::Refused(refusal)
+            | ProjectServiceError::Mount(RepoMountServiceError::Refused(refusal)) => {
+                Self::Refused(refusal.into())
+            }
+            ProjectServiceError::InputRefused(refusal) => Self::Refused(refusal),
+            other @ (ProjectServiceError::Mount(_)
+            | ProjectServiceError::Read(_)
+            | ProjectServiceError::Write(_)
+            | ProjectServiceError::Git(_)
+            | ProjectServiceError::MachineSettings(_)
+            | ProjectServiceError::SlugFolder(_)
+            | ProjectServiceError::MountRoot(_)
+            | ProjectServiceError::SessionsNotArchived { .. }) => Self::Internal(Box::new(other)),
+        }
+    }
 }
 
 fn new_project_id() -> ProjectId {

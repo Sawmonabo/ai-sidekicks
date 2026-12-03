@@ -9,9 +9,6 @@
 //! its turns settled, and no turn starts on the switching service while an account switch waits
 //! there for the running turns to end.
 
-pub(crate) mod record;
-mod review;
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -45,6 +42,9 @@ use crate::driver::codex::transport::diagnostics::{CodexDeliveryPort, CodexTrans
 use crate::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::run_host::RunHost;
+
+pub(crate) mod record;
+mod review;
 
 /// How long a turn's start may take before it counts as not started. `turn/start` answers once
 /// Codex accepted the turn, so it matches the ordinary request deadline.
@@ -233,6 +233,37 @@ impl CodexRunStart {
         .await
     }
 
+    /// Runs `send` while no turn of `session_id` is being sent or awaits Codex's answer, holding
+    /// the session's turn starts until it settles: for a goal, which changes what Codex starts
+    /// next, and for the rewind, which stops the running turns and cuts the conversation back
+    /// with no turn starting meanwhile.
+    pub(crate) async fn send_apart_from_turn_starts<Answer>(
+        &self,
+        session_id: SessionId,
+        send: impl Future<Output = Answer>,
+    ) -> Answer {
+        let _hold = self.turn_sends.acquire(session_id).await;
+        send.await
+    }
+
+    /// Records the speed a run settled at; a failed write is reported.
+    pub(crate) async fn record_settled_output_speed(&self, settled: CodexSettledOutputSpeed) {
+        if let Err(error) = self
+            .dependencies
+            .engine
+            .record_settled_output_speed(settled.session_id, settled.run_id, settled.state)
+            .await
+        {
+            CodexTransportDiagnostic::PortDeliveryFailed {
+                provider_account_id: Some(settled.provider_account_id),
+                port: CodexDeliveryPort::OutputSpeed,
+                session_id: Some(settled.session_id),
+                error,
+            }
+            .report();
+        }
+    }
+
     // Runs `run_id`'s turn start `start` where its run's interrupt can withdraw it through
     // `withdrawn`: once the start routed the turn Codex named, a withdrawal that came meanwhile
     // interrupts that turn and fails the start with `CodexError::TurnWithdrawn`, or with the
@@ -262,19 +293,6 @@ impl CodexRunStart {
         // Its steers, if any reached the fresh turn, go back with the run's end.
         interrupt_codex_run(inbound, run_id).await?;
         Err(CodexError::TurnWithdrawn { run_id })
-    }
-
-    /// Runs `send` while no turn of `session_id` is being sent or awaits Codex's answer, holding
-    /// the session's turn starts until it settles: for a goal, which changes what Codex starts
-    /// next, and for the rewind, which stops the running turns and cuts the conversation back
-    /// with no turn starting meanwhile.
-    pub(crate) async fn send_apart_from_turn_starts<Answer>(
-        &self,
-        session_id: SessionId,
-        send: impl Future<Output = Answer>,
-    ) -> Answer {
-        let _hold = self.turn_sends.acquire(session_id).await;
-        send.await
     }
 
     // Takes the turn's start on the session's task once nothing holds it back: a turn the daemon
@@ -357,24 +375,6 @@ impl CodexRunStart {
 
     fn lock_withdrawals(&self) -> MutexGuard<'_, HashMap<RunId, Arc<AtomicBool>>> {
         lock(&self.withdrawals_by_run)
-    }
-
-    /// Records the speed a run settled at; a failed write is reported.
-    pub(crate) async fn record_settled_output_speed(&self, settled: CodexSettledOutputSpeed) {
-        if let Err(error) = self
-            .dependencies
-            .engine
-            .record_settled_output_speed(settled.session_id, settled.run_id, settled.state)
-            .await
-        {
-            CodexTransportDiagnostic::PortDeliveryFailed {
-                provider_account_id: Some(settled.provider_account_id),
-                port: CodexDeliveryPort::OutputSpeed,
-                session_id: Some(settled.session_id),
-                error,
-            }
-            .report();
-        }
     }
 }
 

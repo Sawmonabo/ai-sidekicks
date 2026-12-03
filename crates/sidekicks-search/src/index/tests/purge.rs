@@ -16,46 +16,6 @@ const PURGED_SESSION: u64 = 1;
 const KEPT_SESSION: u64 = 2;
 const DELETED_GROUP: u64 = 3;
 
-// Whether any segment's files still hold `word`, its deleted rows counted until a merge drops them.
-fn files_hold(index: &SearchIndex, word: &str) -> bool {
-    let version = index.current_version();
-    let term = Term::from_field_text(version.fields.text, word);
-    version.searcher.segment_readers().iter().any(|segment| {
-        let inverted = segment
-            .inverted_index(version.fields.text)
-            .expect("the field reads");
-        inverted.doc_freq(&term).expect("the term reads") > 0
-    })
-}
-
-fn removal(owner_key: u64, is_group: bool, last_outbox_id: u64) -> IndexBatch {
-    IndexBatch {
-        removed_owners: vec![RemovedOwner {
-            owner_key,
-            is_group,
-        }],
-        ..batch(last_outbox_id, Vec::new())
-    }
-}
-
-// The rows' one segment, which each removal below leaves at half a percent deleted, under the
-// share that rewrites a segment on its own account.
-fn only_segment(index: &SearchIndex) -> SegmentId {
-    let version = index.current_version();
-    let segments = version.searcher.segment_readers();
-    assert_eq!(segments.len(), 1);
-    segments[0].segment_id()
-}
-
-// Whether any file of `segment` is left in `folder`.
-fn files_left(folder: &Path, segment: SegmentId) -> bool {
-    let prefix = segment.uuid_string();
-    std::fs::read_dir(folder)
-        .expect("the folder lists")
-        .map(|entry| entry.expect("an entry reads").file_name())
-        .any(|name| name.to_string_lossy().starts_with(&prefix))
-}
-
 #[test]
 fn rewrites_the_segments_a_purge_or_a_group_deletion_touched() {
     let folder = ScratchFolder::new("purge");
@@ -135,4 +95,44 @@ fn a_purge_during_a_merge_is_expunged_after_a_restart() {
         assert!(files_hold(&index, "kept"));
         assert!(!files_left(folder.path(), merged));
     }
+}
+
+// Whether any segment's files still hold `word`, its deleted rows counted until a merge drops them.
+fn files_hold(index: &SearchIndex, word: &str) -> bool {
+    let version = index.current_version();
+    let term = Term::from_field_text(version.fields.text, word);
+    version.searcher.segment_readers().iter().any(|segment| {
+        let inverted = segment
+            .inverted_index(version.fields.text)
+            .expect("the field reads");
+        inverted.doc_freq(&term).expect("the term reads") > 0
+    })
+}
+
+fn removal(owner_key: u64, is_group: bool, last_outbox_id: u64) -> IndexBatch {
+    IndexBatch {
+        removed_owners: vec![RemovedOwner {
+            owner_key,
+            is_group,
+        }],
+        ..batch(last_outbox_id, Vec::new())
+    }
+}
+
+// The rows' one segment, which each removal below leaves at half a percent deleted, under the
+// share that rewrites a segment on its own account.
+fn only_segment(index: &SearchIndex) -> SegmentId {
+    let version = index.current_version();
+    let segments = version.searcher.segment_readers();
+    assert_eq!(segments.len(), 1);
+    segments[0].segment_id()
+}
+
+// Whether any file of `segment` is left in `folder`.
+fn files_left(folder: &Path, segment: SegmentId) -> bool {
+    let prefix = segment.uuid_string();
+    std::fs::read_dir(folder)
+        .expect("the folder lists")
+        .map(|entry| entry.expect("an entry reads").file_name())
+        .any(|name| name.to_string_lossy().starts_with(&prefix))
 }

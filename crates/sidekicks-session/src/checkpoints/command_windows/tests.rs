@@ -20,11 +20,6 @@ use sidekicks_workspace::git::process::test_git_runner;
 /// The size a large file takes in these tests, past the 10 MiB bound.
 const LARGE_FILE_BYTES: usize = 11 * 1024 * 1024;
 
-// Writes `bytes` copies of `byte` to `path`, a large file's content.
-fn write_large(path: &Path, byte: u8) {
-    std::fs::write(path, vec![byte; LARGE_FILE_BYTES]).expect("the test writes a large file");
-}
-
 // Killed by copying the stale index blob instead of the shadow, by taking no fresh shadow, and by
 // recording a large file whose shadow is unchanged.
 #[tokio::test]
@@ -224,4 +219,9 @@ async fn a_command_no_window_covered_is_recorded_uncovered(#[case] has_checkpoin
         let window = PortWindowId::new(command.window_id.text().as_str().to_owned());
         assert_eq!(fixture.covered(&window), Some(0));
     }
+}
+
+// Writes `bytes` copies of `byte` to `path`, a large file's content.
+fn write_large(path: &Path, byte: u8) {
+    std::fs::write(path, vec![byte; LARGE_FILE_BYTES]).expect("the test writes a large file");
 }

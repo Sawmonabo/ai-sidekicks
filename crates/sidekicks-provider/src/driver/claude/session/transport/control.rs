@@ -192,57 +192,6 @@ pub(crate) struct ClaudeSdkMcpServerConfig {
     pub(crate) timeout: u64,
 }
 
-impl ClaudeControlRequest {
-    /// The request a capability probe named `probe_name` sends: `initialize` re-sent with nothing,
-    /// which answers what the process holds, or the negative control; `None` for any other name.
-    pub(crate) fn probe(probe_name: &str) -> Option<Self> {
-        if probe_name == ClaudeControlSubtype::Initialize.as_str() {
-            Some(Self::Initialize {
-                hooks: None,
-                agents: None,
-                supported_dialog_kinds: None,
-                per_task_stop_affordance: None,
-                sdk_mcp_servers: None,
-                sdk_mcp_server_configs: None,
-            })
-        } else if probe_name == ClaudeControlSubtype::NegativeControl.as_str() {
-            Some(Self::NegativeControl {})
-        } else {
-            None
-        }
-    }
-
-    /// The request's subtype.
-    pub(crate) fn subtype(&self) -> ClaudeControlSubtype {
-        match self {
-            Self::Initialize { .. } => ClaudeControlSubtype::Initialize,
-            Self::Interrupt { .. } => ClaudeControlSubtype::Interrupt,
-            Self::ApplyFlagSettings { .. } => ClaudeControlSubtype::ApplyFlagSettings,
-            Self::SetPermissionMode { .. } => ClaudeControlSubtype::SetPermissionMode,
-            Self::SetMaxThinkingTokens { .. } => ClaudeControlSubtype::SetMaxThinkingTokens,
-            Self::McpSetServers { .. } => ClaudeControlSubtype::McpSetServers,
-            Self::GetSettings {} => ClaudeControlSubtype::GetSettings,
-            Self::GetHooksListing {} => ClaudeControlSubtype::GetHooksListing,
-            Self::McpStatus {} => ClaudeControlSubtype::McpStatus,
-            Self::ReloadPlugins {} => ClaudeControlSubtype::ReloadPlugins,
-            Self::RewindConversation { .. } => ClaudeControlSubtype::RewindConversation,
-            Self::CancelAsyncMessage { .. } => ClaudeControlSubtype::CancelAsyncMessage,
-            Self::GetContextUsage { .. } => ClaudeControlSubtype::GetContextUsage,
-            Self::StopTask { .. } => ClaudeControlSubtype::StopTask,
-            Self::SetModel { .. } => ClaudeControlSubtype::SetModel,
-            Self::GetBinaryVersion {} => ClaudeControlSubtype::GetBinaryVersion,
-            Self::GetUsage { .. } => ClaudeControlSubtype::GetUsage,
-            Self::McpAuthenticate { .. } => ClaudeControlSubtype::McpAuthenticate,
-            Self::McpOauthCallbackUrl { .. } => ClaudeControlSubtype::McpOauthCallbackUrl,
-            Self::McpMessage { .. } => ClaudeControlSubtype::McpMessage,
-            Self::BackgroundTasks { .. } => ClaudeControlSubtype::BackgroundTasks,
-            Self::GenerateSessionTitle { .. } => ClaudeControlSubtype::GenerateSessionTitle,
-            Self::RenameSession { .. } => ClaudeControlSubtype::RenameSession,
-            Self::NegativeControl {} => ClaudeControlSubtype::NegativeControl,
-        }
-    }
-}
-
 /// Which control request a refusal or a lost answer is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeControlSubtype {
@@ -295,38 +244,6 @@ pub(crate) enum ClaudeControlSubtype {
     RenameSession,
     /// The capability probe's negative control.
     NegativeControl,
-}
-
-impl ClaudeControlSubtype {
-    /// The subtype as the wire spells it.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Initialize => "initialize",
-            Self::Interrupt => "interrupt",
-            Self::ApplyFlagSettings => "apply_flag_settings",
-            Self::SetPermissionMode => "set_permission_mode",
-            Self::SetMaxThinkingTokens => "set_max_thinking_tokens",
-            Self::McpSetServers => "mcp_set_servers",
-            Self::GetSettings => "get_settings",
-            Self::GetHooksListing => "get_hooks_listing",
-            Self::McpStatus => "mcp_status",
-            Self::ReloadPlugins => "reload_plugins",
-            Self::RewindConversation => "rewind_conversation",
-            Self::CancelAsyncMessage => "cancel_async_message",
-            Self::GetContextUsage => "get_context_usage",
-            Self::StopTask => "stop_task",
-            Self::SetModel => "set_model",
-            Self::GetBinaryVersion => "get_binary_version",
-            Self::GetUsage => "get_usage",
-            Self::McpAuthenticate => "mcp_authenticate",
-            Self::McpOauthCallbackUrl => "mcp_oauth_callback_url",
-            Self::McpMessage => "mcp_message",
-            Self::BackgroundTasks => "background_tasks",
-            Self::GenerateSessionTitle => "generate_session_title",
-            Self::RenameSession => "rename_session",
-            Self::NegativeControl => "zzq_nonexistent_subtype",
-        }
-    }
 }
 
 /// How `get_context_usage` counts its categories.
@@ -452,21 +369,6 @@ pub(crate) enum ClaudeToolServerEntry {
     },
 }
 
-impl fmt::Debug for ClaudeToolServerEntry {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let transport = match self {
-            Self::Stdio { .. } => "stdio",
-            Self::Http { .. } => "http",
-            Self::Sse { .. } => "sse",
-            Self::Sdk { .. } => "sdk",
-        };
-        formatter
-            .debug_struct("ClaudeToolServerEntry")
-            .field("type", &transport)
-            .finish_non_exhaustive()
-    }
-}
-
 /// An `mcp_set_servers` answer: the error text of each server that failed to start, by the name
 /// it was sent under; every other member is left unread. The text can echo a header, so it
 /// derives no `Debug`.
@@ -475,16 +377,6 @@ pub(crate) struct ClaudeMcpSetServersReply {
     /// Each failed server's error text, as sent, untrusted; absent from an answer with none.
     #[serde(default)]
     pub(crate) errors: Option<serde_json::Map<String, Value>>,
-}
-
-impl ClaudeMcpSetServersReply {
-    /// Reads an `mcp_set_servers` answer; an absent one, or one that is no object, carries no
-    /// errors.
-    pub(crate) fn read(reply: Option<&RawValue>) -> Self {
-        reply
-            .and_then(|reply| serde_json::from_str(reply.get()).ok())
-            .unwrap_or_default()
-    }
 }
 
 /// Who chose a session's title.
@@ -553,16 +445,6 @@ pub(crate) struct ClaudeSettingsErrorRow {
     /// Claude Code's own words for what is wrong.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) message: Option<String>,
-}
-
-impl ClaudeSettingsReply {
-    /// Reads a `get_settings` answer; an absent one, or one that is no object, carries neither
-    /// member.
-    pub(crate) fn read(reply: Option<&RawValue>) -> Self {
-        reply
-            .and_then(|reply| serde_json::from_str(reply.get()).ok())
-            .unwrap_or_default()
-    }
 }
 
 lenient_object!(
@@ -664,6 +546,124 @@ pub(crate) struct ClaudeFlagSettings {
     /// Whether Ultracode is on for the session alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ultracode: Option<bool>,
+}
+
+impl ClaudeControlRequest {
+    /// The request a capability probe named `probe_name` sends: `initialize` re-sent with nothing,
+    /// which answers what the process holds, or the negative control; `None` for any other name.
+    pub(crate) fn probe(probe_name: &str) -> Option<Self> {
+        if probe_name == ClaudeControlSubtype::Initialize.as_str() {
+            Some(Self::Initialize {
+                hooks: None,
+                agents: None,
+                supported_dialog_kinds: None,
+                per_task_stop_affordance: None,
+                sdk_mcp_servers: None,
+                sdk_mcp_server_configs: None,
+            })
+        } else if probe_name == ClaudeControlSubtype::NegativeControl.as_str() {
+            Some(Self::NegativeControl {})
+        } else {
+            None
+        }
+    }
+
+    /// The request's subtype.
+    pub(crate) fn subtype(&self) -> ClaudeControlSubtype {
+        match self {
+            Self::Initialize { .. } => ClaudeControlSubtype::Initialize,
+            Self::Interrupt { .. } => ClaudeControlSubtype::Interrupt,
+            Self::ApplyFlagSettings { .. } => ClaudeControlSubtype::ApplyFlagSettings,
+            Self::SetPermissionMode { .. } => ClaudeControlSubtype::SetPermissionMode,
+            Self::SetMaxThinkingTokens { .. } => ClaudeControlSubtype::SetMaxThinkingTokens,
+            Self::McpSetServers { .. } => ClaudeControlSubtype::McpSetServers,
+            Self::GetSettings {} => ClaudeControlSubtype::GetSettings,
+            Self::GetHooksListing {} => ClaudeControlSubtype::GetHooksListing,
+            Self::McpStatus {} => ClaudeControlSubtype::McpStatus,
+            Self::ReloadPlugins {} => ClaudeControlSubtype::ReloadPlugins,
+            Self::RewindConversation { .. } => ClaudeControlSubtype::RewindConversation,
+            Self::CancelAsyncMessage { .. } => ClaudeControlSubtype::CancelAsyncMessage,
+            Self::GetContextUsage { .. } => ClaudeControlSubtype::GetContextUsage,
+            Self::StopTask { .. } => ClaudeControlSubtype::StopTask,
+            Self::SetModel { .. } => ClaudeControlSubtype::SetModel,
+            Self::GetBinaryVersion {} => ClaudeControlSubtype::GetBinaryVersion,
+            Self::GetUsage { .. } => ClaudeControlSubtype::GetUsage,
+            Self::McpAuthenticate { .. } => ClaudeControlSubtype::McpAuthenticate,
+            Self::McpOauthCallbackUrl { .. } => ClaudeControlSubtype::McpOauthCallbackUrl,
+            Self::McpMessage { .. } => ClaudeControlSubtype::McpMessage,
+            Self::BackgroundTasks { .. } => ClaudeControlSubtype::BackgroundTasks,
+            Self::GenerateSessionTitle { .. } => ClaudeControlSubtype::GenerateSessionTitle,
+            Self::RenameSession { .. } => ClaudeControlSubtype::RenameSession,
+            Self::NegativeControl {} => ClaudeControlSubtype::NegativeControl,
+        }
+    }
+}
+
+impl ClaudeControlSubtype {
+    /// The subtype as the wire spells it.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Initialize => "initialize",
+            Self::Interrupt => "interrupt",
+            Self::ApplyFlagSettings => "apply_flag_settings",
+            Self::SetPermissionMode => "set_permission_mode",
+            Self::SetMaxThinkingTokens => "set_max_thinking_tokens",
+            Self::McpSetServers => "mcp_set_servers",
+            Self::GetSettings => "get_settings",
+            Self::GetHooksListing => "get_hooks_listing",
+            Self::McpStatus => "mcp_status",
+            Self::ReloadPlugins => "reload_plugins",
+            Self::RewindConversation => "rewind_conversation",
+            Self::CancelAsyncMessage => "cancel_async_message",
+            Self::GetContextUsage => "get_context_usage",
+            Self::StopTask => "stop_task",
+            Self::SetModel => "set_model",
+            Self::GetBinaryVersion => "get_binary_version",
+            Self::GetUsage => "get_usage",
+            Self::McpAuthenticate => "mcp_authenticate",
+            Self::McpOauthCallbackUrl => "mcp_oauth_callback_url",
+            Self::McpMessage => "mcp_message",
+            Self::BackgroundTasks => "background_tasks",
+            Self::GenerateSessionTitle => "generate_session_title",
+            Self::RenameSession => "rename_session",
+            Self::NegativeControl => "zzq_nonexistent_subtype",
+        }
+    }
+}
+
+impl fmt::Debug for ClaudeToolServerEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let transport = match self {
+            Self::Stdio { .. } => "stdio",
+            Self::Http { .. } => "http",
+            Self::Sse { .. } => "sse",
+            Self::Sdk { .. } => "sdk",
+        };
+        formatter
+            .debug_struct("ClaudeToolServerEntry")
+            .field("type", &transport)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClaudeMcpSetServersReply {
+    /// Reads an `mcp_set_servers` answer; an absent one, or one that is no object, carries no
+    /// errors.
+    pub(crate) fn read(reply: Option<&RawValue>) -> Self {
+        reply
+            .and_then(|reply| serde_json::from_str(reply.get()).ok())
+            .unwrap_or_default()
+    }
+}
+
+impl ClaudeSettingsReply {
+    /// Reads a `get_settings` answer; an absent one, or one that is no object, carries neither
+    /// member.
+    pub(crate) fn read(reply: Option<&RawValue>) -> Self {
+        reply
+            .and_then(|reply| serde_json::from_str(reply.get()).ok())
+            .unwrap_or_default()
+    }
 }
 
 #[expect(

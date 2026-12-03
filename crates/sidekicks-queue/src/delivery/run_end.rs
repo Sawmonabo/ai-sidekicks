@@ -53,6 +53,31 @@ pub fn stop_message_ends_with_taken(
     ends_at_stop(items, outcome_of, now)
 }
 
+/// The ends of `items`, every one not delivered, its delivery failed, for the write that ends
+/// their run or for a write of their own. Fails when an item's event cannot be drafted.
+pub(crate) fn not_delivered_ends(
+    items: &[QueueItemRecord],
+    now: &WireInstant,
+) -> Result<RunWriteCompanions, SessionEventDraftError> {
+    let failed = FAILED_DELIVERY;
+    outcome_companions(items.iter().map(|item| (item, &failed)), now)
+}
+
+/// The row move of each item of `outcomes` to the outcome beside it, with its event, for one
+/// write, each event ahead of the run's own. Fails when an item's event cannot be drafted.
+pub(crate) fn outcome_companions<'a>(
+    outcomes: impl IntoIterator<Item = (&'a QueueItemRecord, &'a QueueItemOutcome)>,
+    now: &WireInstant,
+) -> Result<RunWriteCompanions, SessionEventDraftError> {
+    let mut companions = RunWriteCompanions::default();
+    for (item, outcome) in outcomes {
+        let (draft, statement) = outcome_draft_of(item, outcome, now)?;
+        companions.statements.push(statement);
+        companions.preceding_events.push(draft);
+    }
+    Ok(companions)
+}
+
 // The ends of `items` for one write, each to the outcome `outcome_of` answers, with those canceled
 // put back into the draft.
 fn ends_at_stop(
@@ -77,31 +102,6 @@ fn ends_at_stop(
         companions
             .statements
             .extend(returned_messages_statement(&session_id, &messages, now));
-    }
-    Ok(companions)
-}
-
-/// The ends of `items`, every one not delivered, its delivery failed, for the write that ends
-/// their run or for a write of their own. Fails when an item's event cannot be drafted.
-pub(crate) fn not_delivered_ends(
-    items: &[QueueItemRecord],
-    now: &WireInstant,
-) -> Result<RunWriteCompanions, SessionEventDraftError> {
-    let failed = FAILED_DELIVERY;
-    outcome_companions(items.iter().map(|item| (item, &failed)), now)
-}
-
-/// The row move of each item of `outcomes` to the outcome beside it, with its event, for one
-/// write, each event ahead of the run's own. Fails when an item's event cannot be drafted.
-pub(crate) fn outcome_companions<'a>(
-    outcomes: impl IntoIterator<Item = (&'a QueueItemRecord, &'a QueueItemOutcome)>,
-    now: &WireInstant,
-) -> Result<RunWriteCompanions, SessionEventDraftError> {
-    let mut companions = RunWriteCompanions::default();
-    for (item, outcome) in outcomes {
-        let (draft, statement) = outcome_draft_of(item, outcome, now)?;
-        companions.statements.push(statement);
-        companions.preceding_events.push(draft);
     }
     Ok(companions)
 }

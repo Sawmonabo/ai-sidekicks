@@ -4,12 +4,12 @@ use sidekicks_contracts::workflow::run::status::WorkflowStepStatus;
 use tokio::time::timeout;
 
 use crate::test_rows::{TestStep, insert_step};
+use harness::{Harness, QUIET, WAIT, edge, item, large_items, node, step_column};
 
 pub(super) mod harness;
 mod node_run;
 mod restart;
 mod stop_leftovers;
-use harness::{Harness, QUIET, WAIT, edge, item, large_items, node, step_column};
 
 /// A run whose last live step leaves it decides what still waits in that step's own write: a
 /// step whose output is empty skips its successor, whose `workflow.step.skipped` carries the

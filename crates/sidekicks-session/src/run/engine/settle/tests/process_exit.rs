@@ -15,48 +15,6 @@ use crate::run::engine::tests::{
     events, hand_limit_interrupter, step_stop, stored_events, turn_started_at,
 };
 
-// The provider process's exit the tests report.
-fn process_exit() -> ProviderProcessExit {
-    ProviderProcessExit {
-        provider: test_provider(),
-        exit: Some(
-            serde_json::from_value(json!({ "exitCode": 1, "outputTail": "the provider stopped" }))
-                .expect("the test's exit reads as one"),
-        ),
-    }
-}
-
-// The cause, exit and provider on the run's `agent.run.failed`.
-fn failed_end(database: &TestDatabase, run_id: &RunId) -> serde_json::Value {
-    let payload: String = database
-        .reader()
-        .query_row(
-            "SELECT payload FROM session_events WHERE run_id = ?1 AND type = 'agent.run.failed'",
-            [run_id.text().as_str()],
-            |row| row.get(0),
-        )
-        .expect("the run's failed end is stored");
-    let payload: serde_json::Value = serde_json::from_str(&payload).expect("the payload is JSON");
-    json!({
-        "failureCause": payload["failureCause"],
-        "processExit": payload["processExit"],
-        "provider": payload["provider"],
-    })
-}
-
-// The trigger of the run's end of type `end_type`.
-fn end_trigger(database: &TestDatabase, run_id: &RunId, end_type: &str) -> Option<String> {
-    database
-        .reader()
-        .query_row(
-            "SELECT json_extract(payload, '$.trigger') FROM session_events
-              WHERE run_id = ?1 AND type = ?2",
-            [run_id.text().as_str(), end_type],
-            |row| row.get(0),
-        )
-        .expect("the test reads the run's end")
-}
-
 // What a live run waits on when its provider process exits.
 #[derive(Clone, Copy, Debug)]
 enum LiveStops {
@@ -392,4 +350,46 @@ async fn a_process_exit_refused_by_an_interrupt_asked_for_since_its_read_reads_a
     for row in [step_row.as_str(), person_row.as_str()] {
         assert_eq!(interrupt_state(&database, row), "applied");
     }
+}
+
+// The provider process's exit the tests report.
+fn process_exit() -> ProviderProcessExit {
+    ProviderProcessExit {
+        provider: test_provider(),
+        exit: Some(
+            serde_json::from_value(json!({ "exitCode": 1, "outputTail": "the provider stopped" }))
+                .expect("the test's exit reads as one"),
+        ),
+    }
+}
+
+// The cause, exit and provider on the run's `agent.run.failed`.
+fn failed_end(database: &TestDatabase, run_id: &RunId) -> serde_json::Value {
+    let payload: String = database
+        .reader()
+        .query_row(
+            "SELECT payload FROM session_events WHERE run_id = ?1 AND type = 'agent.run.failed'",
+            [run_id.text().as_str()],
+            |row| row.get(0),
+        )
+        .expect("the run's failed end is stored");
+    let payload: serde_json::Value = serde_json::from_str(&payload).expect("the payload is JSON");
+    json!({
+        "failureCause": payload["failureCause"],
+        "processExit": payload["processExit"],
+        "provider": payload["provider"],
+    })
+}
+
+// The trigger of the run's end of type `end_type`.
+fn end_trigger(database: &TestDatabase, run_id: &RunId, end_type: &str) -> Option<String> {
+    database
+        .reader()
+        .query_row(
+            "SELECT json_extract(payload, '$.trigger') FROM session_events
+              WHERE run_id = ?1 AND type = ?2",
+            [run_id.text().as_str(), end_type],
+            |row| row.get(0),
+        )
+        .expect("the test reads the run's end")
 }

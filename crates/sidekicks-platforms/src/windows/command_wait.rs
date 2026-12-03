@@ -39,8 +39,6 @@ const UNKNOWN_INPUT: RelayedInputWait = RelayedInputWait {
     is_waiting: false,
     should_mask_input: true,
 };
-type ReadingFrame = [u8; 5];
-
 /// Whether a provider can set the wrapper as its shell-command prefix.
 pub const RUNS_COMMAND_WRAPPER: bool = false;
 
@@ -53,10 +51,7 @@ pub const WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN: bool = false;
 /// The explicit end of input on a Windows console line: Ctrl+Z followed by Enter.
 pub const COMMAND_TERMINAL_END_OF_INPUT: &str = "\u{1a}\r";
 
-/// Whether the command wrapper supports a start with the given terminal setting.
-pub const fn wraps_relayed_command(has_terminal: bool) -> bool {
-    has_terminal
-}
+type ReadingFrame = [u8; 5];
 
 struct ConsoleActivity {
     last_activity: Instant,
@@ -69,6 +64,109 @@ struct Observation {
     activity: Mutex<ConsoleActivity>,
     changed: Condvar,
     publication: Mutex<()>,
+}
+
+// One helper stays detached between checks. A reader thread wakes the observer when one
+// fixed-size reply arrives, so the wrapper can cancel a request when the command exits.
+struct ConsoleObserver {
+    child: Child,
+    reader: JoinHandle<()>,
+}
+
+struct ProbeReading {
+    is_waiting: bool,
+    should_mask_input: Option<bool>,
+    error: Option<io::Error>,
+}
+
+/// Whether the command wrapper supports a start with the given terminal setting.
+pub const fn wraps_relayed_command(has_terminal: bool) -> bool {
+    has_terminal
+}
+
+/// Runs the relayed command in a nested console and reports its leader's exit and input state.
+/// Returns `None` for a pre-start stop. Startup or forwarding failures are returned as errors.
+pub fn run_relayed_terminal(
+    command: RelayedTerminalCommand<'_>,
+    observer: Arc<dyn RelayedTerminalObserver>,
+) -> io::Result<Option<ExitStatus>> {
+    let observes_input = observer.observes_input();
+    if observes_input {
+        observer.input_read(RelayedTerminalReading::InputWait(UNKNOWN_INPUT));
+    }
+    if !observer.can_start() {
+        return Ok(None);
+    }
+    let observed = observes_input.then(|| Arc::new(Observation::new()));
+    let mut observing = None;
+    let active = observed.clone();
+    let activity_observer = Arc::clone(&observer);
+    let status = run_command_console(
+        command.command,
+        command.argument_zero,
+        |process_id| {
+            observer.started();
+            if let Some(observed) = &observed {
+                observed.note_activity(observer.as_ref());
+                let pinned = pin_process_for_inspection(process_id).and_then(|pinned| {
+                    pinned.ok_or_else(|| io::Error::other("cannot pin the console child"))
+                });
+                match pinned {
+                    Ok(process) => {
+                        let observed = Arc::clone(observed);
+                        let observer = Arc::clone(&observer);
+                        observing = Some(
+                            thread::Builder::new()
+                                .name("command console wait".to_owned())
+                                .spawn(move || observe(&process, &observed, observer.as_ref())),
+                        );
+                    }
+                    Err(error) => observed.warn(observer.as_ref(), &error),
+                }
+            }
+        },
+        |status| {
+            if let Some(observed) = &observed {
+                observed.end();
+            }
+            observer.exited(status);
+        },
+        move || {
+            if let Some(observed) = &active {
+                observed.note_activity(activity_observer.as_ref());
+            }
+        },
+    );
+    if let Some(observing) = observing {
+        if let Some(observed) = &observed {
+            observed.end();
+        }
+        let done = observing.and_then(|thread| {
+            thread
+                .join()
+                .map_err(|_| io::Error::other("the console observer panicked"))?
+        });
+        if let Err(error) = done {
+            observer.warn(&format!("the command console observation failed: {error}"));
+        }
+    }
+    status.map(Some)
+}
+
+/// Runs the private console observer, or returns `None` for arguments to other program modes.
+pub fn run_command_console_helper(arguments: &[OsString]) -> Option<ExitCode> {
+    let (mode, rest) = arguments.split_first()?;
+    if mode != COMMAND_CONSOLE_WAIT_ARGUMENT {
+        return None;
+    }
+    let process_id = match rest {
+        [process_id] => process_id.to_str().and_then(|id| id.parse().ok()),
+        _ => None,
+    };
+    Some(match process_id.map(write_readings) {
+        Some(Ok(())) => ExitCode::SUCCESS,
+        Some(Err(_)) | None => ExitCode::FAILURE,
+    })
 }
 
 impl Observation {
@@ -150,75 +248,6 @@ impl Observation {
             observer.warn(&format!("could not read its console input: {error}"));
         }
     }
-}
-
-/// Runs the relayed command in a nested console and reports its leader's exit and input state.
-/// Returns `None` for a pre-start stop. Startup or forwarding failures are returned as errors.
-pub fn run_relayed_terminal(
-    command: RelayedTerminalCommand<'_>,
-    observer: Arc<dyn RelayedTerminalObserver>,
-) -> io::Result<Option<ExitStatus>> {
-    let observes_input = observer.observes_input();
-    if observes_input {
-        observer.input_read(RelayedTerminalReading::InputWait(UNKNOWN_INPUT));
-    }
-    if !observer.can_start() {
-        return Ok(None);
-    }
-    let observed = observes_input.then(|| Arc::new(Observation::new()));
-    let mut observing = None;
-    let active = observed.clone();
-    let activity_observer = Arc::clone(&observer);
-    let status = run_command_console(
-        command.command,
-        command.argument_zero,
-        |process_id| {
-            observer.started();
-            if let Some(observed) = &observed {
-                observed.note_activity(observer.as_ref());
-                let pinned = pin_process_for_inspection(process_id).and_then(|pinned| {
-                    pinned.ok_or_else(|| io::Error::other("cannot pin the console child"))
-                });
-                match pinned {
-                    Ok(process) => {
-                        let observed = Arc::clone(observed);
-                        let observer = Arc::clone(&observer);
-                        observing = Some(
-                            thread::Builder::new()
-                                .name("command console wait".to_owned())
-                                .spawn(move || observe(&process, &observed, observer.as_ref())),
-                        );
-                    }
-                    Err(error) => observed.warn(observer.as_ref(), &error),
-                }
-            }
-        },
-        |status| {
-            if let Some(observed) = &observed {
-                observed.end();
-            }
-            observer.exited(status);
-        },
-        move || {
-            if let Some(observed) = &active {
-                observed.note_activity(activity_observer.as_ref());
-            }
-        },
-    );
-    if let Some(observing) = observing {
-        if let Some(observed) = &observed {
-            observed.end();
-        }
-        let done = observing.and_then(|thread| {
-            thread
-                .join()
-                .map_err(|_| io::Error::other("the console observer panicked"))?
-        });
-        if let Err(error) = done {
-            observer.warn(&format!("the command console observation failed: {error}"));
-        }
-    }
-    status.map(Some)
 }
 
 fn observe(
@@ -343,19 +372,6 @@ fn inspect_console(
     }
 }
 
-// One helper stays detached between checks. A reader thread wakes the observer when one
-// fixed-size reply arrives, so the wrapper can cancel a request when the command exits.
-struct ConsoleObserver {
-    child: Child,
-    reader: JoinHandle<()>,
-}
-
-struct ProbeReading {
-    is_waiting: bool,
-    should_mask_input: Option<bool>,
-    error: Option<io::Error>,
-}
-
 impl ConsoleObserver {
     fn start(program: &Path, process_id: u32, observed: &Arc<Observation>) -> io::Result<Self> {
         let mut child = Command::new(program)
@@ -474,22 +490,6 @@ fn stop_helper(child: &mut Child) -> io::Result<()> {
         )),
         _ => Err(io::Error::last_os_error()),
     }
-}
-
-/// Runs the private console observer, or returns `None` for arguments to other program modes.
-pub fn run_command_console_helper(arguments: &[OsString]) -> Option<ExitCode> {
-    let (mode, rest) = arguments.split_first()?;
-    if mode != COMMAND_CONSOLE_WAIT_ARGUMENT {
-        return None;
-    }
-    let process_id = match rest {
-        [process_id] => process_id.to_str().and_then(|id| id.parse().ok()),
-        _ => None,
-    };
-    Some(match process_id.map(write_readings) {
-        Some(Ok(())) => ExitCode::SUCCESS,
-        Some(Err(_)) | None => ExitCode::FAILURE,
-    })
 }
 
 fn write_readings(process_id: u32) -> io::Result<()> {

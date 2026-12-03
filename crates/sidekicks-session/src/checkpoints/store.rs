@@ -127,7 +127,8 @@ static INSERT_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
 macro_rules! select_checkpoints {
     ($tail:literal) => {
         concat!(
-            "SELECT checkpoint_id, session_id, message_sequence, run_id, turn_number, epoch, position,
+            "SELECT checkpoint_id, session_id, message_sequence, run_id, turn_number, epoch, ",
+            "position,
        created_at, turn_opening_id
   FROM session_checkpoints ",
             $tail
@@ -239,6 +240,9 @@ const OPEN_WINDOWS_SQL: &str = "SELECT commands.window_id, checkpoints.session_i
 
 const RESTORE_SQL: &str = "SELECT outcome FROM session_restores
   WHERE client_idempotency_key = @key AND session_id = @sessionId";
+
+pub mod kept;
+pub mod shadows;
 
 /// The daemon-minted id of one command window, which its open and its close name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -855,8 +859,5 @@ fn stored_version_of(row: &Row<'_>) -> rusqlite::Result<StoredCheckpointVersion>
         },
     })
 }
-
-pub mod kept;
-pub mod shadows;
 #[cfg(test)]
 pub(crate) mod tests;

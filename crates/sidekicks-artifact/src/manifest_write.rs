@@ -154,122 +154,6 @@ pub(crate) struct PublishedManifestWrite {
     pub(crate) manifest: ArtifactManifest,
 }
 
-/// The failure an append carrying `manifest`'s write answers with: `session.notFound` once the
-/// session is gone and `agent.run.notFound` for a run that is not the session's, as the write's
-/// checks refused, and the append's own failure otherwise.
-pub(crate) fn manifest_write_failure(
-    manifest: &ArtifactManifest,
-    failure: SessionEventAppendError,
-) -> ArtifactError {
-    match (failure.refused_statement_index(), manifest.run_id) {
-        // The second statement is the run check, present when the manifest names a run.
-        (Some(1), Some(run_id)) => DomainError::from(RunRefusal::NotFound { run_id }).into(),
-        (Some(0), _) => session_not_found(&manifest.session_id).into(),
-        _ => artifact_append_failure(failure),
-    }
-}
-
-/// What an artifact's append failed with as an artifact call answers it: a session that takes no
-/// writes refused by its code, any other failure a fault.
-pub(crate) fn artifact_append_failure(failure: SessionEventAppendError) -> ArtifactError {
-    match failure {
-        SessionEventAppendError::Append(EventAppendError::SessionWriteRefused(refusal)) => {
-            DomainError::from(refusal).into()
-        }
-        failure @ (SessionEventAppendError::Append(_) | SessionEventAppendError::OccurredAt(_)) => {
-            failure.into()
-        }
-    }
-}
-
-/// Checks an artifact's session and run before anything of it is spooled. Fails with
-/// `session.notFound` for a session with no row and `agent.run.notFound` for a run that is not one
-/// of the session's.
-pub(crate) async fn check_artifact_owner(
-    reads: &DatabaseReadPool,
-    session_id: SessionId,
-    run_id: Option<RunId>,
-) -> Result<(), ArtifactError> {
-    reads
-        .read(ReadLength::Short, move |connection| {
-            read_artifact_owner(connection, &session_id, run_id.as_ref())
-        })
-        .await
-}
-
-// The owner check's two reads on one connection.
-fn read_artifact_owner(
-    connection: &Connection,
-    session_id: &SessionId,
-    run_id: Option<&RunId>,
-) -> Result<(), ArtifactError> {
-    if !session_exists(connection, session_id)? {
-        return Err(session_not_found(session_id).into());
-    }
-    let Some(run_id) = run_id else {
-        return Ok(());
-    };
-    let session_text = session_id.text();
-    let is_run_of_session = connection.prepare_cached(RUN_IN_SESSION_SQL)?.exists(
-        named_params! { "@sessionId": session_text.as_str(), "@runId": run_id.text().as_str() },
-    )?;
-    if is_run_of_session {
-        Ok(())
-    } else {
-        Err(DomainError::from(RunRefusal::NotFound { run_id: *run_id }).into())
-    }
-}
-
-/// The instant a manifest is written at, read from `clock` to the millisecond.
-pub(crate) fn manifest_created_at(clock: &dyn WallClock) -> WireInstant {
-    let now =
-        jiff::Timestamp::try_from(clock.now()).expect("the wall clock reads within 9999 years");
-    WireInstant::from_timestamp(now).expect("the wall clock reads after year 0000")
-}
-
-/// The manifest a client's publish wrote under `client_idempotency_key` in `session_id`, or `None`
-/// when none did. Fails as SQLite does, or when a stored column does not read as its type.
-pub(crate) fn read_manifest_by_publish_key(
-    connection: &Connection,
-    session_id: SessionId,
-    client_idempotency_key: &ClientUuid,
-) -> rusqlite::Result<Option<ArtifactManifest>> {
-    connection
-        .prepare_cached(&MANIFEST_BY_PUBLISH_KEY_SQL)?
-        .query_row(
-            named_params! {
-                "@sessionId": session_id.text().as_str(),
-                "@clientIdempotencyKey": client_idempotency_key.as_str(),
-            },
-            |row| read_manifest(row, session_id),
-        )
-        .optional()
-}
-
-/// The manifest of `session_id` a row holds in its first [`MANIFEST_COLUMNS`]. Fails when a stored
-/// column does not read as its type.
-pub(crate) fn read_manifest(
-    row: &Row<'_>,
-    session_id: SessionId,
-) -> rusqlite::Result<ArtifactManifest> {
-    Ok(ArtifactManifest {
-        id: text_column(row, 0, |text| ArtifactId::new(&text))?,
-        session_id,
-        run_id: optional_text_column(row, 1, |text| RunId::new(&text))?,
-        created_by: optional_text_column(row, 2, |text| {
-            DeviceId::new(text).ok_or(StoredManifestTextInvalidError("created_by"))
-        })?,
-        artifact_type: Extensible::Known(text_column(row, 3, closed_word)?),
-        digest: text_column(row, 4, |text| {
-            NonEmptyText::new(text).ok_or(StoredManifestTextInvalidError("content_hash"))
-        })?,
-        size: safe_int_column(row, 5)?,
-        metadata: text_column(row, 6, |text| serde_json::from_str(&text))?,
-        created_at: text_column(row, 7, WireInstant::try_from)?,
-        rest: serde_json::Map::new(),
-    })
-}
-
 /// The write of `manifest`'s row and its payload reference with its `artifact.published`, for a
 /// producer that appends them in its own event's write.
 pub(crate) fn published_manifest_write(manifest: PublishedManifest) -> PublishedManifestWrite {
@@ -409,6 +293,122 @@ pub(crate) async fn write_published_manifest(
     match appended {
         Ok(_receipt) => Ok(manifest),
         Err(failure) => Err(manifest_write_failure(&manifest, failure)),
+    }
+}
+
+/// The failure an append carrying `manifest`'s write answers with: `session.notFound` once the
+/// session is gone and `agent.run.notFound` for a run that is not the session's, as the write's
+/// checks refused, and the append's own failure otherwise.
+pub(crate) fn manifest_write_failure(
+    manifest: &ArtifactManifest,
+    failure: SessionEventAppendError,
+) -> ArtifactError {
+    match (failure.refused_statement_index(), manifest.run_id) {
+        // The second statement is the run check, present when the manifest names a run.
+        (Some(1), Some(run_id)) => DomainError::from(RunRefusal::NotFound { run_id }).into(),
+        (Some(0), _) => session_not_found(&manifest.session_id).into(),
+        _ => artifact_append_failure(failure),
+    }
+}
+
+/// What an artifact's append failed with as an artifact call answers it: a session that takes no
+/// writes refused by its code, any other failure a fault.
+pub(crate) fn artifact_append_failure(failure: SessionEventAppendError) -> ArtifactError {
+    match failure {
+        SessionEventAppendError::Append(EventAppendError::SessionWriteRefused(refusal)) => {
+            DomainError::from(refusal).into()
+        }
+        failure @ (SessionEventAppendError::Append(_) | SessionEventAppendError::OccurredAt(_)) => {
+            failure.into()
+        }
+    }
+}
+
+/// Checks an artifact's session and run before anything of it is spooled. Fails with
+/// `session.notFound` for a session with no row and `agent.run.notFound` for a run that is not one
+/// of the session's.
+pub(crate) async fn check_artifact_owner(
+    reads: &DatabaseReadPool,
+    session_id: SessionId,
+    run_id: Option<RunId>,
+) -> Result<(), ArtifactError> {
+    reads
+        .read(ReadLength::Short, move |connection| {
+            read_artifact_owner(connection, &session_id, run_id.as_ref())
+        })
+        .await
+}
+
+/// The instant a manifest is written at, read from `clock` to the millisecond.
+pub(crate) fn manifest_created_at(clock: &dyn WallClock) -> WireInstant {
+    let now =
+        jiff::Timestamp::try_from(clock.now()).expect("the wall clock reads within 9999 years");
+    WireInstant::from_timestamp(now).expect("the wall clock reads after year 0000")
+}
+
+/// The manifest a client's publish wrote under `client_idempotency_key` in `session_id`, or `None`
+/// when none did. Fails as SQLite does, or when a stored column does not read as its type.
+pub(crate) fn read_manifest_by_publish_key(
+    connection: &Connection,
+    session_id: SessionId,
+    client_idempotency_key: &ClientUuid,
+) -> rusqlite::Result<Option<ArtifactManifest>> {
+    connection
+        .prepare_cached(&MANIFEST_BY_PUBLISH_KEY_SQL)?
+        .query_row(
+            named_params! {
+                "@sessionId": session_id.text().as_str(),
+                "@clientIdempotencyKey": client_idempotency_key.as_str(),
+            },
+            |row| read_manifest(row, session_id),
+        )
+        .optional()
+}
+
+/// The manifest of `session_id` a row holds in its first [`MANIFEST_COLUMNS`]. Fails when a stored
+/// column does not read as its type.
+pub(crate) fn read_manifest(
+    row: &Row<'_>,
+    session_id: SessionId,
+) -> rusqlite::Result<ArtifactManifest> {
+    Ok(ArtifactManifest {
+        id: text_column(row, 0, |text| ArtifactId::new(&text))?,
+        session_id,
+        run_id: optional_text_column(row, 1, |text| RunId::new(&text))?,
+        created_by: optional_text_column(row, 2, |text| {
+            DeviceId::new(text).ok_or(StoredManifestTextInvalidError("created_by"))
+        })?,
+        artifact_type: Extensible::Known(text_column(row, 3, closed_word)?),
+        digest: text_column(row, 4, |text| {
+            NonEmptyText::new(text).ok_or(StoredManifestTextInvalidError("content_hash"))
+        })?,
+        size: safe_int_column(row, 5)?,
+        metadata: text_column(row, 6, |text| serde_json::from_str(&text))?,
+        created_at: text_column(row, 7, WireInstant::try_from)?,
+        rest: serde_json::Map::new(),
+    })
+}
+
+// The owner check's two reads on one connection.
+fn read_artifact_owner(
+    connection: &Connection,
+    session_id: &SessionId,
+    run_id: Option<&RunId>,
+) -> Result<(), ArtifactError> {
+    if !session_exists(connection, session_id)? {
+        return Err(session_not_found(session_id).into());
+    }
+    let Some(run_id) = run_id else {
+        return Ok(());
+    };
+    let session_text = session_id.text();
+    let is_run_of_session = connection.prepare_cached(RUN_IN_SESSION_SQL)?.exists(
+        named_params! { "@sessionId": session_text.as_str(), "@runId": run_id.text().as_str() },
+    )?;
+    if is_run_of_session {
+        Ok(())
+    } else {
+        Err(DomainError::from(RunRefusal::NotFound { run_id: *run_id }).into())
     }
 }
 

@@ -11,15 +11,6 @@ use crate::driver::claude::session::tool_server_calls::ClaudeToolServerCalls;
 use crate::port::question::QuestionPort;
 use crate::port::question::test_card::QuestionCard;
 
-fn tool_ask(tool_use_id: &str) -> Value {
-    json!({
-        "subtype": "can_use_tool",
-        "tool_name": "Bash",
-        "input": {"command": "ls"},
-        "tool_use_id": tool_use_id,
-    })
-}
-
 // Killed by handing on an ask Claude Code withdrew while its admission was in flight, and by
 // keeping a withdrawal of an ask already handed on from the approval pipeline.
 #[tokio::test(start_paused = true)]
@@ -145,17 +136,6 @@ async fn a_question_whose_take_failed_is_withdrawn_and_refused() {
     assert_eq!(answers[0].1["behavior"], "deny");
 }
 
-// A helper's ask, asked while the lead holds its turn.
-fn helper_ask(agent_id: &str) -> Value {
-    json!({
-        "subtype": "can_use_tool",
-        "tool_name": "Bash",
-        "input": {"command": "ls"},
-        "tool_use_id": "call-1",
-        "agent_id": agent_id,
-    })
-}
-
 // An ask from a helper no route holds stays pending at Claude Code: no answer, no card, no
 // delivery. Killed by an unknown helper's ask falling back to the lead's run.
 #[tokio::test(start_paused = true)]
@@ -178,4 +158,24 @@ async fn an_unknown_helpers_ask_stays_pending_at_the_provider() {
         |write| matches!(write, ScriptedWrite::Answer { request_id, .. } if request_id == "ask"),
     );
     assert!(!is_answered, "the ask stays pending at the provider");
+}
+
+// A helper's ask, asked while the lead holds its turn.
+fn helper_ask(agent_id: &str) -> Value {
+    json!({
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "input": {"command": "ls"},
+        "tool_use_id": "call-1",
+        "agent_id": agent_id,
+    })
+}
+
+fn tool_ask(tool_use_id: &str) -> Value {
+    json!({
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "input": {"command": "ls"},
+        "tool_use_id": tool_use_id,
+    })
 }

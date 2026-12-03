@@ -74,6 +74,29 @@ pub struct ApprovalRunHolds {
     running_sessions: PendingSessions,
 }
 
+/// The follower of runs reporting `running` and its task, from [`ApprovalRunHolds::start`] until
+/// [`RunHoldFollowing::stop`].
+pub struct RunHoldFollowing {
+    /// Hears every committed `agent.run.running`; dropping it detaches.
+    attachment: FollowerAttachment,
+    /// Ends the task after the session under way.
+    stop: CancellationToken,
+    /// The task that reconciles the sessions' runs.
+    task: JoinHandle<()>,
+    /// Every reconcile spawned, waited for at the stop.
+    reconciles: TaskTracker,
+}
+
+/// The run setup gate whose terminal hook cancels the asks a run left open: it passes every run,
+/// and once a run ends it lets go of the run's provider asks, cancels its pending cards and
+/// settles every wait on them, whatever the cancels returned.
+pub struct ApprovalRunEnd {
+    /// The service whose asks the run's end cancels.
+    service: Arc<ApprovalService>,
+    /// The provider asks the run's end lets go of.
+    permission_asks: Arc<PermissionAsks>,
+}
+
 impl ApprovalRunHolds {
     /// Holds moving runs through `engine`, reading open asks through `reads`; nothing is followed
     /// until [`ApprovalRunHolds::start`].
@@ -194,19 +217,6 @@ impl ApprovalRunHolds {
     }
 }
 
-/// The follower of runs reporting `running` and its task, from [`ApprovalRunHolds::start`] until
-/// [`RunHoldFollowing::stop`].
-pub struct RunHoldFollowing {
-    /// Hears every committed `agent.run.running`; dropping it detaches.
-    attachment: FollowerAttachment,
-    /// Ends the task after the session under way.
-    stop: CancellationToken,
-    /// The task that reconciles the sessions' runs.
-    task: JoinHandle<()>,
-    /// Every reconcile spawned, waited for at the stop.
-    reconciles: TaskTracker,
-}
-
 impl RunHoldFollowing {
     /// Stops hearing runs and settles once every reconcile under way is done. Fails only when the
     /// task itself ended abnormally.
@@ -224,40 +234,6 @@ impl RunHoldFollowing {
         reconciles.wait().await;
         ended
     }
-}
-
-// No caller waits on a reconcile, so a failed read is logged; the run's next `running` or its next
-// ask reconciles it again.
-async fn reconcile_running_sessions_until_stopped(
-    holds: Arc<ApprovalRunHolds>,
-    stop: CancellationToken,
-) {
-    loop {
-        let running = tokio::select! {
-            biased;
-            () = stop.cancelled() => return,
-            running = holds.running_sessions.take() => running,
-        };
-        for session_id in running {
-            if let Err(error) = holds.reconcile_session(session_id).await {
-                tracing::warn!(
-                    %session_id,
-                    error = &error as &(dyn Error + 'static),
-                    "approval_run_holds_read_failed"
-                );
-            }
-        }
-    }
-}
-
-/// The run setup gate whose terminal hook cancels the asks a run left open: it passes every run,
-/// and once a run ends it lets go of the run's provider asks, cancels its pending cards and
-/// settles every wait on them, whatever the cancels returned.
-pub struct ApprovalRunEnd {
-    /// The service whose asks the run's end cancels.
-    service: Arc<ApprovalService>,
-    /// The provider asks the run's end lets go of.
-    permission_asks: Arc<PermissionAsks>,
 }
 
 impl ApprovalRunEnd {
@@ -291,6 +267,30 @@ impl RunSetupGate for ApprovalRunEnd {
                 .await
                 .map_err(|failures| RunSetupGateError::Failed(Box::new(failures)))
         })
+    }
+}
+
+// No caller waits on a reconcile, so a failed read is logged; the run's next `running` or its next
+// ask reconciles it again.
+async fn reconcile_running_sessions_until_stopped(
+    holds: Arc<ApprovalRunHolds>,
+    stop: CancellationToken,
+) {
+    loop {
+        let running = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            running = holds.running_sessions.take() => running,
+        };
+        for session_id in running {
+            if let Err(error) = holds.reconcile_session(session_id).await {
+                tracing::warn!(
+                    %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "approval_run_holds_read_failed"
+                );
+            }
+        }
     }
 }
 

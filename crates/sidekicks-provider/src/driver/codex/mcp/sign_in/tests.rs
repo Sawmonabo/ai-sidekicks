@@ -56,25 +56,18 @@ const PERSON_SIGN_INS: &str = concat!(
     r#""scopes":[]}}"#,
 );
 
-fn name() -> McpServerName {
-    McpServerName::new(SERVER_NAME.to_owned()).expect("a test server name is a name")
+/// A registry whose throwaway services answer logins, beside a person's Codex folder holding
+/// their own saved sign-ins, the scripted service on that folder, and where those sign-ins are.
+struct CodexSignInFixture {
+    folder: tempfile::TempDir,
+    registry: Arc<CodexServiceRegistry>,
+    script: ScriptedService,
+    person_sign_ins: PathBuf,
 }
 
-fn address() -> McpServerAddress {
-    McpServerAddress::new(SERVER_ADDRESS).expect("a test address is a web address")
-}
-
-// One saved sign-in as Codex writes it.
-fn saved(server_name: &str, server_url: &str, access_token: &str) -> Value {
-    json!({
-        "server_name": server_name,
-        "server_url": server_url,
-        "client_id": "client-one",
-        "access_token": access_token,
-        "expires_at": EXPIRY_MILLISECONDS,
-        "refresh_token": "refresh-one",
-        "scopes": ["read", "write"],
-    })
+// The program each throwaway service resolves to, saving its sign-ins in its own home.
+struct LoginAnsweringProgram {
+    program: PathBuf,
 }
 
 // Killed by reading the expiry as seconds, by matching a saved sign-in on its name alone or
@@ -103,9 +96,37 @@ fn a_saved_sign_in_matches_by_name_and_address_and_its_expiry_reads_in_milliseco
     assert_eq!(read.client_id, "client-one");
 }
 
-// The program each throwaway service resolves to, saving its sign-ins in its own home.
-struct LoginAnsweringProgram {
-    program: PathBuf,
+// Killed by running the login on the person's own Codex folder, or on any folder but one the
+// daemon makes for the sign-in, and by leaving that folder behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_takeover_leaves_the_persons_saved_sign_ins_as_they_were() {
+    if !CAN_BIND_A_SOCKET_LISTENER {
+        return;
+    }
+    let mut fixture = codex_sign_in_fixture();
+
+    let (opened, signed_in) = sign_in_with_servers(
+        &mut fixture,
+        json!({SERVER_NAME: {"url": SERVER_ADDRESS, "enabled": true}}),
+    )
+    .await;
+    let signed_in = signed_in.expect("the sign-in reads back");
+
+    assert_eq!(
+        opened
+            .expect("the authorization address is handed out")
+            .as_str(),
+        "https://auth.example.test/authorize"
+    );
+    assert_eq!(signed_in.access_token.expose_secret(), SIGNED_IN_ACCESS);
+    assert_eq!(
+        std::fs::read_to_string(&fixture.person_sign_ins).expect("the person's sign-ins read"),
+        PERSON_SIGN_INS
+    );
+    let left = std::fs::read_dir(fixture.registry.mcp_sign_in_folder())
+        .expect("the sign-ins' folder reads")
+        .count();
+    assert_eq!(left, 0, "the sign-in's own folder is removed");
 }
 
 impl CodexProgramResolver for LoginAnsweringProgram {
@@ -181,15 +202,6 @@ async fn answer_logins(listener: Listener, codex_home: PathBuf) {
             }
         });
     }
-}
-
-/// A registry whose throwaway services answer logins, beside a person's Codex folder holding
-/// their own saved sign-ins, the scripted service on that folder, and where those sign-ins are.
-struct CodexSignInFixture {
-    folder: tempfile::TempDir,
-    registry: Arc<CodexServiceRegistry>,
-    script: ScriptedService,
-    person_sign_ins: PathBuf,
 }
 
 fn codex_sign_in_fixture() -> CodexSignInFixture {
@@ -289,35 +301,23 @@ async fn answer_config_read(fixture: &mut CodexSignInFixture, servers: Value) {
     );
 }
 
-// Killed by running the login on the person's own Codex folder, or on any folder but one the
-// daemon makes for the sign-in, and by leaving that folder behind.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_codex_takeover_leaves_the_persons_saved_sign_ins_as_they_were() {
-    if !CAN_BIND_A_SOCKET_LISTENER {
-        return;
-    }
-    let mut fixture = codex_sign_in_fixture();
+fn name() -> McpServerName {
+    McpServerName::new(SERVER_NAME.to_owned()).expect("a test server name is a name")
+}
 
-    let (opened, signed_in) = sign_in_with_servers(
-        &mut fixture,
-        json!({SERVER_NAME: {"url": SERVER_ADDRESS, "enabled": true}}),
-    )
-    .await;
-    let signed_in = signed_in.expect("the sign-in reads back");
+fn address() -> McpServerAddress {
+    McpServerAddress::new(SERVER_ADDRESS).expect("a test address is a web address")
+}
 
-    assert_eq!(
-        opened
-            .expect("the authorization address is handed out")
-            .as_str(),
-        "https://auth.example.test/authorize"
-    );
-    assert_eq!(signed_in.access_token.expose_secret(), SIGNED_IN_ACCESS);
-    assert_eq!(
-        std::fs::read_to_string(&fixture.person_sign_ins).expect("the person's sign-ins read"),
-        PERSON_SIGN_INS
-    );
-    let left = std::fs::read_dir(fixture.registry.mcp_sign_in_folder())
-        .expect("the sign-ins' folder reads")
-        .count();
-    assert_eq!(left, 0, "the sign-in's own folder is removed");
+// One saved sign-in as Codex writes it.
+fn saved(server_name: &str, server_url: &str, access_token: &str) -> Value {
+    json!({
+        "server_name": server_name,
+        "server_url": server_url,
+        "client_id": "client-one",
+        "access_token": access_token,
+        "expires_at": EXPIRY_MILLISECONDS,
+        "refresh_token": "refresh-one",
+        "scopes": ["read", "write"],
+    })
 }

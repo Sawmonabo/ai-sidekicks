@@ -47,18 +47,6 @@ impl CodexDriverServiceEvents {
     }
 }
 
-// Logs a service event that came before any session composed the pieces.
-fn log_event_before_any_session(service: &CodexService, event: &'static str) {
-    tracing::debug!(
-        provider_account_id = service
-            .provider_account_id()
-            .as_ref()
-            .map(ProviderAccountId::as_str),
-        event,
-        "a codex service event came before any session, with nothing to act on"
-    );
-}
-
 impl CodexServiceEvents for CodexDriverServiceEvents {
     fn process_exited(&self, service: &Arc<CodexService>, exit: Option<&ProcessExit>) {
         let exit = exit.cloned();
@@ -135,4 +123,16 @@ impl CodexServiceEvents for CodexDriverServiceEvents {
             None => service.request_planned_restart(),
         }
     }
+}
+
+// Logs a service event that came before any session composed the pieces.
+fn log_event_before_any_session(service: &CodexService, event: &'static str) {
+    tracing::debug!(
+        provider_account_id = service
+            .provider_account_id()
+            .as_ref()
+            .map(ProviderAccountId::as_str),
+        event,
+        "a codex service event came before any session, with nothing to act on"
+    );
 }

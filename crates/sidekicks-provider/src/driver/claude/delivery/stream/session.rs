@@ -64,12 +64,6 @@ pub(crate) struct ClaudeTurnBeforeContinue {
 // continued turn lands go ahead of the answer's first frame; released as it drops.
 struct ClaudeContinueFramesHold(Arc<watch::Sender<bool>>);
 
-impl Drop for ClaudeContinueFramesHold {
-    fn drop(&mut self) {
-        self.0.send_replace(false);
-    }
-}
-
 /// One session's stream while its process runs: its readings, behind one lock never held across
 /// an await, and its queue.
 pub(crate) struct ClaudeSessionStream {
@@ -106,6 +100,12 @@ pub(crate) struct ClaudeSessionStream {
     // The file-tool calls the lead and the helpers opened on a path, each until the chat versions
     // have recorded its settle, off the session's task.
     pub(super) file_tool_writes: ClaudeFileToolWrites,
+}
+
+/// Every live session's stream, by session.
+#[derive(Default)]
+pub(crate) struct ClaudeSessionStreams {
+    streams: Mutex<HashMap<SessionId, Arc<ClaudeSessionStream>>>,
 }
 
 impl ClaudeSessionStream {
@@ -429,12 +429,6 @@ impl ClaudeSessionStream {
     }
 }
 
-/// Every live session's stream, by session.
-#[derive(Default)]
-pub(crate) struct ClaudeSessionStreams {
-    streams: Mutex<HashMap<SessionId, Arc<ClaudeSessionStream>>>,
-}
-
 impl ClaudeSessionStreams {
     /// Keeps `stream` as its session's, replacing a process's that came before.
     pub(crate) fn insert(&self, stream: Arc<ClaudeSessionStream>) {
@@ -467,5 +461,10 @@ impl ClaudeSessionStreams {
 
     fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, Arc<ClaudeSessionStream>>> {
         lock(&self.streams)
+    }
+}
+impl Drop for ClaudeContinueFramesHold {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
     }
 }

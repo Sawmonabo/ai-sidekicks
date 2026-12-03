@@ -31,19 +31,6 @@ struct PresenceState {
     outlets: LatestValueOutlets<MachinePresence>,
 }
 
-impl Default for PresenceState {
-    fn default() -> Self {
-        Self {
-            heartbeats: HashMap::new(),
-            next_order: 0,
-            presence: MachinePresence {
-                devices: Vec::new(),
-            },
-            outlets: LatestValueOutlets::default(),
-        }
-    }
-}
-
 struct ConnectionHeartbeat {
     device: ConnectedDevice,
     order: u64,
@@ -109,6 +96,19 @@ impl PresenceRegister {
     /// Drops the outlet `id` names; an id already dropped changes nothing.
     pub fn detach(&self, id: LatestValueOutletId) {
         lock(&self.state).outlets.detach(id);
+    }
+}
+
+impl Default for PresenceState {
+    fn default() -> Self {
+        Self {
+            heartbeats: HashMap::new(),
+            next_order: 0,
+            presence: MachinePresence {
+                devices: Vec::new(),
+            },
+            outlets: LatestValueOutlets::default(),
+        }
     }
 }
 

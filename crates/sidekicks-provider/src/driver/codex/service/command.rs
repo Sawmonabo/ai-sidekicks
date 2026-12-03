@@ -120,6 +120,32 @@ pub(crate) async fn run_codex_command_to_exit(
     read_command_exit(status)
 }
 
+/// The model catalog of `service`'s home as `codex debug models` prints it, run by the Codex
+/// command resolved now for that home with that home's own switches. Fails with the resolve's
+/// driver error, as the launch's composition fails, and with `CodexError::Transport` carrying the
+/// command's failure.
+pub(crate) async fn read_codex_model_catalog_dump(
+    service: &CodexService,
+) -> Result<String, CodexError> {
+    let dependencies = service.dependencies();
+    let executable = dependencies
+        .program
+        .resolve(service.home())
+        .await
+        .map_err(CodexError::Driver)?;
+    let mut arguments = home_exec_switches(&service.home().kind);
+    arguments.extend(["debug".to_owned(), "models".to_owned()]);
+    let launch = compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
+        .await?
+        .launch;
+    run_codex_command(&dependencies.spawner, launch, CODEX_CATALOG_READ_DEADLINE)
+        .await
+        .map_err(|error| CodexError::Transport {
+            detail: "Codex's model catalog could not be read.".to_owned(),
+            cause: Some(Box::new(error)),
+        })
+}
+
 // Starts `command` on the spawner's thread as every child of the daemon starts.
 async fn start_command(
     spawner: &Spawner,
@@ -145,32 +171,6 @@ fn read_command_exit(status: ExitStatus) -> Result<(), CodexCommandError> {
             exit_code: exit.exit_code,
         },
     })
-}
-
-/// The model catalog of `service`'s home as `codex debug models` prints it, run by the Codex
-/// command resolved now for that home with that home's own switches. Fails with the resolve's
-/// driver error, as the launch's composition fails, and with `CodexError::Transport` carrying the
-/// command's failure.
-pub(crate) async fn read_codex_model_catalog_dump(
-    service: &CodexService,
-) -> Result<String, CodexError> {
-    let dependencies = service.dependencies();
-    let executable = dependencies
-        .program
-        .resolve(service.home())
-        .await
-        .map_err(CodexError::Driver)?;
-    let mut arguments = home_exec_switches(&service.home().kind);
-    arguments.extend(["debug".to_owned(), "models".to_owned()]);
-    let launch = compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
-        .await?
-        .launch;
-    run_codex_command(&dependencies.spawner, launch, CODEX_CATALOG_READ_DEADLINE)
-        .await
-        .map_err(|error| CodexError::Transport {
-            detail: "Codex's model catalog could not be read.".to_owned(),
-            cause: Some(Box::new(error)),
-        })
 }
 
 // Reads the command's output to its end, killing it past the cap, then waits for its exit.

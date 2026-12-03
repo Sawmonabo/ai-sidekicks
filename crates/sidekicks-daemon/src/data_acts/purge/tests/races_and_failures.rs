@@ -13,18 +13,6 @@ use super::{
 use crate::data_acts::purge::rows::PurgeCaller;
 use crate::data_acts::purge::{SessionPurgeError, SessionPurgeOutcome};
 
-async fn archived_session() -> (PurgeFixture, SessionId) {
-    let fixture = purge_fixture().await;
-    let session_id = SessionId::try_from(mint_uuid_v7()).expect("a session id");
-    store_session(
-        &fixture.database.reader(),
-        session_id,
-        SessionState::Archived,
-    );
-    append_event(&fixture.log, session_id, "Read").await;
-    (fixture, session_id)
-}
-
 // Kills: the upper-bound guard dropped (the receipt misses the raced event) and the range not read
 // again after its refusal (the purge refused instead).
 #[tokio::test]
@@ -158,4 +146,16 @@ async fn a_session_moved_after_its_mark_keeps_every_row() {
         Some(<&'static str>::from(SessionState::Archived))
     );
     assert_eq!(receipts(&reader), []);
+}
+
+async fn archived_session() -> (PurgeFixture, SessionId) {
+    let fixture = purge_fixture().await;
+    let session_id = SessionId::try_from(mint_uuid_v7()).expect("a session id");
+    store_session(
+        &fixture.database.reader(),
+        session_id,
+        SessionState::Archived,
+    );
+    append_event(&fixture.log, session_id, "Read").await;
+    (fixture, session_id)
 }

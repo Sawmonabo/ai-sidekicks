@@ -62,9 +62,6 @@ use crate::pricing::store::HeldPriceList;
 /// four page reads.
 pub const HELD_REQUEST_REPRICING_STATEMENT_CAPACITY: usize = 5;
 
-/// The rows a page of a key's held requests takes before the rest of its last request.
-const PAGE_ROWS: NonZeroU32 = NonZeroU32::new(500).expect("five hundred is not zero");
-
 /// What the repricing is built over.
 pub struct HeldRequestRepricingDependencies {
     /// The daemon's read connections, sized with
@@ -436,6 +433,9 @@ impl HeldRequestRepricing {
         key: &UnpricedUsageKey,
         after: Option<UnpricedPageCursor>,
     ) -> Result<UnpricedPage, BoxedError> {
+        // The rows a page of a key's held requests takes before the rest of its last request.
+        const PAGE_ROWS: NonZeroU32 = NonZeroU32::new(500).expect("five hundred is not zero");
+
         let key = key.clone();
         let daemon_started_at = self.daemon_started_at.clone();
         self.reads

@@ -9,9 +9,6 @@
 //! - A start whose address names an attached project's repository, or that runs again a clone
 //!   still running, clones nothing and answers that project, its key recorded for it.
 
-#[cfg(test)]
-mod tests;
-
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -127,31 +124,6 @@ pub enum CloneServiceError {
     /// The key record of a start answered with no create could not be written.
     #[error("the clone start's key record could not be written")]
     Write(#[from] WriteError),
-}
-
-impl CloneServiceError {
-    /// The refusal every clone call answers while the service is not running, carrying the text of
-    /// its failed start, or none when it was never started.
-    pub fn unavailable(message: String) -> Self {
-        Self::Refused(RepoRefusal::CloneUnavailable { message })
-    }
-}
-
-impl From<CloneServiceError> for HandlerError {
-    /// A refusal is answered with its code; every other failure is a fault.
-    fn from(error: CloneServiceError) -> Self {
-        match error {
-            CloneServiceError::Refused(refusal) => Self::Refused(refusal.into()),
-            CloneServiceError::Project(error) => error.into(),
-            other @ (CloneServiceError::Read(_)
-            | CloneServiceError::MachineSettings(_)
-            | CloneServiceError::Git(_)
-            | CloneServiceError::LargeFiles(_)
-            | CloneServiceError::Folder(_)
-            | CloneServiceError::Text(_)
-            | CloneServiceError::Write(_)) => Self::Internal(Box::new(other)),
-        }
-    }
 }
 
 /// Clones repositories into projects and keeps each clone's card.
@@ -561,6 +533,31 @@ impl CloneService {
     }
 }
 
+impl CloneServiceError {
+    /// The refusal every clone call answers while the service is not running, carrying the text of
+    /// its failed start, or none when it was never started.
+    pub fn unavailable(message: String) -> Self {
+        Self::Refused(RepoRefusal::CloneUnavailable { message })
+    }
+}
+
+impl From<CloneServiceError> for HandlerError {
+    /// A refusal is answered with its code; every other failure is a fault.
+    fn from(error: CloneServiceError) -> Self {
+        match error {
+            CloneServiceError::Refused(refusal) => Self::Refused(refusal.into()),
+            CloneServiceError::Project(error) => error.into(),
+            other @ (CloneServiceError::Read(_)
+            | CloneServiceError::MachineSettings(_)
+            | CloneServiceError::Git(_)
+            | CloneServiceError::LargeFiles(_)
+            | CloneServiceError::Folder(_)
+            | CloneServiceError::Text(_)
+            | CloneServiceError::Write(_)) => Self::Internal(Box::new(other)),
+        }
+    }
+}
+
 // Why an attached project's origin could not be read.
 #[derive(Debug, thiserror::Error)]
 enum OriginReadError {
@@ -579,3 +576,6 @@ async fn refuse_parent_folder_not_unicode(parent_folder: &Path) -> Result<(), Re
     require_unicode_path(&resolved)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

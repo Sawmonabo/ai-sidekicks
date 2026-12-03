@@ -90,26 +90,6 @@ pub(crate) enum CodexSessionSlotState {
     Closing,
 }
 
-impl CodexSessionSlotState {
-    // The words of a create refused while the slot is in this state.
-    fn create_refusal(self, session_id: &SessionId) -> String {
-        match self {
-            Self::Live => format!(
-                "A live Codex session is already bound to \"{session_id}\"; create would orphan \
-                 it."
-            ),
-            Self::Establishing => format!(
-                "A create or resume for Codex session \"{session_id}\" is already in flight; \
-                 create would orphan whichever process loses."
-            ),
-            Self::Closing => format!(
-                "Codex session \"{session_id}\" is still being torn down; create would start a \
-                 replacement beside a process that is still exiting."
-            ),
-        }
-    }
-}
-
 /// A failure of the Codex driver, keeping its cause; `DriverError::from` turns each into the
 /// refusal a client reads or an internal failure.
 #[derive(Debug, thiserror::Error)]
@@ -260,18 +240,24 @@ pub(crate) enum CodexUnansweredCause {
     },
 }
 
-impl std::fmt::Display for CodexUnansweredCause {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Deadline { timeout } => write!(formatter, "no answer came within {timeout:?}"),
-            Self::ConnectionClosed { reason } => {
-                write!(
-                    formatter,
-                    "the connection closed before the answer: {reason}"
-                )
-            }
-        }
+/// Turns a refused `thread/fork` that names the rewind boundary member into
+/// `RewindBoundaryUnsupported`, the service's words bounded as a failure detail; any other error
+/// is returned unchanged.
+pub(crate) fn classify_rewind_fork_failure(error: CodexError) -> CodexError {
+    if let CodexError::ProviderRequest {
+        method, message, ..
+    } = &error
+        && method == THREAD_FORK_METHOD
+        && refusal_names_rewind_boundary_field(message)
+    {
+        return CodexError::RewindBoundaryUnsupported {
+            provider_failure_detail: bound_failure_detail(
+                message,
+                UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
+            ),
+        };
     }
+    error
 }
 
 impl CodexError {
@@ -444,31 +430,38 @@ impl CodexError {
     }
 }
 
-/// Turns a refused `thread/fork` that names the rewind boundary member into
-/// `RewindBoundaryUnsupported`, the service's words bounded as a failure detail; any other error
-/// is returned unchanged.
-pub(crate) fn classify_rewind_fork_failure(error: CodexError) -> CodexError {
-    if let CodexError::ProviderRequest {
-        method, message, ..
-    } = &error
-        && method == THREAD_FORK_METHOD
-        && refusal_names_rewind_boundary_field(message)
-    {
-        return CodexError::RewindBoundaryUnsupported {
-            provider_failure_detail: bound_failure_detail(
-                message,
-                UNSPECIFIED_PROVIDER_FAILURE_DETAIL.clone(),
+impl CodexSessionSlotState {
+    // The words of a create refused while the slot is in this state.
+    fn create_refusal(self, session_id: &SessionId) -> String {
+        match self {
+            Self::Live => format!(
+                "A live Codex session is already bound to \"{session_id}\"; create would orphan \
+                 it."
             ),
-        };
+            Self::Establishing => format!(
+                "A create or resume for Codex session \"{session_id}\" is already in flight; \
+                 create would orphan whichever process loses."
+            ),
+            Self::Closing => format!(
+                "Codex session \"{session_id}\" is still being torn down; create would start a \
+                 replacement beside a process that is still exiting."
+            ),
+        }
     }
-    error
 }
 
-// Whether the service's refusal names the boundary member as missing or undeclared.
-fn refusal_names_rewind_boundary_field(provider_message: &str) -> bool {
-    FIELD_LEVEL_REFUSAL_PHRASES
-        .iter()
-        .any(|phrase| provider_message.contains(&format!("{phrase} `{REWIND_BOUNDARY_FIELD}`")))
+impl std::fmt::Display for CodexUnansweredCause {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deadline { timeout } => write!(formatter, "no answer came within {timeout:?}"),
+            Self::ConnectionClosed { reason } => {
+                write!(
+                    formatter,
+                    "the connection closed before the answer: {reason}"
+                )
+            }
+        }
+    }
 }
 
 impl From<CodexError> for DriverError {
@@ -599,4 +592,11 @@ impl From<CodexError> for DriverError {
             | CodexError::DriverConfig { .. } => Self::Internal(Box::new(error)),
         }
     }
+}
+
+// Whether the service's refusal names the boundary member as missing or undeclared.
+fn refusal_names_rewind_boundary_field(provider_message: &str) -> bool {
+    FIELD_LEVEL_REFUSAL_PHRASES
+        .iter()
+        .any(|phrase| provider_message.contains(&format!("{phrase} `{REWIND_BOUNDARY_FIELD}`")))
 }

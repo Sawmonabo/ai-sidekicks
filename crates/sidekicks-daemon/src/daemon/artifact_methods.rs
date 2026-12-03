@@ -146,34 +146,6 @@ impl ArtifactMethods {
     }
 }
 
-// One metered reaper pass: its workload is the pass itself and the artifacts the reap and the
-// sweep examined. Fails with the reap's failure, the sweep's written to the service log beside it,
-// or the sweep's alone.
-async fn run_reaper_pass(
-    ingest: &ArtifactIngestService,
-    payloads: &PayloadStore,
-    reads: &DatabaseReadPool,
-) -> MeteredJobOutcome<IngestReaperWorkUnit> {
-    let reaped = ingest.reap().await;
-    let swept = payloads.sweep_orphans(reads).await;
-    let examined = match (reaped, swept) {
-        (Ok(reaped), Ok(swept)) => reaped.saturating_add(swept),
-        (Ok(_), Err(sweep_failure)) => return Err(sweep_failure.into()),
-        (Err(reap_failure), swept) => {
-            if let Err(sweep_failure) = swept {
-                tracing::warn!(
-                    error = &sweep_failure as &(dyn std::error::Error + 'static),
-                    "the orphan sweep failed beside the ingest reaper"
-                );
-            }
-            return Err(reap_failure.into());
-        }
-    };
-    let mut workload = JobWorkload::of(IngestReaperWorkUnit::Runs, 1);
-    workload.add(IngestReaperWorkUnit::ArtifactsExamined, examined);
-    Ok(Some(workload))
-}
-
 /// Builds the artifact store and registers its calls on `registry`, the payload folder opened on
 /// the blocking pool before any call is registered. Fails when the payload folder cannot be opened
 /// or a call is already registered.
@@ -227,6 +199,34 @@ pub(crate) async fn register_artifact_methods(
         spool_folder,
         reads: deps.reads,
     })
+}
+
+// One metered reaper pass: its workload is the pass itself and the artifacts the reap and the
+// sweep examined. Fails with the reap's failure, the sweep's written to the service log beside it,
+// or the sweep's alone.
+async fn run_reaper_pass(
+    ingest: &ArtifactIngestService,
+    payloads: &PayloadStore,
+    reads: &DatabaseReadPool,
+) -> MeteredJobOutcome<IngestReaperWorkUnit> {
+    let reaped = ingest.reap().await;
+    let swept = payloads.sweep_orphans(reads).await;
+    let examined = match (reaped, swept) {
+        (Ok(reaped), Ok(swept)) => reaped.saturating_add(swept),
+        (Ok(_), Err(sweep_failure)) => return Err(sweep_failure.into()),
+        (Err(reap_failure), swept) => {
+            if let Err(sweep_failure) = swept {
+                tracing::warn!(
+                    error = &sweep_failure as &(dyn std::error::Error + 'static),
+                    "the orphan sweep failed beside the ingest reaper"
+                );
+            }
+            return Err(reap_failure.into());
+        }
+    };
+    let mut workload = JobWorkload::of(IngestReaperWorkUnit::Runs, 1);
+    workload.add(IngestReaperWorkUnit::ArtifactsExamined, examined);
+    Ok(Some(workload))
 }
 
 #[cfg(test)]

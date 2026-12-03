@@ -45,30 +45,6 @@ impl Watcher for CeilingWatcher {
     }
 }
 
-// `path` watched whole.
-fn watched_whole(path: &Path) -> WatchedRoot {
-    WatchedRoot {
-        path: path.to_path_buf(),
-        filter: WalkFilter::new(|_| true),
-    }
-}
-
-// The next change the watch tells, skipping none.
-async fn next_change<W: Watcher + Send + 'static>(watch: &mut FileWatch<W>) -> Vec<PathBuf> {
-    match timeout(WAIT, watch.next_notice()).await {
-        Ok(Some(FileWatchNotice::Changed(paths))) => paths,
-        other => panic!("expected a change in time, read {other:?}"),
-    }
-}
-
-fn age_by_an_hour(path: &Path) {
-    File::options()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(3_600)))
-        .expect("the file is aged");
-}
-
 // Catches a network root left to a system watch that never tells another computer's change: the
 // system watch here tells nothing, so only the poll can see the write.
 #[tokio::test]
@@ -141,4 +117,28 @@ async fn roots_refused_at_the_ceiling_are_watched_and_walked_on_the_retry() {
             "{watched:?}"
         );
     }
+}
+
+// `path` watched whole.
+fn watched_whole(path: &Path) -> WatchedRoot {
+    WatchedRoot {
+        path: path.to_path_buf(),
+        filter: WalkFilter::new(|_| true),
+    }
+}
+
+// The next change the watch tells, skipping none.
+async fn next_change<W: Watcher + Send + 'static>(watch: &mut FileWatch<W>) -> Vec<PathBuf> {
+    match timeout(WAIT, watch.next_notice()).await {
+        Ok(Some(FileWatchNotice::Changed(paths))) => paths,
+        other => panic!("expected a change in time, read {other:?}"),
+    }
+}
+
+fn age_by_an_hour(path: &Path) {
+    File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(3_600)))
+        .expect("the file is aged");
 }

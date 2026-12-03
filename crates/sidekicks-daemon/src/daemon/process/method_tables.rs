@@ -237,6 +237,15 @@ pub(crate) struct MethodTableServices {
     pub(crate) provider_accounts: ProviderAccountMethodSources,
 }
 
+/// The chain a call on the serving socket passes through, and its gate that records mutating calls,
+/// which the flush and the stop wait on.
+pub(crate) struct GateChain {
+    /// The outermost gate, which the gateway dispatches every call to.
+    pub(crate) dispatch: Arc<dyn Dispatch>,
+    /// The gate that records every mutating call while it runs.
+    pub(crate) in_flight: Arc<InFlightMutations>,
+}
+
 /// Registers every method table on `builder`, each once, grouped by owner: the daemon's own, its
 /// data, the drivers, the provider accounts, the approvals, the runs and their agents' commands
 /// and turns, the MCP servers, the sessions, attention, the repositories, the projects, the
@@ -324,15 +333,6 @@ pub(crate) fn register_method_tables(
     register_session_convert(builder, services.session_conversion)?;
     register_machine_folders(builder, services.machine_folders)?;
     register_presence_methods(builder, services.presence)
-}
-
-/// The chain a call on the serving socket passes through, and its gate that records mutating calls,
-/// which the flush and the stop wait on.
-pub(crate) struct GateChain {
-    /// The outermost gate, which the gateway dispatches every call to.
-    pub(crate) dispatch: Arc<dyn Dispatch>,
-    /// The gate that records every mutating call while it runs.
-    pub(crate) in_flight: Arc<InFlightMutations>,
 }
 
 /// Builds, over the frozen `registry`, the chain a call passes: the handshake's gate, then the

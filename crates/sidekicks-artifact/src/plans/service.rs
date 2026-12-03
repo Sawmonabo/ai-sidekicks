@@ -40,8 +40,6 @@ use crate::validation::file_name_metadata;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixture;
-#[cfg(test)]
-mod tests;
 
 /// The statements the plans' services prepare on a read connection: the plans of a session still
 /// waiting on a held request (`HELD_PLANS_SQL`), those still waiting on a held request or on none
@@ -265,3 +263,6 @@ impl PlanPort for PlansService {
             .boxed()
     }
 }
+
+#[cfg(test)]
+mod tests;

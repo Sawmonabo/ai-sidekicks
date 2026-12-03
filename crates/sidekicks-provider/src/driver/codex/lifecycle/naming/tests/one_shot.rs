@@ -31,6 +31,70 @@ struct StandIn {
     record: PathBuf,
 }
 
+// Killed by skipping the server list (`exec` would run with no server named in the failing case,
+// and with the listed servers left on in the other), and by dropping the small title model the
+// service's catalog offers.
+#[rstest]
+#[case::a_listed_home(0, true)]
+#[case::an_unlisted_home(1, false)]
+#[tokio::test]
+async fn a_one_shot_pass_disables_every_listed_server_or_runs_no_exec(
+    #[case] list_exit: u8,
+    #[case] is_listed: bool,
+) {
+    let folder = tempfile::tempdir().expect("the test makes a folder");
+    let listing =
+        r#"[{"name": "docs", "enabled": true}, {"name": "team.search", "enabled": true}]"#;
+    let stand_in = StandIn::write(folder.path(), (listing, list_exit), ("", 1));
+    let (service, mut script) = service_running(
+        folder.path(),
+        stand_in.program.clone(),
+        CodexHomeKind::PersonalFolder,
+    );
+    // Read only once the servers are listed; the catalog offers the small title model.
+    let catalog = is_listed.then(|| {
+        tokio::spawn(async move {
+            let listed = script.next_sent().await;
+            assert_eq!(listed["method"], "model/list");
+            script.answer(
+                &listed,
+                &json!({
+                    "data": [{"id": "gpt-5.6-luna", "displayName": "Luna", "hidden": false}],
+                    "nextCursor": null,
+                }),
+            );
+            script
+        })
+    });
+
+    let named = name_in_one_shot(
+        &service,
+        "Name this.",
+        Some("gpt-5"),
+        Instant::now() + CODEX_NAMING_DEADLINE,
+        &CancellationToken::new(),
+        filing_over(&DriverPorts::new()),
+    )
+    .await;
+
+    if let Some(catalog) = catalog {
+        assert_eq!(
+            named.expect("the pass ran"),
+            None,
+            "the stand-in names nothing"
+        );
+        catalog.await.expect("the catalog was read");
+        let (arguments, _tag, _headers) = stand_in.recorded();
+        let mut expected = locked_down_config();
+        expected["model"] = json!("gpt-5.6-luna");
+        expected["model_reasoning_effort"] = json!("low");
+        assert_eq!(read_exec_overrides(&arguments), expected);
+    } else {
+        assert!(named.is_err(), "an unread list fails the pass");
+        assert!(!stand_in.record.exists(), "`exec` never ran");
+    }
+}
+
 impl StandIn {
     // A stand-in in `folder` whose `mcp list --json`, wherever the home's switches put it, prints
     // `listing` and exits with `list_exit`; any other call records what it ran with, prints
@@ -110,68 +174,4 @@ fn service_running(
         CodexServiceKind::Account,
         dependencies,
     )
-}
-
-// Killed by skipping the server list (`exec` would run with no server named in the failing case,
-// and with the listed servers left on in the other), and by dropping the small title model the
-// service's catalog offers.
-#[rstest]
-#[case::a_listed_home(0, true)]
-#[case::an_unlisted_home(1, false)]
-#[tokio::test]
-async fn a_one_shot_pass_disables_every_listed_server_or_runs_no_exec(
-    #[case] list_exit: u8,
-    #[case] is_listed: bool,
-) {
-    let folder = tempfile::tempdir().expect("the test makes a folder");
-    let listing =
-        r#"[{"name": "docs", "enabled": true}, {"name": "team.search", "enabled": true}]"#;
-    let stand_in = StandIn::write(folder.path(), (listing, list_exit), ("", 1));
-    let (service, mut script) = service_running(
-        folder.path(),
-        stand_in.program.clone(),
-        CodexHomeKind::PersonalFolder,
-    );
-    // Read only once the servers are listed; the catalog offers the small title model.
-    let catalog = is_listed.then(|| {
-        tokio::spawn(async move {
-            let listed = script.next_sent().await;
-            assert_eq!(listed["method"], "model/list");
-            script.answer(
-                &listed,
-                &json!({
-                    "data": [{"id": "gpt-5.6-luna", "displayName": "Luna", "hidden": false}],
-                    "nextCursor": null,
-                }),
-            );
-            script
-        })
-    });
-
-    let named = name_in_one_shot(
-        &service,
-        "Name this.",
-        Some("gpt-5"),
-        Instant::now() + CODEX_NAMING_DEADLINE,
-        &CancellationToken::new(),
-        filing_over(&DriverPorts::new()),
-    )
-    .await;
-
-    if let Some(catalog) = catalog {
-        assert_eq!(
-            named.expect("the pass ran"),
-            None,
-            "the stand-in names nothing"
-        );
-        catalog.await.expect("the catalog was read");
-        let (arguments, _tag, _headers) = stand_in.recorded();
-        let mut expected = locked_down_config();
-        expected["model"] = json!("gpt-5.6-luna");
-        expected["model_reasoning_effort"] = json!("low");
-        assert_eq!(read_exec_overrides(&arguments), expected);
-    } else {
-        assert!(named.is_err(), "an unread list fails the pass");
-        assert!(!stand_in.record.exists(), "`exec` never ran");
-    }
 }

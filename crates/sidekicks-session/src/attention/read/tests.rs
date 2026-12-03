@@ -15,55 +15,6 @@ use crate::attention::test_log::AttentionTestLog;
 
 const SESSION_NAME: &str = "Release notes";
 
-/// A test log whose session has its directory row, named [`SESSION_NAME`].
-async fn named_session_log() -> AttentionTestLog {
-    let log = AttentionTestLog::new().await;
-    insert_session_row(
-        &log.database.reader(),
-        log.session_id.text().as_str(),
-        Some(SESSION_NAME),
-        None,
-    );
-    log
-}
-
-fn read(log: &AttentionTestLog, request: &AttentionSubscribeRequest) -> AttentionProjection {
-    read_attention_projection(&log.database.reader(), request).expect("the projection reads")
-}
-
-/// The session's aggregate as its severity and seen fact, `None` when nothing contributes.
-fn aggregate(log: &AttentionTestLog) -> Option<(AttentionSeverity, bool)> {
-    let projection = read(
-        log,
-        &AttentionSubscribeRequest {
-            session_id: Some(log.session_id),
-            scope: Some(AttentionSubscribeScope::Session),
-            run_id: None,
-        },
-    );
-    match projection.items.as_slice() {
-        [] => None,
-        [AttentionItem::Moment(item)] => {
-            assert_eq!(item.run_id, None, "the aggregate names no run");
-            assert_eq!(item.banner_state, None, "the aggregate has no banner");
-            Some((item.severity, item.seen))
-        }
-        other => panic!("one aggregate at most, read {other:?}"),
-    }
-}
-
-async fn mark_session_seen(log: &AttentionTestLog) {
-    write_seen(
-        &log.writer,
-        &AttentionSeenSubject {
-            session_id: log.session_id,
-            run_id: None,
-        },
-    )
-    .await
-    .expect("the seen mark is written");
-}
-
 /// Mutations: the aggregate's severity taken from its first contributor in either order, where an
 /// informational Finished stands first and last; the seen filter dropped from its contributors.
 #[tokio::test]
@@ -154,4 +105,53 @@ async fn an_entry_committed_after_the_seen_mark_in_its_millisecond_reads_unseen(
             .expect("the run's Finished entry reads")
     };
     assert_eq!((seen_of(before), seen_of(after)), (true, false));
+}
+
+/// A test log whose session has its directory row, named [`SESSION_NAME`].
+async fn named_session_log() -> AttentionTestLog {
+    let log = AttentionTestLog::new().await;
+    insert_session_row(
+        &log.database.reader(),
+        log.session_id.text().as_str(),
+        Some(SESSION_NAME),
+        None,
+    );
+    log
+}
+
+fn read(log: &AttentionTestLog, request: &AttentionSubscribeRequest) -> AttentionProjection {
+    read_attention_projection(&log.database.reader(), request).expect("the projection reads")
+}
+
+/// The session's aggregate as its severity and seen fact, `None` when nothing contributes.
+fn aggregate(log: &AttentionTestLog) -> Option<(AttentionSeverity, bool)> {
+    let projection = read(
+        log,
+        &AttentionSubscribeRequest {
+            session_id: Some(log.session_id),
+            scope: Some(AttentionSubscribeScope::Session),
+            run_id: None,
+        },
+    );
+    match projection.items.as_slice() {
+        [] => None,
+        [AttentionItem::Moment(item)] => {
+            assert_eq!(item.run_id, None, "the aggregate names no run");
+            assert_eq!(item.banner_state, None, "the aggregate has no banner");
+            Some((item.severity, item.seen))
+        }
+        other => panic!("one aggregate at most, read {other:?}"),
+    }
+}
+
+async fn mark_session_seen(log: &AttentionTestLog) {
+    write_seen(
+        &log.writer,
+        &AttentionSeenSubject {
+            session_id: log.session_id,
+            run_id: None,
+        },
+    )
+    .await
+    .expect("the seen mark is written");
 }

@@ -5,8 +5,6 @@
 //! out, that service is removed and the login agent put back; and where an earlier such uninstall
 //! stopped with the secrets still in the system service's files, this run moves them back first.
 
-pub(crate) mod system_service;
-
 use std::io::Write;
 
 use anyhow::Context as _;
@@ -24,6 +22,8 @@ use crate::commands::daemon::uninstall::system_service::{
 use crate::connected_command::run_listening_for_ctrl_c;
 use crate::daemon_program::daemon_program;
 use crate::exit_codes::{CommandFailure, ExitCode};
+
+pub(crate) mod system_service;
 
 /// Removes the background service's registration on this computer through `registration`, and
 /// answers 0 with the outcome's line on stdout. The system service's owner and the login agent's

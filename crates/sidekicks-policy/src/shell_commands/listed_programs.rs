@@ -113,6 +113,24 @@ pub(super) fn standing_rule_of<W: WordText>(
     }
 }
 
+/// The grammar of the shell `program` names, read from its file name folded as Windows reads it, so
+/// `/usr/bin/pwsh`, `bash.exe` and `CMD.EXE` each name theirs; `None` for a program the list does
+/// not hold as a shell, which no reference form is known for.
+pub fn shell_grammar_for_program(program: &Path) -> Option<ShellGrammar> {
+    let name = program.file_name()?.to_str()?;
+    match listed_program_when_folded(&folded_program_name(name))? {
+        ListedProgram::Shell(grammar) => Some(grammar),
+        ListedProgram::LineProgram(_)
+        | ListedProgram::Wrapper(_)
+        | ListedProgram::Find
+        | ListedProgram::Interpreter
+        | ListedProgram::ScriptRunningInterpreter
+        | ListedProgram::Git
+        | ListedProgram::FileRemover
+        | ListedProgram::ScriptRunner => None,
+    }
+}
+
 /// A name as a file system that ignores case, or Windows, reads it: ASCII case folded and a
 /// trailing `.exe`, in any case, taken off. Two names that fold alike run one program there, so a
 /// folded compare folds both of its sides through this one function.
@@ -279,24 +297,6 @@ pub const SHELL_RESERVED_WORDS: &[&str] = &[
     "readonly",
     "typeset",
 ];
-
-/// The grammar of the shell `program` names, read from its file name folded as Windows reads it, so
-/// `/usr/bin/pwsh`, `bash.exe` and `CMD.EXE` each name theirs; `None` for a program the list does
-/// not hold as a shell, which no reference form is known for.
-pub fn shell_grammar_for_program(program: &Path) -> Option<ShellGrammar> {
-    let name = program.file_name()?.to_str()?;
-    match listed_program_when_folded(&folded_program_name(name))? {
-        ListedProgram::Shell(grammar) => Some(grammar),
-        ListedProgram::LineProgram(_)
-        | ListedProgram::Wrapper(_)
-        | ListedProgram::Find
-        | ListedProgram::Interpreter
-        | ListedProgram::ScriptRunningInterpreter
-        | ListedProgram::Git
-        | ListedProgram::FileRemover
-        | ListedProgram::ScriptRunner => None,
-    }
-}
 
 // The list, by each name its program runs under.
 const LISTED_PROGRAMS: &[(&str, ListedProgram)] = &[

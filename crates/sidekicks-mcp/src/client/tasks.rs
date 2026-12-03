@@ -15,11 +15,6 @@
 //! - A task is watched by its session, its server's name and its id, so two sessions whose
 //!   servers mint the same id never share a watch.
 
-pub(crate) mod recorder;
-mod revision_2025_11_25;
-mod revision_2026_07_28;
-pub(in crate::client) mod watches;
-
 use std::error::Error;
 
 use futures::future::BoxFuture;
@@ -37,6 +32,11 @@ use crate::client::connection::standing::McpStandingConnection;
 use crate::client::poll::{PollError, PollFailure};
 use crate::client::requests::{McpRequestError, RequestWait};
 use crate::sign_in::address_digest::ServerAddressDigest;
+
+pub(crate) mod recorder;
+mod revision_2025_11_25;
+mod revision_2026_07_28;
+pub(in crate::client) mod watches;
 
 /// The identity of one MCP tool dispatch. `command_id` is the client-supplied idempotency key on
 /// the dispatch's command receipt row; `tool_name` names no stored row.
@@ -66,42 +66,6 @@ pub(crate) enum McpTaskGeneration {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct McpServerEndpoint(String);
 
-impl McpServerEndpoint {
-    /// The endpoint of every stdio server.
-    pub(crate) const STDIO: &str = "stdio";
-    /// What an address endpoint starts with, before its digest.
-    pub(crate) const ADDRESS_PREFIX: &str = "address:";
-    /// The length of an address endpoint's digest, in lowercase hex digits.
-    pub(crate) const ADDRESS_DIGEST_HEX_LEN: usize = 64;
-
-    /// A stdio server's endpoint.
-    pub(crate) fn stdio() -> Self {
-        Self(Self::STDIO.to_owned())
-    }
-
-    /// The endpoint of the server whose address has `digest`: the prefix, then the digest.
-    pub(crate) fn at_address(digest: &ServerAddressDigest) -> Self {
-        Self(format!("{}{}", Self::ADDRESS_PREFIX, digest.as_str()))
-    }
-
-    /// The endpoint as a receipt row stores it, whose form the table's check holds, so it is not
-    /// checked again.
-    pub(crate) fn from_stored(text: String) -> Self {
-        Self(text)
-    }
-
-    /// The endpoint as stored.
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Whether the server is reached at an address, so a closed connection to it can be replaced
-    /// by a Reconnect; a stdio server's task dies with its process.
-    pub(crate) fn is_address(&self) -> bool {
-        self.0.starts_with(Self::ADDRESS_PREFIX)
-    }
-}
-
 /// Why a recorded task's follow is resumed, which decides how a 2025-11-25 task waiting on input
 /// goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,40 +91,6 @@ pub(crate) struct McpTaskHandleObservation {
     pub(crate) server_name: McpServerName,
     /// Which server accepted the task, so it is resumed only there.
     pub(crate) endpoint: McpServerEndpoint,
-}
-
-/// Where an observed task handle lands: the task handle recorder, which stores it on the
-/// dispatch's command receipt row.
-pub(crate) trait McpTaskHandleSink: Send + Sync {
-    /// Records `observation`; resolves once it is stored or diagnosed, since a store failure
-    /// cannot fail a turn.
-    fn record(&self, observation: McpTaskHandleObservation) -> BoxFuture<'_, ()>;
-}
-
-/// The `task.taskId` of an untrusted 2025-11-25 acceptance result; `None` for anything but a
-/// non-empty string there, never an invented handle.
-pub(crate) fn extract_mcp_task_id(acceptance_result: &Map<String, Value>) -> Option<&str> {
-    read_non_empty_string(acceptance_result.get("task")?.as_object()?, "taskId")
-}
-
-/// Hands `sink` the handle `mcp_task_id` a server accepted the dispatch under, with the
-/// generation of the server that sent it and `connection`'s server name and endpoint, and resolves
-/// once the sink has settled it.
-pub(crate) async fn observe_mcp_task_acceptance(
-    sink: &dyn McpTaskHandleSink,
-    connection: &McpServerConnection,
-    dispatch: McpTaskDispatchIdentity,
-    mcp_task_generation: McpTaskGeneration,
-    mcp_task_id: &str,
-) {
-    sink.record(McpTaskHandleObservation {
-        dispatch,
-        mcp_task_id: mcp_task_id.to_owned(),
-        mcp_task_generation,
-        server_name: connection.scope.server_name.clone(),
-        endpoint: connection.task_endpoint().clone(),
-    })
-    .await;
 }
 
 /// One tool call, with the run its questions are asked in, in its connection's session.
@@ -262,17 +192,6 @@ pub(crate) enum McpTaskContact {
     },
 }
 
-impl McpTaskContact {
-    /// Whether this arm says what the task did, so it holds to the follow's end in place of
-    /// `Reached`, the latest written winning.
-    pub(crate) fn is_standing(self) -> bool {
-        matches!(
-            self,
-            Self::DidNotAskAgain { .. } | Self::CancelRefused { .. }
-        )
-    }
-}
-
 /// Why a tool call has no end.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum McpToolCallError {
@@ -297,6 +216,87 @@ pub(crate) enum McpToolCallError {
     /// The server answered the call with a result of another request.
     #[error("the tool server answered the call with another request's result")]
     UnexpectedResult,
+}
+
+/// The `task.taskId` of an untrusted 2025-11-25 acceptance result; `None` for anything but a
+/// non-empty string there, never an invented handle.
+pub(crate) fn extract_mcp_task_id(acceptance_result: &Map<String, Value>) -> Option<&str> {
+    read_non_empty_string(acceptance_result.get("task")?.as_object()?, "taskId")
+}
+
+/// Hands `sink` the handle `mcp_task_id` a server accepted the dispatch under, with the
+/// generation of the server that sent it and `connection`'s server name and endpoint, and resolves
+/// once the sink has settled it.
+pub(crate) async fn observe_mcp_task_acceptance(
+    sink: &dyn McpTaskHandleSink,
+    connection: &McpServerConnection,
+    dispatch: McpTaskDispatchIdentity,
+    mcp_task_generation: McpTaskGeneration,
+    mcp_task_id: &str,
+) {
+    sink.record(McpTaskHandleObservation {
+        dispatch,
+        mcp_task_id: mcp_task_id.to_owned(),
+        mcp_task_generation,
+        server_name: connection.scope.server_name.clone(),
+        endpoint: connection.task_endpoint().clone(),
+    })
+    .await;
+}
+
+impl McpTaskContact {
+    /// Whether this arm says what the task did, so it holds to the follow's end in place of
+    /// `Reached`, the latest written winning.
+    pub(crate) fn is_standing(self) -> bool {
+        matches!(
+            self,
+            Self::DidNotAskAgain { .. } | Self::CancelRefused { .. }
+        )
+    }
+}
+
+impl McpServerEndpoint {
+    /// The endpoint of every stdio server.
+    pub(crate) const STDIO: &str = "stdio";
+    /// What an address endpoint starts with, before its digest.
+    pub(crate) const ADDRESS_PREFIX: &str = "address:";
+    /// The length of an address endpoint's digest, in lowercase hex digits.
+    pub(crate) const ADDRESS_DIGEST_HEX_LEN: usize = 64;
+
+    /// A stdio server's endpoint.
+    pub(crate) fn stdio() -> Self {
+        Self(Self::STDIO.to_owned())
+    }
+
+    /// The endpoint of the server whose address has `digest`: the prefix, then the digest.
+    pub(crate) fn at_address(digest: &ServerAddressDigest) -> Self {
+        Self(format!("{}{}", Self::ADDRESS_PREFIX, digest.as_str()))
+    }
+
+    /// The endpoint as a receipt row stores it, whose form the table's check holds, so it is not
+    /// checked again.
+    pub(crate) fn from_stored(text: String) -> Self {
+        Self(text)
+    }
+
+    /// The endpoint as stored.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether the server is reached at an address, so a closed connection to it can be replaced
+    /// by a Reconnect; a stdio server's task dies with its process.
+    pub(crate) fn is_address(&self) -> bool {
+        self.0.starts_with(Self::ADDRESS_PREFIX)
+    }
+}
+
+/// Where an observed task handle lands: the task handle recorder, which stores it on the
+/// dispatch's command receipt row.
+pub(crate) trait McpTaskHandleSink: Send + Sync {
+    /// Records `observation`; resolves once it is stored or diagnosed, since a store failure
+    /// cannot fail a turn.
+    fn record(&self, observation: McpTaskHandleObservation) -> BoxFuture<'_, ()>;
 }
 
 impl McpServerConnection {

@@ -25,6 +25,9 @@ const HELPER_THREAD: &str = "helper-thread";
 /// The turn the helper is running as its run is refused.
 const HELPER_TURN: &str = "helper-turn";
 
+/// A turn of the lead's live while its helpers are spawned.
+const LEAD_TURN: &str = "lead-turn";
+
 // A helper whose run the daemon refused stays bound to that ended run, has the turn it is running
 // interrupted on its own conversation, and has its next tool call denied with the refusal's
 // sentence. Killed by a refusal that stops nothing, by one that leaves the helper with no run, so
@@ -106,9 +109,6 @@ async fn a_refused_helpers_running_turn_is_interrupted() {
         })
     );
 }
-
-/// A turn of the lead's live while its helpers are spawned.
-const LEAD_TURN: &str = "lead-turn";
 
 /// Opens the live turn `turn_id` on [`TEST_THREAD`] under a run of its own, delivered on.
 fn open_live_turn(session: &mut TestCodexSession, turn_id: &str) -> CodexRowRun {

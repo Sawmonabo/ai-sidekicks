@@ -14,56 +14,15 @@ use crate::sign_in::address_digest::{
     ADDRESS_KEY_ACCOUNT, ServerAddressDigest, ServerAddressKeyError,
 };
 
-fn server_address() -> McpServerAddress {
-    McpServerAddress::new("https://docs.example.com/mcp").expect("a server address")
-}
-
-/// Credentials whose access token is `access_token`; every token is made up for the test.
-fn credentials(access_token: &str) -> StoredCredentials {
-    let token_response = serde_json::from_value(serde_json::json!({
-        "access_token": access_token,
-        "token_type": "Bearer",
-        "refresh_token": "test-refresh-token",
-        "expires_in": 3600,
-    }))
-    .expect("a token response reads");
-    StoredCredentials::new(
-        "test-client".to_owned(),
-        Some(token_response),
-        vec![],
-        Some(1),
-    )
-}
-
-/// The digest `custody` keeps the server at `address` under.
-async fn digest_of(custody: &SignInCustody, address: &McpServerAddress) -> ServerAddressDigest {
-    custody
-        .digest(address)
-        .await
-        .expect("the address key is made")
-}
-
-/// Keeps a sign-in whose access token is `access_token` for the server at `address`, as a
-/// sign-in attempt begun now does.
-async fn keep(custody: &Arc<SignInCustody>, address: &McpServerAddress, access_token: &str) {
-    let digest = digest_of(custody, address).await;
-    custody
-        .attempt_credential_store(
-            &digest,
-            address,
-            custody.sign_out_generation(&digest),
-            None,
-            None,
-        )
-        .save(credentials(access_token))
-        .await
-        .expect("the sign-in is kept");
-}
-
-fn access_token(credentials: &StoredCredentials) -> serde_json::Value {
-    serde_json::to_value(credentials).expect("credentials write as JSON")["token_response"]
-        ["access_token"]
-        .clone()
+/// What lands while a renewal is under way, and when.
+#[derive(Clone, Copy)]
+enum DuringRenewal {
+    /// A sign-out, after the renewal loaded its sign-in.
+    SignOut,
+    /// A new sign-in, after the renewal loaded its sign-in.
+    NewSignIn,
+    /// A new sign-in, after rmcp took the refresh guard and before the renewal loaded.
+    NewSignInFirst,
 }
 
 /// A save the keychain refuses comes back refused, and the server's sign-in stays the one held
@@ -151,17 +110,6 @@ async fn a_sign_in_begun_before_a_sign_out_is_never_kept() {
         .await
         .expect("a sign-in begun after the sign-out is kept");
     assert!(custody.signed_in_servers().borrow().contains(&digest));
-}
-
-/// What lands while a renewal is under way, and when.
-#[derive(Clone, Copy)]
-enum DuringRenewal {
-    /// A sign-out, after the renewal loaded its sign-in.
-    SignOut,
-    /// A new sign-in, after the renewal loaded its sign-in.
-    NewSignIn,
-    /// A new sign-in, after rmcp took the refresh guard and before the renewal loaded.
-    NewSignInFirst,
 }
 
 /// A renewal's save keeps its tokens only over the sign-in the renewal loaded under rmcp's guard:
@@ -304,4 +252,56 @@ async fn a_damaged_address_key_is_refused_and_a_lost_one_keeps_every_sign_in() {
             .map(|digest| digest.as_str().to_owned())
             .collect()
     );
+}
+
+fn server_address() -> McpServerAddress {
+    McpServerAddress::new("https://docs.example.com/mcp").expect("a server address")
+}
+
+/// Credentials whose access token is `access_token`; every token is made up for the test.
+fn credentials(access_token: &str) -> StoredCredentials {
+    let token_response = serde_json::from_value(serde_json::json!({
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "refresh_token": "test-refresh-token",
+        "expires_in": 3600,
+    }))
+    .expect("a token response reads");
+    StoredCredentials::new(
+        "test-client".to_owned(),
+        Some(token_response),
+        vec![],
+        Some(1),
+    )
+}
+
+/// The digest `custody` keeps the server at `address` under.
+async fn digest_of(custody: &SignInCustody, address: &McpServerAddress) -> ServerAddressDigest {
+    custody
+        .digest(address)
+        .await
+        .expect("the address key is made")
+}
+
+/// Keeps a sign-in whose access token is `access_token` for the server at `address`, as a
+/// sign-in attempt begun now does.
+async fn keep(custody: &Arc<SignInCustody>, address: &McpServerAddress, access_token: &str) {
+    let digest = digest_of(custody, address).await;
+    custody
+        .attempt_credential_store(
+            &digest,
+            address,
+            custody.sign_out_generation(&digest),
+            None,
+            None,
+        )
+        .save(credentials(access_token))
+        .await
+        .expect("the sign-in is kept");
+}
+
+fn access_token(credentials: &StoredCredentials) -> serde_json::Value {
+    serde_json::to_value(credentials).expect("credentials write as JSON")["token_response"]
+        ["access_token"]
+        .clone()
 }

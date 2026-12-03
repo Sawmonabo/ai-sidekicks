@@ -19,6 +19,61 @@ use sidekicks_store::events::session::read::{SessionEventFilter, SessionEventRea
 use crate::questions::projection::QuestionsProjection;
 use crate::questions::service::test_fixture::Fixture;
 
+/// `question.wait.settled` settles in its own write the open question its wait holds in its own
+/// session, `answered` for an answer and `canceled` for a timeout or an end, leaves another
+/// session's question under the same wait id open, and a rebuild writes the same rows. Kills: the
+/// session dropped from the settle's key; the fold's arm missing; `timedOut` read as answered.
+#[rstest]
+#[case::answered(QuestionWaitOutcome::Answered, "answered")]
+#[case::timed_out(QuestionWaitOutcome::TimedOut, "canceled")]
+#[case::ended(QuestionWaitOutcome::Ended, "canceled")]
+#[tokio::test]
+async fn a_waits_settled_mark_settles_its_sessions_question_live_and_in_a_rebuild(
+    #[case] outcome: QuestionWaitOutcome,
+    #[case] settled: &str,
+) {
+    let fixture = Fixture::new().await;
+    let wait_id = fresh_wait_id();
+    let held = ask_wait(
+        &fixture,
+        fixture.session_id,
+        wait_id,
+        json!([reply_page()]),
+        None,
+    )
+    .await;
+    let other = ask_wait(
+        &fixture,
+        test_session_id(),
+        wait_id,
+        json!([reply_page()]),
+        None,
+    )
+    .await;
+
+    let event = SessionEvent::QuestionWaitSettled(QuestionWaitSettledPayload {
+        session_id: fixture.session_id,
+        wait_id,
+        outcome,
+    });
+    fixture
+        .questions
+        .appender
+        .append(
+            SessionEventDraft::of_session(fixture.session_id, &event)
+                .expect("the event passes its checks"),
+            SessionEventLinkage::default(),
+        )
+        .await
+        .expect("the mark is appended");
+
+    assert_eq!(fixture.state(held), settled);
+    assert_eq!(fixture.state(other), "open");
+    let live = question_rows(&fixture);
+    rebuild(&fixture).await;
+    assert_eq!(question_rows(&fixture), live);
+}
+
 /// A fresh wait id.
 fn fresh_wait_id() -> UuidTextForm {
     UuidTextForm::from(mint_uuid_v7())
@@ -88,59 +143,4 @@ async fn rebuild(fixture: &Fixture) {
         .write(statements)
         .await
         .expect("the rebuild writes");
-}
-
-/// `question.wait.settled` settles in its own write the open question its wait holds in its own
-/// session, `answered` for an answer and `canceled` for a timeout or an end, leaves another
-/// session's question under the same wait id open, and a rebuild writes the same rows. Kills: the
-/// session dropped from the settle's key; the fold's arm missing; `timedOut` read as answered.
-#[rstest]
-#[case::answered(QuestionWaitOutcome::Answered, "answered")]
-#[case::timed_out(QuestionWaitOutcome::TimedOut, "canceled")]
-#[case::ended(QuestionWaitOutcome::Ended, "canceled")]
-#[tokio::test]
-async fn a_waits_settled_mark_settles_its_sessions_question_live_and_in_a_rebuild(
-    #[case] outcome: QuestionWaitOutcome,
-    #[case] settled: &str,
-) {
-    let fixture = Fixture::new().await;
-    let wait_id = fresh_wait_id();
-    let held = ask_wait(
-        &fixture,
-        fixture.session_id,
-        wait_id,
-        json!([reply_page()]),
-        None,
-    )
-    .await;
-    let other = ask_wait(
-        &fixture,
-        test_session_id(),
-        wait_id,
-        json!([reply_page()]),
-        None,
-    )
-    .await;
-
-    let event = SessionEvent::QuestionWaitSettled(QuestionWaitSettledPayload {
-        session_id: fixture.session_id,
-        wait_id,
-        outcome,
-    });
-    fixture
-        .questions
-        .appender
-        .append(
-            SessionEventDraft::of_session(fixture.session_id, &event)
-                .expect("the event passes its checks"),
-            SessionEventLinkage::default(),
-        )
-        .await
-        .expect("the mark is appended");
-
-    assert_eq!(fixture.state(held), settled);
-    assert_eq!(fixture.state(other), "open");
-    let live = question_rows(&fixture);
-    rebuild(&fixture).await;
-    assert_eq!(question_rows(&fixture), live);
 }

@@ -46,7 +46,6 @@ use crate::pricing::live::{LivePricing, LiveUsageRow};
 use crate::pricing::quote::{QuoteRefusal, RequestTokenCounts, RequestUsage, quote_request_rows};
 use crate::pricing::rule::{RequestPricer, RequestPricing};
 use crate::usage_delta_accountant::UsageRequestFacts;
-type RegionWord = BoundedText<1, EVENT_FIELD_MAX_LEN>;
 
 // The region a service on a host that is neither the API's own nor one of its regional hosts
 // stamps on its rows; no regional prefix equals it, so the rule holds an API key's requests.
@@ -69,6 +68,19 @@ const CODEX_SEARCH_CONTEXT_SIZE: &str = "medium";
 /// The models Codex's automatic reviewer runs by default, on a plan sign-in and on an API key.
 pub(crate) const CODEX_REVIEWER_MODELS: [&str; 2] = ["codex-auto-review", "gpt-5.6-luna"];
 
+type RegionWord = BoundedText<1, EVENT_FIELD_MAX_LEN>;
+
+/// Codex's rule for pricing its requests from the held price table by the account's sign-in kind.
+pub(crate) struct CodexRequestPricer;
+
+/// One recorder's pricing of Codex rows: the driver's one live pricing, and the region of the
+/// service it last read one on.
+#[derive(Clone)]
+pub(crate) struct CodexRecorderPricing {
+    live: Arc<LivePricing>,
+    region: Option<(CodexServiceId, Option<RegionWord>)>,
+}
+
 /// The facts a Codex request carries: its `model` and the `tier` it was sent at; shared by a
 /// copy's readings and the export's responses, none of them a root thread's, so none states the
 /// thread tier a helper's request is priced at.
@@ -80,9 +92,6 @@ pub(crate) fn compose_codex_request_facts(model: &str, tier: Option<&str>) -> Us
     }
 }
 
-/// Codex's rule for pricing its requests from the held price table by the account's sign-in kind.
-pub(crate) struct CodexRequestPricer;
-
 /// The driver's one live pricing of Codex's requests, writing through `ports`.
 pub(crate) fn compose_codex_live_pricing(ports: &DriverPorts) -> Arc<LivePricing> {
     Arc::new(LivePricing::new(
@@ -90,6 +99,199 @@ pub(crate) fn compose_codex_live_pricing(ports: &DriverPorts) -> Arc<LivePricing
         Arc::new(CodexRequestPricer),
         ports,
     ))
+}
+
+impl CodexRecorderPricing {
+    /// The recorder-side pricing through `live`, the driver's live pricing of Codex's rule.
+    pub(crate) fn new(live: Arc<LivePricing>) -> Self {
+        Self { live, region: None }
+    }
+
+    /// Records `batch`, metered on `service` for `folder`, through `sink` together, so the store
+    /// commits it as one, each delta stamped with the service's region, then prices what was
+    /// recorded once per model; a hosted search on an account a plan signs in, a delta naming no
+    /// account being `binding_account`'s, is part of the plan and records nothing. A region that
+    /// could not be read, which leaves the batch on the unknown host's region, and a delta that was
+    /// not recorded are each handed to `report`.
+    pub(crate) async fn record(
+        &mut self,
+        sink: &dyn UsageSink,
+        batch: Vec<MeteredUsage>,
+        binding_account: &ProviderAccountId,
+        service: &CodexService,
+        folder: &Path,
+        report: &impl Fn(BoxedError),
+    ) {
+        let batch = drop_plan_searches(&self.live, batch, |metered| {
+            metered
+                .delta
+                .request
+                .web_search_requests
+                .is_some()
+                .then(|| {
+                    metered
+                        .provider_account_id
+                        .as_ref()
+                        .unwrap_or(binding_account)
+                        .clone()
+                })
+        })
+        .await;
+        if batch.is_empty() {
+            return;
+        }
+        let region = self.read_region(service, folder, report).await;
+        let mut rows_by_model: Vec<(
+            SessionId,
+            FreeFormText<EVENT_FIELD_MAX_LEN>,
+            Vec<LiveUsageRow>,
+        )> = Vec::new();
+        let mut priced = Vec::with_capacity(batch.len());
+        let mut stamped = Vec::with_capacity(batch.len());
+        for mut metered in batch {
+            metered.delta.request.processing_region.clone_from(&region);
+            priced.push((
+                metered.session_id,
+                metered
+                    .delta
+                    .request
+                    .model_id
+                    .clone()
+                    .map(|model_id| (model_id, metered.delta.clone())),
+            ));
+            stamped.push(metered);
+        }
+        let recorded = sink.record_metered_together(stamped).await;
+        for ((session_id, priced), recorded) in priced.into_iter().zip(recorded) {
+            match recorded {
+                Ok(Some(recorded)) => {
+                    let Some((model_id, delta)) = priced else {
+                        continue;
+                    };
+                    let row = LiveUsageRow::new(&recorded, session_id, &delta);
+                    match rows_by_model
+                        .iter_mut()
+                        .find(|(session, model, _)| *session == session_id && *model == model_id)
+                    {
+                        Some((_, _, rows)) => rows.push(row),
+                        None => rows_by_model.push((session_id, model_id, vec![row])),
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => report(error),
+            }
+        }
+        for (session_id, model_id, rows) in rows_by_model {
+            self.live.price(session_id, &model_id, rows, None).await;
+        }
+    }
+
+    /// The region what a session cannot file is charged at: the one its rows are stamped with, of
+    /// `service`'s settings for `folder`, read as [`Self::record`] reads it; where the service is
+    /// gone, the region last read for `service_id`, else the unknown host's. A failed read is
+    /// handed to `report`.
+    pub(crate) async fn read_unfiled_region(
+        &mut self,
+        service: &Weak<CodexService>,
+        service_id: CodexServiceId,
+        folder: &Path,
+        report: &impl Fn(BoxedError),
+    ) -> Option<RegionWord> {
+        if let Some(service) = service.upgrade() {
+            return self.read_region(&service, folder, report).await;
+        }
+        match &self.region {
+            Some((read_for, region)) if *read_for == service_id => region.clone(),
+            Some(_) | None => unknown_host_region(),
+        }
+    }
+
+    // The region of `service`'s model provider, read once per service; a failed read is reported
+    // and answers the unknown host's region, kept for no later batch.
+    async fn read_region(
+        &mut self,
+        service: &CodexService,
+        folder: &Path,
+        report: &impl Fn(BoxedError),
+    ) -> Option<RegionWord> {
+        if let Some((service_id, region)) = &self.region
+            && *service_id == service.id()
+        {
+            return region.clone();
+        }
+        match read_region_word(service, Some(folder)).await {
+            Ok(word) => {
+                self.region = Some((service.id(), word.clone()));
+                word
+            }
+            Err(error) => {
+                report(Box::new(error));
+                unknown_host_region()
+            }
+        }
+    }
+}
+
+/// `items` less each hosted search charged to an account a plan signs in, each account's kind
+/// read through `live` once per call, so a plan's search writes no row, event or sighting;
+/// `search_account` names the account of an item that is a search, `None` for any other. A search
+/// whose kind reads as none yet, or whose read fails, which is logged, is kept: its pricing reads
+/// the kind again and holds it.
+pub(crate) async fn drop_plan_searches<Item>(
+    live: &LivePricing,
+    items: Vec<Item>,
+    search_account: impl Fn(&Item) -> Option<ProviderAccountId>,
+) -> Vec<Item> {
+    let mut read: Vec<(ProviderAccountId, bool)> = Vec::new();
+    let mut kept = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(account) = search_account(&item) else {
+            kept.push(item);
+            continue;
+        };
+        let is_read = read
+            .iter()
+            .find(|(read_account, _)| *read_account == account)
+            .map(|(_, is_plan)| *is_plan);
+        let is_plan = if let Some(is_plan) = is_read {
+            is_plan
+        } else {
+            let is_plan = match live.read_sign_in_kind(&account).await {
+                Ok(sign_in_kind) => is_plan_sign_in(sign_in_kind) == Some(true),
+                Err(error) => {
+                    tracing::warn!(
+                        error = &*error as &(dyn std::error::Error + 'static),
+                        "a codex account's sign-in kind could not be read; its hosted search is \
+                         kept, its pricing held for the kind"
+                    );
+                    false
+                }
+            };
+            read.push((account, is_plan));
+            is_plan
+        };
+        if !is_plan {
+            kept.push(item);
+        }
+    }
+    kept
+}
+
+/// The word a row carries for the region of `service`'s model provider, read from its settings
+/// for `folder`, or for no folder. Fails as the read fails.
+pub(crate) async fn read_region_word(
+    service: &CodexService,
+    folder: Option<&Path>,
+) -> Result<Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>, CodexError> {
+    let connection = service.connection()?;
+    let region = read_codex_processing_region(&connection, folder).await?;
+    Ok(region_word(&region))
+}
+
+/// The word a row carries where its service's region could not be read: the unknown host's, which
+/// holds an API key's request.
+pub(crate) fn unknown_host_region() -> Option<BoundedText<1, EVENT_FIELD_MAX_LEN>> {
+    region_word(&CodexProcessingRegion::UnknownHost)
 }
 
 impl RequestPricer for CodexRequestPricer {
@@ -237,207 +439,6 @@ fn quote_codex_request(
         }) => quote(true),
         quoted => quoted,
     }
-}
-
-/// One recorder's pricing of Codex rows: the driver's one live pricing, and the region of the
-/// service it last read one on.
-#[derive(Clone)]
-pub(crate) struct CodexRecorderPricing {
-    live: Arc<LivePricing>,
-    region: Option<(CodexServiceId, Option<RegionWord>)>,
-}
-
-impl CodexRecorderPricing {
-    /// The recorder-side pricing through `live`, the driver's live pricing of Codex's rule.
-    pub(crate) fn new(live: Arc<LivePricing>) -> Self {
-        Self { live, region: None }
-    }
-
-    /// Records `batch`, metered on `service` for `folder`, through `sink` together, so the store
-    /// commits it as one, each delta stamped with the service's region, then prices what was
-    /// recorded once per model; a hosted search on an account a plan signs in, a delta naming no
-    /// account being `binding_account`'s, is part of the plan and records nothing. A region that
-    /// could not be read, which leaves the batch on the unknown host's region, and a delta that was
-    /// not recorded are each handed to `report`.
-    pub(crate) async fn record(
-        &mut self,
-        sink: &dyn UsageSink,
-        batch: Vec<MeteredUsage>,
-        binding_account: &ProviderAccountId,
-        service: &CodexService,
-        folder: &Path,
-        report: &impl Fn(BoxedError),
-    ) {
-        let batch = drop_plan_searches(&self.live, batch, |metered| {
-            metered
-                .delta
-                .request
-                .web_search_requests
-                .is_some()
-                .then(|| {
-                    metered
-                        .provider_account_id
-                        .as_ref()
-                        .unwrap_or(binding_account)
-                        .clone()
-                })
-        })
-        .await;
-        if batch.is_empty() {
-            return;
-        }
-        let region = self.read_region(service, folder, report).await;
-        let mut rows_by_model: Vec<(
-            SessionId,
-            FreeFormText<EVENT_FIELD_MAX_LEN>,
-            Vec<LiveUsageRow>,
-        )> = Vec::new();
-        let mut priced = Vec::with_capacity(batch.len());
-        let mut stamped = Vec::with_capacity(batch.len());
-        for mut metered in batch {
-            metered.delta.request.processing_region.clone_from(&region);
-            priced.push((
-                metered.session_id,
-                metered
-                    .delta
-                    .request
-                    .model_id
-                    .clone()
-                    .map(|model_id| (model_id, metered.delta.clone())),
-            ));
-            stamped.push(metered);
-        }
-        let recorded = sink.record_metered_together(stamped).await;
-        for ((session_id, priced), recorded) in priced.into_iter().zip(recorded) {
-            match recorded {
-                Ok(Some(recorded)) => {
-                    let Some((model_id, delta)) = priced else {
-                        continue;
-                    };
-                    let row = LiveUsageRow::new(&recorded, session_id, &delta);
-                    match rows_by_model
-                        .iter_mut()
-                        .find(|(session, model, _)| *session == session_id && *model == model_id)
-                    {
-                        Some((_, _, rows)) => rows.push(row),
-                        None => rows_by_model.push((session_id, model_id, vec![row])),
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => report(error),
-            }
-        }
-        for (session_id, model_id, rows) in rows_by_model {
-            self.live.price(session_id, &model_id, rows, None).await;
-        }
-    }
-
-    // The region of `service`'s model provider, read once per service; a failed read is reported
-    // and answers the unknown host's region, kept for no later batch.
-    async fn read_region(
-        &mut self,
-        service: &CodexService,
-        folder: &Path,
-        report: &impl Fn(BoxedError),
-    ) -> Option<RegionWord> {
-        if let Some((service_id, region)) = &self.region
-            && *service_id == service.id()
-        {
-            return region.clone();
-        }
-        match read_region_word(service, Some(folder)).await {
-            Ok(word) => {
-                self.region = Some((service.id(), word.clone()));
-                word
-            }
-            Err(error) => {
-                report(Box::new(error));
-                unknown_host_region()
-            }
-        }
-    }
-
-    /// The region what a session cannot file is charged at: the one its rows are stamped with, of
-    /// `service`'s settings for `folder`, read as [`Self::record`] reads it; where the service is
-    /// gone, the region last read for `service_id`, else the unknown host's. A failed read is
-    /// handed to `report`.
-    pub(crate) async fn read_unfiled_region(
-        &mut self,
-        service: &Weak<CodexService>,
-        service_id: CodexServiceId,
-        folder: &Path,
-        report: &impl Fn(BoxedError),
-    ) -> Option<RegionWord> {
-        if let Some(service) = service.upgrade() {
-            return self.read_region(&service, folder, report).await;
-        }
-        match &self.region {
-            Some((read_for, region)) if *read_for == service_id => region.clone(),
-            Some(_) | None => unknown_host_region(),
-        }
-    }
-}
-
-/// `items` less each hosted search charged to an account a plan signs in, each account's kind
-/// read through `live` once per call, so a plan's search writes no row, event or sighting;
-/// `search_account` names the account of an item that is a search, `None` for any other. A search
-/// whose kind reads as none yet, or whose read fails, which is logged, is kept: its pricing reads
-/// the kind again and holds it.
-pub(crate) async fn drop_plan_searches<Item>(
-    live: &LivePricing,
-    items: Vec<Item>,
-    search_account: impl Fn(&Item) -> Option<ProviderAccountId>,
-) -> Vec<Item> {
-    let mut read: Vec<(ProviderAccountId, bool)> = Vec::new();
-    let mut kept = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(account) = search_account(&item) else {
-            kept.push(item);
-            continue;
-        };
-        let is_read = read
-            .iter()
-            .find(|(read_account, _)| *read_account == account)
-            .map(|(_, is_plan)| *is_plan);
-        let is_plan = if let Some(is_plan) = is_read {
-            is_plan
-        } else {
-            let is_plan = match live.read_sign_in_kind(&account).await {
-                Ok(sign_in_kind) => is_plan_sign_in(sign_in_kind) == Some(true),
-                Err(error) => {
-                    tracing::warn!(
-                        error = &*error as &(dyn std::error::Error + 'static),
-                        "a codex account's sign-in kind could not be read; its hosted search is \
-                         kept, its pricing held for the kind"
-                    );
-                    false
-                }
-            };
-            read.push((account, is_plan));
-            is_plan
-        };
-        if !is_plan {
-            kept.push(item);
-        }
-    }
-    kept
-}
-
-/// The word a row carries for the region of `service`'s model provider, read from its settings
-/// for `folder`, or for no folder. Fails as the read fails.
-pub(crate) async fn read_region_word(
-    service: &CodexService,
-    folder: Option<&Path>,
-) -> Result<Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>, CodexError> {
-    let connection = service.connection()?;
-    let region = read_codex_processing_region(&connection, folder).await?;
-    Ok(region_word(&region))
-}
-
-/// The word a row carries where its service's region could not be read: the unknown host's, which
-/// holds an API key's request.
-pub(crate) fn unknown_host_region() -> Option<BoundedText<1, EVENT_FIELD_MAX_LEN>> {
-    region_word(&CodexProcessingRegion::UnknownHost)
 }
 
 // The word a row carries for `region`: none, the regional host's prefix, or the unknown host's.

@@ -51,36 +51,6 @@ pub(super) struct PageCursors {
     is_capped: bool,
 }
 
-impl PageCursors {
-    /// The cursor to read the page after one whose `nextCursor` is `next` at; `None` once the
-    /// list ends, repeats a cursor or reaches the page cap, the last two logged.
-    pub(super) fn follow(&mut self, method: &str, next: Option<String>) -> Option<String> {
-        self.pages += 1;
-        let cursor = next?;
-        if self.pages >= MAX_LIST_PAGES {
-            self.is_capped = true;
-            tracing::warn!(
-                method,
-                "a tool server's list ran past the page cap; read so far kept"
-            );
-            return None;
-        }
-        if !self.seen.insert(cursor.clone()) {
-            tracing::warn!(
-                method,
-                "a tool server's list repeated a cursor; read so far kept"
-            );
-            return None;
-        }
-        Some(cursor)
-    }
-
-    /// Whether the list was read to its end: false once the page cap stopped it.
-    pub(super) fn is_complete(&self) -> bool {
-        !self.is_capped
-    }
-}
-
 /// How long a request may wait for its answer.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RequestWait {
@@ -140,28 +110,33 @@ struct PendingRequest<'requests> {
     is_answered: bool,
 }
 
-impl Drop for PendingRequest<'_> {
-    fn drop(&mut self) {
-        self.requests.raw.take(&self.id);
-        if self.is_answered {
-            return;
+impl PageCursors {
+    /// The cursor to read the page after one whose `nextCursor` is `next` at; `None` once the
+    /// list ends, repeats a cursor or reaches the page cap, the last two logged.
+    pub(super) fn follow(&mut self, method: &str, next: Option<String>) -> Option<String> {
+        self.pages += 1;
+        let cursor = next?;
+        if self.pages >= MAX_LIST_PAGES {
+            self.is_capped = true;
+            tracing::warn!(
+                method,
+                "a tool server's list ran past the page cap; read so far kept"
+            );
+            return None;
         }
-        let peer = self.requests.peer.clone();
-        let id = self.id.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let canceled = CancelledNotificationParam::new(
-                    Some(id),
-                    Some("the client stopped waiting".to_owned()),
-                );
-                if let Err(error) = peer.notify_cancelled(canceled).await {
-                    tracing::debug!(
-                        error = &error as &(dyn std::error::Error + 'static),
-                        "a tool server was not told a request was canceled"
-                    );
-                }
-            });
+        if !self.seen.insert(cursor.clone()) {
+            tracing::warn!(
+                method,
+                "a tool server's list repeated a cursor; read so far kept"
+            );
+            return None;
         }
+        Some(cursor)
+    }
+
+    /// Whether the list was read to its end: false once the page cap stopped it.
+    pub(super) fn is_complete(&self) -> bool {
+        !self.is_capped
     }
 }
 
@@ -354,6 +329,31 @@ impl ServerRequests {
             if cursor.is_none() {
                 return Ok((items, cursors.is_complete()));
             }
+        }
+    }
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.requests.raw.take(&self.id);
+        if self.is_answered {
+            return;
+        }
+        let peer = self.requests.peer.clone();
+        let id = self.id.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let canceled = CancelledNotificationParam::new(
+                    Some(id),
+                    Some("the client stopped waiting".to_owned()),
+                );
+                if let Err(error) = peer.notify_cancelled(canceled).await {
+                    tracing::debug!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "a tool server was not told a request was canceled"
+                    );
+                }
+            });
         }
     }
 }

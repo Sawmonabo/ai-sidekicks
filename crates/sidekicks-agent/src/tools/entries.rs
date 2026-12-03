@@ -28,6 +28,9 @@ use tokio::sync::Notify;
 use crate::tools::secret_key::ToolServerSecretKey;
 use crate::tools::server::ToolServerPath;
 
+/// Names what a listing mark's tag is drawn for, so it is never another hash of a server's secret.
+const LISTING_MARK_CONTEXT: &str = "ai-sidekicks tool server listing mark";
+
 /// Where a spawn's entry sits: the session and the conversation of it the spawn runs.
 type SpawnKey = (SessionId, ToolServerConversation);
 
@@ -40,9 +43,6 @@ type AdoptionMap = Mutex<HashMap<SessionId, ToolServerAdoption>>;
 /// The closes an adoption's earlier conversations asked for, one row a conversation and server,
 /// made at its first standing stream or close.
 type AdoptedStreamCloses = Mutex<Vec<AdoptedClientCloses>>;
-
-/// Names what a listing mark's tag is drawn for, so it is never another hash of a server's secret.
-const LISTING_MARK_CONTEXT: &str = "ai-sidekicks tool server listing mark";
 
 /// A spawn that answers its session's earlier conversations on the servers it opened.
 struct ToolServerAdoption {
@@ -129,23 +129,6 @@ pub(crate) struct ListingMark {
     tools_changes: u32,
 }
 
-impl ListingMark {
-    /// The mark `text` reads as; `None` for text that is no mark.
-    fn parse(text: &[u8]) -> Option<Self> {
-        let (tag, tools_changes) = std::str::from_utf8(text).ok()?.split_once('.')?;
-        Some(Self {
-            tag: u64::from_str_radix(tag, 16).ok()?,
-            tools_changes: tools_changes.parse().ok()?,
-        })
-    }
-}
-
-impl fmt::Display for ListingMark {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{:016x}.{}", self.tag, self.tools_changes)
-    }
-}
-
 /// What a client opening a standing stream sends back of the listing mark its handshake was
 /// handed.
 #[derive(Clone, Copy)]
@@ -154,13 +137,6 @@ pub(crate) enum SentListingMark {
     Absent,
     /// It sends one: the mark, or `None` for text that is no mark.
     Sent(Option<ListingMark>),
-}
-
-impl SentListingMark {
-    /// What a `GET`'s session id header, `None` where it carries none, sends back.
-    pub(crate) fn read(header: Option<&[u8]>) -> Self {
-        header.map_or(Self::Absent, |text| Self::Sent(ListingMark::parse(text)))
-    }
 }
 
 /// What a standing event stream sends next.
@@ -193,156 +169,6 @@ pub struct ToolServerEntry {
 // id hold, the table's slot, or its guard.
 const _: () = assert!(size_of::<ToolServerEntry>() <= 256);
 
-impl ToolServerEntry {
-    /// The provider the spawn runs.
-    pub fn provider(&self) -> &ProviderId {
-        &self.provider
-    }
-
-    /// The dispatcher that answers the spawn's tool calls.
-    pub fn dispatcher(&self) -> &CallbackToolDispatcher {
-        &self.dispatcher
-    }
-
-    /// The tools the spawn's hook rows call, where its driver gave it rows.
-    pub fn hook_tools(&self) -> Option<&Arc<dyn HookToolServer>> {
-        self.hook_tools.as_ref()
-    }
-
-    /// Settles once the spawn dropped, so a call its process left open is canceled.
-    pub async fn ended(&self) {
-        // Made before the flag is read, so an end between the two still wakes it.
-        let woken = self.end_wakes.notified();
-        if !self.has_ended.load(Ordering::Acquire) {
-            woken.await;
-        }
-    }
-
-    // The place of the server named `server_name` among those the spawn opened.
-    fn server_index(&self, server_name: &str) -> Option<usize> {
-        self.servers
-            .iter()
-            .position(|server| server.name == server_name)
-    }
-}
-
-impl ToolServerClient {
-    /// The listing mark a handshake's answer hands the client: this server's tag and its count of
-    /// tool-list changes now. Taken before the client lists, it names no change the listing
-    /// missed.
-    pub(crate) fn listing_mark(&self) -> ListingMark {
-        let server = &self.entry.servers[self.server];
-        ListingMark {
-            tag: server.listing_tag,
-            tools_changes: server.tools_changes.load(Ordering::Acquire),
-        }
-    }
-
-    /// The marks of a standing stream the client opens now, sending back `sent`. The stream
-    /// announces at once every change since the mark it sends; with none, every change since the
-    /// entry was made; and with a mark of another spawn's server or text that is no mark, a change
-    /// at once, since its client listed elsewhere.
-    pub(crate) fn open_standing_stream(&self, sent: SentListingMark) -> StandingStreamMarks {
-        let server = &self.entry.servers[self.server];
-        let tools_changes = match sent {
-            SentListingMark::Absent => Some(0),
-            SentListingMark::Sent(mark) => mark
-                .filter(|mark| mark.tag == server.listing_tag)
-                .map(|mark| mark.tools_changes),
-        };
-        StandingStreamMarks {
-            tools_changes,
-            stream_closes: self.stream_closes(),
-        }
-    }
-
-    /// Waits for what the client's standing stream at `marks` sends next: one announcement for
-    /// every change since its last, however many arrived, or its end.
-    pub(crate) async fn next_standing_event(
-        &self,
-        marks: &mut StandingStreamMarks,
-    ) -> StandingStreamEvent {
-        let server = &self.entry.servers[self.server];
-        loop {
-            // Made before the marks are read, so a change between the two still wakes it.
-            let woken = self.entry.stream_changes.notified();
-            if self.entry.has_ended.load(Ordering::Acquire)
-                || self.stream_closes() != marks.stream_closes
-            {
-                return StandingStreamEvent::Closed;
-            }
-            let tools_changes = server.tools_changes.load(Ordering::Acquire);
-            if marks.tools_changes != Some(tools_changes) {
-                marks.tools_changes = Some(tools_changes);
-                return StandingStreamEvent::ToolsChanged;
-            }
-            tokio::select! {
-                () = woken => {}
-                () = self.entry.ended() => {}
-            }
-        }
-    }
-
-    /// Ends the client's standing streams open on the server, as it asks when it closes its
-    /// connection; another client's stay open.
-    pub(crate) fn close_standing_streams(&self) {
-        match &self.closes {
-            ClientClosesPlace::OwnConversation => {
-                self.entry.servers[self.server]
-                    .stream_closes
-                    .fetch_add(1, Ordering::AcqRel);
-            }
-            ClientClosesPlace::Adopted(adopted) => adopted.with_row(self.server, |row| {
-                row.closes = row.closes.wrapping_add(1);
-            }),
-        }
-        self.entry.stream_changes.notify_waiters();
-    }
-
-    // The closes the client asked for.
-    fn stream_closes(&self) -> u32 {
-        match &self.closes {
-            ClientClosesPlace::OwnConversation => self.entry.servers[self.server]
-                .stream_closes
-                .load(Ordering::Acquire),
-            ClientClosesPlace::Adopted(adopted) => adopted.with_row(self.server, |row| row.closes),
-        }
-    }
-}
-
-// The tag a listing mark names the server holding `token` by: drawn from its secret, which only
-// this spawn's server holds, as a one-way hash under its own context.
-fn listing_tag(token: &BearerToken) -> u64 {
-    let derived = token.derive_key(LISTING_MARK_CONTEXT);
-    u64::from_be_bytes(
-        derived[..8]
-            .try_into()
-            .expect("a derived key is longer than eight bytes"),
-    )
-}
-
-impl AdoptedClient {
-    // Runs `read` on the client's row for the server at `server`, made at its first use.
-    fn with_row<T>(&self, server: usize, read: impl FnOnce(&mut AdoptedClientCloses) -> T) -> T {
-        let mut rows = lock(&self.stream_closes);
-        let found = rows
-            .iter()
-            .position(|row| row.server == server && row.conversation == self.conversation);
-        let row = if let Some(row) = found {
-            row
-        } else {
-            rows.reserve_exact(1);
-            rows.push(AdoptedClientCloses {
-                server,
-                conversation: self.conversation,
-                closes: 0,
-            });
-            rows.len() - 1
-        };
-        read(&mut rows[row])
-    }
-}
-
 /// Every live spawn's entry, by the conversation it runs; adding an entry there replaces the one
 /// there, so a conversation's earlier spawn is admitted no more.
 #[derive(Default)]
@@ -351,6 +177,31 @@ pub struct ToolServerEntries {
     entries: Arc<EntryMap>,
     /// The live adoptions.
     adoptions: Arc<AdoptionMap>,
+}
+
+/// A spawn's hold on its adoption: dropping it takes the adoption out of the table, unless a later
+/// spawn of the session adopted there already.
+#[must_use = "dropping the guard takes the spawn's adoption out of the table"]
+pub struct ToolServerAdoptionGuard {
+    /// The table the adoption sits in.
+    adoptions: Weak<AdoptionMap>,
+    /// The session it answers for.
+    session_id: SessionId,
+    /// The adopting entry, to tell this adoption from a later one under the same key.
+    entry: Weak<ToolServerEntry>,
+}
+
+/// A spawn's hold on its entry: dropping it cancels the calls and ends the standing streams the
+/// spawn left open and takes the entry out of the table, unless a later spawn of the conversation
+/// replaced it already.
+#[must_use = "dropping the guard takes the spawn's entry out of the table"]
+pub struct ToolServerEntryGuard {
+    /// The table the entry sits in.
+    entries: Weak<EntryMap>,
+    /// Where it sits.
+    key: SpawnKey,
+    /// The entry itself, to tell it from a later spawn's under the same key.
+    entry: Weak<ToolServerEntry>,
 }
 
 impl ToolServerEntries {
@@ -486,16 +337,167 @@ impl ToolServerEntries {
     }
 }
 
-/// A spawn's hold on its adoption: dropping it takes the adoption out of the table, unless a later
-/// spawn of the session adopted there already.
-#[must_use = "dropping the guard takes the spawn's adoption out of the table"]
-pub struct ToolServerAdoptionGuard {
-    /// The table the adoption sits in.
-    adoptions: Weak<AdoptionMap>,
-    /// The session it answers for.
-    session_id: SessionId,
-    /// The adopting entry, to tell this adoption from a later one under the same key.
-    entry: Weak<ToolServerEntry>,
+impl ToolServerEntry {
+    /// The provider the spawn runs.
+    pub fn provider(&self) -> &ProviderId {
+        &self.provider
+    }
+
+    /// The dispatcher that answers the spawn's tool calls.
+    pub fn dispatcher(&self) -> &CallbackToolDispatcher {
+        &self.dispatcher
+    }
+
+    /// The tools the spawn's hook rows call, where its driver gave it rows.
+    pub fn hook_tools(&self) -> Option<&Arc<dyn HookToolServer>> {
+        self.hook_tools.as_ref()
+    }
+
+    /// Settles once the spawn dropped, so a call its process left open is canceled.
+    pub async fn ended(&self) {
+        // Made before the flag is read, so an end between the two still wakes it.
+        let woken = self.end_wakes.notified();
+        if !self.has_ended.load(Ordering::Acquire) {
+            woken.await;
+        }
+    }
+
+    // The place of the server named `server_name` among those the spawn opened.
+    fn server_index(&self, server_name: &str) -> Option<usize> {
+        self.servers
+            .iter()
+            .position(|server| server.name == server_name)
+    }
+}
+
+impl ToolServerClient {
+    /// The listing mark a handshake's answer hands the client: this server's tag and its count of
+    /// tool-list changes now. Taken before the client lists, it names no change the listing
+    /// missed.
+    pub(crate) fn listing_mark(&self) -> ListingMark {
+        let server = &self.entry.servers[self.server];
+        ListingMark {
+            tag: server.listing_tag,
+            tools_changes: server.tools_changes.load(Ordering::Acquire),
+        }
+    }
+
+    /// The marks of a standing stream the client opens now, sending back `sent`. The stream
+    /// announces at once every change since the mark it sends; with none, every change since the
+    /// entry was made; and with a mark of another spawn's server or text that is no mark, a change
+    /// at once, since its client listed elsewhere.
+    pub(crate) fn open_standing_stream(&self, sent: SentListingMark) -> StandingStreamMarks {
+        let server = &self.entry.servers[self.server];
+        let tools_changes = match sent {
+            SentListingMark::Absent => Some(0),
+            SentListingMark::Sent(mark) => mark
+                .filter(|mark| mark.tag == server.listing_tag)
+                .map(|mark| mark.tools_changes),
+        };
+        StandingStreamMarks {
+            tools_changes,
+            stream_closes: self.stream_closes(),
+        }
+    }
+
+    /// Waits for what the client's standing stream at `marks` sends next: one announcement for
+    /// every change since its last, however many arrived, or its end.
+    pub(crate) async fn next_standing_event(
+        &self,
+        marks: &mut StandingStreamMarks,
+    ) -> StandingStreamEvent {
+        let server = &self.entry.servers[self.server];
+        loop {
+            // Made before the marks are read, so a change between the two still wakes it.
+            let woken = self.entry.stream_changes.notified();
+            if self.entry.has_ended.load(Ordering::Acquire)
+                || self.stream_closes() != marks.stream_closes
+            {
+                return StandingStreamEvent::Closed;
+            }
+            let tools_changes = server.tools_changes.load(Ordering::Acquire);
+            if marks.tools_changes != Some(tools_changes) {
+                marks.tools_changes = Some(tools_changes);
+                return StandingStreamEvent::ToolsChanged;
+            }
+            tokio::select! {
+                () = woken => {}
+                () = self.entry.ended() => {}
+            }
+        }
+    }
+
+    /// Ends the client's standing streams open on the server, as it asks when it closes its
+    /// connection; another client's stay open.
+    pub(crate) fn close_standing_streams(&self) {
+        match &self.closes {
+            ClientClosesPlace::OwnConversation => {
+                self.entry.servers[self.server]
+                    .stream_closes
+                    .fetch_add(1, Ordering::AcqRel);
+            }
+            ClientClosesPlace::Adopted(adopted) => adopted.with_row(self.server, |row| {
+                row.closes = row.closes.wrapping_add(1);
+            }),
+        }
+        self.entry.stream_changes.notify_waiters();
+    }
+
+    // The closes the client asked for.
+    fn stream_closes(&self) -> u32 {
+        match &self.closes {
+            ClientClosesPlace::OwnConversation => self.entry.servers[self.server]
+                .stream_closes
+                .load(Ordering::Acquire),
+            ClientClosesPlace::Adopted(adopted) => adopted.with_row(self.server, |row| row.closes),
+        }
+    }
+}
+
+impl AdoptedClient {
+    // Runs `read` on the client's row for the server at `server`, made at its first use.
+    fn with_row<T>(&self, server: usize, read: impl FnOnce(&mut AdoptedClientCloses) -> T) -> T {
+        let mut rows = lock(&self.stream_closes);
+        let found = rows
+            .iter()
+            .position(|row| row.server == server && row.conversation == self.conversation);
+        let row = if let Some(row) = found {
+            row
+        } else {
+            rows.reserve_exact(1);
+            rows.push(AdoptedClientCloses {
+                server,
+                conversation: self.conversation,
+                closes: 0,
+            });
+            rows.len() - 1
+        };
+        read(&mut rows[row])
+    }
+}
+
+impl SentListingMark {
+    /// What a `GET`'s session id header, `None` where it carries none, sends back.
+    pub(crate) fn read(header: Option<&[u8]>) -> Self {
+        header.map_or(Self::Absent, |text| Self::Sent(ListingMark::parse(text)))
+    }
+}
+
+impl ListingMark {
+    /// The mark `text` reads as; `None` for text that is no mark.
+    fn parse(text: &[u8]) -> Option<Self> {
+        let (tag, tools_changes) = std::str::from_utf8(text).ok()?.split_once('.')?;
+        Some(Self {
+            tag: u64::from_str_radix(tag, 16).ok()?,
+            tools_changes: tools_changes.parse().ok()?,
+        })
+    }
+}
+
+impl fmt::Display for ListingMark {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:016x}.{}", self.tag, self.tools_changes)
+    }
 }
 
 impl Drop for ToolServerAdoptionGuard {
@@ -511,19 +513,6 @@ impl Drop for ToolServerAdoptionGuard {
             adoptions.remove(&self.session_id);
         }
     }
-}
-
-/// A spawn's hold on its entry: dropping it cancels the calls and ends the standing streams the
-/// spawn left open and takes the entry out of the table, unless a later spawn of the conversation
-/// replaced it already.
-#[must_use = "dropping the guard takes the spawn's entry out of the table"]
-pub struct ToolServerEntryGuard {
-    /// The table the entry sits in.
-    entries: Weak<EntryMap>,
-    /// Where it sits.
-    key: SpawnKey,
-    /// The entry itself, to tell it from a later spawn's under the same key.
-    entry: Weak<ToolServerEntry>,
 }
 
 impl Drop for ToolServerEntryGuard {
@@ -543,6 +532,17 @@ impl Drop for ToolServerEntryGuard {
             entries.remove(&self.key);
         }
     }
+}
+
+// The tag a listing mark names the server holding `token` by: drawn from its secret, which only
+// this spawn's server holds, as a one-way hash under its own context.
+fn listing_tag(token: &BearerToken) -> u64 {
+    let derived = token.derive_key(LISTING_MARK_CONTEXT);
+    u64::from_be_bytes(
+        derived[..8]
+            .try_into()
+            .expect("a derived key is longer than eight bytes"),
+    )
 }
 
 #[cfg(test)]

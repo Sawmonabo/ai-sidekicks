@@ -185,60 +185,6 @@ impl Fixture {
     }
 }
 
-// The service sends a frame of the session's conversation.
-fn send_frame(scripted: &ScriptedCodexService, method: &str) {
-    scripted.script.send(&json!({
-        "jsonrpc": "2.0",
-        "method": method,
-        "params": {"threadId": THREAD, "turnId": "turn-1"},
-    }));
-}
-
-// Reads the next request, which must be a login, and answers it.
-async fn answer_login(scripted: &mut ScriptedCodexService) -> Value {
-    let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
-    scripted
-        .script
-        .answer(&login, &json!({"type": "chatgptAuthTokens"}));
-    login
-}
-
-// The login's params a hand of `home`'s sign-in to `workspace` sends.
-fn login_params(token: &str, workspace: &str) -> Value {
-    json!({
-        "type": "chatgptAuthTokens",
-        "accessToken": token,
-        "chatgptAccountId": workspace,
-        "chatgptPlanType": TEST_PLAN,
-    })
-}
-
-// A limit reached on the account left.
-fn reached_on_the_account_left() -> CodexRateLimitObservation {
-    observe_codex_rate_limit_read(&json!({"rateLimits": {
-        "limitId": "codex",
-        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1_800_000_000},
-    }}))
-}
-
-// Reads the next request, which must be the switch's check, and answers it with the account
-// signed in.
-async fn answer_check(scripted: &mut ScriptedCodexService) {
-    let check = scripted.next_request("account/read").await;
-    scripted.script.answer(
-        &check,
-        &json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true}),
-    );
-}
-
-// Settles a move's first request.
-async fn first_request(moved: SessionAccountMove) -> FirstRequestAfterMove {
-    moved
-        .into_first_request()
-        .await
-        .expect("the first request settles")
-}
-
 // Fails when a switch sends anything but one login carrying the new account's tokens and one
 // account read checking it, when a check answered with an account settles the move's first request
 // as anything but run, when the move reaches the session at another place among its frames than the
@@ -492,4 +438,58 @@ async fn a_switch_login_never_answered_leaves_the_carried_account_unknown() {
 
     assert!(moved.iter().all(Result::is_err));
     assert_eq!(fixture.scripted.service.provider_account_id(), None);
+}
+
+// The service sends a frame of the session's conversation.
+fn send_frame(scripted: &ScriptedCodexService, method: &str) {
+    scripted.script.send(&json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": {"threadId": THREAD, "turnId": "turn-1"},
+    }));
+}
+
+// Reads the next request, which must be a login, and answers it.
+async fn answer_login(scripted: &mut ScriptedCodexService) -> Value {
+    let login = scripted.next_request(CODEX_LOGIN_START_METHOD).await;
+    scripted
+        .script
+        .answer(&login, &json!({"type": "chatgptAuthTokens"}));
+    login
+}
+
+// The login's params a hand of `home`'s sign-in to `workspace` sends.
+fn login_params(token: &str, workspace: &str) -> Value {
+    json!({
+        "type": "chatgptAuthTokens",
+        "accessToken": token,
+        "chatgptAccountId": workspace,
+        "chatgptPlanType": TEST_PLAN,
+    })
+}
+
+// A limit reached on the account left.
+fn reached_on_the_account_left() -> CodexRateLimitObservation {
+    observe_codex_rate_limit_read(&json!({"rateLimits": {
+        "limitId": "codex",
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1_800_000_000},
+    }}))
+}
+
+// Reads the next request, which must be the switch's check, and answers it with the account
+// signed in.
+async fn answer_check(scripted: &mut ScriptedCodexService) {
+    let check = scripted.next_request("account/read").await;
+    scripted.script.answer(
+        &check,
+        &json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true}),
+    );
+}
+
+// Settles a move's first request.
+async fn first_request(moved: SessionAccountMove) -> FirstRequestAfterMove {
+    moved
+        .into_first_request()
+        .await
+        .expect("the first request settles")
 }

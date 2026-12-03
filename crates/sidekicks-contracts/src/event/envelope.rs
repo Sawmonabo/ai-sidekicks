@@ -24,6 +24,34 @@ use crate::wire::integer::{MAX_SAFE_INTEGER, SafeInt};
 use crate::wire::text::FreeFormText;
 use crate::wire::{NullableSchema, named_scalar};
 
+ts_constants! {
+    /// The largest `sequence` an envelope may carry, not a tunable: `sequence` travels as an
+    /// IEEE-754 double, which holds integers exactly only up to 2^53 − 1, so above it two events
+    /// would share an order key.
+    pub const EVENT_ENVELOPE_SEQUENCE_MAX: u64 = MAX_SAFE_INTEGER;
+    /// Payload key of the epoch stamp; ingestion writes it and the supersede projection reads it.
+    pub const SOURCE_EPOCH_PAYLOAD_KEY: &str = "sourceEpoch";
+    /// Payload key of the position stamp; it moves with the epoch stamp's key.
+    pub const SOURCE_POSITION_PAYLOAD_KEY: &str = "sourcePosition";
+}
+
+/// The `sessionId` that rows describing the machine rather than a conversation bind to: the RFC
+/// 9562 Max UUID, which no versioned session id can equal. Built through the session id's own
+/// check, so a check that stops admitting it fails at first use rather than on the wire.
+pub static DAEMON_SCOPE_SENTINEL_SESSION_ID: LazyLock<SessionId> = LazyLock::new(|| {
+    SessionId::new("ffffffff-ffff-ffff-ffff-ffffffffffff").expect("the Max UUID is a session id")
+});
+
+/// The schema's form of an `occurredAt`: a real calendar date, an uppercase `T`, a time whose
+/// seconds may be left out and whose fraction holds no non-zero digit past the third, then `Z` or
+/// an offset up to `23:59`.
+const OCCURRED_AT_PATTERN: &str = concat!(
+    "^",
+    calendar_date_pattern!(),
+    "T(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\\.[0-9]{1,3}0*)?)?\
+     (?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"
+);
+
 /// The category a session event belongs to; every event type maps to exactly one, so a mismatched
 /// pair fails the strict parse. Adding a category is a minor version bump.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -96,24 +124,6 @@ impl EventCategory {
     }
 }
 
-ts_constants! {
-    /// The largest `sequence` an envelope may carry, not a tunable: `sequence` travels as an
-    /// IEEE-754 double, which holds integers exactly only up to 2^53 − 1, so above it two events
-    /// would share an order key.
-    pub const EVENT_ENVELOPE_SEQUENCE_MAX: u64 = MAX_SAFE_INTEGER;
-    /// Payload key of the epoch stamp; ingestion writes it and the supersede projection reads it.
-    pub const SOURCE_EPOCH_PAYLOAD_KEY: &str = "sourceEpoch";
-    /// Payload key of the position stamp; it moves with the epoch stamp's key.
-    pub const SOURCE_POSITION_PAYLOAD_KEY: &str = "sourcePosition";
-}
-
-/// The `sessionId` that rows describing the machine rather than a conversation bind to: the RFC
-/// 9562 Max UUID, which no versioned session id can equal. Built through the session id's own
-/// check, so a check that stops admitting it fails at first use rather than on the wire.
-pub static DAEMON_SCOPE_SENTINEL_SESSION_ID: LazyLock<SessionId> = LazyLock::new(|| {
-    SessionId::new("ffffffff-ffff-ffff-ffff-ffffffffffff").expect("the Max UUID is a session id")
-});
-
 named_scalar! {
     /// An event's type as the envelope stores it: free-form text rather than a known type, so a
     /// reader can store and pass on a type a newer producer wrote.
@@ -135,16 +145,6 @@ impl From<SessionEventType> for EventEnvelopeType {
         )
     }
 }
-
-/// The schema's form of an `occurredAt`: a real calendar date, an uppercase `T`, a time whose
-/// seconds may be left out and whose fraction holds no non-zero digit past the third, then `Z` or
-/// an offset up to `23:59`.
-const OCCURRED_AT_PATTERN: &str = concat!(
-    "^",
-    calendar_date_pattern!(),
-    "T(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\\.[0-9]{1,3}0*)?)?\
-     (?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"
-);
 
 /// Why an `occurredAt` was refused. The checks run in the variants' order and the first that fails
 /// is the one reported, so a sub-millisecond digit is named before a calendar fault.
@@ -168,6 +168,27 @@ pub enum OccurredAtRefusal {
     #[error("an occurredAt folds to UTC outside the range it can be stored in")]
     OutOfRange,
 }
+
+/// An `occurredAt`'s lexical parts, every range but the calendar's checked.
+struct OccurredAtParts<'text> {
+    year: i16,
+    month: i8,
+    day: i8,
+    hour: i8,
+    minute: i8,
+    second: i8,
+    /// The fraction's digits, unchecked past the third.
+    fraction: &'text [u8],
+    offset_seconds: i32,
+}
+
+/// When an incoming event occurred, as a peer sent it: its seconds may be left out, and its
+/// fraction holds no non-zero digit past the third, since the append path stores it in UTC to the
+/// millisecond.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, garde::Validate)]
+#[serde(transparent)]
+#[garde(transparent)]
+pub struct EventOccurredAt(#[garde(custom(is_occurred_at))] String);
 
 /// Reads an `occurredAt` component by component, the instant it names in UTC to the millisecond.
 /// Refuses with the first [`OccurredAtRefusal`] that applies: every shape check, ranges included,
@@ -200,19 +221,6 @@ pub fn parse_occurred_at(text: &str) -> Result<jiff::Timestamp, OccurredAtRefusa
         .to_timestamp(date.to_datetime(time))
         .ok()
         .ok_or(OccurredAtRefusal::OutOfRange)
-}
-
-/// An `occurredAt`'s lexical parts, every range but the calendar's checked.
-struct OccurredAtParts<'text> {
-    year: i16,
-    month: i8,
-    day: i8,
-    hour: i8,
-    minute: i8,
-    second: i8,
-    /// The fraction's digits, unchecked past the third.
-    fraction: &'text [u8],
-    offset_seconds: i32,
 }
 
 impl<'text> OccurredAtParts<'text> {
@@ -305,14 +313,6 @@ fn is_occurred_at(text: &str, (): &()) -> garde::Result {
         .map(|_| ())
         .map_err(|refusal| garde::Error::new(refusal.to_string()))
 }
-
-/// When an incoming event occurred, as a peer sent it: its seconds may be left out, and its
-/// fraction holds no non-zero digit past the third, since the append path stores it in UTC to the
-/// millisecond.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, garde::Validate)]
-#[serde(transparent)]
-#[garde(transparent)]
-pub struct EventOccurredAt(#[garde(custom(is_occurred_at))] String);
 
 impl EventOccurredAt {
     /// `text` as an `occurredAt`, held to the rule its garde check holds. Refuses with the first

@@ -84,6 +84,20 @@ struct SerializerSamples<'owners> {
     faults: Vec<Value>,
 }
 
+/// Every sample, as `serializer-samples.json` holds them: `{"samples": [...], "faults": [...]}`.
+pub(crate) fn serializer_samples(owners: &HashMap<String, &'static str>) -> Value {
+    let mut samples = SerializerSamples {
+        owners,
+        samples: Vec::new(),
+        faults: Vec::new(),
+    };
+    add_scalars(&mut samples);
+    add_texts(&mut samples);
+    add_records(&mut samples);
+    add_transformed(&mut samples);
+    json!({ "samples": samples.samples, "faults": samples.faults })
+}
+
 impl SerializerSamples<'_> {
     /// Adds `built` as serde writes it in a message, with the attachments its byte members write.
     fn add<T: Serialize + JsonSchema>(&mut self, built: EmitResult<T>) {
@@ -143,21 +157,6 @@ fn message(json: &str) -> EmitResult<(Vec<u8>, Vec<ByteBuffer>)> {
     let message = JsonRpcMessage::from_slice(json.as_bytes())?;
     Ok((message.to_vec()?, Vec::new()))
 }
-
-/// Every sample, as `serializer-samples.json` holds them: `{"samples": [...], "faults": [...]}`.
-pub(crate) fn serializer_samples(owners: &HashMap<String, &'static str>) -> Value {
-    let mut samples = SerializerSamples {
-        owners,
-        samples: Vec::new(),
-        faults: Vec::new(),
-    };
-    add_scalars(&mut samples);
-    add_texts(&mut samples);
-    add_records(&mut samples);
-    add_transformed(&mut samples);
-    json!({ "samples": samples.samples, "faults": samples.faults })
-}
-
 /// The numbers, ids, encodings and literals.
 fn add_scalars(samples: &mut SerializerSamples<'_>) {
     samples.add(Ok(CoseAlgorithm::Es256));
@@ -209,9 +208,10 @@ fn add_scalars(samples: &mut SerializerSamples<'_>) {
     samples.add(read::<HighlightSpans>(json!([0, 3, 1, 4, 2, 0])));
     samples.add(Ok(Extensible::Known(ArtifactType::File)));
     samples.add(Ok(Extensible::<ArtifactType>::Unknown("hologram".into())));
-    samples.add_written::<JsonRpcMessage>(message(
-        r#"{"jsonrpc":"2.0","id":1,"method":"session.list","params":{},"protocolVersion":"2026-11-01"}"#,
-    ));
+    samples.add_written::<JsonRpcMessage>(message(concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"session.list","params":{},"#,
+        r#""protocolVersion":"2026-11-01"}"#,
+    )));
     samples.add_written::<JsonRpcMessage>(message(
         r#"{"jsonrpc":"2.0","method":"session.event","params":{"cursor":3}}"#,
     ));

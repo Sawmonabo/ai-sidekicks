@@ -36,31 +36,10 @@ enum ChildRecordCall {
 #[derive(Default)]
 struct RecordingChildren(Mutex<Vec<ChildRecordCall>>);
 
-impl RecordingChildren {
-    fn push(&self, call: ChildRecordCall) {
-        self.0.lock().expect("the calls are writable").push(call);
-    }
-}
-
-impl DaemonChildRecords for RecordingChildren {
-    fn prepare_spawn(&self) -> BoxFuture<'_, Result<String, Box<dyn Error + Send + Sync>>> {
-        self.push(ChildRecordCall::Prepared);
-        Box::pin(async { Ok(NONCE.to_owned()) })
-    }
-
-    fn complete_spawn<'call>(
-        &'call self,
-        nonce: &'call str,
-        process_id: u32,
-    ) -> BoxFuture<'call, Result<(), Box<dyn Error + Send + Sync>>> {
-        self.push(ChildRecordCall::Completed(nonce.to_owned(), process_id));
-        Box::pin(async { Ok(()) })
-    }
-
-    fn retire<'call>(&'call self, nonce: &'call str) -> BoxFuture<'call, ()> {
-        self.push(ChildRecordCall::Retired(nonce.to_owned()));
-        Box::pin(async {})
-    }
+/// A listener with no session behind it, which only tells when the process printed a frame.
+#[derive(Default)]
+struct NoSession {
+    frame_printed: Notify,
 }
 
 // Killed by a `stop` that asks no kill at `kill_at`: the process then ends only once the owner's
@@ -148,32 +127,6 @@ async fn a_stop_with_a_deadline_kills_a_process_that_ignores_its_input_and_its_s
     );
 }
 
-/// A listener with no session behind it, which only tells when the process printed a frame.
-#[derive(Default)]
-struct NoSession {
-    frame_printed: Notify,
-}
-
-impl ClaudeProcessListener for NoSession {
-    fn take_frame(&self, _frame: ClaudeStreamFrame) {
-        self.frame_printed.notify_one();
-    }
-
-    fn take_request(&self, _event: ClaudeInboundRequestEvent) {}
-
-    fn take_exit(&self, _end: ClaudeProcessEnd) {}
-
-    fn is_turn_ending(&self, _frame: &ClaudeStreamFrame) -> bool {
-        true
-    }
-}
-
-async fn settle_tasks() {
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-}
-
 // Killed by counting the time a `SessionStart` hook runs against `initialize`'s deadline, and
 // by a reader that does not count the hook from its frames.
 #[tokio::test(start_paused = true)]
@@ -230,4 +183,51 @@ async fn initialize_waits_its_deadline_only_outside_the_startup_hooks() {
     );
     drop(provider);
     reading.await.expect("the reader ends with its output");
+}
+
+impl RecordingChildren {
+    fn push(&self, call: ChildRecordCall) {
+        self.0.lock().expect("the calls are writable").push(call);
+    }
+}
+
+impl DaemonChildRecords for RecordingChildren {
+    fn prepare_spawn(&self) -> BoxFuture<'_, Result<String, Box<dyn Error + Send + Sync>>> {
+        self.push(ChildRecordCall::Prepared);
+        Box::pin(async { Ok(NONCE.to_owned()) })
+    }
+
+    fn complete_spawn<'call>(
+        &'call self,
+        nonce: &'call str,
+        process_id: u32,
+    ) -> BoxFuture<'call, Result<(), Box<dyn Error + Send + Sync>>> {
+        self.push(ChildRecordCall::Completed(nonce.to_owned(), process_id));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn retire<'call>(&'call self, nonce: &'call str) -> BoxFuture<'call, ()> {
+        self.push(ChildRecordCall::Retired(nonce.to_owned()));
+        Box::pin(async {})
+    }
+}
+
+impl ClaudeProcessListener for NoSession {
+    fn take_frame(&self, _frame: ClaudeStreamFrame) {
+        self.frame_printed.notify_one();
+    }
+
+    fn take_request(&self, _event: ClaudeInboundRequestEvent) {}
+
+    fn take_exit(&self, _end: ClaudeProcessEnd) {}
+
+    fn is_turn_ending(&self, _frame: &ClaudeStreamFrame) -> bool {
+        true
+    }
+}
+
+async fn settle_tasks() {
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
 }

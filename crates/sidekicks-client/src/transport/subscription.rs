@@ -60,6 +60,39 @@ struct StreamState {
     waker: Option<Waker>,
 }
 
+/// The one member a subscribe acknowledgment or a lane's first message is routed by.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubscriptionProbe {
+    subscription_id: SubscriptionId,
+}
+
+/// One subscription's values in order, then its end: `None` once the daemon completed it or it
+/// was canceled, `Some(Err(…))` then `None` when the daemon refused it (`ClientError::Remote`),
+/// the link went down (`ClientError::link_down`), or a value failed its contract
+/// (`ClientError::Reply`, after which the client cancels it).
+pub struct Subscription<T> {
+    handle: SubscriptionHandle,
+    read: fn(QueuedValue) -> Result<T, ReplyError>,
+}
+
+/// A subscribe call's answer before its consumer picks how values are read.
+pub(crate) struct OpenedSubscription {
+    /// The acknowledgment as the daemon sent it.
+    pub(crate) acknowledgment: RawReply,
+    /// The subscription it opened.
+    pub(crate) handle: SubscriptionHandle,
+}
+
+/// One live subscription as its consumer holds it; dropping it while the stream is open stops
+/// the routing and sends its `$/subscription/cancel`.
+pub(crate) struct SubscriptionHandle {
+    subscription_id: SubscriptionId,
+    shared: Arc<SubscriptionShared>,
+    link: Arc<LinkShared>,
+    client: Weak<ClientShared>,
+}
+
 impl SubscriptionShared {
     /// An open stream for a subscription `method` opened.
     pub(crate) fn new(method: &'static str) -> Arc<Self> {
@@ -117,22 +150,6 @@ impl SubscriptionShared {
     }
 }
 
-/// Wakes the consumer waiting on the stream.
-fn wake(state: &mut StreamState) {
-    if let Some(waker) = state.waker.take() {
-        waker.wake();
-    }
-}
-
-/// One live subscription as its consumer holds it; dropping it while the stream is open stops
-/// the routing and sends its `$/subscription/cancel`.
-pub(crate) struct SubscriptionHandle {
-    subscription_id: SubscriptionId,
-    shared: Arc<SubscriptionShared>,
-    link: Arc<LinkShared>,
-    client: Weak<ClientShared>,
-}
-
 impl SubscriptionHandle {
     /// The handle of `subscription_id` on `link`.
     pub(crate) fn new(
@@ -175,14 +192,6 @@ impl Drop for SubscriptionHandle {
     }
 }
 
-/// A subscribe call's answer before its consumer picks how values are read.
-pub(crate) struct OpenedSubscription {
-    /// The acknowledgment as the daemon sent it.
-    pub(crate) acknowledgment: RawReply,
-    /// The subscription it opened.
-    pub(crate) handle: SubscriptionHandle,
-}
-
 impl OpenedSubscription {
     /// The acknowledgment, and the stream whose values `read` reads.
     pub(crate) fn into_stream<T>(
@@ -197,15 +206,6 @@ impl OpenedSubscription {
             },
         )
     }
-}
-
-/// One subscription's values in order, then its end: `None` once the daemon completed it or it
-/// was canceled, `Some(Err(…))` then `None` when the daemon refused it (`ClientError::Remote`),
-/// the link went down (`ClientError::link_down`), or a value failed its contract
-/// (`ClientError::Reply`, after which the client cancels it).
-pub struct Subscription<T> {
-    handle: SubscriptionHandle,
-    read: fn(QueuedValue) -> Result<T, ReplyError>,
 }
 
 impl<T> Subscription<T> {
@@ -301,13 +301,6 @@ pub(crate) fn read_raw_value(value: QueuedValue) -> Result<RawReply, ReplyError>
     })
 }
 
-/// The one member a subscribe acknowledgment or a lane's first message is routed by.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SubscriptionProbe {
-    subscription_id: SubscriptionId,
-}
-
 /// The `subscriptionId` member of `json`, its other members ignored; fails where it is absent or
 /// no subscription id.
 pub(crate) fn probe_subscription_id(json: &RawValue) -> serde_json::Result<SubscriptionId> {
@@ -324,5 +317,11 @@ pub(crate) fn read_end(subscription: &SubscriptionShared, json: &str) -> Option<
             method: subscription.method().to_owned(),
             source: ReplyError::Read(AttachmentError::Json(error)),
         }),
+    }
+}
+/// Wakes the consumer waiting on the stream.
+fn wake(state: &mut StreamState) {
+    if let Some(waker) = state.waker.take() {
+        waker.wake();
     }
 }

@@ -110,6 +110,272 @@ impl PreparedQuery {
     }
 }
 
+/// Every matching session in rank order, with each one's hits best first, from one pass over
+/// every matching row; a row longer than a page is one hit, scored as one row.
+pub(crate) struct ScoredSessions {
+    /// The matching sessions' keys, best first.
+    pub(crate) order: Vec<u64>,
+    /// Each matching session's hit row keys, best first.
+    pub(crate) hits: HashMap<u64, Vec<u64>>,
+}
+
+/// The sessions a search is limited to, and the owners whose rows count toward them.
+pub(crate) struct SessionSet {
+    sessions: HashSet<u64>,
+    owners: HashSet<u64>,
+}
+
+impl SessionSet {
+    /// `sessions` with the groups they belong to under `membership`.
+    pub(crate) fn new(sessions: &[u64], membership: &GroupMembership) -> SessionSet {
+        let mut owners = HashSet::new();
+        for session in sessions {
+            owners.insert(owner_value(Owner::Session(*session)));
+            for group in membership.groups_of(*session) {
+                owners.insert(owner_value(Owner::Group(*group)));
+            }
+        }
+        SessionSet {
+            sessions: sessions.iter().copied().collect(),
+            owners,
+        }
+    }
+
+    /// About how many rows of `segment` the set's owners hold: their share of its owners' rows.
+    fn estimated_rows_in(
+        &self,
+        segment: &SegmentReader,
+        fields: &IndexFields,
+    ) -> tantivy::Result<u64> {
+        let owner_terms = segment
+            .inverted_index(fields.owner)?
+            .terms()
+            .num_terms()
+            .max(1);
+        Ok(self.owners.len() as u64 * u64::from(segment.max_doc()) / owner_terms as u64)
+    }
+
+    /// About how many rows of `version` the set's owners hold.
+    pub(crate) fn estimated_rows(&self, version: &IndexVersion) -> tantivy::Result<u64> {
+        let mut rows = 0;
+        for segment in version.searcher.segment_readers() {
+            rows += self.estimated_rows_in(segment, &version.fields)?;
+        }
+        Ok(rows)
+    }
+
+    /// Whether the set holds no session.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    fn holds_owner(&self, owner: u64) -> bool {
+        self.owners.contains(&owner)
+    }
+
+    fn holds_session(&self, session: u64) -> bool {
+        self.sessions.contains(&session)
+    }
+}
+
+/// Scores every row matching `query`, limited to `within` when given, and ranks the sessions.
+pub(crate) fn score_every_session(
+    version: &IndexVersion,
+    query: &PreparedQuery,
+    within: Option<&SessionSet>,
+) -> tantivy::Result<ScoredSessions> {
+    let mut best: HashMap<u64, RankKey> = HashMap::new();
+    // Each session's hit rows by key.
+    let mut rows: HashMap<u64, HashMap<u64, RankKey>> = HashMap::new();
+    let mut credit_row = |owner: u64, row_key: u64, score: f64| {
+        credit_sessions(&version.membership, owner, |session, place| {
+            if within.is_some_and(|set| !set.holds_session(session)) {
+                return;
+            }
+            let key = RankKey {
+                score,
+                row_key,
+                member_place: place,
+            };
+            best.entry(session)
+                .and_modify(|held| *held = (*held).min(key))
+                .or_insert(key);
+            rows.entry(session).or_default().insert(
+                row_key,
+                RankKey {
+                    member_place: 0,
+                    ..key
+                },
+            );
+        });
+    };
+    for (found, score) in query.scored_long_rows(version, within)? {
+        credit_row(found.row.owner, found.key, score);
+    }
+    for ordinal in 0..version.segments.len() {
+        visit_matches_in(
+            version,
+            ordinal,
+            query,
+            within,
+            &mut |columns: &SegmentColumns, doc: DocId, score: f64| {
+                credit_row(columns.owner.get_val(doc), columns.key.get_val(doc), score);
+            },
+        )?;
+    }
+    let mut order: Vec<(RankKey, u64)> = best
+        .into_iter()
+        .map(|(session, key)| (key, session))
+        .collect();
+    order.sort_unstable();
+    let hits = rows
+        .into_iter()
+        .map(|(session, keys)| {
+            let mut keys: Vec<RankKey> = keys.into_values().collect();
+            keys.sort_unstable();
+            (session, keys.into_iter().map(|key| key.row_key).collect())
+        })
+        .collect();
+    Ok(ScoredSessions {
+        order: order.into_iter().map(|(_, session)| session).collect(),
+        hits,
+    })
+}
+
+/// Every matching row's score by key, a row longer than a page scored once as one row, for a test
+/// that compares a long row's score with the same text's as one short row.
+#[cfg(test)]
+pub(crate) fn row_scores(
+    version: &IndexVersion,
+    query: &PreparedQuery,
+) -> tantivy::Result<HashMap<u64, f64>> {
+    let mut scores: HashMap<u64, f64> = HashMap::new();
+    for (found, score) in query.scored_long_rows(version, None)? {
+        scores.insert(found.key, score);
+    }
+    for ordinal in 0..version.segments.len() {
+        visit_matches_in(
+            version,
+            ordinal,
+            query,
+            None,
+            &mut |columns: &SegmentColumns, doc: DocId, score: f64| {
+                scores.insert(columns.key.get_val(doc), score);
+            },
+        )?;
+    }
+    Ok(scores)
+}
+
+/// The best `k` sessions in rank order, limited to `within` when given, Tantivy skipping the driver
+/// term's blocks that cannot reach the k-th session's best row, or the rarest phrase's own rows
+/// each scored where it has no driver term.
+pub(crate) fn top_sessions(
+    version: &IndexVersion,
+    query: &PreparedQuery,
+    k: usize,
+    within: Option<&SessionSet>,
+) -> tantivy::Result<Vec<u64>> {
+    let driver = &query.driver;
+    let pruning = match &driver.term {
+        Some(term) => Some(DriverPruning::new(version, query, term)?),
+        None => None,
+    };
+    let mut top = TopSessions::new(k);
+    // The long rows first, so the cutoff the block-max pass starts from holds them.
+    for (found, score) in query.scored_long_rows(version, within)? {
+        credit_sessions(&version.membership, found.row.owner, |session, place| {
+            if within.is_none_or(|set| set.holds_session(session)) {
+                top.offer(
+                    session,
+                    RankKey {
+                        score,
+                        row_key: found.key,
+                        member_place: place,
+                    },
+                );
+            }
+        });
+    }
+    for (ordinal, segment) in version.searcher.segment_readers().iter().enumerate() {
+        // Each cursor is sought at most at the rows of the driver's term, or the phrase's own.
+        let asked = match &pruning {
+            Some(pruning) => u64::from(
+                segment
+                    .inverted_index(pruning.term.field())?
+                    .doc_freq(pruning.term)?,
+            ),
+            None => version.phrase_matches_in(ordinal, &query.phrases[driver.phrase])?,
+        };
+        let cursors = open_cursors(
+            segment,
+            &version.fields,
+            &query.phrases,
+            CursorPurpose::Score,
+            RowsAsked::AtMost(asked),
+        )?;
+        let Some(mut cursors) = cursors else {
+            continue;
+        };
+        let columns = &version.segments[ordinal].columns;
+        let alive = segment.alive_bitset();
+        let mut frequencies = vec![0u32; cursors.len()];
+        let first_cutoff = top.cutoff();
+        let stored_lengths = segment.get_fieldnorms_reader(version.fields.text)?;
+        // Scores row `doc` exactly when it matches every phrase, and answers the cutoff after. A
+        // row scored below the cutoff ranks below every session held, so it is offered to none, and
+        // its owner is read only when the search is limited. A score falls as length grows, and the
+        // stored length rounds down, so a row scored below the cutoff at its stored length is below
+        // it at its own.
+        let mut offer = |cursors: &mut [PhraseCursor], doc: DocId| -> Option<f64> {
+            let cutoff = top.cutoff();
+            if within.is_none_or(|set| set.holds_owner(columns.owner.get_val(doc)))
+                && alive.is_none_or(|alive| alive.is_alive(doc))
+                && columns.piece.get_val(doc) == 0
+                && all_on(cursors, doc)
+            {
+                frequencies_into(cursors, &mut frequencies);
+                let reaches = |score: f64| cutoff.is_none_or(|cutoff| score >= cutoff);
+                let stored_length = u64::from(stored_lengths.fieldnorm(doc));
+                let score = reaches(query.score(&frequencies, stored_length))
+                    .then(|| query.score(&frequencies, columns.length.get_val(doc)))
+                    .filter(|score| reaches(*score));
+                if let Some(score) = score {
+                    let row_key = columns.key.get_val(doc);
+                    let owner = columns.owner.get_val(doc);
+                    credit_sessions(&version.membership, owner, |session, place| {
+                        if within.is_none_or(|set| set.holds_session(session)) {
+                            top.offer(
+                                session,
+                                RankKey {
+                                    score,
+                                    row_key,
+                                    member_place: place,
+                                },
+                            );
+                        }
+                    });
+                }
+            }
+            top.cutoff()
+        };
+        if let Some(pruning) = &pruning {
+            let threshold = pruning.threshold_in(segment)?;
+            let mut callback = |doc: DocId, _: Score| threshold(offer(&mut cursors, doc));
+            pruning
+                .weight
+                .for_each_pruning(threshold(first_cutoff), segment, &mut callback)?;
+        } else {
+            let mut doc = cursors[driver.phrase].doc();
+            while doc != TERMINATED {
+                offer(&mut cursors, doc);
+                doc = cursors[driver.phrase].advance();
+            }
+        }
+    }
+    Ok(top.into_sessions())
+}
+
 // `phrases` is never empty, and every phrase has a covering term to drive: a phrase of several
 // tokens has a whole first token, since only its last can be a prefix.
 fn choose_driver(
@@ -171,65 +437,6 @@ impl PartialEq for RankKey {
 }
 
 impl Eq for RankKey {}
-
-/// The sessions a search is limited to, and the owners whose rows count toward them.
-pub(crate) struct SessionSet {
-    sessions: HashSet<u64>,
-    owners: HashSet<u64>,
-}
-
-impl SessionSet {
-    /// `sessions` with the groups they belong to under `membership`.
-    pub(crate) fn new(sessions: &[u64], membership: &GroupMembership) -> SessionSet {
-        let mut owners = HashSet::new();
-        for session in sessions {
-            owners.insert(owner_value(Owner::Session(*session)));
-            for group in membership.groups_of(*session) {
-                owners.insert(owner_value(Owner::Group(*group)));
-            }
-        }
-        SessionSet {
-            sessions: sessions.iter().copied().collect(),
-            owners,
-        }
-    }
-
-    /// About how many rows of `segment` the set's owners hold: their share of its owners' rows.
-    fn estimated_rows_in(
-        &self,
-        segment: &SegmentReader,
-        fields: &IndexFields,
-    ) -> tantivy::Result<u64> {
-        let owner_terms = segment
-            .inverted_index(fields.owner)?
-            .terms()
-            .num_terms()
-            .max(1);
-        Ok(self.owners.len() as u64 * u64::from(segment.max_doc()) / owner_terms as u64)
-    }
-
-    /// About how many rows of `version` the set's owners hold.
-    pub(crate) fn estimated_rows(&self, version: &IndexVersion) -> tantivy::Result<u64> {
-        let mut rows = 0;
-        for segment in version.searcher.segment_readers() {
-            rows += self.estimated_rows_in(segment, &version.fields)?;
-        }
-        Ok(rows)
-    }
-
-    /// Whether the set holds no session.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.sessions.is_empty()
-    }
-
-    fn holds_owner(&self, owner: u64) -> bool {
-        self.owners.contains(&owner)
-    }
-
-    fn holds_session(&self, session: u64) -> bool {
-        self.sessions.contains(&session)
-    }
-}
 
 // The sessions a row counts toward, each with its place: the owning session, or each member of
 // the owning group.
@@ -380,104 +587,6 @@ fn visit_matches_in(
     Ok(())
 }
 
-/// Every matching session in rank order, with each one's hits best first, from one pass over
-/// every matching row; a row longer than a page is one hit, scored as one row.
-pub(crate) struct ScoredSessions {
-    /// The matching sessions' keys, best first.
-    pub(crate) order: Vec<u64>,
-    /// Each matching session's hit row keys, best first.
-    pub(crate) hits: HashMap<u64, Vec<u64>>,
-}
-
-/// Scores every row matching `query`, limited to `within` when given, and ranks the sessions.
-pub(crate) fn score_every_session(
-    version: &IndexVersion,
-    query: &PreparedQuery,
-    within: Option<&SessionSet>,
-) -> tantivy::Result<ScoredSessions> {
-    let mut best: HashMap<u64, RankKey> = HashMap::new();
-    // Each session's hit rows by key.
-    let mut rows: HashMap<u64, HashMap<u64, RankKey>> = HashMap::new();
-    let mut credit_row = |owner: u64, row_key: u64, score: f64| {
-        credit_sessions(&version.membership, owner, |session, place| {
-            if within.is_some_and(|set| !set.holds_session(session)) {
-                return;
-            }
-            let key = RankKey {
-                score,
-                row_key,
-                member_place: place,
-            };
-            best.entry(session)
-                .and_modify(|held| *held = (*held).min(key))
-                .or_insert(key);
-            rows.entry(session).or_default().insert(
-                row_key,
-                RankKey {
-                    member_place: 0,
-                    ..key
-                },
-            );
-        });
-    };
-    for (found, score) in query.scored_long_rows(version, within)? {
-        credit_row(found.row.owner, found.key, score);
-    }
-    for ordinal in 0..version.segments.len() {
-        visit_matches_in(
-            version,
-            ordinal,
-            query,
-            within,
-            &mut |columns: &SegmentColumns, doc: DocId, score: f64| {
-                credit_row(columns.owner.get_val(doc), columns.key.get_val(doc), score);
-            },
-        )?;
-    }
-    let mut order: Vec<(RankKey, u64)> = best
-        .into_iter()
-        .map(|(session, key)| (key, session))
-        .collect();
-    order.sort_unstable();
-    let hits = rows
-        .into_iter()
-        .map(|(session, keys)| {
-            let mut keys: Vec<RankKey> = keys.into_values().collect();
-            keys.sort_unstable();
-            (session, keys.into_iter().map(|key| key.row_key).collect())
-        })
-        .collect();
-    Ok(ScoredSessions {
-        order: order.into_iter().map(|(_, session)| session).collect(),
-        hits,
-    })
-}
-
-/// Every matching row's score by key, a row longer than a page scored once as one row, for a test
-/// that compares a long row's score with the same text's as one short row.
-#[cfg(test)]
-pub(crate) fn row_scores(
-    version: &IndexVersion,
-    query: &PreparedQuery,
-) -> tantivy::Result<HashMap<u64, f64>> {
-    let mut scores: HashMap<u64, f64> = HashMap::new();
-    for (found, score) in query.scored_long_rows(version, None)? {
-        scores.insert(found.key, score);
-    }
-    for ordinal in 0..version.segments.len() {
-        visit_matches_in(
-            version,
-            ordinal,
-            query,
-            None,
-            &mut |columns: &SegmentColumns, doc: DocId, score: f64| {
-                scores.insert(columns.key.get_val(doc), score);
-            },
-        )?;
-    }
-    Ok(scores)
-}
-
 // The best k sessions with each one's best row, in rank order.
 struct TopSessions {
     k: usize,
@@ -563,115 +672,6 @@ impl Bm25StatisticsProvider for LiveStatistics {
 fn tantivy_idf(phrase_rows: u64, live_rows: u64) -> f64 {
     let ratio = ((live_rows - phrase_rows) as Score + 0.5) / (phrase_rows as Score + 0.5);
     f64::from((1.0 + ratio).ln())
-}
-
-/// The best `k` sessions in rank order, limited to `within` when given, Tantivy skipping the driver
-/// term's blocks that cannot reach the k-th session's best row, or the rarest phrase's own rows
-/// each scored where it has no driver term.
-pub(crate) fn top_sessions(
-    version: &IndexVersion,
-    query: &PreparedQuery,
-    k: usize,
-    within: Option<&SessionSet>,
-) -> tantivy::Result<Vec<u64>> {
-    let driver = &query.driver;
-    let pruning = match &driver.term {
-        Some(term) => Some(DriverPruning::new(version, query, term)?),
-        None => None,
-    };
-    let mut top = TopSessions::new(k);
-    // The long rows first, so the cutoff the block-max pass starts from holds them.
-    for (found, score) in query.scored_long_rows(version, within)? {
-        credit_sessions(&version.membership, found.row.owner, |session, place| {
-            if within.is_none_or(|set| set.holds_session(session)) {
-                top.offer(
-                    session,
-                    RankKey {
-                        score,
-                        row_key: found.key,
-                        member_place: place,
-                    },
-                );
-            }
-        });
-    }
-    for (ordinal, segment) in version.searcher.segment_readers().iter().enumerate() {
-        // Each cursor is sought at most at the rows of the driver's term, or the phrase's own.
-        let asked = match &pruning {
-            Some(pruning) => u64::from(
-                segment
-                    .inverted_index(pruning.term.field())?
-                    .doc_freq(pruning.term)?,
-            ),
-            None => version.phrase_matches_in(ordinal, &query.phrases[driver.phrase])?,
-        };
-        let cursors = open_cursors(
-            segment,
-            &version.fields,
-            &query.phrases,
-            CursorPurpose::Score,
-            RowsAsked::AtMost(asked),
-        )?;
-        let Some(mut cursors) = cursors else {
-            continue;
-        };
-        let columns = &version.segments[ordinal].columns;
-        let alive = segment.alive_bitset();
-        let mut frequencies = vec![0u32; cursors.len()];
-        let first_cutoff = top.cutoff();
-        let stored_lengths = segment.get_fieldnorms_reader(version.fields.text)?;
-        // Scores row `doc` exactly when it matches every phrase, and answers the cutoff after. A
-        // row scored below the cutoff ranks below every session held, so it is offered to none, and
-        // its owner is read only when the search is limited. A score falls as length grows, and the
-        // stored length rounds down, so a row scored below the cutoff at its stored length is below
-        // it at its own.
-        let mut offer = |cursors: &mut [PhraseCursor], doc: DocId| -> Option<f64> {
-            let cutoff = top.cutoff();
-            if within.is_none_or(|set| set.holds_owner(columns.owner.get_val(doc)))
-                && alive.is_none_or(|alive| alive.is_alive(doc))
-                && columns.piece.get_val(doc) == 0
-                && all_on(cursors, doc)
-            {
-                frequencies_into(cursors, &mut frequencies);
-                let reaches = |score: f64| cutoff.is_none_or(|cutoff| score >= cutoff);
-                let stored_length = u64::from(stored_lengths.fieldnorm(doc));
-                let score = reaches(query.score(&frequencies, stored_length))
-                    .then(|| query.score(&frequencies, columns.length.get_val(doc)))
-                    .filter(|score| reaches(*score));
-                if let Some(score) = score {
-                    let row_key = columns.key.get_val(doc);
-                    let owner = columns.owner.get_val(doc);
-                    credit_sessions(&version.membership, owner, |session, place| {
-                        if within.is_none_or(|set| set.holds_session(session)) {
-                            top.offer(
-                                session,
-                                RankKey {
-                                    score,
-                                    row_key,
-                                    member_place: place,
-                                },
-                            );
-                        }
-                    });
-                }
-            }
-            top.cutoff()
-        };
-        if let Some(pruning) = &pruning {
-            let threshold = pruning.threshold_in(segment)?;
-            let mut callback = |doc: DocId, _: Score| threshold(offer(&mut cursors, doc));
-            pruning
-                .weight
-                .for_each_pruning(threshold(first_cutoff), segment, &mut callback)?;
-        } else {
-            let mut doc = cursors[driver.phrase].doc();
-            while doc != TERMINATED {
-                offer(&mut cursors, doc);
-                doc = cursors[driver.phrase].advance();
-            }
-        }
-    }
-    Ok(top.into_sessions())
 }
 
 // What block skipping by the driver term compares each block's stored bound against.

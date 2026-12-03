@@ -46,16 +46,6 @@ pub enum BackupLock {
     Locked,
 }
 
-impl BackupLock {
-    /// The lock in the service's own words, for the run's failure.
-    pub fn describe(self) -> &'static str {
-        match self {
-            Self::Busy => "another connection held the database's lock for ten minutes",
-            Self::Locked => "the database's own writes held its table lock for ten minutes",
-        }
-    }
-}
-
 /// How one copy ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackupCopy {
@@ -108,6 +98,15 @@ pub(super) struct ThreadServing<'serving> {
     pub(super) commits: &'serving mut ThreadCommits,
 }
 
+// What ended the wait after a step that met a lock.
+enum LockWait {
+    Request(ThreadRequest),
+    Canceled,
+    BoundReached,
+    RetryDue,
+    QueueGone,
+}
+
 /// Copies the writer's database into `order`'s file, serving each request that waits between
 /// steps. Answers how the copy ended and whether the queue is gone, so the thread stops serving.
 /// Fails with SQLite's error when the copy's file cannot open or a step fails.
@@ -146,13 +145,14 @@ pub(super) fn copy_database(
     }
 }
 
-// What ended the wait after a step that met a lock.
-enum LockWait {
-    Request(ThreadRequest),
-    Canceled,
-    BoundReached,
-    RetryDue,
-    QueueGone,
+impl BackupLock {
+    /// The lock in the service's own words, for the run's failure.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Busy => "another connection held the database's lock for ten minutes",
+            Self::Locked => "the database's own writes held its table lock for ten minutes",
+        }
+    }
 }
 
 // Steps the copy until it is done, serving one waiting request after each step, and after a step

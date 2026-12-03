@@ -39,35 +39,6 @@ pub(crate) enum CodexRoleFileWithheldField {
     MaxTurns,
 }
 
-impl CodexRoleFileWithheldField {
-    /// The member's name as a definition spells it.
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Tools => "tools",
-            Self::MaxTurns => "maxTurns",
-        }
-    }
-}
-
-/// The members of `definition` a Codex role file cannot carry, in a fixed order.
-pub(crate) fn read_codex_role_file_withheld_fields(
-    definition: &SubagentDefinition,
-) -> Vec<CodexRoleFileWithheldField> {
-    [
-        definition
-            .tools
-            .is_some()
-            .then_some(CodexRoleFileWithheldField::Tools),
-        definition
-            .max_turns
-            .is_some()
-            .then_some(CodexRoleFileWithheldField::MaxTurns),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
-}
-
 // One role file as Codex reads it: `name`, `description` and `developer_instructions` always,
 // since Codex skips a role file without them, then the model and effort where set.
 #[derive(Serialize)]
@@ -151,6 +122,35 @@ pub(crate) async fn remove_codex_helper_roles(
     sidekicks_std::file::remove_tree_awaited(&session_folder)
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))
+}
+
+/// The members of `definition` a Codex role file cannot carry, in a fixed order.
+pub(crate) fn read_codex_role_file_withheld_fields(
+    definition: &SubagentDefinition,
+) -> Vec<CodexRoleFileWithheldField> {
+    [
+        definition
+            .tools
+            .is_some()
+            .then_some(CodexRoleFileWithheldField::Tools),
+        definition
+            .max_turns
+            .is_some()
+            .then_some(CodexRoleFileWithheldField::MaxTurns),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+impl CodexRoleFileWithheldField {
+    /// The member's name as a definition spells it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Tools => "tools",
+            Self::MaxTurns => "maxTurns",
+        }
+    }
 }
 
 // The role file's TOML for one helper; a blank prompt or description, which Codex refuses, fails

@@ -32,26 +32,15 @@ use crate::command::waiting_checks::SystemInputWaitReader;
 mod acts;
 mod connections;
 mod environments;
+mod executor_end;
 mod file_handles;
 mod http_requests;
 mod missing_watches;
 mod processes;
 mod starts;
 
-mod executor_end;
-
 /// How long a client attached to the executor waits for each line the relay owes it.
 const LINE_WAIT: Duration = Duration::from_secs(5);
-
-/// The next line the relay handed `client`, a queue attached to the executor, failing after a
-/// bound.
-async fn next_line(client: &mut mpsc::Receiver<String>) -> Value {
-    let line = tokio::time::timeout(LINE_WAIT, client.recv())
-        .await
-        .expect("the relay answers its client in time")
-        .expect("the client is still attached");
-    serde_json::from_str(&line).expect("the relay writes JSON")
-}
 
 const THREAD: &str = "thread-1";
 const COPY_THREAD: &str = "thread-copy";
@@ -71,6 +60,15 @@ type ClientSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 struct FakeExecutor {
     sent: Lines<BufReader<DuplexStream>>,
     output: DuplexStream,
+}
+
+// A relay listening over a fake executor, and what a client needs to reach it.
+struct ListeningRelay {
+    relay: Arc<CodexExecRelay>,
+    fake: FakeExecutor,
+    url: String,
+    // The authorization header that presents the relay's token.
+    presented: String,
 }
 
 impl FakeExecutor {
@@ -164,15 +162,6 @@ fn relay_reporting_to(
     CodexExecRelay::new(dependencies, thread_sessions, Arc::new(|| {}))
 }
 
-// A relay listening over a fake executor, and what a client needs to reach it.
-struct ListeningRelay {
-    relay: Arc<CodexExecRelay>,
-    fake: FakeExecutor,
-    url: String,
-    // The authorization header that presents the relay's token.
-    presented: String,
-}
-
 // A relay for `session_id` in `folder` over an initialized fake executor, listening with the
 // service's own environment admitted by a fresh token.
 async fn listening_relay(session_id: SessionId, folder: &Path) -> ListeningRelay {
@@ -242,6 +231,16 @@ async fn initialize(socket: &mut ClientSocket) -> String {
         "the relay's own session is no connection's"
     );
     session_id.to_owned()
+}
+
+/// The next line the relay handed `client`, a queue attached to the executor, failing after a
+/// bound.
+async fn next_line(client: &mut mpsc::Receiver<String>) -> Value {
+    let line = tokio::time::timeout(LINE_WAIT, client.recv())
+        .await
+        .expect("the relay answers its client in time")
+        .expect("the client is still attached");
+    serde_json::from_str(&line).expect("the relay writes JSON")
 }
 
 // The next line the executor reads, failing when none comes within the socket's wait.

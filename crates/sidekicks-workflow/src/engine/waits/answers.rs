@@ -39,6 +39,38 @@ pub enum WaitAnswerError {
     Closed,
 }
 
+/// A person's answer as the tick's inbox takes it: the wait it names, the answer, an approval
+/// card's gate answer and the card's own, when it was given and where the tick replies once the
+/// answer is settled.
+#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
+pub(crate) struct PersonWaitIntake {
+    /// The wait the answer names.
+    pub(crate) wait_id: UuidTextForm,
+    /// The answer.
+    pub(crate) answer: PersonWaitAnswer,
+    /// The gate answer's row and the card's own answer an approval card's answer carries; `None`
+    /// for a form or a reply.
+    pub(crate) gate: Option<(WorkflowGateAnswer, ApprovalCardAnswer)>,
+    /// When the person answered.
+    pub(crate) at: WireInstant,
+    /// Where the tick replies: settled, or refused because the step no longer waits on it.
+    pub(crate) reply: oneshot::Sender<Result<(), PersonWaitRefusal>>,
+}
+
+/// An answer that settles its step: the step's resume, an approval's card and gate answers before
+/// it, and the step's `Completed` settlement after.
+#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
+pub(crate) struct AnsweredStep {
+    /// The waiting step the answer resumes.
+    waiting: WaitingPersonStep,
+    /// An approval's gate answer and its card's own, whose rows and events come first.
+    gate: Option<(WorkflowGateAnswer, ApprovalCardAnswer)>,
+    /// When the person answered.
+    at: WireInstant,
+    /// The step's settlement on the answer.
+    settlement: StepSettlement,
+}
+
 impl EngineAnswers {
     /// The door over the tick's `inbox`.
     #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
@@ -134,38 +166,6 @@ impl EngineAnswers {
             .map_err(|_dropped| WaitAnswerError::Closed)??;
         Ok(())
     }
-}
-
-/// A person's answer as the tick's inbox takes it: the wait it names, the answer, an approval
-/// card's gate answer and the card's own, when it was given and where the tick replies once the
-/// answer is settled.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
-pub(crate) struct PersonWaitIntake {
-    /// The wait the answer names.
-    pub(crate) wait_id: UuidTextForm,
-    /// The answer.
-    pub(crate) answer: PersonWaitAnswer,
-    /// The gate answer's row and the card's own answer an approval card's answer carries; `None`
-    /// for a form or a reply.
-    pub(crate) gate: Option<(WorkflowGateAnswer, ApprovalCardAnswer)>,
-    /// When the person answered.
-    pub(crate) at: WireInstant,
-    /// Where the tick replies: settled, or refused because the step no longer waits on it.
-    pub(crate) reply: oneshot::Sender<Result<(), PersonWaitRefusal>>,
-}
-
-/// An answer that settles its step: the step's resume, an approval's card and gate answers before
-/// it, and the step's `Completed` settlement after.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
-pub(crate) struct AnsweredStep {
-    /// The waiting step the answer resumes.
-    waiting: WaitingPersonStep,
-    /// An approval's gate answer and its card's own, whose rows and events come first.
-    gate: Option<(WorkflowGateAnswer, ApprovalCardAnswer)>,
-    /// When the person answered.
-    at: WireInstant,
-    /// The step's settlement on the answer.
-    settlement: StepSettlement,
 }
 
 /// The answer of `intake` to `waiting`, the step its wait id names, on the step's `input`, made

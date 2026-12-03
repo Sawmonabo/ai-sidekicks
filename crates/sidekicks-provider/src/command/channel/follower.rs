@@ -55,7 +55,8 @@ impl CommandChannelFollower {
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound);
         match (joined, removed) {
             (Err(follower), Err(folder)) => Err(io::Error::other(format!(
-                "the command channel follower failed ({follower}) and its folder could not be removed ({folder})"
+                "the command channel follower failed ({follower}) and its folder could not be \
+                 removed ({folder})"
             ))),
             (joined, removed) => joined.and(removed),
         }

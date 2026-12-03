@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sidekicks_contracts::agent::definition::AgentId;
@@ -64,12 +65,6 @@ const WAIT: Duration = Duration::from_secs(5);
 
 /// How long a step held behind an end is watched to show it waits.
 const HELD_WATCH: Duration = Duration::from_millis(200);
-
-/// An instant `second` seconds into the test's minute.
-fn at(second: u32) -> String {
-    format!("2026-10-28T09:00:{second:02}.000Z")
-}
-
 /// What the stand-in driver was asked to stop, in order.
 #[derive(Default)]
 struct DriverStops {
@@ -92,6 +87,84 @@ struct Scene {
     running: Arc<RunningCommandSets>,
     // The engine's posture files.
     home: TempDir,
+}
+
+// The driver takes both stops at once; the step still waits for the command's ending, then for
+// the helper's terminal state, and answers only once both are in the store. Killed by answering
+// once the stops are taken, and by answering once the endings alone are in the log.
+#[tokio::test]
+async fn answers_only_after_each_end_is_in_the_log() {
+    let mut scene = scene().await;
+    let point = scene.point(&at(2));
+    let helper_run = scene.start_helper("helper-after", &at(4));
+    let command_id = scene.start_command("after", None, &at(3));
+    let stops = Arc::new(DriverStops::default());
+    let driver = recording_driver(&stops, |_| async {}.boxed(), |_| {});
+    let step = scene.stops(driver);
+
+    let session_id = scene.session_id;
+    let stopping = tokio::spawn({
+        let step = Arc::clone(&step);
+        async move { step.stop_started_after(session_id, point, None).await }
+    });
+    tokio::time::timeout(WAIT, async {
+        while lock(&stops.commands).is_empty() || lock(&stops.helpers).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both stops are taken");
+    tokio::time::sleep(HELD_WATCH).await;
+    assert!(!stopping.is_finished(), "nothing has ended yet");
+
+    scene.end_command(&command_id).await;
+    tokio::time::sleep(HELD_WATCH).await;
+    assert!(!stopping.is_finished(), "the helper still runs");
+
+    complete_run(&scene.path(), helper_run);
+    scene.append_unrelated().await;
+    let stopped = tokio::time::timeout(WAIT, stopping)
+        .await
+        .expect("the step answers once both ended")
+        .expect("the step does not panic")
+        .expect("every stop stopped");
+    assert_eq!(stopped.commands, [command_id]);
+}
+
+// A stop the driver takes, answering the test's own process as the wrapper's party, which never
+// ends, and an ending that never lands: past the bound the step fails, naming the command among
+// those with no ending and among the wrappers not ended. Killed by answering at the bound, and by
+// skipping the wait on the parties.
+#[tokio::test(start_paused = true)]
+async fn names_what_still_runs_after_the_bound() {
+    let mut scene = scene().await;
+    let point = scene.point(&at(2));
+    let command_id = scene.start_command("after", None, &at(3));
+    let mut driver = MockProviderDriver::new();
+    driver.expect_stop_command().returning(|_| {
+        let party = pin_running_process(std::process::id())
+            .expect("the test pins itself")
+            .expect("it runs");
+        async move { Ok(StoppedCommandParties::of_processes(vec![party])) }.boxed()
+    });
+    let step = scene.stops(driver);
+
+    let failure = step
+        .stop_started_after(scene.session_id, point, None)
+        .await
+        .expect_err("the command never ends");
+
+    let UndoStopError::StillRunning {
+        commands,
+        wrappers,
+        agents,
+    } = failure
+    else {
+        panic!("the step fails as still running, not as {failure:?}");
+    };
+    assert_eq!(commands, std::slice::from_ref(&command_id));
+    assert_eq!(wrappers, [UndoStopWrapper::Command(command_id)]);
+    assert_eq!(agents, Vec::new());
 }
 
 async fn scene() -> Scene {
@@ -337,7 +410,7 @@ fn complete_run(path: &PathBuf, run_id: RunId) {
 /// `on_command` ran for it and each helper's stopped once `on_helper` ran for it.
 fn recording_driver(
     stops: &Arc<DriverStops>,
-    on_command: impl Fn(CommandId) -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static,
+    on_command: impl Fn(CommandId) -> BoxFuture<'static, ()> + Send + Sync + 'static,
     on_helper: impl Fn(RunId) + Send + Sync + 'static,
 ) -> MockProviderDriver {
     let mut driver = MockProviderDriver::new();
@@ -361,80 +434,7 @@ fn recording_driver(
     driver
 }
 
-// The driver takes both stops at once; the step still waits for the command's ending, then for
-// the helper's terminal state, and answers only once both are in the store. Killed by answering
-// once the stops are taken, and by answering once the endings alone are in the log.
-#[tokio::test]
-async fn answers_only_after_each_end_is_in_the_log() {
-    let mut scene = scene().await;
-    let point = scene.point(&at(2));
-    let helper_run = scene.start_helper("helper-after", &at(4));
-    let command_id = scene.start_command("after", None, &at(3));
-    let stops = Arc::new(DriverStops::default());
-    let driver = recording_driver(&stops, |_| async {}.boxed(), |_| {});
-    let step = scene.stops(driver);
-
-    let session_id = scene.session_id;
-    let stopping = tokio::spawn({
-        let step = Arc::clone(&step);
-        async move { step.stop_started_after(session_id, point, None).await }
-    });
-    tokio::time::timeout(WAIT, async {
-        while lock(&stops.commands).is_empty() || lock(&stops.helpers).is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("both stops are taken");
-    tokio::time::sleep(HELD_WATCH).await;
-    assert!(!stopping.is_finished(), "nothing has ended yet");
-
-    scene.end_command(&command_id).await;
-    tokio::time::sleep(HELD_WATCH).await;
-    assert!(!stopping.is_finished(), "the helper still runs");
-
-    complete_run(&scene.path(), helper_run);
-    scene.append_unrelated().await;
-    let stopped = tokio::time::timeout(WAIT, stopping)
-        .await
-        .expect("the step answers once both ended")
-        .expect("the step does not panic")
-        .expect("every stop stopped");
-    assert_eq!(stopped.commands, [command_id]);
-}
-
-// A stop the driver takes, answering the test's own process as the wrapper's party, which never
-// ends, and an ending that never lands: past the bound the step fails, naming the command among
-// those with no ending and among the wrappers not ended. Killed by answering at the bound, and by
-// skipping the wait on the parties.
-#[tokio::test(start_paused = true)]
-async fn names_what_still_runs_after_the_bound() {
-    let mut scene = scene().await;
-    let point = scene.point(&at(2));
-    let command_id = scene.start_command("after", None, &at(3));
-    let mut driver = MockProviderDriver::new();
-    driver.expect_stop_command().returning(|_| {
-        let party = pin_running_process(std::process::id())
-            .expect("the test pins itself")
-            .expect("it runs");
-        async move { Ok(StoppedCommandParties::of_processes(vec![party])) }.boxed()
-    });
-    let step = scene.stops(driver);
-
-    let failure = step
-        .stop_started_after(scene.session_id, point, None)
-        .await
-        .expect_err("the command never ends");
-
-    let UndoStopError::StillRunning {
-        commands,
-        wrappers,
-        agents,
-    } = failure
-    else {
-        panic!("the step fails as still running, not as {failure:?}");
-    };
-    assert_eq!(commands, std::slice::from_ref(&command_id));
-    assert_eq!(wrappers, [UndoStopWrapper::Command(command_id)]);
-    assert_eq!(agents, Vec::new());
+/// An instant `second` seconds into the test's minute.
+fn at(second: u32) -> String {
+    format!("2026-10-28T09:00:{second:02}.000Z")
 }

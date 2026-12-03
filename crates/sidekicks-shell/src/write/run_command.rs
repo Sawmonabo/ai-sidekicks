@@ -64,23 +64,6 @@ pub struct ShellRunCommand {
     end: watch::Receiver<Option<ShellCommandEnd>>,
 }
 
-impl ShellRunCommand {
-    /// The command's end as the shell shows it, `None` until it ends; one whose write failed never
-    /// ends.
-    pub fn end(&self) -> watch::Receiver<Option<ShellCommandEnd>> {
-        self.end.clone()
-    }
-
-    /// Answers once the shell's input took the command, after its capture window opened or failed
-    /// to. Fails as the run's write did: `terminal.control.notHeld` once the run's hold ended,
-    /// `terminal.notFound` once the shell closed, and as a fault when the system refused it.
-    pub async fn written(self) -> Result<(), HandlerError> {
-        self.written
-            .await
-            .unwrap_or_else(|_ended| Err(task_ended("the shell's command task ended unwritten")))
-    }
-}
-
 /// How a run's command in a shell ended, as the shell marked it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellCommandEnd {
@@ -128,6 +111,23 @@ pub(crate) fn start_run_command(
         started
             .await
             .unwrap_or_else(|_ended| Err(task_ended("the shell's command task ended unstarted")))
+    }
+}
+
+impl ShellRunCommand {
+    /// The command's end as the shell shows it, `None` until it ends; one whose write failed never
+    /// ends.
+    pub fn end(&self) -> watch::Receiver<Option<ShellCommandEnd>> {
+        self.end.clone()
+    }
+
+    /// Answers once the shell's input took the command, after its capture window opened or failed
+    /// to. Fails as the run's write did: `terminal.control.notHeld` once the run's hold ended,
+    /// `terminal.notFound` once the shell closed, and as a fault when the system refused it.
+    pub async fn written(self) -> Result<(), HandlerError> {
+        self.written
+            .await
+            .unwrap_or_else(|_ended| Err(task_ended("the shell's command task ended unwritten")))
     }
 }
 

@@ -28,89 +28,6 @@ const PROVIDER_REFRESH_TOKEN: &str = "test-provider-refresh-token";
 const PROVIDER_CLIENT_ID: &str = "test-provider-client";
 const PROVIDER_CLIENT_SECRET: &str = "test-provider-client-secret";
 
-/// A driver completing sign-in with expired credentials from `issuer`.
-fn signing_in_driver(issuer: String) -> Arc<dyn ProviderDriver> {
-    let mut driver = MockProviderDriver::new();
-    driver
-        .expect_sign_in_with_own_client()
-        .returning(move |request| {
-            let issuer = issuer.clone();
-            async move {
-                request
-                    .authorization_url
-                    .send(Url::parse(PROVIDER_AUTHORIZATION_URL).expect("an address"))
-                    .expect("the launch waits for the address");
-                Ok(ProviderSignInTakeover {
-                    access_token: SecretString::from(PROVIDER_ACCESS_TOKEN),
-                    refresh_token: Some(SecretString::from(PROVIDER_REFRESH_TOKEN)),
-                    // Already past, so the first use renews it.
-                    expires_at: Some(SystemTime::now() - Duration::from_secs(60)),
-                    scopes: vec!["docs.read".to_owned()],
-                    token_type: BEARER_TOKEN_TYPE.to_owned(),
-                    client_id: PROVIDER_CLIENT_ID.to_owned(),
-                    client_secret: Some(SecretString::from(PROVIDER_CLIENT_SECRET)),
-                    issuer: Some(issuer),
-                })
-            }
-            .boxed()
-        });
-    Arc::new(driver)
-}
-
-/// A user binding of `provider`'s to the fake server, with every registered provider's account.
-fn provider_target(
-    harness: &Harness,
-    provider: &ProviderId,
-    server: &FakeAuthorizationServer,
-) -> (SignInTarget, ProviderAccounts) {
-    let target = SignInTarget {
-        binding: McpServerBindingRef::User {
-            provider: provider.clone(),
-            server_name: server_name(),
-        },
-        ..addressed_target(&server.base)
-    };
-    let accounts = harness
-        .service
-        .providers
-        .drivers()
-        .map(|(provider, _)| (provider.clone(), test_provider_account_id()))
-        .collect();
-    (target, accounts)
-}
-
-/// Waits for the sign-in's completion event.
-async fn wait_for_completion(harness: &Harness) {
-    for _ in 0..500 {
-        if !harness.completions().is_empty() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("no completion event was appended");
-}
-
-/// A driver with no flow for the binding that writes the redirect address its request carried
-/// into `seen`, or `None` where its provider's own listener takes the return.
-fn return_recording_driver(seen: &Arc<Mutex<Vec<Option<Url>>>>) -> Arc<dyn ProviderDriver> {
-    let seen = Arc::clone(seen);
-    let mut driver = MockProviderDriver::new();
-    driver
-        .expect_sign_in_with_own_client()
-        .returning(move |request| {
-            let redirect_url = match request.browser_return {
-                ProviderSignInReturn::ThroughDaemonReceiver { redirect_url, .. } => {
-                    Some(redirect_url)
-                }
-                ProviderSignInReturn::OwnListener => None,
-            };
-            lock(&seen).push(redirect_url);
-            let binding = request.binding;
-            async move { Err(NoPersonServerEntry { binding }.into()) }.boxed()
-        });
-    Arc::new(driver)
-}
-
 /// A driver whose descriptor says its flow returns to the daemon's receiver is handed the bound
 /// receiver's address, even after a driver whose descriptor says no was asked first and told its
 /// provider's own listener takes the return. Killed by the descriptor's word ignored either way,
@@ -224,4 +141,87 @@ async fn a_kept_provider_sign_in_renews_through_the_daemons_store_alone() {
         held.client_secret.as_ref().map(ExposeSecret::expose_secret),
         Some(PROVIDER_CLIENT_SECRET)
     );
+}
+
+/// A driver completing sign-in with expired credentials from `issuer`.
+fn signing_in_driver(issuer: String) -> Arc<dyn ProviderDriver> {
+    let mut driver = MockProviderDriver::new();
+    driver
+        .expect_sign_in_with_own_client()
+        .returning(move |request| {
+            let issuer = issuer.clone();
+            async move {
+                request
+                    .authorization_url
+                    .send(Url::parse(PROVIDER_AUTHORIZATION_URL).expect("an address"))
+                    .expect("the launch waits for the address");
+                Ok(ProviderSignInTakeover {
+                    access_token: SecretString::from(PROVIDER_ACCESS_TOKEN),
+                    refresh_token: Some(SecretString::from(PROVIDER_REFRESH_TOKEN)),
+                    // Already past, so the first use renews it.
+                    expires_at: Some(SystemTime::now() - Duration::from_secs(60)),
+                    scopes: vec!["docs.read".to_owned()],
+                    token_type: BEARER_TOKEN_TYPE.to_owned(),
+                    client_id: PROVIDER_CLIENT_ID.to_owned(),
+                    client_secret: Some(SecretString::from(PROVIDER_CLIENT_SECRET)),
+                    issuer: Some(issuer),
+                })
+            }
+            .boxed()
+        });
+    Arc::new(driver)
+}
+
+/// A user binding of `provider`'s to the fake server, with every registered provider's account.
+fn provider_target(
+    harness: &Harness,
+    provider: &ProviderId,
+    server: &FakeAuthorizationServer,
+) -> (SignInTarget, ProviderAccounts) {
+    let target = SignInTarget {
+        binding: McpServerBindingRef::User {
+            provider: provider.clone(),
+            server_name: server_name(),
+        },
+        ..addressed_target(&server.base)
+    };
+    let accounts = harness
+        .service
+        .providers
+        .drivers()
+        .map(|(provider, _)| (provider.clone(), test_provider_account_id()))
+        .collect();
+    (target, accounts)
+}
+
+/// Waits for the sign-in's completion event.
+async fn wait_for_completion(harness: &Harness) {
+    for _ in 0..500 {
+        if !harness.completions().is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no completion event was appended");
+}
+
+/// A driver with no flow for the binding that writes the redirect address its request carried
+/// into `seen`, or `None` where its provider's own listener takes the return.
+fn return_recording_driver(seen: &Arc<Mutex<Vec<Option<Url>>>>) -> Arc<dyn ProviderDriver> {
+    let seen = Arc::clone(seen);
+    let mut driver = MockProviderDriver::new();
+    driver
+        .expect_sign_in_with_own_client()
+        .returning(move |request| {
+            let redirect_url = match request.browser_return {
+                ProviderSignInReturn::ThroughDaemonReceiver { redirect_url, .. } => {
+                    Some(redirect_url)
+                }
+                ProviderSignInReturn::OwnListener => None,
+            };
+            lock(&seen).push(redirect_url);
+            let binding = request.binding;
+            async move { Err(NoPersonServerEntry { binding }.into()) }.boxed()
+        });
+    Arc::new(driver)
 }

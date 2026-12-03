@@ -396,12 +396,6 @@ mod file {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub use file::open_account_file;
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) use object::AccountObjectStore;
-
 #[cfg(target_arch = "wasm32")]
 mod object {
     //! The Workers relay's account store: the account object's SQLite storage. A step runs in the
@@ -541,6 +535,12 @@ mod object {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use file::open_account_file;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use object::AccountObjectStore;
 
 #[cfg(test)]
 mod tests {

@@ -28,87 +28,6 @@ const NEW: &str = "2026-10-20T00:00:00.000Z";
 const ENDED: &str = "2026-10-02T00:00:00.000Z";
 const CUTOFF: &str = "2026-10-10T00:00:00.000Z";
 
-/// The deletion over a test database holding the event, workflow and run context tables and the
-/// rows a run's context points at, foreign keys on, its data folder the database's own folder, and
-/// a connection the test writes and reads rows through.
-async fn open_deletion(database: &TestDatabase) -> (WorkflowRunDeletion, Connection) {
-    let event_log = open_log(database, None).await.service;
-    let pool = Arc::new(DatabaseReadPool::new(
-        database.path(),
-        WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY,
-    ));
-    let rows = database.reader();
-    insert_worktree_rows(&rows);
-    insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly");
-    let data_folder = data_folder(database);
-    (WorkflowRunDeletion::new(pool, event_log, data_folder), rows)
-}
-
-/// The data folder the test's deletion removes runs' folders from.
-fn data_folder(database: &TestDatabase) -> PathBuf {
-    database
-        .path()
-        .parent()
-        .expect("the database file sits in its folder")
-        .to_path_buf()
-}
-
-/// Makes run `number`'s own folder, holding a file, as a start makes it for a session with no
-/// folder, and answers it.
-fn make_run_folder(database: &TestDatabase, number: u16) -> PathBuf {
-    let definition_id = WorkflowDefinitionId::new(DEFINITION_ID).expect("the test's workflow id");
-    let folder = workflow_run_folder(
-        &data_folder(database),
-        &definition_id,
-        &workflow_run_id(number),
-    );
-    std::fs::create_dir_all(&folder).expect("the test makes the run's folder");
-    std::fs::write(folder.join("notes.txt"), "kept").expect("the test writes into the folder");
-    folder
-}
-
-fn is_there(folder: &Path) -> bool {
-    folder.try_exists().expect("the test reads the folder")
-}
-
-fn run_id(number: u16) -> String {
-    format!("0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d{number:04}")
-}
-
-fn workflow_run_id(number: u16) -> WorkflowRunId {
-    WorkflowRunId::new(&run_id(number)).expect("the test's run id")
-}
-
-fn count(rows: &Connection, sql: &str, run_id: &str) -> i64 {
-    rows.query_row(sql, [run_id], |row| row.get(0))
-        .expect("the test counts rows")
-}
-
-fn run_row_count(rows: &Connection, run_id: &str) -> i64 {
-    count(
-        rows,
-        "SELECT (SELECT COUNT(*) FROM workflow_runs WHERE id = ?1)
-           + (SELECT COUNT(*) FROM workflow_steps WHERE workflow_run_id = ?1)
-           + (SELECT COUNT(*) FROM run_execution_contexts WHERE run_id = ?1)",
-        run_id,
-    )
-}
-
-// The runs named by the log's deleted events, in sequence order per session.
-fn deleted_event_runs(rows: &Connection) -> Vec<String> {
-    let mut statement = rows
-        .prepare(
-            "SELECT json_extract(payload, '$.workflowRunId') FROM session_events
-             WHERE type = 'workflow.run.deleted' ORDER BY session_id, sequence",
-        )
-        .expect("the test reads the log");
-    statement
-        .query_map([], |row| row.get(0))
-        .expect("the test reads the log")
-        .collect::<rusqlite::Result<_>>()
-        .expect("the log reads")
-}
-
 /// A run still going is refused with nothing written and its folder kept; an ended run goes with
 /// its step and its execution context, children before the run as the foreign keys hold them, its
 /// deleted event is appended, and its own folder goes with the workflow's runs folder it leaves
@@ -412,4 +331,85 @@ async fn a_run_kept_since_its_page_was_read_is_left_and_the_rest_go() {
         );
     }
     assert_eq!(deleted_event_runs(&rows), vec![run_id(1), run_id(3)]);
+}
+
+/// The deletion over a test database holding the event, workflow and run context tables and the
+/// rows a run's context points at, foreign keys on, its data folder the database's own folder, and
+/// a connection the test writes and reads rows through.
+async fn open_deletion(database: &TestDatabase) -> (WorkflowRunDeletion, Connection) {
+    let event_log = open_log(database, None).await.service;
+    let pool = Arc::new(DatabaseReadPool::new(
+        database.path(),
+        WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY,
+    ));
+    let rows = database.reader();
+    insert_worktree_rows(&rows);
+    insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly");
+    let data_folder = data_folder(database);
+    (WorkflowRunDeletion::new(pool, event_log, data_folder), rows)
+}
+
+/// The data folder the test's deletion removes runs' folders from.
+fn data_folder(database: &TestDatabase) -> PathBuf {
+    database
+        .path()
+        .parent()
+        .expect("the database file sits in its folder")
+        .to_path_buf()
+}
+
+/// Makes run `number`'s own folder, holding a file, as a start makes it for a session with no
+/// folder, and answers it.
+fn make_run_folder(database: &TestDatabase, number: u16) -> PathBuf {
+    let definition_id = WorkflowDefinitionId::new(DEFINITION_ID).expect("the test's workflow id");
+    let folder = workflow_run_folder(
+        &data_folder(database),
+        &definition_id,
+        &workflow_run_id(number),
+    );
+    std::fs::create_dir_all(&folder).expect("the test makes the run's folder");
+    std::fs::write(folder.join("notes.txt"), "kept").expect("the test writes into the folder");
+    folder
+}
+
+fn is_there(folder: &Path) -> bool {
+    folder.try_exists().expect("the test reads the folder")
+}
+
+fn run_id(number: u16) -> String {
+    format!("0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d{number:04}")
+}
+
+fn workflow_run_id(number: u16) -> WorkflowRunId {
+    WorkflowRunId::new(&run_id(number)).expect("the test's run id")
+}
+
+fn count(rows: &Connection, sql: &str, run_id: &str) -> i64 {
+    rows.query_row(sql, [run_id], |row| row.get(0))
+        .expect("the test counts rows")
+}
+
+fn run_row_count(rows: &Connection, run_id: &str) -> i64 {
+    count(
+        rows,
+        "SELECT (SELECT COUNT(*) FROM workflow_runs WHERE id = ?1)
+           + (SELECT COUNT(*) FROM workflow_steps WHERE workflow_run_id = ?1)
+           + (SELECT COUNT(*) FROM run_execution_contexts WHERE run_id = ?1)",
+        run_id,
+    )
+}
+
+// The runs named by the log's deleted events, in sequence order per session.
+fn deleted_event_runs(rows: &Connection) -> Vec<String> {
+    let mut statement = rows
+        .prepare(
+            "SELECT json_extract(payload, '$.workflowRunId') FROM session_events
+             WHERE type = 'workflow.run.deleted' ORDER BY session_id, sequence",
+        )
+        .expect("the test reads the log");
+    statement
+        .query_map([], |row| row.get(0))
+        .expect("the test reads the log")
+        .collect::<rusqlite::Result<_>>()
+        .expect("the log reads")
 }

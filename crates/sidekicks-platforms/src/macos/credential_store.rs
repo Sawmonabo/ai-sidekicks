@@ -8,9 +8,6 @@
 //! time: a prompt the person leaves open past it ends the run, so the caller's turn at the store
 //! is let go.
 
-#[cfg(test)]
-mod tests;
-
 use std::any::Any;
 use std::collections::HashMap;
 use std::error::Error;
@@ -42,6 +39,23 @@ pub(crate) const ENTRY_MODIFIERS: &[(&str, &str)] = &[];
 /// tool's 4,095-byte line with about 900 bytes left for the names.
 pub(crate) const ENTRY_CAPACITY: Option<usize> = Some(1536);
 
+/// The login keychain, each call one run of `program`, Apple's tool or a test's stand-in, ended
+/// past `run_bound`.
+#[derive(Debug)]
+pub(crate) struct KeychainToolStore {
+    program: PathBuf,
+    run_bound: Duration,
+}
+
+// One item of the keychain, by its service and account, each call ended past `run_bound`.
+#[derive(Debug)]
+struct ToolItem {
+    program: PathBuf,
+    run_bound: Duration,
+    service: String,
+    account: String,
+}
+
 /// The login keychain through Apple's tool. Never fails.
 #[expect(
     clippy::unnecessary_wraps,
@@ -67,14 +81,6 @@ pub(crate) fn is_locked(failure: &(dyn Error + 'static)) -> bool {
         failure.downcast_ref::<KeychainItemRefusal>(),
         Some(KeychainItemRefusal::Locked)
     )
-}
-
-/// The login keychain, each call one run of `program`, Apple's tool or a test's stand-in, ended
-/// past `run_bound`.
-#[derive(Debug)]
-pub(crate) struct KeychainToolStore {
-    program: PathBuf,
-    run_bound: Duration,
 }
 
 impl KeychainToolStore {
@@ -142,15 +148,6 @@ impl CredentialStoreApi for KeychainToolStore {
     fn as_any(&self) -> &dyn Any {
         self
     }
-}
-
-// One item of the keychain, by its service and account, each call ended past `run_bound`.
-#[derive(Debug)]
-struct ToolItem {
-    program: PathBuf,
-    run_bound: Duration,
-    service: String,
-    account: String,
 }
 
 impl ToolItem {
@@ -267,3 +264,6 @@ fn store_error(refusal: KeychainItemRefusal) -> keyring_core::Error {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

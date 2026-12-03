@@ -51,6 +51,8 @@ use crate::search::rowid_floors::{FloorPositionInFlight, FloorPositionsInFlight}
 use crate::search::service::{SessionSearchError, SessionSearchService};
 use crate::search::transcript::{TranscriptSearchError, search_transcript};
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_services;
 // The scheduler's name for the job that lets go of expired held searches.
 const HELD_SEARCH_EXPIRY_JOB: &str = "search_held_expiry";
 
@@ -755,7 +757,5 @@ async fn delete_applied(
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_services;
 #[cfg(test)]
 mod tests;

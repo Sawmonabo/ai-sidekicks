@@ -21,121 +21,6 @@ use super::{
 use crate::driver::codex::delivery::asks::CodexProjectRules as _;
 use crate::project_rule_folders::write_into_project_folders;
 
-fn rule(sense: RememberedRuleSense, action: ToolCallActionKind, subject: &str) -> ProviderAskRule {
-    ProviderAskRule {
-        kind: RememberedScopeKind::Project,
-        sense,
-        action,
-        subject: subject.to_owned(),
-    }
-}
-
-fn allow_command(subject: &str) -> ProviderAskRule {
-    rule(
-        RememberedRuleSense::Allow,
-        ToolCallActionKind::Command,
-        subject,
-    )
-}
-
-fn rule_file(project_folder: &Path) -> PathBuf {
-    project_folder.join(".codex/rules/sidekicks.rules")
-}
-
-// The places a project's sessions read rules from: a system settings folder, a Codex home, a
-// project folder and the person's home folder, all under one scratch folder, and how long a read
-// may evaluate.
-struct Places {
-    scratch: tempfile::TempDir,
-    evaluation_time_limit: Duration,
-}
-
-// The system folder, the Codex home, the project folder and the person's home folder.
-type SourcePaths = (PathBuf, PathBuf, PathBuf, PathBuf);
-
-impl Places {
-    fn new() -> Self {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        for folder in [
-            "system/rules",
-            "home/rules",
-            "project/.codex/rules",
-            "person",
-        ] {
-            fs::create_dir_all(scratch.path().join(folder)).expect("the folder is made");
-        }
-        Self {
-            scratch,
-            evaluation_time_limit: RULE_EVALUATION_TIME_LIMIT,
-        }
-    }
-
-    fn path(&self, path: &str) -> PathBuf {
-        self.scratch.path().join(path)
-    }
-
-    fn write(&self, file: &str, text: &str) -> PathBuf {
-        let path = self.path(file);
-        fs::write(&path, text).expect("the rule file is written");
-        path
-    }
-
-    // The sources of the project's sessions, run on the Codex home at `codex_home`.
-    fn sources<'a>(
-        &self,
-        paths: &'a SourcePaths,
-        is_project_trusted: bool,
-    ) -> CodexRuleSources<'a> {
-        CodexRuleSources {
-            system_folder: &paths.0,
-            codex_home: &paths.1,
-            project_folder: &paths.2,
-            home_folder: &paths.3,
-            is_project_trusted,
-            path_rules: PathRules::Posix,
-            evaluation_time_limit: self.evaluation_time_limit,
-        }
-    }
-
-    fn paths(&self, codex_home: &str, project_folder: &str) -> SourcePaths {
-        (
-            self.path("system"),
-            self.path(codex_home),
-            self.path(project_folder),
-            self.path("person"),
-        )
-    }
-
-    async fn read(
-        &self,
-        is_project_trusted: bool,
-    ) -> Result<Vec<CodexProjectRule>, CodexRulesError> {
-        let paths = self.paths("home", "project");
-        read_codex_project_rules(&self.sources(&paths, is_project_trusted)).await
-    }
-
-    async fn read_rules(&self) -> Vec<ProviderAskRule> {
-        let read = self.read(true).await.expect("the rules read");
-        read.into_iter().map(|kept| kept.rule).collect()
-    }
-
-    async fn write_rule(
-        &self,
-        git_folder: Option<&Path>,
-        rule: &ProviderAskRule,
-    ) -> Result<CodexProjectRuleWrite, CodexRulesError> {
-        let paths = self.paths("home", "project");
-        let holds = hold_codex_project_rule_files(std::slice::from_ref(&paths.2)).await?;
-        let hold = holds.hold(&paths.2);
-        write_codex_project_rule(&self.sources(&paths, true), git_folder, rule, &hold).await
-    }
-
-    async fn remove_rule(&self, rule: &ProviderAskRule) -> Result<(), CodexRulesError> {
-        let paths = self.paths("home", "project");
-        remove_codex_project_rule(&self.sources(&paths, true), rule).await
-    }
-}
-
 // A revoke takes the rule out of each project and home file that makes it, every other call kept,
 // and refuses, changing nothing, a rule a system file makes or one a call makes beside another
 // rule. Killed by a revoke that edits only the daemon's own file, that edits a system file, that
@@ -432,4 +317,119 @@ async fn a_broken_system_or_persons_file_drops_project_rules_and_an_untrusted_pr
         places.read(true).await,
         Err(CodexRulesError::Unloadable { path, .. }) if path == broken
     ));
+}
+
+// The places a project's sessions read rules from: a system settings folder, a Codex home, a
+// project folder and the person's home folder, all under one scratch folder, and how long a read
+// may evaluate.
+struct Places {
+    scratch: tempfile::TempDir,
+    evaluation_time_limit: Duration,
+}
+
+// The system folder, the Codex home, the project folder and the person's home folder.
+type SourcePaths = (PathBuf, PathBuf, PathBuf, PathBuf);
+
+impl Places {
+    fn new() -> Self {
+        let scratch = tempfile::tempdir().expect("a scratch folder");
+        for folder in [
+            "system/rules",
+            "home/rules",
+            "project/.codex/rules",
+            "person",
+        ] {
+            fs::create_dir_all(scratch.path().join(folder)).expect("the folder is made");
+        }
+        Self {
+            scratch,
+            evaluation_time_limit: RULE_EVALUATION_TIME_LIMIT,
+        }
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.scratch.path().join(path)
+    }
+
+    fn write(&self, file: &str, text: &str) -> PathBuf {
+        let path = self.path(file);
+        fs::write(&path, text).expect("the rule file is written");
+        path
+    }
+
+    // The sources of the project's sessions, run on the Codex home at `codex_home`.
+    fn sources<'a>(
+        &self,
+        paths: &'a SourcePaths,
+        is_project_trusted: bool,
+    ) -> CodexRuleSources<'a> {
+        CodexRuleSources {
+            system_folder: &paths.0,
+            codex_home: &paths.1,
+            project_folder: &paths.2,
+            home_folder: &paths.3,
+            is_project_trusted,
+            path_rules: PathRules::Posix,
+            evaluation_time_limit: self.evaluation_time_limit,
+        }
+    }
+
+    fn paths(&self, codex_home: &str, project_folder: &str) -> SourcePaths {
+        (
+            self.path("system"),
+            self.path(codex_home),
+            self.path(project_folder),
+            self.path("person"),
+        )
+    }
+
+    async fn read(
+        &self,
+        is_project_trusted: bool,
+    ) -> Result<Vec<CodexProjectRule>, CodexRulesError> {
+        let paths = self.paths("home", "project");
+        read_codex_project_rules(&self.sources(&paths, is_project_trusted)).await
+    }
+
+    async fn read_rules(&self) -> Vec<ProviderAskRule> {
+        let read = self.read(true).await.expect("the rules read");
+        read.into_iter().map(|kept| kept.rule).collect()
+    }
+
+    async fn write_rule(
+        &self,
+        git_folder: Option<&Path>,
+        rule: &ProviderAskRule,
+    ) -> Result<CodexProjectRuleWrite, CodexRulesError> {
+        let paths = self.paths("home", "project");
+        let holds = hold_codex_project_rule_files(std::slice::from_ref(&paths.2)).await?;
+        let hold = holds.hold(&paths.2);
+        write_codex_project_rule(&self.sources(&paths, true), git_folder, rule, &hold).await
+    }
+
+    async fn remove_rule(&self, rule: &ProviderAskRule) -> Result<(), CodexRulesError> {
+        let paths = self.paths("home", "project");
+        remove_codex_project_rule(&self.sources(&paths, true), rule).await
+    }
+}
+
+fn rule(sense: RememberedRuleSense, action: ToolCallActionKind, subject: &str) -> ProviderAskRule {
+    ProviderAskRule {
+        kind: RememberedScopeKind::Project,
+        sense,
+        action,
+        subject: subject.to_owned(),
+    }
+}
+
+fn allow_command(subject: &str) -> ProviderAskRule {
+    rule(
+        RememberedRuleSense::Allow,
+        ToolCallActionKind::Command,
+        subject,
+    )
+}
+
+fn rule_file(project_folder: &Path) -> PathBuf {
+    project_folder.join(".codex/rules/sidekicks.rules")
 }

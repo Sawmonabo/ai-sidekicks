@@ -65,13 +65,6 @@ pub(crate) struct CodexMcpServerStartups {
     readings: HashMap<McpServerName, (McpServerReading, Option<String>)>,
 }
 
-impl CodexMcpServerStartups {
-    /// The servers a startup was heard for since the conversation was bound.
-    pub(crate) fn server_names(&self) -> impl Iterator<Item = &McpServerName> {
-        self.readings.keys()
-    }
-}
-
 /// One notification as the frame router sees it, kept whole so a held frame can be delivered once
 /// its conversation registers.
 #[derive(Clone, Debug)]
@@ -80,37 +73,6 @@ pub(crate) struct CodexRoutableFrame {
     family_class: ThreadFrameFamilyClass,
     thread_id: Option<String>,
     params: Box<RawValue>,
-}
-
-impl CodexRoutableFrame {
-    // The frame, with the helpers its spawn item names, read in one parse.
-    fn read(method: String, params: Box<RawValue>) -> (Self, Vec<CodexSpawnedHelper>) {
-        let CodexFrameThreads {
-            thread_id,
-            spawned_helpers,
-        } = read_codex_frame_threads(&method, &params);
-        let frame = Self {
-            family_class: classify_codex_frame_family_for_routing(&method),
-            thread_id,
-            method,
-            params,
-        };
-        (frame, spawned_helpers)
-    }
-}
-
-impl RoutableProviderFrame for CodexRoutableFrame {
-    fn raw_wire_type(&self) -> &str {
-        &self.method
-    }
-
-    fn family_class(&self) -> ThreadFrameFamilyClass {
-        self.family_class
-    }
-
-    fn thread_id(&self) -> Option<&str> {
-        self.thread_id.as_deref()
-    }
 }
 
 /// What the session's own conversation fills of its context window, read off one usage frame.
@@ -139,15 +101,6 @@ pub(crate) struct CodexRoutedFrames {
     pub(crate) metered_usage: Vec<MeteredUsageDelta>,
     /// The session conversation's context-window readings.
     pub(crate) context_windows: Vec<CodexContextWindowReading>,
-}
-
-impl CodexRoutedFrames {
-    /// Appends what routing later frames produced, after what this holds.
-    pub(crate) fn extend(&mut self, later: Self) {
-        self.dispatches.extend(later.dispatches);
-        self.metered_usage.extend(later.metered_usage);
-        self.context_windows.extend(later.context_windows);
-    }
 }
 
 // A helper a spawn item registered, with what its conversation's `thread/read` gave.
@@ -683,6 +636,53 @@ impl CodexSessionRouting {
             .deliver(record, &mut self.gate, &frame.method, &frame.params, route)
             .await;
         routed.dispatches.push(dispatch);
+    }
+}
+
+impl CodexMcpServerStartups {
+    /// The servers a startup was heard for since the conversation was bound.
+    pub(crate) fn server_names(&self) -> impl Iterator<Item = &McpServerName> {
+        self.readings.keys()
+    }
+}
+
+impl CodexRoutableFrame {
+    // The frame, with the helpers its spawn item names, read in one parse.
+    fn read(method: String, params: Box<RawValue>) -> (Self, Vec<CodexSpawnedHelper>) {
+        let CodexFrameThreads {
+            thread_id,
+            spawned_helpers,
+        } = read_codex_frame_threads(&method, &params);
+        let frame = Self {
+            family_class: classify_codex_frame_family_for_routing(&method),
+            thread_id,
+            method,
+            params,
+        };
+        (frame, spawned_helpers)
+    }
+}
+
+impl RoutableProviderFrame for CodexRoutableFrame {
+    fn raw_wire_type(&self) -> &str {
+        &self.method
+    }
+
+    fn family_class(&self) -> ThreadFrameFamilyClass {
+        self.family_class
+    }
+
+    fn thread_id(&self) -> Option<&str> {
+        self.thread_id.as_deref()
+    }
+}
+
+impl CodexRoutedFrames {
+    /// Appends what routing later frames produced, after what this holds.
+    pub(crate) fn extend(&mut self, later: Self) {
+        self.dispatches.extend(later.dispatches);
+        self.metered_usage.extend(later.metered_usage);
+        self.context_windows.extend(later.context_windows);
     }
 }
 

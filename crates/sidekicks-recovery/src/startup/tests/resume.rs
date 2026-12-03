@@ -1,5 +1,3 @@
-mod pausing;
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +36,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::test_pass::{PassFixture, insert_runs, queue_message};
 
+mod pausing;
+
 /// The words a refused resume's provider gives.
 const REFUSED_DETAIL: &str = "The conversation could not be found";
 
@@ -48,225 +48,6 @@ const HANDS_AT_ONCE: MessageHanding = MessageHanding {
     kept_by_process: false,
     reads_priority_message: false,
 };
-
-// A resume that went on under `binding_id`, answered from the resume's own params: every run it
-// names holds its turn as `turn_of` answers for it.
-pub(super) fn resumed_on(
-    params: &ResumeSessionParams,
-    binding_id: RuntimeBindingId,
-    turn_of: impl Fn(RunId) -> ProviderTurnAnswer,
-) -> DriverResumeResult {
-    DriverResumeResult::Resumed {
-        binding_id,
-        session_position: SafeInt::ZERO,
-        resume_handle: NonEmptyText::new(params.resume_handle.clone()).expect("a resume handle"),
-        spawned_version: spawned_build("1.0.1", "/opt/provider/bin"),
-        runs: params
-            .live_runs
-            .iter()
-            .map(|run| ResumedRunAnswer {
-                run_id: run.run_id,
-                turn: turn_of(run.run_id),
-            })
-            .collect(),
-    }
-}
-
-// Every run a resume names still holds its turn.
-pub(super) fn still_running(_run_id: RunId) -> ProviderTurnAnswer {
-    ProviderTurnAnswer::StillRunning
-}
-
-// A driver that resumes `resumes` sessions, answering from each resume's params through `answer`.
-pub(super) fn resuming_driver(
-    resumes: usize,
-    answer: impl Fn(&ResumeSessionParams) -> DriverResumeResult + Send + Sync + 'static,
-) -> MockProviderDriver {
-    let mut driver = MockProviderDriver::new();
-    driver
-        .expect_resume_session()
-        .times(resumes)
-        .returning(move |params| {
-            let answered = answer(&params);
-            async move { Ok(answered) }.boxed()
-        });
-    driver
-}
-
-// Has `driver` expect one end of the turns a restart kept, answered at once with `ending`, and
-// answers where the params it is handed are recorded.
-pub(super) fn expect_kept_turns_ended(
-    driver: &mut MockProviderDriver,
-    ending: KeptTurnsEnding,
-) -> Arc<Mutex<Vec<EndKeptTurnsParams>>> {
-    let ended: Arc<Mutex<Vec<EndKeptTurnsParams>>> = Arc::default();
-    let recorded = Arc::clone(&ended);
-    let ending = Mutex::new(Some(ending));
-    driver
-        .expect_end_kept_turns()
-        .times(1)
-        .returning(move |params| {
-            lock(&recorded).push(params);
-            let ending = lock(&ending).take().expect("the kept turns are ended once");
-            async move { Ok(ending) }.boxed()
-        });
-    ended
-}
-
-// The one end of kept turns recorded in `ended`: its conversation, and its runs in id order.
-pub(super) fn ended_kept_turns(
-    ended: &Mutex<Vec<EndKeptTurnsParams>>,
-) -> (String, Vec<KeptRunTurns>) {
-    let ended = lock(ended);
-    let [params] = ended.as_slice() else {
-        panic!("the kept turns were ended once: {ended:?}");
-    };
-    let mut runs = params.runs.clone();
-    runs.sort_by_key(|run| run.run_id);
-    (params.conversation.clone(), runs)
-}
-
-// A run's one kept turn, `turn_id`, ended for its own stop where `is_for_stop`.
-pub(super) fn kept_turn(run_id: RunId, turn_id: &str, is_for_stop: bool) -> KeptRunTurns {
-    KeptRunTurns {
-        run_id,
-        subagent_id: None,
-        turn_ids: vec![ProviderTurnId::new(turn_id.to_owned()).expect("a turn id")],
-        is_for_stop,
-    }
-}
-
-impl PassFixture {
-    // Ends the store's seeded run, so only the test's sessions hold work in progress.
-    pub(super) fn end_seeded_run(&self) {
-        self.store
-            .database
-            .reader()
-            .execute(
-                "UPDATE runs SET state = 'completed' WHERE run_id = ?1",
-                [self.store.run_id.text().as_str()],
-            )
-            .expect("the seeded run ended");
-    }
-
-    // A new session with a running run on the table's provider at `provider_index`, its
-    // conversation held by a binding of the run; answers the session, the run and the binding.
-    pub(super) async fn running_session(
-        &self,
-        provider_index: usize,
-    ) -> (SessionId, RunId, RuntimeBindingId) {
-        let session_id = self.new_session();
-        let run_id = test_run_id();
-        insert_run(&self.store.database, session_id, run_id, "running");
-        let binding_id = self.bind_resumable(run_id, provider_index).await;
-        (session_id, run_id, binding_id)
-    }
-
-    // The runs the status read lists under `session_id` as needing the person.
-    async fn halted_runs(&self, session_id: SessionId) -> Option<Vec<DaemonRecoveryHaltedRun>> {
-        self.status
-            .read(&self.store.reads)
-            .await
-            .sessions
-            .into_iter()
-            .find(|session| session.session_id == session_id)
-            .and_then(|session| session.halted_runs)
-    }
-
-    // Records the person's accepted interrupt of `run_id`, sending the waiting messages as the
-    // next turn.
-    fn record_person_interrupt(&self, run_id: RunId) {
-        self.record_intervention(run_id, "interrupt", "accepted", r#"{"pending":"nextTurn"}"#);
-    }
-
-    // Writes a running helper the provider of `lead` dispatched beneath it in `session_id`.
-    fn insert_helper(&self, session_id: SessionId, lead: RunId) -> RunId {
-        let helper = test_run_id();
-        insert_run(&self.store.database, session_id, helper, "running");
-        self.make_helper_of(helper, lead);
-        helper
-    }
-
-    // Makes the written run `helper` one the provider of `lead` dispatched beneath it.
-    fn make_helper_of(&self, helper: RunId, lead: RunId) {
-        self.store
-            .database
-            .reader()
-            .execute(
-                "UPDATE runs SET parent_run_id = ?1, reached_by = ?2 WHERE run_id = ?3",
-                params![
-                    lead.text().as_str(),
-                    <&'static str>::from(ChildRunProvenance::ProviderSubagent),
-                    helper.text().as_str()
-                ],
-            )
-            .expect("the test makes the run a helper");
-    }
-
-    // Opens `run_id`'s first turn in `session_id`, under the provider's id `provider_turn_id`
-    // where it reported one.
-    pub(super) async fn open_turn(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-        provider_turn_id: Option<&str>,
-    ) {
-        let mut payload = json!({"sessionId": session_id, "runId": run_id, "runVersion": 1,
-                                 "turnNumber": 1});
-        if let Some(provider_turn_id) = provider_turn_id {
-            payload["providerTurnId"] = json!(provider_turn_id);
-        }
-        self.append(
-            session_id,
-            json!({"type": "agent.turn.started", "payload": payload}),
-        )
-        .await;
-    }
-
-    // The recorded state of queue item `item_id`.
-    pub(super) fn queue_item_state(&self, item_id: QueueItemId) -> RecordedQueueItemState {
-        QueueItemReader::new(&self.store.database.reader())
-            .get(&item_id)
-            .expect("the test reads its message")
-            .expect("the test's message is stored")
-            .state
-    }
-
-    // The payloads of `run_id`'s `event_type` events in `session_id`, in log order.
-    pub(super) fn run_payloads(
-        &self,
-        session_id: SessionId,
-        event_type: SessionEventType,
-        run_id: RunId,
-    ) -> Vec<Value> {
-        self.payloads(&session_id, event_type)
-            .into_iter()
-            .filter(|payload| payload["runId"] == json!(run_id))
-            .collect()
-    }
-
-    // The trigger of `run_id`'s one interrupted end in `session_id`, `None` when it carries none.
-    pub(super) fn run_trigger(&self, session_id: SessionId, run_id: RunId) -> Option<String> {
-        let ends = self.run_payloads(session_id, SessionEventType::AgentRunInterrupted, run_id);
-        let [end] = ends.as_slice() else {
-            panic!("run {run_id} ended interrupted once: {ends:?}");
-        };
-        end["trigger"].as_str().map(str::to_owned)
-    }
-
-    // The runtime bindings recorded for `run_id`.
-    fn binding_count(&self, run_id: RunId) -> i64 {
-        self.store
-            .database
-            .reader()
-            .query_row(
-                "SELECT COUNT(*) FROM runtime_bindings WHERE run_id = ?1",
-                [run_id.text().as_str()],
-                |row| row.get(0),
-            )
-            .expect("the bindings read")
-    }
-}
 
 // Two sessions with a run in progress at the restart: one whose provider kept its process across
 // the restart and answers on the binding that brought it up, as a lasting service does, and one
@@ -767,4 +548,223 @@ async fn a_refused_resume_fails_its_run_and_lists_it_until_the_sessions_next_run
         .await;
 
     assert_eq!(fixture.halted_runs(session_id).await, None);
+}
+
+// A resume that went on under `binding_id`, answered from the resume's own params: every run it
+// names holds its turn as `turn_of` answers for it.
+pub(super) fn resumed_on(
+    params: &ResumeSessionParams,
+    binding_id: RuntimeBindingId,
+    turn_of: impl Fn(RunId) -> ProviderTurnAnswer,
+) -> DriverResumeResult {
+    DriverResumeResult::Resumed {
+        binding_id,
+        session_position: SafeInt::ZERO,
+        resume_handle: NonEmptyText::new(params.resume_handle.clone()).expect("a resume handle"),
+        spawned_version: spawned_build("1.0.1", "/opt/provider/bin"),
+        runs: params
+            .live_runs
+            .iter()
+            .map(|run| ResumedRunAnswer {
+                run_id: run.run_id,
+                turn: turn_of(run.run_id),
+            })
+            .collect(),
+    }
+}
+
+// Every run a resume names still holds its turn.
+pub(super) fn still_running(_run_id: RunId) -> ProviderTurnAnswer {
+    ProviderTurnAnswer::StillRunning
+}
+
+// A driver that resumes `resumes` sessions, answering from each resume's params through `answer`.
+pub(super) fn resuming_driver(
+    resumes: usize,
+    answer: impl Fn(&ResumeSessionParams) -> DriverResumeResult + Send + Sync + 'static,
+) -> MockProviderDriver {
+    let mut driver = MockProviderDriver::new();
+    driver
+        .expect_resume_session()
+        .times(resumes)
+        .returning(move |params| {
+            let answered = answer(&params);
+            async move { Ok(answered) }.boxed()
+        });
+    driver
+}
+
+// Has `driver` expect one end of the turns a restart kept, answered at once with `ending`, and
+// answers where the params it is handed are recorded.
+pub(super) fn expect_kept_turns_ended(
+    driver: &mut MockProviderDriver,
+    ending: KeptTurnsEnding,
+) -> Arc<Mutex<Vec<EndKeptTurnsParams>>> {
+    let ended: Arc<Mutex<Vec<EndKeptTurnsParams>>> = Arc::default();
+    let recorded = Arc::clone(&ended);
+    let ending = Mutex::new(Some(ending));
+    driver
+        .expect_end_kept_turns()
+        .times(1)
+        .returning(move |params| {
+            lock(&recorded).push(params);
+            let ending = lock(&ending).take().expect("the kept turns are ended once");
+            async move { Ok(ending) }.boxed()
+        });
+    ended
+}
+
+// The one end of kept turns recorded in `ended`: its conversation, and its runs in id order.
+pub(super) fn ended_kept_turns(
+    ended: &Mutex<Vec<EndKeptTurnsParams>>,
+) -> (String, Vec<KeptRunTurns>) {
+    let ended = lock(ended);
+    let [params] = ended.as_slice() else {
+        panic!("the kept turns were ended once: {ended:?}");
+    };
+    let mut runs = params.runs.clone();
+    runs.sort_by_key(|run| run.run_id);
+    (params.conversation.clone(), runs)
+}
+
+// A run's one kept turn, `turn_id`, ended for its own stop where `is_for_stop`.
+pub(super) fn kept_turn(run_id: RunId, turn_id: &str, is_for_stop: bool) -> KeptRunTurns {
+    KeptRunTurns {
+        run_id,
+        subagent_id: None,
+        turn_ids: vec![ProviderTurnId::new(turn_id.to_owned()).expect("a turn id")],
+        is_for_stop,
+    }
+}
+
+impl PassFixture {
+    // Ends the store's seeded run, so only the test's sessions hold work in progress.
+    pub(super) fn end_seeded_run(&self) {
+        self.store
+            .database
+            .reader()
+            .execute(
+                "UPDATE runs SET state = 'completed' WHERE run_id = ?1",
+                [self.store.run_id.text().as_str()],
+            )
+            .expect("the seeded run ended");
+    }
+
+    // A new session with a running run on the table's provider at `provider_index`, its
+    // conversation held by a binding of the run; answers the session, the run and the binding.
+    pub(super) async fn running_session(
+        &self,
+        provider_index: usize,
+    ) -> (SessionId, RunId, RuntimeBindingId) {
+        let session_id = self.new_session();
+        let run_id = test_run_id();
+        insert_run(&self.store.database, session_id, run_id, "running");
+        let binding_id = self.bind_resumable(run_id, provider_index).await;
+        (session_id, run_id, binding_id)
+    }
+
+    // The runs the status read lists under `session_id` as needing the person.
+    async fn halted_runs(&self, session_id: SessionId) -> Option<Vec<DaemonRecoveryHaltedRun>> {
+        self.status
+            .read(&self.store.reads)
+            .await
+            .sessions
+            .into_iter()
+            .find(|session| session.session_id == session_id)
+            .and_then(|session| session.halted_runs)
+    }
+
+    // Records the person's accepted interrupt of `run_id`, sending the waiting messages as the
+    // next turn.
+    fn record_person_interrupt(&self, run_id: RunId) {
+        self.record_intervention(run_id, "interrupt", "accepted", r#"{"pending":"nextTurn"}"#);
+    }
+
+    // Writes a running helper the provider of `lead` dispatched beneath it in `session_id`.
+    fn insert_helper(&self, session_id: SessionId, lead: RunId) -> RunId {
+        let helper = test_run_id();
+        insert_run(&self.store.database, session_id, helper, "running");
+        self.make_helper_of(helper, lead);
+        helper
+    }
+
+    // Makes the written run `helper` one the provider of `lead` dispatched beneath it.
+    fn make_helper_of(&self, helper: RunId, lead: RunId) {
+        self.store
+            .database
+            .reader()
+            .execute(
+                "UPDATE runs SET parent_run_id = ?1, reached_by = ?2 WHERE run_id = ?3",
+                params![
+                    lead.text().as_str(),
+                    <&'static str>::from(ChildRunProvenance::ProviderSubagent),
+                    helper.text().as_str()
+                ],
+            )
+            .expect("the test makes the run a helper");
+    }
+
+    // Opens `run_id`'s first turn in `session_id`, under the provider's id `provider_turn_id`
+    // where it reported one.
+    pub(super) async fn open_turn(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        provider_turn_id: Option<&str>,
+    ) {
+        let mut payload = json!({"sessionId": session_id, "runId": run_id, "runVersion": 1,
+                                 "turnNumber": 1});
+        if let Some(provider_turn_id) = provider_turn_id {
+            payload["providerTurnId"] = json!(provider_turn_id);
+        }
+        self.append(
+            session_id,
+            json!({"type": "agent.turn.started", "payload": payload}),
+        )
+        .await;
+    }
+
+    // The recorded state of queue item `item_id`.
+    pub(super) fn queue_item_state(&self, item_id: QueueItemId) -> RecordedQueueItemState {
+        QueueItemReader::new(&self.store.database.reader())
+            .get(&item_id)
+            .expect("the test reads its message")
+            .expect("the test's message is stored")
+            .state
+    }
+
+    // The payloads of `run_id`'s `event_type` events in `session_id`, in log order.
+    pub(super) fn run_payloads(
+        &self,
+        session_id: SessionId,
+        event_type: SessionEventType,
+        run_id: RunId,
+    ) -> Vec<Value> {
+        self.payloads(&session_id, event_type)
+            .into_iter()
+            .filter(|payload| payload["runId"] == json!(run_id))
+            .collect()
+    }
+
+    // The trigger of `run_id`'s one interrupted end in `session_id`, `None` when it carries none.
+    pub(super) fn run_trigger(&self, session_id: SessionId, run_id: RunId) -> Option<String> {
+        let ends = self.run_payloads(session_id, SessionEventType::AgentRunInterrupted, run_id);
+        let [end] = ends.as_slice() else {
+            panic!("run {run_id} ended interrupted once: {ends:?}");
+        };
+        end["trigger"].as_str().map(str::to_owned)
+    }
+
+    // The runtime bindings recorded for `run_id`.
+    fn binding_count(&self, run_id: RunId) -> i64 {
+        self.store
+            .database
+            .reader()
+            .query_row(
+                "SELECT COUNT(*) FROM runtime_bindings WHERE run_id = ?1",
+                [run_id.text().as_str()],
+                |row| row.get(0),
+            )
+            .expect("the bindings read")
+    }
 }

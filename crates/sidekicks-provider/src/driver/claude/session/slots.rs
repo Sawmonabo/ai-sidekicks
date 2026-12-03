@@ -57,6 +57,27 @@ pub(crate) enum ClaudeResumeSlot {
     CameUp(Arc<LiveClaudeSession>),
 }
 
+/// A bring-up's hold on its slot. Installing a live session settles it; dropped without one, it
+/// restores what was there, if the slot is still its own: a rewind's predecessor live again (or
+/// taken down the exit path when it exited meanwhile), and no entry for a create or resume.
+pub(crate) struct ClaudeSlotClaim {
+    slots: ClaudeSessionSlots,
+    session_id: SessionId,
+    settled: ClaudeSlotSettled,
+    is_installed: bool,
+}
+
+/// A close's hold on its slot. Finishing it empties the slot once the process is disposed of;
+/// dropped otherwise, it leaves the process quarantined, the only handle on a process that may
+/// still run.
+pub(crate) struct ClaudeSlotClose {
+    table: Arc<Mutex<SlotTable>>,
+    session_id: SessionId,
+    settled: ClaudeSlotSettled,
+    session: Arc<LiveClaudeSession>,
+    is_disposed: bool,
+}
+
 impl ClaudeSessionSlots {
     /// The slots, with what runs when a restored predecessor had exited.
     pub(crate) fn new(predecessor_exited: ClaudePredecessorExited) -> Self {
@@ -322,16 +343,6 @@ impl ClaudeSessionSlots {
     }
 }
 
-/// A bring-up's hold on its slot. Installing a live session settles it; dropped without one, it
-/// restores what was there, if the slot is still its own: a rewind's predecessor live again (or
-/// taken down the exit path when it exited meanwhile), and no entry for a create or resume.
-pub(crate) struct ClaudeSlotClaim {
-    slots: ClaudeSessionSlots,
-    session_id: SessionId,
-    settled: ClaudeSlotSettled,
-    is_installed: bool,
-}
-
 impl ClaudeSlotClaim {
     /// Installs the process the bring-up started as the session's live slot and answers the
     /// rewind's predecessor it replaces, which the caller then disposes of. `None` when the slot
@@ -392,17 +403,6 @@ impl Drop for ClaudeSlotClaim {
         }
         settle(&self.settled);
     }
-}
-
-/// A close's hold on its slot. Finishing it empties the slot once the process is disposed of;
-/// dropped otherwise, it leaves the process quarantined, the only handle on a process that may
-/// still run.
-pub(crate) struct ClaudeSlotClose {
-    table: Arc<Mutex<SlotTable>>,
-    session_id: SessionId,
-    settled: ClaudeSlotSettled,
-    session: Arc<LiveClaudeSession>,
-    is_disposed: bool,
 }
 
 impl ClaudeSlotClose {

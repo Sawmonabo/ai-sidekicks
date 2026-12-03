@@ -51,6 +51,15 @@ struct RequestTable {
     exit_detail: Option<String>,
 }
 
+/// One opened request: the id it is written under, and its wait for the answer. Dropped while its
+/// answer is still pending, it takes its slot back and withdraws the request.
+pub(crate) struct PendingControlRequest {
+    id: u64,
+    subtype: ClaudeControlSubtype,
+    receiver: oneshot::Receiver<ClaudeControlOutcome>,
+    requests: ClaudeControlRequests,
+}
+
 impl ClaudeControlRequests {
     /// An empty table for one process, withdrawing a request through `withdraw`.
     pub(crate) fn new(withdraw: ClaudeRequestWithdrawal) -> Self {
@@ -128,15 +137,6 @@ impl ClaudeControlRequests {
     fn retire(&self, id: u64) -> bool {
         lock(&self.table).pending.remove(&id).is_some()
     }
-}
-
-/// One opened request: the id it is written under, and its wait for the answer. Dropped while its
-/// answer is still pending, it takes its slot back and withdraws the request.
-pub(crate) struct PendingControlRequest {
-    id: u64,
-    subtype: ClaudeControlSubtype,
-    receiver: oneshot::Receiver<ClaudeControlOutcome>,
-    requests: ClaudeControlRequests,
 }
 
 impl PendingControlRequest {

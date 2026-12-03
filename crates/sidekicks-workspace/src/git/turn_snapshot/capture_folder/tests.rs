@@ -14,48 +14,6 @@ use crate::git::turn_snapshot::capture::TURN_SNAPSHOT_SUBJECT;
 use crate::git::turn_snapshot::capture_steps::SnapshotCheckout;
 use crate::git::turn_snapshot::repack::CapturePacking;
 
-// What `arguments` against the git folder `folder` printed, its line end dropped, run with
-// `environment`; `None` when git refused.
-async fn answer_in_git_folder(
-    git: &GitRunner,
-    folder: &Path,
-    arguments: &[&str],
-    environment: &[(&str, &std::ffi::OsStr)],
-) -> Option<String> {
-    let mut call = GitCall::read(
-        [git_folder_argument(folder)]
-            .into_iter()
-            .chain(arguments.iter().map(OsString::from)),
-    );
-    for (name, value) in environment {
-        call = call.with_environment(*name, *value);
-    }
-    let output = git.run(None, call).await.ok()?;
-    Some(String::from_utf8(strip_line_end(output.stdout)).expect("git answers in UTF-8"))
-}
-
-// Every file under `folder`, relative to it, sorted.
-fn files_under(folder: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut pending = vec![folder.to_path_buf()];
-    while let Some(next) = pending.pop() {
-        for entry in std::fs::read_dir(&next).expect("the folder lists") {
-            let path = entry.expect("the entry reads").path();
-            if path.is_dir() {
-                pending.push(path);
-            } else {
-                files.push(
-                    path.strip_prefix(folder)
-                        .expect("the file is under the folder")
-                        .to_path_buf(),
-                );
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
 // A snapshot written through the steps into a capture folder adds nothing to the repository's own
 // objects or refs, and a call in the repository reads it once the folder is attached. Fails when
 // a write keeps the repository's object folder, the ref goes to the repository, or the read leaves
@@ -152,4 +110,46 @@ async fn a_capture_writes_into_its_folder_and_leaves_the_repository_as_it_was() 
     )
     .await;
     assert_eq!(commit_type.as_deref(), Some("commit"));
+}
+
+// What `arguments` against the git folder `folder` printed, its line end dropped, run with
+// `environment`; `None` when git refused.
+async fn answer_in_git_folder(
+    git: &GitRunner,
+    folder: &Path,
+    arguments: &[&str],
+    environment: &[(&str, &std::ffi::OsStr)],
+) -> Option<String> {
+    let mut call = GitCall::read(
+        [git_folder_argument(folder)]
+            .into_iter()
+            .chain(arguments.iter().map(OsString::from)),
+    );
+    for (name, value) in environment {
+        call = call.with_environment(*name, *value);
+    }
+    let output = git.run(None, call).await.ok()?;
+    Some(String::from_utf8(strip_line_end(output.stdout)).expect("git answers in UTF-8"))
+}
+
+// Every file under `folder`, relative to it, sorted.
+fn files_under(folder: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).expect("the folder lists") {
+            let path = entry.expect("the entry reads").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(
+                    path.strip_prefix(folder)
+                        .expect("the file is under the folder")
+                        .to_path_buf(),
+                );
+            }
+        }
+    }
+    files.sort();
+    files
 }

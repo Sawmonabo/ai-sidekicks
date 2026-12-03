@@ -25,24 +25,6 @@ struct ClaudeActionInput {
     query: Option<Value>,
 }
 
-impl ClaudeActionInput {
-    // The members read, by their names in the input.
-    fn into_members(self) -> Map<String, Value> {
-        [
-            ("command", self.command),
-            ("file_path", self.file_path),
-            ("notebook_path", self.notebook_path),
-            ("path", self.path),
-            ("url", self.url),
-            ("pattern", self.pattern),
-            ("query", self.query),
-        ]
-        .into_iter()
-        .filter_map(|(member, value)| Some((member.to_owned(), value?)))
-        .collect()
-    }
-}
-
 /// What the call to `tool_name` with `input`, as Claude Code sent it, does; an input that does not
 /// read as an object reads as an empty one.
 pub(super) fn read_claude_tool_call_action(
@@ -60,6 +42,24 @@ pub(super) fn read_claude_tool_call_action(
         return action;
     }
     compose_ask_tool_call_action(&read_action(tool_name.as_str(), &input), tool_name)
+}
+
+impl ClaudeActionInput {
+    // The members read, by their names in the input.
+    fn into_members(self) -> Map<String, Value> {
+        [
+            ("command", self.command),
+            ("file_path", self.file_path),
+            ("notebook_path", self.notebook_path),
+            ("path", self.path),
+            ("url", self.url),
+            ("pattern", self.pattern),
+            ("query", self.query),
+        ]
+        .into_iter()
+        .filter_map(|(member, value)| Some((member.to_owned(), value?)))
+        .collect()
+    }
 }
 
 // The input member a search names its pattern or its query in.

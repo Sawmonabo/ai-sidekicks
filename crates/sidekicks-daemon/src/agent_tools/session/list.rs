@@ -33,6 +33,12 @@ use crate::orchestration::session_directory::{
     UnreadTerminalSessions,
 };
 
+// How many characters of a session's last message its line shows, so the line stays one line.
+const LAST_MESSAGE_PREVIEW_LEN: usize = 120;
+
+// The bytes of a reply's stored body decoded for its preview: four per character at most.
+const LAST_REPLY_PREVIEW_BYTES: usize = LAST_MESSAGE_PREVIEW_LEN * 4;
+
 /// The one read of the hosted sessions' list facts, its statement composed once with the
 /// condition under which a session reads as waiting on a plan's card.
 pub(crate) struct SessionLineReads {
@@ -59,12 +65,6 @@ pub(crate) struct ListedSession {
     pub(crate) line: SessionListLine,
 }
 
-// How many characters of a session's last message its line shows, so the line stays one line.
-const LAST_MESSAGE_PREVIEW_LEN: usize = 120;
-
-// The bytes of a reply's stored body decoded for its preview: four per character at most.
-const LAST_REPLY_PREVIEW_BYTES: usize = LAST_MESSAGE_PREVIEW_LEN * 4;
-
 // One hosted session's list facts as the statement reads them.
 struct HostedFacts {
     group: Option<String>,
@@ -77,6 +77,45 @@ struct HostedFacts {
     doing: Option<String>,
     // The open ask's trigger, empty for a plan's card; `None` unless the session waits.
     waiting_on: Option<String>,
+}
+
+/// `session_list` for a call `caller` makes: the sessions `arguments` narrows to, one line each,
+/// then a line for each provider whose sessions typed in a terminal could not be read, or
+/// [`EMPTY`] when none is listed but the caller's and every list was read. Fails as
+/// [`read_listed_sessions`] does.
+pub(crate) async fn list_sessions(
+    directory: &SessionDirectory,
+    line_reads: &SessionLineReads,
+    providers: &ProviderRegistry,
+    caller: &SessionId,
+    arguments: SessionListArguments,
+) -> Result<String, AgentToolError> {
+    let is_archived = arguments.archived.unwrap_or(false);
+    let group = arguments.group.map(|group| fold_name(group.as_str()));
+    let project = arguments.project.map(|project| fold_name(project.as_str()));
+    let is_named = |name: Option<&str>, wanted: Option<&str>| {
+        wanted.is_none_or(|wanted| name.is_some_and(|name| fold_name(name) == wanted))
+    };
+    let ListedSessions { sessions, unread } =
+        read_listed_sessions(directory, line_reads, providers, caller).await?;
+    let listed: Vec<ListedSession> = sessions
+        .into_iter()
+        .filter(|session| session.entry.is_archived == is_archived)
+        .filter(|session| is_named(session.group.as_deref(), group.as_deref()))
+        .filter(|session| is_named(session.entry.project.as_deref(), project.as_deref()))
+        .collect();
+    let unread_lines = unread
+        .iter()
+        .map(|unread| target_unread_reason(&unread.cause));
+    if listed.iter().all(|session| session.line.is_calling_session) && unread.is_empty() {
+        return Ok(EMPTY.to_owned());
+    }
+    let lines: Vec<String> = listed
+        .iter()
+        .map(|session| session.line.to_string())
+        .chain(unread_lines)
+        .collect();
+    Ok(lines.join("\n"))
 }
 
 impl SessionLineReads {
@@ -306,43 +345,4 @@ fn one_line(message: &str) -> String {
         Some((cut, _)) => format!("{}…", &flattened[..cut]),
         None => flattened,
     }
-}
-
-/// `session_list` for a call `caller` makes: the sessions `arguments` narrows to, one line each,
-/// then a line for each provider whose sessions typed in a terminal could not be read, or
-/// [`EMPTY`] when none is listed but the caller's and every list was read. Fails as
-/// [`read_listed_sessions`] does.
-pub(crate) async fn list_sessions(
-    directory: &SessionDirectory,
-    line_reads: &SessionLineReads,
-    providers: &ProviderRegistry,
-    caller: &SessionId,
-    arguments: SessionListArguments,
-) -> Result<String, AgentToolError> {
-    let is_archived = arguments.archived.unwrap_or(false);
-    let group = arguments.group.map(|group| fold_name(group.as_str()));
-    let project = arguments.project.map(|project| fold_name(project.as_str()));
-    let is_named = |name: Option<&str>, wanted: Option<&str>| {
-        wanted.is_none_or(|wanted| name.is_some_and(|name| fold_name(name) == wanted))
-    };
-    let ListedSessions { sessions, unread } =
-        read_listed_sessions(directory, line_reads, providers, caller).await?;
-    let listed: Vec<ListedSession> = sessions
-        .into_iter()
-        .filter(|session| session.entry.is_archived == is_archived)
-        .filter(|session| is_named(session.group.as_deref(), group.as_deref()))
-        .filter(|session| is_named(session.entry.project.as_deref(), project.as_deref()))
-        .collect();
-    let unread_lines = unread
-        .iter()
-        .map(|unread| target_unread_reason(&unread.cause));
-    if listed.iter().all(|session| session.line.is_calling_session) && unread.is_empty() {
-        return Ok(EMPTY.to_owned());
-    }
-    let lines: Vec<String> = listed
-        .iter()
-        .map(|session| session.line.to_string())
-        .chain(unread_lines)
-        .collect();
-    Ok(lines.join("\n"))
 }

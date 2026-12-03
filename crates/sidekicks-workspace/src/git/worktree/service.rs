@@ -9,8 +9,6 @@
 //! - A retirement touches nothing on disk; the sweep empties the folder later, and only a tree the
 //!   person retired loses it: a tree retired because its project was detached keeps its folder.
 
-pub mod cleanup;
-
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io;
@@ -54,6 +52,8 @@ use crate::git::worktree::rows::{
     insert_worktree_statement, read_unreleased_runs, transition_statement,
 };
 use crate::repo::errors::RepoRefusal;
+
+pub mod cleanup;
 
 /// The `worktrees` columns [`worktree_row_of`] reads, in its order, for a query naming the table
 /// `wt`.
@@ -116,6 +116,11 @@ const RUNNING_SESSION_CHECK_INDEX: usize = 1;
 const STAMP_CLEANED_SQL: &str = "UPDATE worktrees
     SET cleaned_at = @now, updated_at = @now
   WHERE id = @worktree_id AND cleaned_at IS NULL";
+
+/// The statements the worktree service prepares on a read connection: a tree's row by id, by
+/// folder and its state, the attached mount, the retired among a list, the sweep's sweepable and
+/// uncleaned retired trees, and the unreleased runs, a read the working folders share.
+pub const WORKTREE_SERVICE_STATEMENT_CAPACITY: usize = 7 + UNRELEASED_RUNS_STATEMENT_CAPACITY;
 
 /// What a retirement's write carries beyond the row's own transition.
 #[derive(Clone, Debug, Default)]
@@ -239,11 +244,6 @@ pub enum WorktreeRowsReadError {
     #[error("the worktree rows could not be read")]
     Database(#[from] rusqlite::Error),
 }
-
-/// The statements the worktree service prepares on a read connection: a tree's row by id, by
-/// folder and its state, the attached mount, the retired among a list, the sweep's sweepable and
-/// uncleaned retired trees, and the unreleased runs, a read the working folders share.
-pub const WORKTREE_SERVICE_STATEMENT_CAPACITY: usize = 7 + UNRELEASED_RUNS_STATEMENT_CAPACITY;
 
 /// Owns every `worktrees` transition and worktree-scoped git call.
 pub struct WorktreeService {

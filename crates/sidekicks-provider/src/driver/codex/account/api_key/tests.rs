@@ -17,32 +17,8 @@ use crate::runtime_binding::test_store::test_provider_account_id;
 /// A key the test pastes, long enough that no byte run of it shows by chance.
 const TEST_KEY: &str = "sk-a-key-the-test-pastes-and-never-prints";
 
-// Fails when the key's login prints the key, as a plain text field would, or does not carry it
-// under `apiKey`, where Codex reads it.
-#[test]
-fn a_key_s_login_carries_the_key_on_the_wire_and_never_prints_it() {
-    let login = CodexLoginAccountParams::ApiKey {
-        api_key: SecretString::from(TEST_KEY),
-    };
-
-    let printed = format!("{login:?}");
-    let encoded = serde_json::to_value(&login).expect("the login encodes");
-
-    assert!(!printed.contains(TEST_KEY), "the key printed: {printed}");
-    assert_eq!(encoded, json!({"type": "apiKey", "apiKey": TEST_KEY}));
-}
-
 /// The key the person pastes again in place of the one the services started on.
 const NEW_KEY: &str = "sk-the-key-the-person-pastes-again";
-
-// The folders of the account whose home `scripted`'s service runs on.
-fn folders_of(scripted: &ScriptedCodexService) -> ProviderAccountFolders {
-    let home = scripted.service.home().codex_home.clone();
-    ProviderAccountFolders {
-        configuration_folder: home.clone(),
-        credential_store_folder: home,
-    }
-}
 
 // Killed by no hand (A's service is sent no login), by the hand sent to every serving service (B's
 // is sent one), and by a stopped service started to take it (its start fails on the scripted
@@ -96,4 +72,28 @@ async fn a_resupplied_key_reaches_the_running_key_service_and_no_other() {
         on_a.script.sent.try_recv().is_err(),
         "the stopped service was sent the key"
     );
+}
+
+// Fails when the key's login prints the key, as a plain text field would, or does not carry it
+// under `apiKey`, where Codex reads it.
+#[test]
+fn a_key_s_login_carries_the_key_on_the_wire_and_never_prints_it() {
+    let login = CodexLoginAccountParams::ApiKey {
+        api_key: SecretString::from(TEST_KEY),
+    };
+
+    let printed = format!("{login:?}");
+    let encoded = serde_json::to_value(&login).expect("the login encodes");
+
+    assert!(!printed.contains(TEST_KEY), "the key printed: {printed}");
+    assert_eq!(encoded, json!({"type": "apiKey", "apiKey": TEST_KEY}));
+}
+
+// The folders of the account whose home `scripted`'s service runs on.
+fn folders_of(scripted: &ScriptedCodexService) -> ProviderAccountFolders {
+    let home = scripted.service.home().codex_home.clone();
+    ProviderAccountFolders {
+        configuration_folder: home.clone(),
+        credential_store_folder: home,
+    }
 }

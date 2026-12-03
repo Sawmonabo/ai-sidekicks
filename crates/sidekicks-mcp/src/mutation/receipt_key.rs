@@ -55,22 +55,6 @@ pub(crate) enum McpReceiptKeyError {
     Store(#[from] McpReceiptStoreError),
 }
 
-impl From<McpReceiptKeyError> for McpRefusal {
-    /// Every failure fails the mutation closed; a keychain's refusal names its cause.
-    fn from(error: McpReceiptKeyError) -> Self {
-        let cause = match &error {
-            McpReceiptKeyError::Keychain(refusal) => {
-                Some(McpBindingStoreUnavailableCause::Keychain(refusal.cause()))
-            }
-            McpReceiptKeyError::Random(_) | McpReceiptKeyError::Store(_) => None,
-        };
-        Self::BindingStoreUnavailable {
-            cause,
-            source: Some(Box::new(error)),
-        }
-    }
-}
-
 /// The receipt key and what it is kept in; see the module doc. Every read, mint and settle runs
 /// under one lock, taken before any idempotency key's lock and released once the key is read.
 pub(crate) struct McpReceiptKeys {
@@ -206,6 +190,22 @@ impl McpReceiptKeys {
             .await
             .map_err(McpReceiptStoreError::Write)?;
         Ok(())
+    }
+}
+
+impl From<McpReceiptKeyError> for McpRefusal {
+    /// Every failure fails the mutation closed; a keychain's refusal names its cause.
+    fn from(error: McpReceiptKeyError) -> Self {
+        let cause = match &error {
+            McpReceiptKeyError::Keychain(refusal) => {
+                Some(McpBindingStoreUnavailableCause::Keychain(refusal.cause()))
+            }
+            McpReceiptKeyError::Random(_) | McpReceiptKeyError::Store(_) => None,
+        };
+        Self::BindingStoreUnavailable {
+            cause,
+            source: Some(Box::new(error)),
+        }
     }
 }
 

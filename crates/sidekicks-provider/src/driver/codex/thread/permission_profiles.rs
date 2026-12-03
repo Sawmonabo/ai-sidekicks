@@ -31,6 +31,20 @@ pub(crate) struct CodexThreadPermissionProfiles {
     pending: Vec<String>,
 }
 
+/// The members of `thread/settings/updated` the check reads.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadSettingsUpdatedParams {
+    thread_id: Option<String>,
+    thread_settings: Option<ThreadSettingsMembers>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadSettingsMembers {
+    active_permission_profile: Option<Box<RawValue>>,
+}
+
 impl CodexThreadPermissionProfiles {
     /// The profiles of a thread just established: its reply ran the level's profile, checked as
     /// it came.
@@ -66,20 +80,6 @@ impl CodexThreadPermissionProfiles {
         self.confirmed = active_profile;
         None
     }
-}
-
-/// The members of `thread/settings/updated` the check reads.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ThreadSettingsUpdatedParams {
-    thread_id: Option<String>,
-    thread_settings: Option<ThreadSettingsMembers>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ThreadSettingsMembers {
-    active_permission_profile: Option<Box<RawValue>>,
 }
 
 /// Checks the profile a `thread/settings/updated` for the thread `thread_id` reports, and when the

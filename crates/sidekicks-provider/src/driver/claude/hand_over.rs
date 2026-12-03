@@ -36,6 +36,11 @@ const CLAUDE_CONTINUE_WITHOUT_ASKING: &str = "without asking the user any furthe
 /// What closes a quote around the person's last message.
 const QUOTE_CLOSERS: &[char] = &['"', '\'', '`', '\u{201D}', '\u{2019}', ' ', '\t'];
 
+/// The copy refused the template or answered it with nothing.
+#[derive(Debug, thiserror::Error)]
+#[error("The copy answered the hand-over template with nothing.")]
+struct TemplateUnanswered;
+
 impl ClaudeDriver {
     /// The session's hand-over summary: Claude Code's own `/compact` summary on a copy of its
     /// conversation, its framing taken out, or where none can be read a second copy's answer to
@@ -98,11 +103,6 @@ impl ClaudeDriver {
         ))
     }
 }
-
-/// The copy refused the template or answered it with nothing.
-#[derive(Debug, thiserror::Error)]
-#[error("The copy answered the hand-over template with nothing.")]
-struct TemplateUnanswered;
 
 /// `summary` with Claude Code's own framing taken out: its opening saying the session is being
 /// continued, its pointer to its own session file, its instruction to continue without asking the

@@ -41,82 +41,11 @@ struct ScratchAddresser {
     folder: PathBuf,
 }
 
-impl SessionInboxAddresser for ScratchAddresser {
-    fn session_inbox_address(
-        &self,
-        _session_id: &SessionId,
-        _place: Option<&Place>,
-    ) -> FilesystemPath {
-        socket_address(&self.folder.join("session.sock"))
-    }
-
-    fn daemon_inbox_address(&self, _place: Option<&Place>) -> FilesystemPath {
-        socket_address(&self.folder.join("daemon.sock"))
-    }
-}
-
-fn socket_address(path: &Path) -> FilesystemPath {
-    FilesystemPath::new(path.display().to_string()).expect("a scratch socket path is a path")
-}
-
 // Brings the session's process up on each wake, its inbox socket the one given.
 struct ProcessWaker {
     slots: ClaudeSessionSlots,
     process_socket: PathBuf,
     wakes: AtomicUsize,
-}
-
-impl SessionWaker for ProcessWaker {
-    fn wake_for_message(
-        &self,
-        session_id: SessionId,
-    ) -> BoxFuture<'_, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
-        self.wakes.fetch_add(1, Ordering::SeqCst);
-        let mut live = scripted_live_session(session_id, Arc::new(MockClaudeProcessChannel::new()));
-        live.messaging_socket = Some(self.process_socket.clone());
-        let installed =
-            self.slots
-                .claim_create(session_id)
-                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
-                .and_then(|claim| {
-                    claim.install(Arc::new(live)).map(drop).map_err(|live| {
-                        format!("session {} was taken first", live.session_id).into()
-                    })
-                });
-        async move { installed }.boxed()
-    }
-}
-
-// The next complete line any connection to `listener` writes, as JSON.
-async fn next_frame(listener: &LocalSocketListener) -> Value {
-    let connection = tokio::time::timeout(PATIENCE, listener.accept())
-        .await
-        .expect("a connection comes in time")
-        .expect("the connection is accepted");
-    let mut line = String::new();
-    tokio::time::timeout(PATIENCE, BufReader::new(connection).read_line(&mut line))
-        .await
-        .expect("a line comes in time")
-        .expect("the line reads");
-    serde_json::from_str(&line).expect("the line is JSON")
-}
-
-// Writes each of `frames` as one line, in order, on a new connection to `socket`, held open until
-// dropped.
-async fn send_frames(socket: &Path, frames: &[Value]) -> LocalSocketStream {
-    let mut connection = connect_socket(socket)
-        .await
-        .expect("the socket takes a connection");
-    let mut lines = String::new();
-    for frame in frames {
-        lines.push_str(&frame.to_string());
-        lines.push('\n');
-    }
-    connection
-        .write_all(lines.as_bytes())
-        .await
-        .expect("the frames are written");
-    connection
 }
 
 // Killed by a wake that binds the inbox again under another name (the second frame finds no
@@ -280,4 +209,75 @@ async fn the_sweep_removes_only_the_daemons_sockets_no_process_answers() {
     assert!(live.exists(), "the live process's socket stays");
     assert!(!left.exists(), "the left socket goes");
     assert!(other.exists(), "a socket the daemon did not name stays");
+}
+
+impl SessionInboxAddresser for ScratchAddresser {
+    fn session_inbox_address(
+        &self,
+        _session_id: &SessionId,
+        _place: Option<&Place>,
+    ) -> FilesystemPath {
+        socket_address(&self.folder.join("session.sock"))
+    }
+
+    fn daemon_inbox_address(&self, _place: Option<&Place>) -> FilesystemPath {
+        socket_address(&self.folder.join("daemon.sock"))
+    }
+}
+
+fn socket_address(path: &Path) -> FilesystemPath {
+    FilesystemPath::new(path.display().to_string()).expect("a scratch socket path is a path")
+}
+
+impl SessionWaker for ProcessWaker {
+    fn wake_for_message(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        let mut live = scripted_live_session(session_id, Arc::new(MockClaudeProcessChannel::new()));
+        live.messaging_socket = Some(self.process_socket.clone());
+        let installed =
+            self.slots
+                .claim_create(session_id)
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+                .and_then(|claim| {
+                    claim.install(Arc::new(live)).map(drop).map_err(|live| {
+                        format!("session {} was taken first", live.session_id).into()
+                    })
+                });
+        async move { installed }.boxed()
+    }
+}
+
+// The next complete line any connection to `listener` writes, as JSON.
+async fn next_frame(listener: &LocalSocketListener) -> Value {
+    let connection = tokio::time::timeout(PATIENCE, listener.accept())
+        .await
+        .expect("a connection comes in time")
+        .expect("the connection is accepted");
+    let mut line = String::new();
+    tokio::time::timeout(PATIENCE, BufReader::new(connection).read_line(&mut line))
+        .await
+        .expect("a line comes in time")
+        .expect("the line reads");
+    serde_json::from_str(&line).expect("the line is JSON")
+}
+
+// Writes each of `frames` as one line, in order, on a new connection to `socket`, held open until
+// dropped.
+async fn send_frames(socket: &Path, frames: &[Value]) -> LocalSocketStream {
+    let mut connection = connect_socket(socket)
+        .await
+        .expect("the socket takes a connection");
+    let mut lines = String::new();
+    for frame in frames {
+        lines.push_str(&frame.to_string());
+        lines.push('\n');
+    }
+    connection
+        .write_all(lines.as_bytes())
+        .await
+        .expect("the frames are written");
+    connection
 }

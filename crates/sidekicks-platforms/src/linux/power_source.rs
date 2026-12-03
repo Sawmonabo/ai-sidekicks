@@ -29,6 +29,23 @@ pub struct PowerSourceWatch {
     follow: JoinHandle<()>,
 }
 
+// What the system bus tells about UPower: a value of `OnBattery`, or its owner leaving or arriving.
+#[derive(Debug, PartialEq, Eq)]
+enum Reading {
+    OnBattery(bool),
+    OwnerGone,
+    OwnerBack,
+}
+
+// Why `publish_readings` returned.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadingsEnd {
+    // UPower is back on the bus, so its property must be read afresh.
+    OwnerBack,
+    // The stream ended: the bus connection is gone.
+    Closed,
+}
+
 impl PowerSourceWatch {
     /// Starts hearing the power source on the running Tokio runtime, and panics outside one. Never
     /// fails: the reading is not on AC until `UPower`'s first answer, and stays so when the system
@@ -50,23 +67,6 @@ impl Drop for PowerSourceWatch {
     fn drop(&mut self) {
         self.follow.abort();
     }
-}
-
-// What the system bus tells about UPower: a value of `OnBattery`, or its owner leaving or arriving.
-#[derive(Debug, PartialEq, Eq)]
-enum Reading {
-    OnBattery(bool),
-    OwnerGone,
-    OwnerBack,
-}
-
-// Why `publish_readings` returned.
-#[derive(Debug, PartialEq, Eq)]
-enum ReadingsEnd {
-    // UPower is back on the bus, so its property must be read afresh.
-    OwnerBack,
-    // The stream ended: the bus connection is gone.
-    Closed,
 }
 
 // Reads UPower's `OnBattery` and publishes each reading until the watch drops, reading the property

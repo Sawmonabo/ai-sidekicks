@@ -1,6 +1,3 @@
-mod live;
-mod restart;
-
 use std::sync::Arc;
 
 use serde_json::json;
@@ -22,37 +19,8 @@ use crate::client::test_server::{
 };
 use crate::sign_in::address_digest::{ServerAddressDigest, ServerAddressKey};
 
-/// A fixture whose connections reach the server `tracker` at its address.
-async fn fixture_at_address() -> Fixture {
-    let mut fixture = Fixture::new().await;
-    fixture.address_digest = Some(tracker_digest());
-    fixture
-}
-
-/// The keyed digest of another address the session's server `tracker` can be configured at.
-fn other_digest() -> ServerAddressDigest {
-    ServerAddressKey::of_test_fill(1)
-        .digest(&McpServerAddress::new("https://other.example.com/mcp").expect("an address"))
-}
-
-/// A 2025-11-25 server whose task `task-1` reads `working` at every poll.
-fn working_task_server() -> Responder {
-    task_server(|method, _| match method {
-        "tasks/get" => v1_status_reply("working"),
-        _ => method_not_found(),
-    })
-}
-
-/// The receipt of task `task-1` on the 2025-11-25 server `tracker` at its address, at `status`.
-fn address_task_receipt(status: &str, is_completed: bool) -> StoredReceipt {
-    let endpoint = McpServerEndpoint::at_address(&tracker_digest());
-    StoredReceipt {
-        status: status.to_owned(),
-        is_started: true,
-        is_completed,
-        task: ["task-1", "v1", "tracker", endpoint.as_str()].map(|column| Some(column.to_owned())),
-    }
-}
+mod live;
+mod restart;
 
 // Mutations: in `follow_across_reconnects`, return the `ConnectionClosed` end instead of waiting
 // for the replacement, keep polling the closed connection, or resume before the replacement is
@@ -248,4 +216,36 @@ async fn a_backgrounded_task_canceled_while_waiting_for_its_replacement_keeps_it
         [address_task_receipt("accepted", false)],
         "the receipt stays in flight until handed over"
     );
+}
+
+/// A fixture whose connections reach the server `tracker` at its address.
+async fn fixture_at_address() -> Fixture {
+    let mut fixture = Fixture::new().await;
+    fixture.address_digest = Some(tracker_digest());
+    fixture
+}
+
+/// The keyed digest of another address the session's server `tracker` can be configured at.
+fn other_digest() -> ServerAddressDigest {
+    ServerAddressKey::of_test_fill(1)
+        .digest(&McpServerAddress::new("https://other.example.com/mcp").expect("an address"))
+}
+
+/// A 2025-11-25 server whose task `task-1` reads `working` at every poll.
+fn working_task_server() -> Responder {
+    task_server(|method, _| match method {
+        "tasks/get" => v1_status_reply("working"),
+        _ => method_not_found(),
+    })
+}
+
+/// The receipt of task `task-1` on the 2025-11-25 server `tracker` at its address, at `status`.
+fn address_task_receipt(status: &str, is_completed: bool) -> StoredReceipt {
+    let endpoint = McpServerEndpoint::at_address(&tracker_digest());
+    StoredReceipt {
+        status: status.to_owned(),
+        is_started: true,
+        is_completed,
+        task: ["task-1", "v1", "tracker", endpoint.as_str()].map(|column| Some(column.to_owned())),
+    }
 }

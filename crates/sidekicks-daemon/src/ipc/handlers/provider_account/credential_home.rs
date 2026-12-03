@@ -22,6 +22,14 @@ use sidekicks_provider::account::sign_in::ProviderSignInError;
 
 use super::ProviderAccountMethodSources;
 
+// Every provider the daemon runs is built with its account legs, so a reset that finds none is
+// the daemon's own fault.
+#[derive(Debug, thiserror::Error)]
+#[error("the provider {} has no account legs", provider.as_str())]
+struct AccountLegsMissing {
+    provider: ProviderId,
+}
+
 /// Registers `provider.account.credentialHome.reset`: refused as the registry and the reset refuse,
 /// and `provider.account.signInInFlight` while the account has a sign-in or a switch in flight,
 /// either of which it holds off until the reset ends; a provider the daemon runs with no account
@@ -67,12 +75,4 @@ pub(super) fn register_provider_account_credential_home_reset(
             .boxed()
         },
     )
-}
-
-// Every provider the daemon runs is built with its account legs, so a reset that finds none is
-// the daemon's own fault.
-#[derive(Debug, thiserror::Error)]
-#[error("the provider {} has no account legs", provider.as_str())]
-struct AccountLegsMissing {
-    provider: ProviderId,
 }

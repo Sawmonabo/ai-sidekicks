@@ -4,9 +4,6 @@
 //! when another session asks it, Claude Code's own review as the session's own run, and the live
 //! command list.
 
-mod review;
-mod staged_review;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -82,6 +79,9 @@ use crate::port::session_rules::SessionRulePort;
 use crate::port::tool_server_route::ToolServerConversation;
 use crate::port::usage_sink::MeteredUsageOwner;
 use crate::run::delivery::{InboundDelivery, InboundOutcome, SessionScopedRow};
+
+mod review;
+mod staged_review;
 
 /// Reads a session's command list as the driver answers it now; `None` before it holds one.
 pub(crate) type ClaudeCommandListReader =

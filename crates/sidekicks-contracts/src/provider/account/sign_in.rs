@@ -137,15 +137,6 @@ impl JsonSchema for NonInteractiveToken {
     }
 }
 
-/// Writes a pasted token's text: the register request's own member serializer, so a client can
-/// send the request and nothing else can write the token.
-fn expose_for_send<S: Serializer>(
-    token: &NonInteractiveToken,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(token.0.expose_secret())
-}
-
 /// Registers an account the provider's own sign-in will name; it carries no name or token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -463,16 +454,6 @@ pub struct ProviderAccountSignInCodeSubmitRequest {
     pub code: FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
 }
 
-impl fmt::Debug for ProviderAccountSignInCodeSubmitRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ProviderAccountSignInCodeSubmitRequest")
-            .field("attempt_id", &self.attempt_id)
-            .field("code", &format_args!("{REDACTED_TEXT_MARKER}"))
-            .finish()
-    }
-}
-
 /// How a code submit ended. `notFound` covers an attempt that is not waiting for a code; it is
 /// no error, as a cancel's is not.
 #[derive(
@@ -495,6 +476,25 @@ pub enum ProviderSignInCodeSubmitStatus {
 pub struct ProviderAccountSignInCodeSubmitResponse {
     /// The outcome.
     pub status: ProviderSignInCodeSubmitStatus,
+}
+
+impl fmt::Debug for ProviderAccountSignInCodeSubmitRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderAccountSignInCodeSubmitRequest")
+            .field("attempt_id", &self.attempt_id)
+            .field("code", &format_args!("{REDACTED_TEXT_MARKER}"))
+            .finish()
+    }
+}
+
+/// Writes a pasted token's text: the register request's own member serializer, so a client can
+/// send the request and nothing else can write the token.
+fn expose_for_send<S: Serializer>(
+    token: &NonInteractiveToken,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(token.0.expose_secret())
 }
 
 /// The TypeScript module of the account sign-in.

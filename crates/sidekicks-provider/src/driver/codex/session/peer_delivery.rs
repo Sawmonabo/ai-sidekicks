@@ -69,35 +69,6 @@ pub(crate) struct CodexPeerMessages {
     sent: Mutex<HashMap<SessionId, HashSet<QueueItemId>>>,
 }
 
-impl CodexPeerMessages {
-    /// Tracks `message_id`, about to be handed to `session_id`'s conversation.
-    fn track(&self, session_id: SessionId, message_id: QueueItemId) {
-        lock(&self.sent)
-            .entry(session_id)
-            .or_default()
-            .insert(message_id);
-    }
-
-    /// Takes `message_id` out of the messages `session_id` was handed, answering whether it was
-    /// one of them; a session left with none keeps no entry.
-    pub(crate) fn settle(&self, session_id: SessionId, message_id: QueueItemId) -> bool {
-        let mut sent = lock(&self.sent);
-        let Some(handed) = sent.get_mut(&session_id) else {
-            return false;
-        };
-        let is_handed = handed.remove(&message_id);
-        if handed.is_empty() {
-            sent.remove(&session_id);
-        }
-        is_handed
-    }
-
-    // Forgets every message a closed session was handed.
-    fn forget_session(&self, session_id: SessionId) {
-        lock(&self.sent).remove(&session_id);
-    }
-}
-
 /// What the delivery acts through, all shared by every session of the driver.
 pub(crate) struct CodexPeerDeliveryDependencies {
     /// The sessions' slots, which hold each live session's queue.
@@ -156,46 +127,6 @@ struct CodexHeldMessage {
     sender_session_id: SessionId,
     sender_name: String,
     kind: SessionMessageKind,
-}
-
-impl CodexHeldMessage {
-    fn new(delivery: SessionMessageDelivery) -> Self {
-        Self {
-            message_id: delivery.message_id,
-            sender_session_id: delivery.sender_session_id,
-            sender_name: delivery.sender_name,
-            kind: delivery.kind,
-        }
-    }
-
-    // The text Codex is handed for the message landing at `moment`, with its chain.
-    fn compose(&self, moment: CodexArrivalMoment) -> CodexDaemonMessage {
-        let (text, reply_chain) = match &self.kind {
-            SessionMessageKind::Message {
-                body, hop_chain, ..
-            } => (
-                compose_codex_arrival_text(&self.sender_name, self.sender_session_id, body, moment),
-                hop_chain.clone(),
-            ),
-            SessionMessageKind::WakeUp(end) => (
-                compose_codex_wake_up_text(&self.sender_name, self.sender_session_id, end),
-                Vec::new(),
-            ),
-            SessionMessageKind::Reminder {
-                set_at,
-                due_at,
-                note,
-            } => (
-                compose_codex_reminder_text(set_at, due_at, note, moment),
-                Vec::new(),
-            ),
-        };
-        CodexDaemonMessage {
-            message_id: self.message_id,
-            content: MessageContent::new(text).expect("a framed text is never blank"),
-            reply_chain,
-        }
-    }
 }
 
 // The chain the latest chained message arrived with, and the run it landed in.
@@ -297,6 +228,22 @@ impl CodexPeerDelivery {
             std::mem::take(&mut session.messages)
         };
         self.give_back(taken);
+    }
+
+    /// Drops what is kept for a session that closed: its chain, the messages it was handed, and
+    /// the messages held for it, each of which reads not delivered.
+    pub(crate) fn forget_session(&self, session_id: SessionId) {
+        lock(&self.reply_chains).remove(&session_id);
+        self.dependencies.sent.forget_session(session_id);
+        let held = lock(&self.held)
+            .remove(&session_id)
+            .map(|session| session.messages)
+            .unwrap_or_default();
+        for message in held {
+            self.publish(SessionMessageReading::NotDelivered {
+                message_id: message.message_id.to_string(),
+            });
+        }
     }
 
     // Reads each of `messages` given back for the paused session's queue.
@@ -602,20 +549,73 @@ impl CodexPeerDelivery {
             .await
             .inspect_err(|_| put_back_reply_chain(&self.reply_chains, kept))
     }
+}
 
-    /// Drops what is kept for a session that closed: its chain, the messages it was handed, and
-    /// the messages held for it, each of which reads not delivered.
-    pub(crate) fn forget_session(&self, session_id: SessionId) {
-        lock(&self.reply_chains).remove(&session_id);
-        self.dependencies.sent.forget_session(session_id);
-        let held = lock(&self.held)
-            .remove(&session_id)
-            .map(|session| session.messages)
-            .unwrap_or_default();
-        for message in held {
-            self.publish(SessionMessageReading::NotDelivered {
-                message_id: message.message_id.to_string(),
-            });
+impl CodexPeerMessages {
+    /// Tracks `message_id`, about to be handed to `session_id`'s conversation.
+    fn track(&self, session_id: SessionId, message_id: QueueItemId) {
+        lock(&self.sent)
+            .entry(session_id)
+            .or_default()
+            .insert(message_id);
+    }
+
+    /// Takes `message_id` out of the messages `session_id` was handed, answering whether it was
+    /// one of them; a session left with none keeps no entry.
+    pub(crate) fn settle(&self, session_id: SessionId, message_id: QueueItemId) -> bool {
+        let mut sent = lock(&self.sent);
+        let Some(handed) = sent.get_mut(&session_id) else {
+            return false;
+        };
+        let is_handed = handed.remove(&message_id);
+        if handed.is_empty() {
+            sent.remove(&session_id);
+        }
+        is_handed
+    }
+
+    // Forgets every message a closed session was handed.
+    fn forget_session(&self, session_id: SessionId) {
+        lock(&self.sent).remove(&session_id);
+    }
+}
+
+impl CodexHeldMessage {
+    fn new(delivery: SessionMessageDelivery) -> Self {
+        Self {
+            message_id: delivery.message_id,
+            sender_session_id: delivery.sender_session_id,
+            sender_name: delivery.sender_name,
+            kind: delivery.kind,
+        }
+    }
+
+    // The text Codex is handed for the message landing at `moment`, with its chain.
+    fn compose(&self, moment: CodexArrivalMoment) -> CodexDaemonMessage {
+        let (text, reply_chain) = match &self.kind {
+            SessionMessageKind::Message {
+                body, hop_chain, ..
+            } => (
+                compose_codex_arrival_text(&self.sender_name, self.sender_session_id, body, moment),
+                hop_chain.clone(),
+            ),
+            SessionMessageKind::WakeUp(end) => (
+                compose_codex_wake_up_text(&self.sender_name, self.sender_session_id, end),
+                Vec::new(),
+            ),
+            SessionMessageKind::Reminder {
+                set_at,
+                due_at,
+                note,
+            } => (
+                compose_codex_reminder_text(set_at, due_at, note, moment),
+                Vec::new(),
+            ),
+        };
+        CodexDaemonMessage {
+            message_id: self.message_id,
+            content: MessageContent::new(text).expect("a framed text is never blank"),
+            reply_chain,
         }
     }
 }

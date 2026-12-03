@@ -55,16 +55,6 @@ pub(crate) enum CapabilityDetection {
     },
 }
 
-impl CapabilityDetection {
-    /// The source a reading reports for a flag decided this way.
-    pub(crate) fn source(self) -> CapabilityDetectionSource {
-        match self {
-            Self::Static { .. } => CapabilityDetectionSource::Static,
-            Self::Probed { .. } => CapabilityDetectionSource::Probed,
-        }
-    }
-}
-
 /// What one probe's reply says about its name. `Accepted` includes a handler's own typed refusal;
 /// only a refusal of the name itself reads `UnknownName`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,59 +164,6 @@ pub(crate) struct CapabilityDetectionReading {
     pub(crate) withdrawals: Vec<CapabilityWithdrawal>,
 }
 
-impl CapabilityDetectionReading {
-    /// `declared` with every flag this reading withdrew turned off. A probe never turns a flag on,
-    /// since a build must not be reported as carrying what the driver's code does not implement.
-    pub(crate) fn apply_to(&self, declared: &DriverCapabilityFlags) -> DriverCapabilityFlags {
-        DriverCapabilityFlags::from_fn(|flag| {
-            declared.is_on(flag)
-                && !self
-                    .withdrawals
-                    .iter()
-                    .any(|withdrawal| withdrawal.flag == flag)
-        })
-    }
-
-    /// Reports each flag this reading withdrew as a diagnostic of its own, apart from a failed
-    /// read: the read worked, but the build carries less than the driver declares. Reports nothing
-    /// when every flag was accepted.
-    pub(crate) fn report_withdrawals(&self) {
-        for withdrawal in &self.withdrawals {
-            let (reason, disposition_reason) = match withdrawal.reason {
-                WithdrawalReason::UnknownName => (
-                    "unknownName",
-                    "the probe channel refused the wire name itself, so this build lacks what the \
-                     flag declares; flag withdrawn",
-                ),
-                WithdrawalReason::UnrecognizedReply => (
-                    "unrecognizedReply",
-                    "the probe's reply could not be classified, and an unread reply never counts \
-                     as available; flag withdrawn",
-                ),
-            };
-            emit_driver_diagnostic(&DriverDiagnosticRecord {
-                provider: self.provider.clone(),
-                provider_account_id: None,
-                kind: DriverDiagnosticKind::CapabilityFlagWithdrawn,
-                raw_wire_type: Some(withdrawal.probe_name.to_owned()),
-                disposition_reason: disposition_reason.to_owned(),
-                details: Map::from_iter([
-                    (
-                        "flag".to_owned(),
-                        Value::from(<&str>::from(withdrawal.flag)),
-                    ),
-                    ("probeName".to_owned(), Value::from(withdrawal.probe_name)),
-                    ("disposition".to_owned(), Value::from(reason)),
-                    (
-                        "boundExecutablePath".to_owned(),
-                        Value::from(self.bound_executable_path.to_string_lossy()),
-                    ),
-                ]),
-            });
-        }
-    }
-}
-
 /// Reads which of `rules`' probed flags the build at `bound_executable_path` carries, through
 /// `exchange`: the negative control first, then each distinct name once, in flag order; with no
 /// flag probed, nothing is sent. An error when the control is answered, an exchange fails or a
@@ -330,6 +267,69 @@ pub(crate) async fn read_provider_capabilities(
         detection_source: Some(detection.detection_source),
         output_speed_levels,
     })
+}
+
+impl CapabilityDetection {
+    /// The source a reading reports for a flag decided this way.
+    pub(crate) fn source(self) -> CapabilityDetectionSource {
+        match self {
+            Self::Static { .. } => CapabilityDetectionSource::Static,
+            Self::Probed { .. } => CapabilityDetectionSource::Probed,
+        }
+    }
+}
+
+impl CapabilityDetectionReading {
+    /// `declared` with every flag this reading withdrew turned off. A probe never turns a flag on,
+    /// since a build must not be reported as carrying what the driver's code does not implement.
+    pub(crate) fn apply_to(&self, declared: &DriverCapabilityFlags) -> DriverCapabilityFlags {
+        DriverCapabilityFlags::from_fn(|flag| {
+            declared.is_on(flag)
+                && !self
+                    .withdrawals
+                    .iter()
+                    .any(|withdrawal| withdrawal.flag == flag)
+        })
+    }
+
+    /// Reports each flag this reading withdrew as a diagnostic of its own, apart from a failed
+    /// read: the read worked, but the build carries less than the driver declares. Reports nothing
+    /// when every flag was accepted.
+    pub(crate) fn report_withdrawals(&self) {
+        for withdrawal in &self.withdrawals {
+            let (reason, disposition_reason) = match withdrawal.reason {
+                WithdrawalReason::UnknownName => (
+                    "unknownName",
+                    "the probe channel refused the wire name itself, so this build lacks what the \
+                     flag declares; flag withdrawn",
+                ),
+                WithdrawalReason::UnrecognizedReply => (
+                    "unrecognizedReply",
+                    "the probe's reply could not be classified, and an unread reply never counts \
+                     as available; flag withdrawn",
+                ),
+            };
+            emit_driver_diagnostic(&DriverDiagnosticRecord {
+                provider: self.provider.clone(),
+                provider_account_id: None,
+                kind: DriverDiagnosticKind::CapabilityFlagWithdrawn,
+                raw_wire_type: Some(withdrawal.probe_name.to_owned()),
+                disposition_reason: disposition_reason.to_owned(),
+                details: Map::from_iter([
+                    (
+                        "flag".to_owned(),
+                        Value::from(<&str>::from(withdrawal.flag)),
+                    ),
+                    ("probeName".to_owned(), Value::from(withdrawal.probe_name)),
+                    ("disposition".to_owned(), Value::from(reason)),
+                    (
+                        "boundExecutablePath".to_owned(),
+                        Value::from(self.bound_executable_path.to_string_lossy()),
+                    ),
+                ]),
+            });
+        }
+    }
 }
 
 async fn dispatch_probe(

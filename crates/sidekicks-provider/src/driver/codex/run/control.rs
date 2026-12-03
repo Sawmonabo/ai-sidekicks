@@ -6,10 +6,6 @@
 //! turn at the next step's end, its run paused once that turn ended; a continue steers into a
 //! turn still running, waits for a pause on its way, or starts the paused run's next turn.
 
-pub(crate) mod record;
-#[cfg(test)]
-mod tests;
-
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -61,6 +57,8 @@ use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::run_pause::{ContinuedMessages, RunPauses};
 use crate::run::delivery::{DeliveryBinding, InboundDelivery};
 use crate::run::state_entry::{RunStateEntry, RunStateReport};
+
+pub(crate) mod record;
 
 /// What run control acts through.
 pub(crate) struct CodexRunControlDependencies {
@@ -475,22 +473,6 @@ impl CodexRunControl {
     }
 }
 
-impl CodexInterventionRuntime for CodexRunControl {
-    fn steer_run(
-        &self,
-        request: CodexSteerRunRequest,
-    ) -> BoxFuture<'_, Result<CodexSteerAcknowledgment, DriverError>> {
-        self.steer_run(request).boxed()
-    }
-
-    fn interrupt_run(
-        &self,
-        params: InterruptRunRequest,
-    ) -> BoxFuture<'_, Result<Vec<QueueItemId>, DriverError>> {
-        async move { Ok(self.interrupt_run(params.run_id).await?) }.boxed()
-    }
-}
-
 /// Interrupts `run_id`'s newest live turn on the session `inbound` reaches, for the person's and
 /// the daemon's interrupts alike: the turn is marked first, so no later steer goes into it; the
 /// steers sent before it reach Codex first; then `turn/interrupt` goes, the turn leaves its run's
@@ -593,3 +575,22 @@ pub(crate) async fn fail_codex_run(
     ))
     .await;
 }
+
+impl CodexInterventionRuntime for CodexRunControl {
+    fn steer_run(
+        &self,
+        request: CodexSteerRunRequest,
+    ) -> BoxFuture<'_, Result<CodexSteerAcknowledgment, DriverError>> {
+        self.steer_run(request).boxed()
+    }
+
+    fn interrupt_run(
+        &self,
+        params: InterruptRunRequest,
+    ) -> BoxFuture<'_, Result<Vec<QueueItemId>, DriverError>> {
+        async move { Ok(self.interrupt_run(params.run_id).await?) }.boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests;

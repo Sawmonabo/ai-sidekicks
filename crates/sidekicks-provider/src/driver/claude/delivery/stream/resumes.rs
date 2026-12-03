@@ -26,9 +26,6 @@ use crate::driver::claude::session::arrivals::ClaudeTurnAtRead;
 use crate::run::delivery::{InboundDelivery, InboundOutcome};
 use crate::thread_frame_router::{SubagentLifecycleEmission, ThreadFrameRoute};
 
-#[cfg(test)]
-mod tests;
-
 /// A session's helpers as their resumes read them: each helper's newest own run, by agent id;
 /// each `SendMessage` call read since the lead's turn opened, by call id, with the run it was read
 /// on; each resume parked for its call, by agent id; and each move a call still owes a child run,
@@ -58,26 +55,6 @@ struct ClaudeHelperRecord {
     is_interrupted: bool,
 }
 
-impl ClaudeHelperRecord {
-    // Its helper's resume beneath `carrier`, where that run can still carry a start;
-    // `continuable_run` is the session's run whose turn ended interrupted.
-    fn resume(
-        &self,
-        routes: &ClaudeRunRoutes,
-        continuable_run: Option<RunId>,
-        carrier: Option<ClaudeBoundRun>,
-        is_awaiting_call: bool,
-    ) -> ClaudeHelperResume {
-        ClaudeHelperResume {
-            carrier: carrier.filter(|carrier| can_carry(routes, continuable_run, carrier.run_id)),
-            is_awaiting_call,
-            interrupted: self
-                .is_interrupted
-                .then_some((self.run_id, self.parent.run_id)),
-        }
-    }
-}
-
 /// What a resumed helper's start reads of its helper: the run its call names, where the call is
 /// read or names the helper's newest own start, whether it waits for a call not read yet, and the
 /// helper's previous own run where it ended interrupted.
@@ -90,16 +67,6 @@ pub(super) struct ClaudeHelperResume {
     pub(super) is_awaiting_call: bool,
     /// The previous own run and the run it went beneath, where it ended interrupted.
     interrupted: Option<(RunId, RunId)>,
-}
-
-impl ClaudeHelperResume {
-    /// The helper's previous own run, where it ended interrupted beneath `carrier_run_id`, so the
-    /// resume continues it.
-    pub(super) fn interrupted_run_beneath(&self, carrier_run_id: RunId) -> Option<RunId> {
-        self.interrupted
-            .filter(|(_, parent_run_id)| *parent_run_id == carrier_run_id)
-            .map(|(run_id, _)| run_id)
-    }
 }
 
 /// A resumed helper's start parked until the call it names is read, or the helper's next frame or
@@ -228,6 +195,36 @@ impl ClaudeHelperResumes {
             .extract_if(|_, parked| parked.emission.parent_tool_call_id.as_deref() == Some(call_id))
             .next()
             .map(|(_, parked)| parked)
+    }
+}
+
+impl ClaudeHelperResume {
+    /// The helper's previous own run, where it ended interrupted beneath `carrier_run_id`, so the
+    /// resume continues it.
+    pub(super) fn interrupted_run_beneath(&self, carrier_run_id: RunId) -> Option<RunId> {
+        self.interrupted
+            .filter(|(_, parent_run_id)| *parent_run_id == carrier_run_id)
+            .map(|(run_id, _)| run_id)
+    }
+}
+
+impl ClaudeHelperRecord {
+    // Its helper's resume beneath `carrier`, where that run can still carry a start;
+    // `continuable_run` is the session's run whose turn ended interrupted.
+    fn resume(
+        &self,
+        routes: &ClaudeRunRoutes,
+        continuable_run: Option<RunId>,
+        carrier: Option<ClaudeBoundRun>,
+        is_awaiting_call: bool,
+    ) -> ClaudeHelperResume {
+        ClaudeHelperResume {
+            carrier: carrier.filter(|carrier| can_carry(routes, continuable_run, carrier.run_id)),
+            is_awaiting_call,
+            interrupted: self
+                .is_interrupted
+                .then_some((self.run_id, self.parent.run_id)),
+        }
     }
 }
 
@@ -438,3 +435,6 @@ fn can_carry(routes: &ClaudeRunRoutes, continuable_run: Option<RunId>, run_id: R
         Some(ClaudeRunRoute::Apart) | None => false,
     }
 }
+
+#[cfg(test)]
+mod tests;

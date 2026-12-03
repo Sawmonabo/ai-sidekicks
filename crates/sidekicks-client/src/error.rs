@@ -52,16 +52,6 @@ pub struct RemoteError {
     pub data: Option<JsonRpcErrorData>,
 }
 
-impl From<JsonRpcError> for RemoteError {
-    fn from(error: JsonRpcError) -> Self {
-        Self {
-            code: error.code.get(),
-            message: error.message,
-            data: error.data,
-        }
-    }
-}
-
 impl RemoteError {
     /// Whether the daemon refused with `code`.
     pub fn is_refusal(&self, code: RefusalCode) -> bool {
@@ -167,6 +157,15 @@ impl ClientError {
         Self::Unavailable {
             reason: ConnectionUnavailableReason::Unreachable,
             cause,
+        }
+    }
+}
+impl From<JsonRpcError> for RemoteError {
+    fn from(error: JsonRpcError) -> Self {
+        Self {
+            code: error.code.get(),
+            message: error.message,
+            data: error.data,
         }
     }
 }

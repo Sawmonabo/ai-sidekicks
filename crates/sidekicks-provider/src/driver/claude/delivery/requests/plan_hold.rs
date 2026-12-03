@@ -5,8 +5,6 @@
 //! plan that cannot be recorded is refused at once, and once a newer plan is recorded the held
 //! requests of the older plans its record set aside are answered to wait for the person.
 
-mod verdict;
-
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
@@ -30,6 +28,8 @@ use crate::driver::diagnostics::{
 };
 use crate::port::plan::{ProviderPlan, ProviderPlanHoldEnd, mint_plan_id};
 use crate::record_readers::read_non_empty_string;
+
+mod verdict;
 
 // The wire a plan request arrives on.
 const PLAN_REQUEST_WIRE: &str = "control_request/can_use_tool";

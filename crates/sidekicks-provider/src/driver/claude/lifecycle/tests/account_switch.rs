@@ -1,13 +1,14 @@
 //! A session's move onto another account through the switch leg: a relaunch between turns onto a
 //! store or a token account, and the hand-back after a login refusal.
 
+use std::path::Path;
+use std::sync::Arc;
+
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use std::path::Path;
-use std::sync::Arc;
 use tokio::sync::oneshot;
 
 use super::start_params;

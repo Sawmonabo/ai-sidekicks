@@ -57,41 +57,6 @@ pub struct SpawnRequest {
     pub shell_start: CommandLine,
 }
 
-impl SpawnRequest {
-    /// The frame the `shell` mode reads: both launches, each environment with one entry per name.
-    /// Fails with `InvalidInput` for an environment entry the mode could not hand on, a folder that
-    /// is not text, or a launch past the frame's bound.
-    pub(crate) fn launch_frame(&self) -> io::Result<Vec<u8>> {
-        ShellLaunch {
-            shell: shell_start(&self.shell),
-            fallback: shell_start(&self.fallback),
-        }
-        .encode()
-    }
-}
-
-// `command` as the `shell` mode starts it, each name's last value kept in its first place.
-fn shell_start(command: &ShellCommand) -> ShellStart {
-    let mut environment: Vec<(String, String)> = Vec::with_capacity(command.environment.len());
-    let mut position_of_name: HashMap<&str, usize> = HashMap::new();
-    for (name, value) in &command.environment {
-        match position_of_name.entry(name.as_str()) {
-            Entry::Occupied(position) => environment[*position.get()].1.clone_from(value),
-            Entry::Vacant(position) => {
-                position.insert(environment.len());
-                environment.push((name.clone(), value.clone()));
-            }
-        }
-    }
-    ShellStart {
-        program: command.program.clone(),
-        arguments: command.arguments.clone(),
-        raw_command_tail: command.raw_command_tail.clone(),
-        folder: command.folder.clone(),
-        environment,
-    }
-}
-
 /// The daemon's hold on one shell for its whole life: the end of its start's confirmation, which
 /// the `shell` mode reads only while it is open, the task writing its launch, and on Linux the
 /// cgroup the shell runs in, all released once the shell has ended.
@@ -104,49 +69,12 @@ pub(crate) struct ShellHold {
     _containment: ShellContainment,
 }
 
-impl Drop for ShellHold {
-    fn drop(&mut self) {
-        if let Some(launch_write) = self.launch_write.take() {
-            launch_write.abort();
-        }
-    }
-}
-
-impl ShellHold {
-    /// Starts writing `frame` to the `shell` mode from a task on `runtime`, never on the spawner
-    /// thread, so a launch larger than the socket's buffer waits for the mode's read without
-    /// holding a thread. A failed write is logged; the mode then starts nothing.
-    pub(crate) fn write_launch(&mut self, runtime: &Handle, frame: Vec<u8>) -> io::Result<()> {
-        let _entered = runtime.enter();
-        let writer = self.start_confirmation.launch_writer()?;
-        let task = runtime.spawn(async move {
-            if let Err(error) = writer.write(&frame).await {
-                tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "a shell's launch did not reach its shell mode"
-                );
-            }
-        });
-        self.launch_write = Some(task.abort_handle());
-        Ok(())
-    }
-}
-
 /// A shell's open PTY and the daemon's hold on it, released together once the shell has ended.
 pub(crate) struct OpenedPty {
     /// The shell's PTY.
     pub(crate) pty: Pty,
     /// The confirmation, the launch's writer and the shell's containment.
     pub(crate) hold: ShellHold,
-}
-
-impl OpenedPty {
-    /// Ends the shell's program and releases the PTY, `mark_exited` running once the program has
-    /// exited, then drops the hold; blocking, so it runs off the runtime's workers.
-    pub(crate) fn release(self, mark_exited: impl FnOnce()) {
-        sidekicks_platforms::release_terminal(self.pty, mark_exited);
-        drop(self.hold);
-    }
 }
 
 /// Opens the shell's PTY and starts the daemon's `shell` mode in it, in `working_directory`, then
@@ -202,4 +130,76 @@ pub(crate) fn open_pty(request: &SpawnRequest, runtime: &Handle) -> io::Result<O
             _containment: ShellContainment::new(process_id),
         },
     })
+}
+
+impl ShellHold {
+    /// Starts writing `frame` to the `shell` mode from a task on `runtime`, never on the spawner
+    /// thread, so a launch larger than the socket's buffer waits for the mode's read without
+    /// holding a thread. A failed write is logged; the mode then starts nothing.
+    pub(crate) fn write_launch(&mut self, runtime: &Handle, frame: Vec<u8>) -> io::Result<()> {
+        let _entered = runtime.enter();
+        let writer = self.start_confirmation.launch_writer()?;
+        let task = runtime.spawn(async move {
+            if let Err(error) = writer.write(&frame).await {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "a shell's launch did not reach its shell mode"
+                );
+            }
+        });
+        self.launch_write = Some(task.abort_handle());
+        Ok(())
+    }
+}
+
+impl SpawnRequest {
+    /// The frame the `shell` mode reads: both launches, each environment with one entry per name.
+    /// Fails with `InvalidInput` for an environment entry the mode could not hand on, a folder that
+    /// is not text, or a launch past the frame's bound.
+    pub(crate) fn launch_frame(&self) -> io::Result<Vec<u8>> {
+        ShellLaunch {
+            shell: shell_start(&self.shell),
+            fallback: shell_start(&self.fallback),
+        }
+        .encode()
+    }
+}
+
+impl OpenedPty {
+    /// Ends the shell's program and releases the PTY, `mark_exited` running once the program has
+    /// exited, then drops the hold; blocking, so it runs off the runtime's workers.
+    pub(crate) fn release(self, mark_exited: impl FnOnce()) {
+        sidekicks_platforms::release_terminal(self.pty, mark_exited);
+        drop(self.hold);
+    }
+}
+
+impl Drop for ShellHold {
+    fn drop(&mut self) {
+        if let Some(launch_write) = self.launch_write.take() {
+            launch_write.abort();
+        }
+    }
+}
+
+// `command` as the `shell` mode starts it, each name's last value kept in its first place.
+fn shell_start(command: &ShellCommand) -> ShellStart {
+    let mut environment: Vec<(String, String)> = Vec::with_capacity(command.environment.len());
+    let mut position_of_name: HashMap<&str, usize> = HashMap::new();
+    for (name, value) in &command.environment {
+        match position_of_name.entry(name.as_str()) {
+            Entry::Occupied(position) => environment[*position.get()].1.clone_from(value),
+            Entry::Vacant(position) => {
+                position.insert(environment.len());
+                environment.push((name.clone(), value.clone()));
+            }
+        }
+    }
+    ShellStart {
+        program: command.program.clone(),
+        arguments: command.arguments.clone(),
+        raw_command_tail: command.raw_command_tail.clone(),
+        folder: command.folder.clone(),
+        environment,
+    }
 }

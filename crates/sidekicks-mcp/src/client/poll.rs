@@ -101,90 +101,6 @@ pub(super) trait PollError: Error + 'static {
     fn poll_failure(&self) -> PollFailure;
 }
 
-impl PollError for McpRequestError {
-    fn poll_failure(&self) -> PollFailure {
-        match self {
-            Self::Service(error) => error.poll_failure(),
-            Self::Refused { code, error } => read_refusal(*code, error.clone()),
-            Self::ReplyNotKept { .. } | Self::Malformed { .. } => PollFailure::ErrorAnswer,
-        }
-    }
-}
-
-impl PollError for ServiceError {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "rmcp's errors are non-exhaustive, so every other kind is named by the wildcard"
-    )]
-    fn poll_failure(&self) -> PollFailure {
-        match self {
-            Self::TransportClosed => PollFailure::ConnectionClosed,
-            Self::McpError(error) => read_refusal(i64::from(error.code.0), error_object(error)),
-            Self::UnexpectedResponse => PollFailure::ErrorAnswer,
-            Self::TransportSend(error) => read_transport_failure(error),
-            _ => PollFailure::NoAnswer,
-        }
-    }
-}
-
-// Reads a JSON-RPC error the server answered with `code`.
-fn read_refusal(code: i64, error: Map<String, Value>) -> PollFailure {
-    if code == i64::from(ErrorCode::INVALID_PARAMS.0) {
-        PollFailure::TaskIdRejected { error }
-    } else if code == i64::from(ErrorCode::METHOD_NOT_FOUND.0)
-        || code == i64::from(ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY.0)
-    {
-        PollFailure::Permanent { error }
-    } else {
-        PollFailure::ErrorAnswer
-    }
-}
-
-// The error object rmcp read, as the server sent it.
-fn error_object(error: &ErrorData) -> Map<String, Value> {
-    serde_json::to_value(error)
-        .and_then(serde_json::from_value)
-        .expect("a JSON-RPC error writes as a JSON object")
-}
-
-// Reads a failed send from its source chain: a refused sign-in, an answer that came back as an
-// error, else no answer. rmcp's HTTP error carries our client's error without naming it as its
-// source, so the walk steps into it. A renewal that failed reads as no answer unless the server
-// refused the sign-in, which the authorizer reports as `SignInRequired`.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "rmcp's errors are non-exhaustive, so every other kind is named by the wildcard"
-)]
-fn read_transport_failure(error: &DynamicTransportError) -> PollFailure {
-    let mut cause: Option<&(dyn Error + 'static)> = Some(&*error.error);
-    while let Some(current) = cause {
-        if matches!(
-            current.downcast_ref::<SignInAuthorizationError>(),
-            Some(SignInAuthorizationError::SignInRequired)
-        ) {
-            return PollFailure::SignInRefused;
-        }
-        cause = current.source();
-        let Some(http) = current.downcast_ref::<StreamableHttpError<McpHttpError>>() else {
-            continue;
-        };
-        match http {
-            StreamableHttpError::AuthRequired(_) | StreamableHttpError::InsufficientScope(_) => {
-                return PollFailure::SignInRefused;
-            }
-            StreamableHttpError::HttpStatus(_)
-            | StreamableHttpError::UnexpectedServerResponse(_)
-            | StreamableHttpError::UnexpectedContentType(_)
-            | StreamableHttpError::Deserialize(_)
-            | StreamableHttpError::SessionExpired
-            | StreamableHttpError::ReinitializationFailed(_) => return PollFailure::ErrorAnswer,
-            StreamableHttpError::Client(client) => cause = Some(client),
-            _ => {}
-        }
-    }
-    PollFailure::NoAnswer
-}
-
 /// The time a server answered a task's polls: the time between two answered polls with no failed
 /// poll between them, so an outage never counts.
 #[derive(Clone, Copy, Default)]
@@ -193,6 +109,18 @@ pub(super) struct AnsweredClock {
     counted: Duration,
     /// When the last answered poll came back, while no failed poll followed it.
     last_answered: Option<Instant>,
+}
+
+/// A followed task's contact with its standing arm and Lost's clock, kept on the task's watch, so
+/// every writer shares them and a follow re-bound after its connection's close shows the arm the
+/// last follow held and counts from the poll it last answered. Every clone writes the same contact.
+#[derive(Clone)]
+pub(super) struct TaskContact {
+    sender: watch::Sender<McpTaskContact>,
+    /// The standing arm, which stands in for `Reached`; `Reached` while none stands.
+    standing: Arc<Mutex<McpTaskContact>>,
+    /// Lost's clock: when a poll last read the task or answered `-32602`; `None` before any did.
+    answered_at: Arc<Mutex<Option<Instant>>>,
 }
 
 impl AnsweredClock {
@@ -221,18 +149,6 @@ impl AnsweredClock {
             self.counted + (now - last_answered)
         })
     }
-}
-
-/// A followed task's contact with its standing arm and Lost's clock, kept on the task's watch, so
-/// every writer shares them and a follow re-bound after its connection's close shows the arm the
-/// last follow held and counts from the poll it last answered. Every clone writes the same contact.
-#[derive(Clone)]
-pub(super) struct TaskContact {
-    sender: watch::Sender<McpTaskContact>,
-    /// The standing arm, which stands in for `Reached`; `Reached` while none stands.
-    standing: Arc<Mutex<McpTaskContact>>,
-    /// Lost's clock: when a poll last read the task or answered `-32602`; `None` before any did.
-    answered_at: Arc<Mutex<Option<Instant>>>,
 }
 
 impl TaskContact {
@@ -297,13 +213,6 @@ impl TaskContact {
             (*state == McpTaskContact::Reached || state.is_standing()) && replace_arm(state, arm)
         });
     }
-}
-
-// Puts `arm` in `state`; true when it changed.
-fn replace_arm(state: &mut McpTaskContact, arm: McpTaskContact) -> bool {
-    let is_new = *state != arm;
-    *state = arm;
-    is_new
 }
 
 /// The wait before the next poll: the server's suggestion held between the bounds, else the
@@ -398,15 +307,6 @@ where
     }
 }
 
-// Logs a failed poll's `error`, at warn the first failure of `failure_episode` and at debug after.
-fn log_failed_poll(failure_episode: &FailureEpisode, error: &(dyn Error + 'static)) {
-    if failure_episode.is_first_failure() {
-        tracing::warn!(error, "a tool server task poll failed");
-    } else {
-        tracing::debug!(error, "a tool server task poll failed again");
-    }
-}
-
 /// The arm a standing `cause` turns into once Lost's clock reaches 300 s: a refused sign-in and
 /// error answers keep their own reason, and every other cause reads `Lost`.
 pub(super) fn cause_at_contact_lost(cause: McpTaskContact) -> McpTaskContact {
@@ -425,4 +325,104 @@ pub(super) fn cause_at_contact_lost(cause: McpTaskContact) -> McpTaskContact {
         | McpTaskContact::DidNotAskAgain { .. }
         | McpTaskContact::CancelRefused { .. } => McpTaskContact::Lost,
     }
+}
+
+// Puts `arm` in `state`; true when it changed.
+fn replace_arm(state: &mut McpTaskContact, arm: McpTaskContact) -> bool {
+    let is_new = *state != arm;
+    *state = arm;
+    is_new
+}
+
+// Logs a failed poll's `error`, at warn the first failure of `failure_episode` and at debug after.
+fn log_failed_poll(failure_episode: &FailureEpisode, error: &(dyn Error + 'static)) {
+    if failure_episode.is_first_failure() {
+        tracing::warn!(error, "a tool server task poll failed");
+    } else {
+        tracing::debug!(error, "a tool server task poll failed again");
+    }
+}
+
+impl PollError for McpRequestError {
+    fn poll_failure(&self) -> PollFailure {
+        match self {
+            Self::Service(error) => error.poll_failure(),
+            Self::Refused { code, error } => read_refusal(*code, error.clone()),
+            Self::ReplyNotKept { .. } | Self::Malformed { .. } => PollFailure::ErrorAnswer,
+        }
+    }
+}
+
+impl PollError for ServiceError {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "rmcp's errors are non-exhaustive, so every other kind is named by the wildcard"
+    )]
+    fn poll_failure(&self) -> PollFailure {
+        match self {
+            Self::TransportClosed => PollFailure::ConnectionClosed,
+            Self::McpError(error) => read_refusal(i64::from(error.code.0), error_object(error)),
+            Self::UnexpectedResponse => PollFailure::ErrorAnswer,
+            Self::TransportSend(error) => read_transport_failure(error),
+            _ => PollFailure::NoAnswer,
+        }
+    }
+}
+
+// Reads a JSON-RPC error the server answered with `code`.
+fn read_refusal(code: i64, error: Map<String, Value>) -> PollFailure {
+    if code == i64::from(ErrorCode::INVALID_PARAMS.0) {
+        PollFailure::TaskIdRejected { error }
+    } else if code == i64::from(ErrorCode::METHOD_NOT_FOUND.0)
+        || code == i64::from(ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY.0)
+    {
+        PollFailure::Permanent { error }
+    } else {
+        PollFailure::ErrorAnswer
+    }
+}
+
+// The error object rmcp read, as the server sent it.
+fn error_object(error: &ErrorData) -> Map<String, Value> {
+    serde_json::to_value(error)
+        .and_then(serde_json::from_value)
+        .expect("a JSON-RPC error writes as a JSON object")
+}
+
+// Reads a failed send from its source chain: a refused sign-in, an answer that came back as an
+// error, else no answer. rmcp's HTTP error carries our client's error without naming it as its
+// source, so the walk steps into it. A renewal that failed reads as no answer unless the server
+// refused the sign-in, which the authorizer reports as `SignInRequired`.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "rmcp's errors are non-exhaustive, so every other kind is named by the wildcard"
+)]
+fn read_transport_failure(error: &DynamicTransportError) -> PollFailure {
+    let mut cause: Option<&(dyn Error + 'static)> = Some(&*error.error);
+    while let Some(current) = cause {
+        if matches!(
+            current.downcast_ref::<SignInAuthorizationError>(),
+            Some(SignInAuthorizationError::SignInRequired)
+        ) {
+            return PollFailure::SignInRefused;
+        }
+        cause = current.source();
+        let Some(http) = current.downcast_ref::<StreamableHttpError<McpHttpError>>() else {
+            continue;
+        };
+        match http {
+            StreamableHttpError::AuthRequired(_) | StreamableHttpError::InsufficientScope(_) => {
+                return PollFailure::SignInRefused;
+            }
+            StreamableHttpError::HttpStatus(_)
+            | StreamableHttpError::UnexpectedServerResponse(_)
+            | StreamableHttpError::UnexpectedContentType(_)
+            | StreamableHttpError::Deserialize(_)
+            | StreamableHttpError::SessionExpired
+            | StreamableHttpError::ReinitializationFailed(_) => return PollFailure::ErrorAnswer,
+            StreamableHttpError::Client(client) => cause = Some(client),
+            _ => {}
+        }
+    }
+    PollFailure::NoAnswer
 }

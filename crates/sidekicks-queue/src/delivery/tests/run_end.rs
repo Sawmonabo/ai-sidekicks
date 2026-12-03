@@ -19,88 +19,6 @@ use super::{Fixture, HANDS_AT_ONCE, driver_handing, fixture, stored_item};
 use crate::delivery::run_end::stop_message_ends;
 use crate::test_items::{Form, insert_form};
 
-/// What became of a waiting item.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Ended {
-    Canceled,
-    Failed,
-}
-
-impl Ended {
-    /// The state an item that ended so reads.
-    pub(super) fn state(self) -> RecordedQueueItemState {
-        match self {
-            Self::Canceled => RecordedQueueItemState::Canceled,
-            Self::Failed => RecordedQueueItemState::NotDelivered {
-                reason: QueueItemNotDeliveredReason::Failed {},
-            },
-        }
-    }
-}
-
-/// The session's draft as the test reads it back.
-pub(super) fn held_draft(fixture: &Fixture) -> Option<String> {
-    fixture
-        .database
-        .reader()
-        .query_row(
-            "SELECT text FROM session_drafts WHERE session_id = ?1",
-            params![fixture.session_id.text().as_str()],
-            |row| row.get(0),
-        )
-        .optional()
-        .expect("the test reads the draft")
-}
-
-/// What rides with the session's draft, as the test reads it back; `None` when no row or no extras
-/// are held.
-fn held_extras(fixture: &Fixture) -> Option<Value> {
-    fixture
-        .database
-        .reader()
-        .query_row(
-            "SELECT extras FROM session_drafts WHERE session_id = ?1",
-            params![fixture.session_id.text().as_str()],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .expect("the test reads the draft")
-        .flatten()
-        .map(|extras| serde_json::from_str(&extras).expect("held extras are JSON"))
-}
-
-/// The revision of the session's draft as the test reads it back; `None` when no row is held.
-fn held_revision(fixture: &Fixture) -> Option<i64> {
-    fixture
-        .database
-        .reader()
-        .query_row(
-            "SELECT revision FROM session_drafts WHERE session_id = ?1",
-            params![fixture.session_id.text().as_str()],
-            |row| row.get(0),
-        )
-        .optional()
-        .expect("the test reads the draft")
-}
-
-/// Holds `text` with `extras` as the session's draft at revision 1, as a first save does.
-fn hold_draft(fixture: &Fixture, text: &str, extras: Option<Value>) {
-    fixture
-        .database
-        .reader()
-        .execute(
-            "INSERT INTO session_drafts (session_id, text, extras, revision, updated_at)
-             VALUES (?1, ?2, ?3, 1, ?4)",
-            params![
-                fixture.session_id.text().as_str(),
-                text,
-                extras.map(|extras| extras.to_string()),
-                WireInstant::now().as_str()
-            ],
-        )
-        .expect("the test holds a draft");
-}
-
 /// The file the held draft of the cases with extras carries.
 const HELD_FILE: &str = "01900000-0000-7000-8000-000000000001";
 
@@ -115,6 +33,12 @@ const SECOND_FILE: &str = "01900000-0000-7000-8000-000000000004";
 const FIRST_WORKSPACE: &str = "01900000-0000-7000-8000-000000000005";
 const SECOND_WORKSPACE: &str = "01900000-0000-7000-8000-000000000006";
 
+/// What became of a waiting item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ended {
+    Canceled,
+    Failed,
+}
 // Each form of a waiting message ends as the Stop's table says, committed as the run's end commits
 // its companions: every lead message is canceled into the draft whole, its words one line each, in
 // queue order, ahead of the held draft's, its file and skill pick after the held draft's, and its
@@ -316,4 +240,79 @@ async fn a_stop_returns_each_waiting_message_by_its_form(
             (expected_draft, held_revision_before + 1)
         );
     }
+}
+
+impl Ended {
+    /// The state an item that ended so reads.
+    pub(super) fn state(self) -> RecordedQueueItemState {
+        match self {
+            Self::Canceled => RecordedQueueItemState::Canceled,
+            Self::Failed => RecordedQueueItemState::NotDelivered {
+                reason: QueueItemNotDeliveredReason::Failed {},
+            },
+        }
+    }
+}
+
+/// The session's draft as the test reads it back.
+pub(super) fn held_draft(fixture: &Fixture) -> Option<String> {
+    fixture
+        .database
+        .reader()
+        .query_row(
+            "SELECT text FROM session_drafts WHERE session_id = ?1",
+            params![fixture.session_id.text().as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("the test reads the draft")
+}
+
+/// What rides with the session's draft, as the test reads it back; `None` when no row or no extras
+/// are held.
+fn held_extras(fixture: &Fixture) -> Option<Value> {
+    fixture
+        .database
+        .reader()
+        .query_row(
+            "SELECT extras FROM session_drafts WHERE session_id = ?1",
+            params![fixture.session_id.text().as_str()],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .expect("the test reads the draft")
+        .flatten()
+        .map(|extras| serde_json::from_str(&extras).expect("held extras are JSON"))
+}
+
+/// The revision of the session's draft as the test reads it back; `None` when no row is held.
+fn held_revision(fixture: &Fixture) -> Option<i64> {
+    fixture
+        .database
+        .reader()
+        .query_row(
+            "SELECT revision FROM session_drafts WHERE session_id = ?1",
+            params![fixture.session_id.text().as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("the test reads the draft")
+}
+
+/// Holds `text` with `extras` as the session's draft at revision 1, as a first save does.
+fn hold_draft(fixture: &Fixture, text: &str, extras: Option<Value>) {
+    fixture
+        .database
+        .reader()
+        .execute(
+            "INSERT INTO session_drafts (session_id, text, extras, revision, updated_at)
+             VALUES (?1, ?2, ?3, 1, ?4)",
+            params![
+                fixture.session_id.text().as_str(),
+                text,
+                extras.map(|extras| extras.to_string()),
+                WireInstant::now().as_str()
+            ],
+        )
+        .expect("the test holds a draft");
 }

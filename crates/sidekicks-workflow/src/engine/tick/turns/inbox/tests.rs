@@ -16,58 +16,6 @@ use crate::engine::waits::{PersonWaitAnswer, PersonWaitRefusal};
 use crate::runs::gate_resolution::tests::{gate_answer, with_card_answer};
 mod pause_points;
 
-/// The deadline the step of `node_id` waits until, as its row stores it.
-fn stored_deadline(harness: &Harness, node_id: &str) -> String {
-    step_column(&harness.rows, node_id, "wait_deadline_at").expect("the step's wait has a deadline")
-}
-
-/// `stored`, a stored instant, on the wall clock.
-fn wall_instant(stored: &str) -> SystemTime {
-    SystemTime::from(stored.parse::<Timestamp>().expect("a stored instant"))
-}
-
-/// The record lines of `record` naming `wait_id`.
-fn wait_lines(harness: &Harness, record: &str, wait_id: UuidTextForm) -> Vec<Map<String, Value>> {
-    harness
-        .record_lines(record)
-        .into_iter()
-        .filter(|line| line["waitId"] == json!(wait_id))
-        .collect()
-}
-
-/// The words of the outcomes answering the intent `intent`, paired by its sequence.
-fn outcomes_of(harness: &Harness, intent: &Map<String, Value>) -> Vec<Value> {
-    harness
-        .records
-        .lines()
-        .into_iter()
-        .filter(|line| {
-            line["phase"] == json!("outcome") && line["intentSequence"] == intent["sequence"]
-        })
-        .map(|line| line["record"].clone())
-        .collect()
-}
-
-/// An approval of a step of the run of `harness`, with its gate answer, whose ids end in
-/// `id_suffix`.
-fn approval(
-    harness: &Harness,
-    id_suffix: u8,
-) -> (
-    PersonWaitAnswer,
-    Option<crate::runs::gate_resolution::WorkflowGateAnswer>,
-) {
-    (
-        PersonWaitAnswer::Approval(ApprovalDecision::Approved),
-        Some(gate_answer(
-            harness.scope.run_id.text().as_str(),
-            id_suffix,
-            WorkflowGateKind::HumanApproval,
-            ApprovalDecision::Approved,
-        )),
-    )
-}
-
 /// P waits on an approval and Q on a reply, each asked once its wait is stored and each deadline
 /// armed and cleared as a record line; the first of P's answer and its deadline settles P, the
 /// other is refused, and the clock moves on to Q. Kills: the ask before the commit, and a second
@@ -267,4 +215,56 @@ async fn a_cards_answer_settles_its_step_in_one_write_at_its_instant(
     );
     let (_, _, _, completed) = harness.event("workflow.step.completed", "approve");
     assert_eq!(completed["outputItemCounts"], counts);
+}
+
+/// The deadline the step of `node_id` waits until, as its row stores it.
+fn stored_deadline(harness: &Harness, node_id: &str) -> String {
+    step_column(&harness.rows, node_id, "wait_deadline_at").expect("the step's wait has a deadline")
+}
+
+/// `stored`, a stored instant, on the wall clock.
+fn wall_instant(stored: &str) -> SystemTime {
+    SystemTime::from(stored.parse::<Timestamp>().expect("a stored instant"))
+}
+
+/// The record lines of `record` naming `wait_id`.
+fn wait_lines(harness: &Harness, record: &str, wait_id: UuidTextForm) -> Vec<Map<String, Value>> {
+    harness
+        .record_lines(record)
+        .into_iter()
+        .filter(|line| line["waitId"] == json!(wait_id))
+        .collect()
+}
+
+/// The words of the outcomes answering the intent `intent`, paired by its sequence.
+fn outcomes_of(harness: &Harness, intent: &Map<String, Value>) -> Vec<Value> {
+    harness
+        .records
+        .lines()
+        .into_iter()
+        .filter(|line| {
+            line["phase"] == json!("outcome") && line["intentSequence"] == intent["sequence"]
+        })
+        .map(|line| line["record"].clone())
+        .collect()
+}
+
+/// An approval of a step of the run of `harness`, with its gate answer, whose ids end in
+/// `id_suffix`.
+fn approval(
+    harness: &Harness,
+    id_suffix: u8,
+) -> (
+    PersonWaitAnswer,
+    Option<crate::runs::gate_resolution::WorkflowGateAnswer>,
+) {
+    (
+        PersonWaitAnswer::Approval(ApprovalDecision::Approved),
+        Some(gate_answer(
+            harness.scope.run_id.text().as_str(),
+            id_suffix,
+            WorkflowGateKind::HumanApproval,
+            ApprovalDecision::Approved,
+        )),
+    )
 }

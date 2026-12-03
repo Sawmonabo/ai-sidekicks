@@ -32,25 +32,6 @@ const CODEX_THREAD_DELETE_METHOD: &str = "thread/delete";
 /// and restarts the service.
 const CODEX_THREAD_DELETE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// What a purge restarts a service through when the service leaves a delete unanswered.
-pub(crate) trait CodexServiceRestarts: Sync {
-    /// Whether a restart of the service `service_id` is under way.
-    fn is_restarting(&self, service_id: CodexServiceId) -> bool;
-
-    /// Restarts `service` without waiting for it, joining a restart already under way.
-    fn restart(&self, service: &Arc<CodexService>);
-}
-
-impl CodexServiceRestarts for Arc<CodexServiceRecovery> {
-    fn is_restarting(&self, service_id: CodexServiceId) -> bool {
-        CodexServiceRecovery::is_restarting(self, service_id)
-    }
-
-    fn restart(&self, service: &Arc<CodexService>) {
-        self.request_restart(service, CodexServiceRestart::InPlace);
-    }
-}
-
 /// Every step of a purge that failed, each tried before the purge answered, so one refusal leaves
 /// nothing else behind.
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +43,15 @@ impl CodexServiceRestarts for Arc<CodexServiceRecovery> {
 pub(crate) struct CodexPurgeFailed {
     /// Each failure, in the order the purge met it.
     pub(crate) failures: Vec<DriverError>,
+}
+
+/// What a purge restarts a service through when the service leaves a delete unanswered.
+pub(crate) trait CodexServiceRestarts: Sync {
+    /// Whether a restart of the service `service_id` is under way.
+    fn is_restarting(&self, service_id: CodexServiceId) -> bool;
+
+    /// Restarts `service` without waiting for it, joining a restart already under way.
+    fn restart(&self, service: &Arc<CodexService>);
 }
 
 /// Deletes every conversation the session opened with `thread/delete`, newest first, on the
@@ -123,6 +113,22 @@ pub(crate) async fn purge_codex_conversations(
     }
 }
 
+impl CodexServiceRestarts for Arc<CodexServiceRecovery> {
+    fn is_restarting(&self, service_id: CodexServiceId) -> bool {
+        CodexServiceRecovery::is_restarting(self, service_id)
+    }
+
+    fn restart(&self, service: &Arc<CodexService>) {
+        self.request_restart(service, CodexServiceRestart::InPlace);
+    }
+}
+
+impl From<CodexPurgeFailed> for DriverError {
+    fn from(error: CodexPurgeFailed) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
 async fn delete_conversation(
     service: &CodexService,
     start_bound: Duration,
@@ -148,12 +154,6 @@ async fn delete_conversation(
     );
     deleted?;
     Ok(())
-}
-
-impl From<CodexPurgeFailed> for DriverError {
-    fn from(error: CodexPurgeFailed) -> Self {
-        Self::Internal(Box::new(error))
-    }
 }
 
 #[cfg(test)]

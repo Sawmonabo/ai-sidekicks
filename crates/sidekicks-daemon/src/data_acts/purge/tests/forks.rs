@@ -26,6 +26,52 @@ use super::{PurgeFixture, only_outcome, purge_fixture, state_of, store_session};
 use crate::data_acts::purge::SessionPurgeOutcome;
 use crate::data_acts::purge::rows::PurgeCaller;
 
+// A fork names its parent while the parent stands, a rebuild included, and once the parent is
+// purged the fork stays whole and names no parent, a rebuild of its row writing none back and a
+// create naming the purged parent writing none either. Killed by the purge's write leaving the
+// fork's parent column, by the rebuild's row write naming a parent that has no row, and by the
+// create's row write doing so.
+#[tokio::test]
+async fn a_purged_parents_forks_stay_whole_and_name_no_parent() {
+    let fixture = purge_fixture().await;
+    let reader = fixture.database.reader();
+    let parent = SessionId::try_from(mint_uuid_v7()).expect("a session id");
+    let fork = SessionId::try_from(mint_uuid_v7()).expect("a session id");
+    let parent_text = Some(parent.text().as_str().to_owned());
+    store_session(&reader, parent, SessionState::Archived);
+    append_fork_created(&fixture, fork, parent).await;
+    assert_eq!(parent_of(&reader, fork), parent_text, "the create names it");
+    rebuild_directory_row(&fixture, fork).await;
+    assert_eq!(parent_of(&reader, fork), parent_text, "a rebuild keeps it");
+
+    let outcome = only_outcome(fixture.purge.purge(&[parent], PurgeCaller::Retention).await);
+
+    assert!(
+        matches!(outcome, SessionPurgeOutcome::Removed),
+        "the parent is purged, got {outcome:?}"
+    );
+    assert_eq!(state_of(&reader, parent), None);
+    assert_eq!(
+        state_of(&reader, fork).as_deref(),
+        Some(<&'static str>::from(SessionState::Provisioning)),
+        "the fork stays whole"
+    );
+    assert_eq!(parent_of(&reader, fork), None, "the purge clears it");
+    rebuild_directory_row(&fixture, fork).await;
+    assert_eq!(
+        parent_of(&reader, fork),
+        None,
+        "a rebuild writes no dead parent"
+    );
+    let late_fork = SessionId::try_from(mint_uuid_v7()).expect("a session id");
+    append_fork_created(&fixture, late_fork, parent).await;
+    assert_eq!(
+        parent_of(&reader, late_fork),
+        None,
+        "a create writes no dead parent"
+    );
+}
+
 // `fork`'s `session.created`, naming `parent`, appended with the directory row its write makes.
 async fn append_fork_created(fixture: &PurgeFixture, fork: SessionId, parent: SessionId) {
     let event: SessionEvent = serde_json::from_value(json!({
@@ -100,50 +146,4 @@ fn parent_of(connection: &Connection, session_id: SessionId) -> Option<String> {
             |row| row.get(0),
         )
         .expect("the fork's row reads")
-}
-
-// A fork names its parent while the parent stands, a rebuild included, and once the parent is
-// purged the fork stays whole and names no parent, a rebuild of its row writing none back and a
-// create naming the purged parent writing none either. Killed by the purge's write leaving the
-// fork's parent column, by the rebuild's row write naming a parent that has no row, and by the
-// create's row write doing so.
-#[tokio::test]
-async fn a_purged_parents_forks_stay_whole_and_name_no_parent() {
-    let fixture = purge_fixture().await;
-    let reader = fixture.database.reader();
-    let parent = SessionId::try_from(mint_uuid_v7()).expect("a session id");
-    let fork = SessionId::try_from(mint_uuid_v7()).expect("a session id");
-    let parent_text = Some(parent.text().as_str().to_owned());
-    store_session(&reader, parent, SessionState::Archived);
-    append_fork_created(&fixture, fork, parent).await;
-    assert_eq!(parent_of(&reader, fork), parent_text, "the create names it");
-    rebuild_directory_row(&fixture, fork).await;
-    assert_eq!(parent_of(&reader, fork), parent_text, "a rebuild keeps it");
-
-    let outcome = only_outcome(fixture.purge.purge(&[parent], PurgeCaller::Retention).await);
-
-    assert!(
-        matches!(outcome, SessionPurgeOutcome::Removed),
-        "the parent is purged, got {outcome:?}"
-    );
-    assert_eq!(state_of(&reader, parent), None);
-    assert_eq!(
-        state_of(&reader, fork).as_deref(),
-        Some(<&'static str>::from(SessionState::Provisioning)),
-        "the fork stays whole"
-    );
-    assert_eq!(parent_of(&reader, fork), None, "the purge clears it");
-    rebuild_directory_row(&fixture, fork).await;
-    assert_eq!(
-        parent_of(&reader, fork),
-        None,
-        "a rebuild writes no dead parent"
-    );
-    let late_fork = SessionId::try_from(mint_uuid_v7()).expect("a session id");
-    append_fork_created(&fixture, late_fork, parent).await;
-    assert_eq!(
-        parent_of(&reader, late_fork),
-        None,
-        "a create writes no dead parent"
-    );
 }

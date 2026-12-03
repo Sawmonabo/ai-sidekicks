@@ -166,6 +166,22 @@ pub use service::supervisor::test_service::{
     start_scripted_codex_service, write_codex_service_script,
 };
 
+/// Codex takes a message the run queue hands a running turn as a steer between its steps, has no
+/// verb that takes one back, keeps nothing past its run, and marks no message as priority.
+const CODEX_MESSAGE_HANDING: MessageHanding = MessageHanding {
+    hands_at: HandMoment::AtToolBoundary,
+    can_withdraw: false,
+    kept_by_process: false,
+    reads_priority_message: false,
+};
+
+/// The session options the Codex driver declares: none.
+const CODEX_SESSION_OPTIONS: &[ProviderSessionOption] = &[];
+
+/// The service registry the next driver [`build_over_scripted_service`] builds holds.
+#[cfg(any(test, feature = "test-support"))]
+static NEXT_SCRIPTED_REGISTRY: Mutex<Option<Arc<CodexServiceRegistry>>> = Mutex::new(None);
+
 /// Builds the Codex driver over the shared services; it stores handles and does no I/O.
 pub(super) fn build(services: &DriverServices) -> Arc<dyn ProviderDriver> {
     Arc::new(CodexDriver::new(services))
@@ -198,10 +214,6 @@ pub(super) fn helper_mode_account_legs(
     Arc::new(account::helper_mode::CodexHelperModeLegs::new(services))
 }
 
-/// The service registry the next driver [`build_over_scripted_service`] builds holds.
-#[cfg(any(test, feature = "test-support"))]
-static NEXT_SCRIPTED_REGISTRY: Mutex<Option<Arc<CodexServiceRegistry>>> = Mutex::new(None);
-
 /// Holds `scripted`'s service for the next driver [`build_over_scripted_service`] builds, every
 /// account resolving to its home.
 #[cfg(any(test, feature = "test-support"))]
@@ -219,18 +231,6 @@ pub(super) fn build_over_scripted_service(services: &DriverServices) -> Arc<dyn 
         .expect("a scripted service is held before its driver is built");
     Arc::new(driver)
 }
-
-/// Codex takes a message the run queue hands a running turn as a steer between its steps, has no
-/// verb that takes one back, keeps nothing past its run, and marks no message as priority.
-const CODEX_MESSAGE_HANDING: MessageHanding = MessageHanding {
-    hands_at: HandMoment::AtToolBoundary,
-    can_withdraw: false,
-    kept_by_process: false,
-    reads_priority_message: false,
-};
-
-/// The session options the Codex driver declares: none.
-const CODEX_SESSION_OPTIONS: &[ProviderSessionOption] = &[];
 
 impl ProviderDriver for CodexDriver {
     fn create_session(

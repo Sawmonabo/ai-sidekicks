@@ -27,32 +27,10 @@ use crate::driver::schema::schema_parts;
 use crate::driver::test_registry::NothingServed;
 use crate::runtime_binding::test_store::test_provider_account_id;
 
-/// Codex's refusal of a limits read.
-fn refused_limits_read() -> (&'static str, Value) {
-    (
-        "account/rateLimits/read",
-        json!({"error": {"code": -32603, "message": "the usage read was refused"}}),
-    )
-}
-
-/// Codex's refusal of a limits read the usage server answered by refusing the sign-in, worded as
-/// Codex words it.
-fn sign_in_refused_limits_read() -> (&'static str, Value) {
-    (
-        "account/rateLimits/read",
-        json!({"error": {"code": -32603, "message": "failed to fetch codex rate limits: GET \
-            https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized; \
-            content-type=application/json; body={}"}}),
-    )
-}
-
-/// The home's account read finding an account signed in.
-fn signed_in_account_read() -> (&'static str, Value) {
-    (
-        "account/read",
-        json!({"result": {"account": {"type": "chatgpt"}}}),
-    )
-}
+/// An access token expiry long past.
+const EXPIRED: i64 = 1_700_000_000;
+/// An access token expiry long ahead.
+const UNEXPIRED: i64 = 4_000_000_000;
 
 /// A registered Codex account whose home's own service the test scripts, and the legs over a
 /// driver registry holding that service, every account resolving to another home, as the one the
@@ -161,31 +139,6 @@ impl Fixture {
     }
 }
 
-// `auth.json` written into `codex_home` as Codex's `file` store writes it, its access token a
-// made-up JWT whose payload claims only `exp`.
-fn write_auth_file(codex_home: &std::path::Path, last_refresh: &str, access_token_expiry: i64) {
-    let payload = URL_SAFE_NO_PAD.encode(json!({"exp": access_token_expiry}).to_string());
-    let auth_file = json!({
-        "auth_mode": "chatgpt",
-        "OPENAI_API_KEY": null,
-        "tokens": {
-            "id_token": "e30.e30.c2ln",
-            "access_token": format!("e30.{payload}.c2ln"),
-            "refresh_token": "made-up",
-            "account_id": "made-up",
-        },
-        "last_refresh": last_refresh,
-    });
-    std::fs::create_dir_all(codex_home).expect("the home is made");
-    std::fs::write(codex_home.join("auth.json"), auth_file.to_string())
-        .expect("the auth file is written");
-}
-
-/// An access token expiry long past.
-const EXPIRED: i64 = 1_700_000_000;
-/// An access token expiry long ahead.
-const UNEXPIRED: i64 = 4_000_000_000;
-
 // Killed by the count never reaching two, by an unexpired token counting, by the before-and-after
 // comparison skipped, by a file rewritten during the read not clearing the count, and by a read
 // the usage server never answered, as with no network, counting a dead renewal.
@@ -226,4 +179,50 @@ async fn a_renewal_that_leaves_auth_json_unchanged_twice_reads_as_a_lost_sign_in
         (first, observed_second),
         (ProviderObservation::RefusedInBand, second)
     );
+}
+
+// `auth.json` written into `codex_home` as Codex's `file` store writes it, its access token a
+// made-up JWT whose payload claims only `exp`.
+fn write_auth_file(codex_home: &std::path::Path, last_refresh: &str, access_token_expiry: i64) {
+    let payload = URL_SAFE_NO_PAD.encode(json!({"exp": access_token_expiry}).to_string());
+    let auth_file = json!({
+        "auth_mode": "chatgpt",
+        "OPENAI_API_KEY": null,
+        "tokens": {
+            "id_token": "e30.e30.c2ln",
+            "access_token": format!("e30.{payload}.c2ln"),
+            "refresh_token": "made-up",
+            "account_id": "made-up",
+        },
+        "last_refresh": last_refresh,
+    });
+    std::fs::create_dir_all(codex_home).expect("the home is made");
+    std::fs::write(codex_home.join("auth.json"), auth_file.to_string())
+        .expect("the auth file is written");
+}
+/// Codex's refusal of a limits read.
+fn refused_limits_read() -> (&'static str, Value) {
+    (
+        "account/rateLimits/read",
+        json!({"error": {"code": -32603, "message": "the usage read was refused"}}),
+    )
+}
+
+/// Codex's refusal of a limits read the usage server answered by refusing the sign-in, worded as
+/// Codex words it.
+fn sign_in_refused_limits_read() -> (&'static str, Value) {
+    (
+        "account/rateLimits/read",
+        json!({"error": {"code": -32603, "message": "failed to fetch codex rate limits: GET \
+            https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized; \
+            content-type=application/json; body={}"}}),
+    )
+}
+
+/// The home's account read finding an account signed in.
+fn signed_in_account_read() -> (&'static str, Value) {
+    (
+        "account/read",
+        json!({"result": {"account": {"type": "chatgpt"}}}),
+    )
 }

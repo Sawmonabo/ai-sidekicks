@@ -1,3 +1,5 @@
+use serde_json::{Value, json};
+
 use crate::driver::claude::session::scripted::held_calls::init;
 use crate::driver::claude::session::scripted::{
     SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, settle,
@@ -6,7 +8,6 @@ use crate::driver::diagnostics::RecordedEvents;
 use crate::port::run_host::test_host::EngineCall;
 use crate::run::state_entry::RunStateEntry;
 use crate::run::turn_end::TurnOutcome;
-use serde_json::{Value, json};
 
 mod exit;
 mod file_tool_writes;

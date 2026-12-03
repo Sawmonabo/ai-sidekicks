@@ -13,6 +13,32 @@ use super::CodexService;
 use super::transition::CodexServiceAvailability;
 use crate::driver::codex::terminal_session::TERMINAL_RECONNECT_WINDOW;
 
+/// Where a service a wait follows has come to rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexServiceRest {
+    /// It runs and its connection is open.
+    Up,
+    /// It was shut down with the daemon, which may keep it running for the next start.
+    ShutDown,
+    /// It is down and nothing brings it back by itself: stopped, its ordinary start failed, or its
+    /// restarts are spent in a crash loop.
+    Down,
+    /// It is a service the daemon only joined, reported answering nothing since the watch last
+    /// read it: up with a request unanswered, or redialed on a socket that listens and does not
+    /// answer. Carries the report count read.
+    Unanswered(u64),
+}
+
+/// One wait's watch on a service's availability and its reports of answering nothing, held across
+/// the wait's reads; each wait on it panics where the service was dropped, which the caller
+/// holding the service rules out.
+pub(crate) struct CodexAvailabilityWatch {
+    availability: watch::Receiver<CodexServiceAvailability>,
+    unanswered: watch::Receiver<u64>,
+    // The count of reports this watch last answered for.
+    unanswered_read: u64,
+}
+
 impl CodexService {
     /// Publishes where the service stands to every caller waiting on it, keeping since when it has
     /// been anything but up. A service back after an outage past the terminal's reconnect window
@@ -80,32 +106,6 @@ impl CodexService {
             unanswered_read,
         }
     }
-}
-
-/// Where a service a wait follows has come to rest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CodexServiceRest {
-    /// It runs and its connection is open.
-    Up,
-    /// It was shut down with the daemon, which may keep it running for the next start.
-    ShutDown,
-    /// It is down and nothing brings it back by itself: stopped, its ordinary start failed, or its
-    /// restarts are spent in a crash loop.
-    Down,
-    /// It is a service the daemon only joined, reported answering nothing since the watch last
-    /// read it: up with a request unanswered, or redialed on a socket that listens and does not
-    /// answer. Carries the report count read.
-    Unanswered(u64),
-}
-
-/// One wait's watch on a service's availability and its reports of answering nothing, held across
-/// the wait's reads; each wait on it panics where the service was dropped, which the caller
-/// holding the service rules out.
-pub(crate) struct CodexAvailabilityWatch {
-    availability: watch::Receiver<CodexServiceAvailability>,
-    unanswered: watch::Receiver<u64>,
-    // The count of reports this watch last answered for.
-    unanswered_read: u64,
 }
 
 impl CodexAvailabilityWatch {

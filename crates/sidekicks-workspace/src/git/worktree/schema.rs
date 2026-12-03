@@ -14,12 +14,6 @@ use strum::VariantArray;
 /// contexts and each run's execution context, in foreign-key order.
 pub(crate) static WORKTREE_SCHEMA_SQL: LazyLock<String> = LazyLock::new(worktree_schema_sql);
 
-/// The workspace's list and the worktree part.
-pub fn schema_parts() -> SchemaParts {
-    crate::schema::schema_parts()
-        .with_part(SchemaPart::new("worktree", WORKTREE_SCHEMA_SQL.as_str()))
-}
-
 /// The worktree states that release their branch, as a SQL list: a tree in any other state is live
 /// and holds its branch. The partial unique index and every live-tree read take this one text, so
 /// SQLite can use the index for them.
@@ -32,6 +26,12 @@ pub(crate) static BRANCH_RELEASING_STATE_LIST: LazyLock<String> = LazyLock::new(
             .map(<&'static str>::from),
     )
 });
+
+/// The workspace's list and the worktree part.
+pub fn schema_parts() -> SchemaParts {
+    crate::schema::schema_parts()
+        .with_part(SchemaPart::new("worktree", WORKTREE_SCHEMA_SQL.as_str()))
+}
 
 // Git's own rule: a checkout on disk holds its branch, so a tree in any state but these two keeps
 // another from being made on it.

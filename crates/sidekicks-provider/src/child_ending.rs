@@ -14,6 +14,14 @@ use tokio::time::{Instant, Sleep, timeout_at};
 /// Dropped, its owner kills the child.
 pub(crate) struct ChildEnds(watch::Sender<Option<ChildEnd>>);
 
+/// The end asked of one child so far, with the kill a stop arms once its grace passes.
+pub(crate) struct ChildEnding {
+    grace: Duration,
+    kill_due: Pin<Box<Sleep>>,
+    is_kill_armed: bool,
+    asked: Option<ChildEnd>,
+}
+
 impl ChildEnds {
     /// Nothing asked yet, with the receiver the child's owner reads each end from.
     pub(crate) fn new() -> (Self, watch::Receiver<Option<ChildEnd>>) {
@@ -48,14 +56,6 @@ impl ChildEnds {
         }
         exit
     }
-}
-
-/// The end asked of one child so far, with the kill a stop arms once its grace passes.
-pub(crate) struct ChildEnding {
-    grace: Duration,
-    kill_due: Pin<Box<Sleep>>,
-    is_kill_armed: bool,
-    asked: Option<ChildEnd>,
 }
 
 impl ChildEnding {

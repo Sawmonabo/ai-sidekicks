@@ -26,13 +26,6 @@
 //!   health re-probe's pass of the new mount sends it, so a send that fails or that a stop cuts
 //!   off is sent by a later pass.
 
-pub mod moved_captures;
-mod moved_folder;
-mod moved_workspace;
-#[cfg(test)]
-mod tests;
-mod write;
-
 use std::collections::HashSet;
 use std::error::Error;
 use std::io;
@@ -87,6 +80,11 @@ use crate::repo::mount::service::new_repo_mount_id;
 use crate::repo::root_resolver::RepoRootResolver;
 use crate::service::{AttachedMount, WorkspaceService, WorkspaceServiceError, root_mismatch};
 use crate::trust_envelope::components_equal;
+
+pub mod moved_captures;
+mod moved_folder;
+mod moved_workspace;
+mod write;
 
 /// The statements the re-attach's reads keep prepared on each read connection: the running run,
 /// the holder of the repository, the mount's live trees, a move's recorded first commit and
@@ -200,44 +198,6 @@ pub enum RepoMountReattachError {
     },
 }
 
-impl From<RepoRefusal> for RepoMountReattachError {
-    fn from(refusal: RepoRefusal) -> Self {
-        Self::Refused(refusal.into())
-    }
-}
-
-impl From<WorkspaceServiceError> for RepoMountReattachError {
-    fn from(error: WorkspaceServiceError) -> Self {
-        match error {
-            WorkspaceServiceError::Refused(refusal) => Self::Refused(refusal),
-            fault @ (WorkspaceServiceError::Invariant(_)
-            | WorkspaceServiceError::Read(_)
-            | WorkspaceServiceError::Row(_)
-            | WorkspaceServiceError::HealthProjection(_)
-            | WorkspaceServiceError::Append(_)
-            | WorkspaceServiceError::Folder(_)) => Self::Workspace(fault),
-        }
-    }
-}
-
-impl From<RepoMountReattachError> for HandlerError {
-    /// A refusal is answered with its code; every other failure, follow-ups a committed re-attach
-    /// did not finish among them, is a fault, since no wire code names those.
-    fn from(error: RepoMountReattachError) -> Self {
-        match error {
-            RepoMountReattachError::Refused(refusal) => Self::Refused(refusal),
-            fault @ (RepoMountReattachError::Workspace(_)
-            | RepoMountReattachError::Read(_)
-            | RepoMountReattachError::Row(_)
-            | RepoMountReattachError::Write(_)
-            | RepoMountReattachError::HealthProjection(_)
-            | RepoMountReattachError::Folder(_)
-            | RepoMountReattachError::Holder(_)
-            | RepoMountReattachError::FollowUpIncomplete { .. }) => Self::Internal(Box::new(fault)),
-        }
-    }
-}
-
 /// What the re-attach runs with; `W` is the worktree setup card's file watch.
 pub struct RepoMountReattachServiceDeps<W = RecommendedWatcher> {
     /// The writer the re-attach's one write goes through.
@@ -267,6 +227,16 @@ pub struct RepoMountReattachServiceDeps<W = RecommendedWatcher> {
     pub attach_notice: Arc<ProjectAttachNotice>,
     /// The mounts' health re-probe, whose pass of the new mount sends its first verdict.
     pub health: Arc<RepoMountHealthReprobe>,
+}
+
+// Where a re-attach's new mount goes: the old root for a re-attach in place, the picked one for a
+// move, with the repository's anchor and first commit there and the workspace paths that follow.
+struct ReattachTarget {
+    local_path: PathBuf,
+    canonical_root: PathBuf,
+    common_folder: PathBuf,
+    root_commit: Option<String>,
+    rebased_workspaces: Vec<RebasedWorkspace>,
 }
 
 /// Re-attaches a mount whose folder holds another repository now, or moves a lost one to a picked
@@ -721,14 +691,42 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
     }
 }
 
-// Where a re-attach's new mount goes: the old root for a re-attach in place, the picked one for a
-// move, with the repository's anchor and first commit there and the workspace paths that follow.
-struct ReattachTarget {
-    local_path: PathBuf,
-    canonical_root: PathBuf,
-    common_folder: PathBuf,
-    root_commit: Option<String>,
-    rebased_workspaces: Vec<RebasedWorkspace>,
+impl From<RepoRefusal> for RepoMountReattachError {
+    fn from(refusal: RepoRefusal) -> Self {
+        Self::Refused(refusal.into())
+    }
+}
+
+impl From<WorkspaceServiceError> for RepoMountReattachError {
+    fn from(error: WorkspaceServiceError) -> Self {
+        match error {
+            WorkspaceServiceError::Refused(refusal) => Self::Refused(refusal),
+            fault @ (WorkspaceServiceError::Invariant(_)
+            | WorkspaceServiceError::Read(_)
+            | WorkspaceServiceError::Row(_)
+            | WorkspaceServiceError::HealthProjection(_)
+            | WorkspaceServiceError::Append(_)
+            | WorkspaceServiceError::Folder(_)) => Self::Workspace(fault),
+        }
+    }
+}
+
+impl From<RepoMountReattachError> for HandlerError {
+    /// A refusal is answered with its code; every other failure, follow-ups a committed re-attach
+    /// did not finish among them, is a fault, since no wire code names those.
+    fn from(error: RepoMountReattachError) -> Self {
+        match error {
+            RepoMountReattachError::Refused(refusal) => Self::Refused(refusal),
+            fault @ (RepoMountReattachError::Workspace(_)
+            | RepoMountReattachError::Read(_)
+            | RepoMountReattachError::Row(_)
+            | RepoMountReattachError::Write(_)
+            | RepoMountReattachError::HealthProjection(_)
+            | RepoMountReattachError::Folder(_)
+            | RepoMountReattachError::Holder(_)
+            | RepoMountReattachError::FollowUpIncomplete { .. }) => Self::Internal(Box::new(fault)),
+        }
+    }
 }
 
 fn read_live_worktrees(
@@ -772,3 +770,6 @@ fn read_identity_holder(
         )
         .optional()?)
 }
+
+#[cfg(test)]
+mod tests;

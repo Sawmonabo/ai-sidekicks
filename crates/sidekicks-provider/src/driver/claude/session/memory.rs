@@ -15,17 +15,6 @@ pub(crate) const CLAUDE_AUTO_MEMORY_SETTING: &str = "autoMemoryEnabled";
 /// where it switches off (`0`, `false`, `no`, `off`), over every settings file.
 pub(crate) const CLAUDE_AUTO_MEMORY_VARIABLE: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
 
-/// The value one process runs with: the variable it was spawned with where it turns auto memory
-/// off or on, since it wins over every file, else `effective`, the value its settings resolve to.
-pub(crate) fn read_claude_process_auto_memory(
-    spawn_environment: &[(String, String)],
-    effective: Option<bool>,
-) -> Option<bool> {
-    claude_text_variable(spawn_environment, CLAUDE_AUTO_MEMORY_VARIABLE)
-        .and_then(read_auto_memory_variable)
-        .or(effective)
-}
-
 /// What a session's `Auto memory` value is read from, each `None` where it holds no value.
 #[expect(
     dead_code,
@@ -44,6 +33,17 @@ pub(crate) struct ClaudeAutoMemorySources<'a> {
     pub(crate) variable: Option<&'a str>,
     /// The tier and value of the first settings file that sets `autoMemoryEnabled` to a boolean.
     pub(crate) setting: Option<(ClaudeSettingsSource, bool)>,
+}
+
+/// The value one process runs with: the variable it was spawned with where it turns auto memory
+/// off or on, since it wins over every file, else `effective`, the value its settings resolve to.
+pub(crate) fn read_claude_process_auto_memory(
+    spawn_environment: &[(String, String)],
+    effective: Option<bool>,
+) -> Option<bool> {
+    claude_text_variable(spawn_environment, CLAUDE_AUTO_MEMORY_VARIABLE)
+        .and_then(read_auto_memory_variable)
+        .or(effective)
 }
 
 /// The session's `Auto memory` switch: the first source holding a value decides it, in the order

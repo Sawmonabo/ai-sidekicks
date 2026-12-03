@@ -6,8 +6,6 @@
 //! every other request (tool asks, dialogs, the question hook, a reviewer's block) goes on to the
 //! event side, which answers it or leaves it pending at the provider.
 
-pub(crate) mod helper_calls;
-
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -48,6 +46,19 @@ use crate::driver::error_causes::UNSPECIFIED_PROVIDER_FAILURE_DETAIL;
 use crate::lenient_json::{lenient_object, read_lenient};
 use crate::port::edit_checkpoint::{EditCheckpoint, EditCheckpointRequest};
 use crate::process_identity::ProviderProcessIdentity;
+
+pub(crate) mod helper_calls;
+
+/// The reason the background-work hook gives a background shell call that sets no time limit.
+pub(crate) const UNTIMED_BACKGROUND_REASON: &str = "Not started: a command run with \
+    run_in_background and no timeout is stopped after 30 minutes. Call Bash again with `timeout` \
+    set to how long you expect it to run, plus a margin, in milliseconds; or, for a server, a \
+    watcher or anything meant to keep running until someone stops it, start it with shell_run \
+    instead.";
+
+// The subagent type Claude Code starts on the caller's own model and effort, whatever its call
+// names.
+const CLAUDE_FORK_SUBAGENT_TYPE: &str = "fork";
 
 /// Where one request a process sent goes.
 #[derive(Debug)]
@@ -96,8 +107,9 @@ pub(crate) enum ClaudeRequestRoute {
         /// The calling helper's id, `None` on the lead.
         agent_id: Option<String>,
     },
-    /// Answer or hold it through [`route_helper_start`](helper_calls::route_helper_start), which checks the session's posture before
-    /// the pause decides: a call of the helper tool, by the lead or a helper.
+    /// Answer or hold it through [`route_helper_start`](helper_calls::route_helper_start), which
+    /// checks the session's posture before the pause decides: a call of the helper tool, by the
+    /// lead or a helper.
     CheckHelperStart {
         /// The request's id.
         request_id: String,
@@ -107,8 +119,9 @@ pub(crate) enum ClaudeRequestRoute {
         /// with.
         helper_call: Option<ClaudeHelperCall>,
     },
-    /// Answer or hold it through [`route_message_target`](helper_calls::route_message_target), which checks the helper a message call
-    /// aims at before the pause decides: a call of the message tool that names a recipient.
+    /// Answer or hold it through [`route_message_target`](helper_calls::route_message_target),
+    /// which checks the helper a message call aims at before the pause decides: a call of the
+    /// message tool that names a recipient.
     CheckMessageTarget {
         /// The request's id.
         request_id: String,
@@ -117,9 +130,9 @@ pub(crate) enum ClaudeRequestRoute {
         /// The recipient the call names.
         to: String,
     },
-    /// Answer or hold it through [`route_helper_wake`](helper_calls::route_helper_wake), which reads whether the helper a message
-    /// call aims at has ended before the helper limit decides: a message call that names a
-    /// recipient, seen by the helper-limit hook.
+    /// Answer or hold it through [`route_helper_wake`](helper_calls::route_helper_wake), which
+    /// reads whether the helper a message call aims at has ended before the helper limit decides:
+    /// a message call that names a recipient, seen by the helper-limit hook.
     CheckHelperWake {
         /// The request's id.
         request_id: String,
@@ -264,45 +277,6 @@ pub(crate) struct ClaudeHelperCall {
     pub(crate) effort: Option<ProviderToken>,
 }
 
-// The subagent type Claude Code starts on the caller's own model and effort, whatever its call
-// names.
-const CLAUDE_FORK_SUBAGENT_TYPE: &str = "fork";
-
-// What the helper call `call_id` asks for: `None` where it names no call id, or names no ask and no
-// model or effort the contract holds. A fork runs on its caller's model and effort, so only its
-// ask is read.
-fn read_helper_call(
-    call_id: Option<String>,
-    input: Option<&HookInput>,
-    request_id: &str,
-    caller_agent_id: Option<&str>,
-) -> Option<ClaudeHelperCall> {
-    let call_id = call_id?;
-    let tool_input = input?.tool_input.as_ref()?;
-    let ask = tool_input
-        .prompt
-        .clone()
-        .and_then(|prompt| MessageContent::new(prompt).ok());
-    let token = |text: &Option<String>| text.clone().and_then(|text| ProviderToken::new(text).ok());
-    let (model_id, effort) =
-        if tool_input.subagent_type.as_deref() == Some(CLAUDE_FORK_SUBAGENT_TYPE) {
-            (None, None)
-        } else {
-            (token(&tool_input.model), token(&tool_input.effort))
-        };
-    if ask.is_none() && model_id.is_none() && effort.is_none() {
-        return None;
-    }
-    Some(ClaudeHelperCall {
-        call_id,
-        request_id: request_id.to_owned(),
-        caller_agent_id: caller_agent_id.map(str::to_owned),
-        ask,
-        model_id,
-        effort,
-    })
-}
-
 /// The parts of a shell call the background-work hook reads.
 #[derive(Debug, Default)]
 pub(crate) struct ClaudeShellCall {
@@ -322,13 +296,6 @@ impl ClaudeShellCall {
         }
     }
 }
-
-/// The reason the background-work hook gives a background shell call that sets no time limit.
-pub(crate) const UNTIMED_BACKGROUND_REASON: &str = "Not started: a command run with \
-    run_in_background and no timeout is stopped after 30 minutes. Call Bash again with `timeout` \
-    set to how long you expect it to run, plus a margin, in milliseconds; or, for a server, a \
-    watcher or anything meant to keep running until someone stops it, start it with shell_run \
-    instead.";
 
 lenient_object!(HookInput, HookToolInput, HookToolResponse);
 
@@ -658,6 +625,41 @@ pub(crate) async fn answer_released_callbacks(
             }
         }
     }
+}
+
+// What the helper call `call_id` asks for: `None` where it names no call id, or names no ask and no
+// model or effort the contract holds. A fork runs on its caller's model and effort, so only its
+// ask is read.
+fn read_helper_call(
+    call_id: Option<String>,
+    input: Option<&HookInput>,
+    request_id: &str,
+    caller_agent_id: Option<&str>,
+) -> Option<ClaudeHelperCall> {
+    let call_id = call_id?;
+    let tool_input = input?.tool_input.as_ref()?;
+    let ask = tool_input
+        .prompt
+        .clone()
+        .and_then(|prompt| MessageContent::new(prompt).ok());
+    let token = |text: &Option<String>| text.clone().and_then(|text| ProviderToken::new(text).ok());
+    let (model_id, effort) =
+        if tool_input.subagent_type.as_deref() == Some(CLAUDE_FORK_SUBAGENT_TYPE) {
+            (None, None)
+        } else {
+            (token(&tool_input.model), token(&tool_input.effort))
+        };
+    if ask.is_none() && model_id.is_none() && effort.is_none() {
+        return None;
+    }
+    Some(ClaudeHelperCall {
+        call_id,
+        request_id: request_id.to_owned(),
+        caller_agent_id: caller_agent_id.map(str::to_owned),
+        ask,
+        model_id,
+        effort,
+    })
 }
 
 // A pause's route: an answer now, or a hold, which names the helper it holds.

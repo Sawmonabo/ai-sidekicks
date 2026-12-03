@@ -7,13 +7,6 @@
 //! recorded on the run whose thread spent it and priced at its process's next lead `result` or its
 //! end.
 
-mod cut_settle;
-mod exit_settle;
-mod rest_settle;
-mod resume;
-
-pub(super) use self::exit_settle::ClaudeExitHolds;
-
 use jiff::Timestamp;
 use serde_json::value::RawValue;
 use sidekicks_contracts::event::envelope::EventOccurredAt;
@@ -45,6 +38,13 @@ use crate::driver::reorder_buffer::{ReorderBufferedEvent, ReorderPairingRole};
 use crate::port::held_tool_calls::HeldToolCall;
 use crate::port::tool_traces::is_recording_tool_traces;
 use crate::port::usage_sink::{MeteredUsage, MeteredUsageOwner};
+
+mod cut_settle;
+mod exit_settle;
+mod rest_settle;
+mod resume;
+
+pub(super) use self::exit_settle::ClaudeExitHolds;
 
 /// Why usage Claude Code reported is not recorded: no run holds the session's thread, no helper's
 /// route names a binding and the session runs on no binding now.

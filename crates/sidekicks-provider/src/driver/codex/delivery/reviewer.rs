@@ -7,10 +7,6 @@
 //! that blocked an action goes to the approval service with the review as the event Codex takes
 //! back, built as Codex's own app builds it, each review once.
 
-mod assessment;
-#[cfg(test)]
-mod tests;
-
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
@@ -30,6 +26,8 @@ use crate::driver::contract::error::read_provider_words;
 use crate::port::reviewer_denial::ProviderReviewerDenial;
 use crate::record_readers::read_non_empty_string;
 use crate::run::delivery::UnstampedRow;
+
+mod assessment;
 
 /// The sentence Codex's own app writes for a required review, which carries no words of its own.
 const CODEX_REVIEW_REQUIRED_SENTENCE: &str =
@@ -56,6 +54,16 @@ pub(crate) struct CodexReviewFlag {
     pub(crate) turn_id: Option<String>,
 }
 
+/// What a review's end leaves to write: the flag on the reviewed call, and the block handed to
+/// the approval service, or why the block's record could not be read.
+#[derive(Debug, Default)]
+pub(crate) struct CodexReviewCompletion {
+    /// The flag.
+    pub(crate) flag: Option<CodexReviewFlag>,
+    /// The block.
+    pub(crate) denial: Option<Result<ProviderReviewerDenial, serde_json::Error>>,
+}
+
 impl CodexReviewFlag {
     /// The flag's row, or `None` when the event it is about was never written.
     pub(crate) fn row(&self) -> Option<UnstampedRow> {
@@ -71,16 +79,6 @@ impl CodexReviewFlag {
             },
         ))
     }
-}
-
-/// What a review's end leaves to write: the flag on the reviewed call, and the block handed to
-/// the approval service, or why the block's record could not be read.
-#[derive(Debug, Default)]
-pub(crate) struct CodexReviewCompletion {
-    /// The flag.
-    pub(crate) flag: Option<CodexReviewFlag>,
-    /// The block.
-    pub(crate) denial: Option<Result<ProviderReviewerDenial, serde_json::Error>>,
 }
 
 /// Holds a reviewer warning for the next review on its thread.
@@ -209,3 +207,6 @@ fn read_review_block(
         provider_denial: RawValue::from_string(record.to_string())?,
     })
 }
+
+#[cfg(test)]
+mod tests;

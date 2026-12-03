@@ -21,22 +21,6 @@ pub(crate) enum WriteAdmission<T> {
     Waiting(oneshot::Receiver<Result<T, DomainError>>),
 }
 
-impl<T> WriteAdmission<T> {
-    /// What the write answered once admitted. Fails with the refusal it met in line or the failure
-    /// of the take it waited on, and with `system.internalError` when the lease ended first.
-    pub(crate) async fn admitted(self) -> Result<T, DomainError> {
-        match self {
-            Self::Admitted(answer) => Ok(answer),
-            Self::Waiting(answered) => answered.await.unwrap_or_else(|_lease_ended| {
-                Err(DomainError::new(
-                    "the shell's lease ended before the write was admitted",
-                    RefusalCode::SystemInternalError,
-                ))
-            }),
-        }
-    }
-}
-
 /// A write in line for the change of holder in flight.
 pub(super) struct WaitingWrite {
     writer: ShellWriter,
@@ -92,6 +76,22 @@ impl ShellControlLease {
             }),
         });
         Ok(WriteAdmission::Waiting(answered))
+    }
+}
+
+impl<T> WriteAdmission<T> {
+    /// What the write answered once admitted. Fails with the refusal it met in line or the failure
+    /// of the take it waited on, and with `system.internalError` when the lease ended first.
+    pub(crate) async fn admitted(self) -> Result<T, DomainError> {
+        match self {
+            Self::Admitted(answer) => Ok(answer),
+            Self::Waiting(answered) => answered.await.unwrap_or_else(|_lease_ended| {
+                Err(DomainError::new(
+                    "the shell's lease ended before the write was admitted",
+                    RefusalCode::SystemInternalError,
+                ))
+            }),
+        }
     }
 }
 

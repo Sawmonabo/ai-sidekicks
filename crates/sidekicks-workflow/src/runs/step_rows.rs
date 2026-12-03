@@ -150,6 +150,23 @@ static WAIT_ON_CHAIN_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// What a failed step's row stores beside its status.
+pub(crate) struct FailedStepRow<'row> {
+    /// When it failed.
+    pub(crate) finished_at: &'row WireInstant,
+    /// Its error.
+    pub(crate) error: &'row WorkflowStepError,
+    /// The words typed with the Decline that failed it.
+    pub(crate) decline_reason: Option<&'row NonEmptyText>,
+    /// The input it passed on as its output, beside how many items each of its output lists
+    /// holds; `None` keeps the stored output.
+    pub(crate) output: Option<(&'row WorkflowPayloadRef, &'row [usize])>,
+    /// Its log.
+    pub(crate) log_ref: &'row WorkflowPayloadRef,
+    /// The time a hold the failure cut ran since its last report, in milliseconds.
+    pub(crate) memory_wait_ms: u64,
+}
+
 /// The row of `step`, readied with `sources` on `input_ref` at `started_at`, the instant of the
 /// event whose write readied it: `pending`, with an empty output and log and no output lists.
 pub(crate) fn insert_pending_step(
@@ -310,23 +327,6 @@ pub(crate) fn succeed_step(
             ),
         ],
     )
-}
-
-/// What a failed step's row stores beside its status.
-pub(crate) struct FailedStepRow<'row> {
-    /// When it failed.
-    pub(crate) finished_at: &'row WireInstant,
-    /// Its error.
-    pub(crate) error: &'row WorkflowStepError,
-    /// The words typed with the Decline that failed it.
-    pub(crate) decline_reason: Option<&'row NonEmptyText>,
-    /// The input it passed on as its output, beside how many items each of its output lists
-    /// holds; `None` keeps the stored output.
-    pub(crate) output: Option<(&'row WorkflowPayloadRef, &'row [usize])>,
-    /// Its log.
-    pub(crate) log_ref: &'row WorkflowPayloadRef,
-    /// The time a hold the failure cut ran since its last report, in milliseconds.
-    pub(crate) memory_wait_ms: u64,
 }
 
 /// Moves `step` to `failed` as `row` says, from wherever it stood, with every wait column emptied.

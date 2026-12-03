@@ -23,58 +23,6 @@ const LATER_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e82";
 const FINISHED_AT: &str = "2026-10-02T00:00:05.000Z";
 const LATER_FINISHED_AT: &str = "2026-10-03T00:00:05.000Z";
 
-/// The version's body: its trigger `start` feeding `A`, `A` feeding `B` and `D`, and `B` feeding
-/// `C`.
-fn chain_body() -> Value {
-    let node = |id: &str, order: u32| {
-        json!({
-            "id": id, "kind": "human.approval", "kindVersion": 1, "name": id, "order": order,
-            "params": {}
-        })
-    };
-    let edge = |source: &str, target: &str| {
-        json!({
-            "id": format!("{source}-{target}"),
-            "source": source, "sourceHandle": "outputs/main/0",
-            "target": target, "targetHandle": "inputs/main/0",
-        })
-    };
-    json!({
-        "name": "Nightly",
-        "trigger": {
-            "id": "start", "kind": "trigger.manual", "kindVersion": 1, "name": "Start",
-            "order": 0, "params": {}
-        },
-        "nodes": [node("A", 1), node("B", 2), node("C", 3), node("D", 4)],
-        "edges": [edge("start", "A"), edge("A", "B"), edge("B", "C"), edge("A", "D")],
-    })
-}
-
-/// Stores run `run_id` at `status`, started by hand on the trigger `start`, ended where it is
-/// not going.
-fn store_run(fixture: &Fixture, run_id: &str, status: WorkflowRunStatus) {
-    let is_going = matches!(
-        status,
-        WorkflowRunStatus::New | WorkflowRunStatus::Running | WorkflowRunStatus::Waiting
-    );
-    insert_run(
-        &fixture.rows,
-        run_id,
-        VERSION_ID,
-        status,
-        ROOT_STARTED_AT,
-        (!is_going).then_some(ROOT_STARTED_AT),
-    );
-    fixture
-        .rows
-        .execute(
-            "UPDATE workflow_runs SET trigger_json = '{\"kind\":\"trigger.manual\",\
-             \"nodeId\":\"start\"}' WHERE id = ?1",
-            [run_id],
-        )
-        .expect("the test names the run's trigger");
-}
-
 /// A step a test stores: its node, attempt, execution index, status and the `(node, execution
 /// index)` of each step that fed it.
 type StoredStep<'step> = (
@@ -84,37 +32,6 @@ type StoredStep<'step> = (
     WorkflowStepStatus,
     &'step [(&'step str, u32)],
 );
-
-/// Stores `steps` in run `run_id`.
-fn store_steps(fixture: &Fixture, run_id: &str, finished_at: &str, steps: &[StoredStep<'_>]) {
-    for &(node_id, attempt, execution_index, status, sources) in steps {
-        insert_settled_step(
-            &fixture.rows,
-            run_id,
-            &TestSettledStep {
-                node_id,
-                attempt,
-                execution_index,
-                status,
-                finished_at,
-                sources,
-                output_item_counts: &[0],
-                pin_hash: None,
-                reused_from: None,
-            },
-        );
-    }
-}
-
-fn retry_of(run_id: &str, node_id: &str) -> WorkflowRunRetry {
-    WorkflowRunRetry {
-        source_run_id: WorkflowRunId::new(run_id).expect("the test's run id"),
-        from_node_id: WorkflowNodeId::new(node_id.to_owned()).expect("a node id"),
-        started_by: WorkflowStartedBy::User {
-            device_id: DeviceId::new("device-1".to_owned()).expect("a device id"),
-        },
-    }
-}
 
 /// How the source run was started.
 #[derive(Clone, Copy, Debug)]
@@ -308,4 +225,86 @@ async fn a_retry_reuses_the_source_runs_steps_before_the_failed_one(
     assert_eq!(payload["retriedWorkflowRunId"], json!(SOURCE_RUN_ID));
     assert_eq!(payload.get("inputRef"), None);
     assert_rebuild_rewrites_session_rows(&fixture.rows, TEST_SESSION_ID);
+}
+/// The version's body: its trigger `start` feeding `A`, `A` feeding `B` and `D`, and `B` feeding
+/// `C`.
+fn chain_body() -> Value {
+    let node = |id: &str, order: u32| {
+        json!({
+            "id": id, "kind": "human.approval", "kindVersion": 1, "name": id, "order": order,
+            "params": {}
+        })
+    };
+    let edge = |source: &str, target: &str| {
+        json!({
+            "id": format!("{source}-{target}"),
+            "source": source, "sourceHandle": "outputs/main/0",
+            "target": target, "targetHandle": "inputs/main/0",
+        })
+    };
+    json!({
+        "name": "Nightly",
+        "trigger": {
+            "id": "start", "kind": "trigger.manual", "kindVersion": 1, "name": "Start",
+            "order": 0, "params": {}
+        },
+        "nodes": [node("A", 1), node("B", 2), node("C", 3), node("D", 4)],
+        "edges": [edge("start", "A"), edge("A", "B"), edge("B", "C"), edge("A", "D")],
+    })
+}
+
+/// Stores run `run_id` at `status`, started by hand on the trigger `start`, ended where it is
+/// not going.
+fn store_run(fixture: &Fixture, run_id: &str, status: WorkflowRunStatus) {
+    let is_going = matches!(
+        status,
+        WorkflowRunStatus::New | WorkflowRunStatus::Running | WorkflowRunStatus::Waiting
+    );
+    insert_run(
+        &fixture.rows,
+        run_id,
+        VERSION_ID,
+        status,
+        ROOT_STARTED_AT,
+        (!is_going).then_some(ROOT_STARTED_AT),
+    );
+    fixture
+        .rows
+        .execute(
+            "UPDATE workflow_runs SET trigger_json = '{\"kind\":\"trigger.manual\",\
+             \"nodeId\":\"start\"}' WHERE id = ?1",
+            [run_id],
+        )
+        .expect("the test names the run's trigger");
+}
+
+/// Stores `steps` in run `run_id`.
+fn store_steps(fixture: &Fixture, run_id: &str, finished_at: &str, steps: &[StoredStep<'_>]) {
+    for &(node_id, attempt, execution_index, status, sources) in steps {
+        insert_settled_step(
+            &fixture.rows,
+            run_id,
+            &TestSettledStep {
+                node_id,
+                attempt,
+                execution_index,
+                status,
+                finished_at,
+                sources,
+                output_item_counts: &[0],
+                pin_hash: None,
+                reused_from: None,
+            },
+        );
+    }
+}
+
+fn retry_of(run_id: &str, node_id: &str) -> WorkflowRunRetry {
+    WorkflowRunRetry {
+        source_run_id: WorkflowRunId::new(run_id).expect("the test's run id"),
+        from_node_id: WorkflowNodeId::new(node_id.to_owned()).expect("a node id"),
+        started_by: WorkflowStartedBy::User {
+            device_id: DeviceId::new("device-1".to_owned()).expect("a device id"),
+        },
+    }
 }

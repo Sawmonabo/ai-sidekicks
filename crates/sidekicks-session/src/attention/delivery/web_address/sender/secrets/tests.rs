@@ -43,6 +43,162 @@ const DECIDE_SENT_SQL: &str = "INSERT INTO attention_deliveries
     (entry_id, banner_state, web_address_state, web_address_attempt_count)
   VALUES (@entry_id, 'withheld', 'pending', 0)";
 
+// Two first saves at once leave the one secret shown standing: the second waits for the first and
+// sees its address. Mutation: the secrets' lock not held across the save.
+#[tokio::test]
+async fn two_first_saves_at_once_leave_the_shown_secret_standing() {
+    let fixture = Fixture::new().await;
+    let (first, second) = tokio::join!(
+        fixture.save("https://ntfy.sh/one"),
+        fixture.save("https://ntfy.sh/two")
+    );
+    let shown: Vec<String> = [first, second]
+        .into_iter()
+        .filter_map(|saved| saved.expect("both saves are kept"))
+        .collect();
+    assert_eq!(shown.len(), 1, "one save shows a secret");
+    assert_eq!(
+        fixture.keychain.item(SIGNING_SECRET_ACCOUNT).as_ref(),
+        shown.first()
+    );
+}
+
+// A rotate replaces the secret and shows the new one; the list reads the address's scheme and host
+// only; a removal takes the address, its secret, its outcome row and every message still to send,
+// those dropped uncounted, the rows before the keychain's items, and a keychain that does not open
+// changes nothing. Mutations: the path shown in the list; a removal leaving the secret, the
+// outcome row or a waiting message; a dropped message counted; the keychain read before the rows
+// dropped or moved after them; the keychain removals moved before the rows.
+#[tokio::test]
+async fn a_removal_takes_the_address_its_secret_its_row_and_its_messages() {
+    let fixture = Fixture::new().await;
+    let first = fixture
+        .save("https://u:p@ntfy.sh:8443/topic?auth=SECRET")
+        .await
+        .expect("the save is kept")
+        .expect("the first save shows a secret");
+    let rotated = fixture
+        .sender
+        .rotate_signing_secret()
+        .await
+        .expect("an address is saved")
+        .signing_secret;
+    assert_ne!(rotated.as_str(), first);
+    assert_eq!(
+        fixture.keychain.item(SIGNING_SECRET_ACCOUNT).as_deref(),
+        Some(rotated.as_str())
+    );
+
+    let entry = fixture.queue_message().await;
+
+    let listed = fixture
+        .sender
+        .list_deliveries()
+        .await
+        .expect("the list reads");
+    assert!(listed.web_address.saved);
+    assert_eq!(
+        listed.web_address.host.as_ref().map(NonEmptyText::as_str),
+        Some("https://ntfy.sh")
+    );
+    assert_eq!(
+        listed
+            .web_address
+            .last_outcome
+            .map(|outcome| outcome.result),
+        Some(AttentionDeliveryResult::Refused)
+    );
+    assert!(!listed.email_digest.password_saved);
+
+    // A keychain that does not open refuses before any row changes.
+    *lock(&fixture.keychain.is_refusing) = true;
+    let (code, _) = refusal_of(
+        fixture
+            .sender
+            .remove_address()
+            .await
+            .expect_err("the keychain cannot be used"),
+    );
+    assert_eq!(code, RefusalCode::AttentionDeliveryStoreUnavailable);
+    *lock(&fixture.keychain.is_refusing) = false;
+    assert_eq!(
+        (
+            fixture.count("SELECT COUNT(*) FROM attention_delivery_outcomes"),
+            fixture.count("SELECT COUNT(*) FROM attention_web_address_sends"),
+        ),
+        (1, 1),
+        "nothing changes"
+    );
+
+    // A keychain removal refused after the rows leaves the address saved, its rows gone.
+    *lock(&fixture.keychain.is_refusing_removals) = true;
+    let (code, _) = refusal_of(
+        fixture
+            .sender
+            .remove_address()
+            .await
+            .expect_err("the keychain refuses the removal"),
+    );
+    assert_eq!(code, RefusalCode::AttentionDeliveryStoreUnavailable);
+    *lock(&fixture.keychain.is_refusing_removals) = false;
+    assert_eq!(
+        (
+            fixture.count("SELECT COUNT(*) FROM attention_delivery_outcomes"),
+            fixture.count("SELECT COUNT(*) FROM attention_web_address_sends"),
+        ),
+        (0, 0),
+        "the rows go first"
+    );
+    assert!(
+        fixture
+            .sender
+            .list_deliveries()
+            .await
+            .expect("the list reads")
+            .web_address
+            .saved,
+        "the address stays saved"
+    );
+
+    fixture
+        .sender
+        .remove_address()
+        .await
+        .expect("the removal is kept");
+    assert!(lock(&fixture.keychain.items).is_empty(), "both secrets go");
+    let delivery: (String, i64) = fixture
+        .log
+        .database
+        .reader()
+        .query_row(
+            "SELECT web_address_state, web_address_attempt_count FROM attention_deliveries
+              WHERE entry_id = ?1",
+            [&entry],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .expect("the delivery reads")
+        .expect("the delivery stays");
+    assert_eq!(delivery, ("undelivered".to_owned(), 0));
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM attention_web_address_sends"),
+        0
+    );
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM attention_delivery_outcomes"),
+        0
+    );
+    let listed = fixture
+        .sender
+        .list_deliveries()
+        .await
+        .expect("the list reads");
+    assert_eq!(
+        (listed.web_address.saved, listed.web_address.host),
+        (false, None)
+    );
+}
+
 /// A keychain in memory that yields once in each write, so two calls interleave, and refuses the
 /// calls a test names with the refusal of a store that does not open.
 struct TestKeychain {
@@ -266,160 +422,4 @@ fn refusal_of(error: WebAddressCallError) -> (RefusalCode, Option<Value>) {
         refusal.code,
         refusal.detail.map(|detail| Value::Object(*detail)),
     )
-}
-
-// Two first saves at once leave the one secret shown standing: the second waits for the first and
-// sees its address. Mutation: the secrets' lock not held across the save.
-#[tokio::test]
-async fn two_first_saves_at_once_leave_the_shown_secret_standing() {
-    let fixture = Fixture::new().await;
-    let (first, second) = tokio::join!(
-        fixture.save("https://ntfy.sh/one"),
-        fixture.save("https://ntfy.sh/two")
-    );
-    let shown: Vec<String> = [first, second]
-        .into_iter()
-        .filter_map(|saved| saved.expect("both saves are kept"))
-        .collect();
-    assert_eq!(shown.len(), 1, "one save shows a secret");
-    assert_eq!(
-        fixture.keychain.item(SIGNING_SECRET_ACCOUNT).as_ref(),
-        shown.first()
-    );
-}
-
-// A rotate replaces the secret and shows the new one; the list reads the address's scheme and host
-// only; a removal takes the address, its secret, its outcome row and every message still to send,
-// those dropped uncounted, the rows before the keychain's items, and a keychain that does not open
-// changes nothing. Mutations: the path shown in the list; a removal leaving the secret, the
-// outcome row or a waiting message; a dropped message counted; the keychain read before the rows
-// dropped or moved after them; the keychain removals moved before the rows.
-#[tokio::test]
-async fn a_removal_takes_the_address_its_secret_its_row_and_its_messages() {
-    let fixture = Fixture::new().await;
-    let first = fixture
-        .save("https://u:p@ntfy.sh:8443/topic?auth=SECRET")
-        .await
-        .expect("the save is kept")
-        .expect("the first save shows a secret");
-    let rotated = fixture
-        .sender
-        .rotate_signing_secret()
-        .await
-        .expect("an address is saved")
-        .signing_secret;
-    assert_ne!(rotated.as_str(), first);
-    assert_eq!(
-        fixture.keychain.item(SIGNING_SECRET_ACCOUNT).as_deref(),
-        Some(rotated.as_str())
-    );
-
-    let entry = fixture.queue_message().await;
-
-    let listed = fixture
-        .sender
-        .list_deliveries()
-        .await
-        .expect("the list reads");
-    assert!(listed.web_address.saved);
-    assert_eq!(
-        listed.web_address.host.as_ref().map(NonEmptyText::as_str),
-        Some("https://ntfy.sh")
-    );
-    assert_eq!(
-        listed
-            .web_address
-            .last_outcome
-            .map(|outcome| outcome.result),
-        Some(AttentionDeliveryResult::Refused)
-    );
-    assert!(!listed.email_digest.password_saved);
-
-    // A keychain that does not open refuses before any row changes.
-    *lock(&fixture.keychain.is_refusing) = true;
-    let (code, _) = refusal_of(
-        fixture
-            .sender
-            .remove_address()
-            .await
-            .expect_err("the keychain cannot be used"),
-    );
-    assert_eq!(code, RefusalCode::AttentionDeliveryStoreUnavailable);
-    *lock(&fixture.keychain.is_refusing) = false;
-    assert_eq!(
-        (
-            fixture.count("SELECT COUNT(*) FROM attention_delivery_outcomes"),
-            fixture.count("SELECT COUNT(*) FROM attention_web_address_sends"),
-        ),
-        (1, 1),
-        "nothing changes"
-    );
-
-    // A keychain removal refused after the rows leaves the address saved, its rows gone.
-    *lock(&fixture.keychain.is_refusing_removals) = true;
-    let (code, _) = refusal_of(
-        fixture
-            .sender
-            .remove_address()
-            .await
-            .expect_err("the keychain refuses the removal"),
-    );
-    assert_eq!(code, RefusalCode::AttentionDeliveryStoreUnavailable);
-    *lock(&fixture.keychain.is_refusing_removals) = false;
-    assert_eq!(
-        (
-            fixture.count("SELECT COUNT(*) FROM attention_delivery_outcomes"),
-            fixture.count("SELECT COUNT(*) FROM attention_web_address_sends"),
-        ),
-        (0, 0),
-        "the rows go first"
-    );
-    assert!(
-        fixture
-            .sender
-            .list_deliveries()
-            .await
-            .expect("the list reads")
-            .web_address
-            .saved,
-        "the address stays saved"
-    );
-
-    fixture
-        .sender
-        .remove_address()
-        .await
-        .expect("the removal is kept");
-    assert!(lock(&fixture.keychain.items).is_empty(), "both secrets go");
-    let delivery: (String, i64) = fixture
-        .log
-        .database
-        .reader()
-        .query_row(
-            "SELECT web_address_state, web_address_attempt_count FROM attention_deliveries
-              WHERE entry_id = ?1",
-            [&entry],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .expect("the delivery reads")
-        .expect("the delivery stays");
-    assert_eq!(delivery, ("undelivered".to_owned(), 0));
-    assert_eq!(
-        fixture.count("SELECT COUNT(*) FROM attention_web_address_sends"),
-        0
-    );
-    assert_eq!(
-        fixture.count("SELECT COUNT(*) FROM attention_delivery_outcomes"),
-        0
-    );
-    let listed = fixture
-        .sender
-        .list_deliveries()
-        .await
-        .expect("the list reads");
-    assert_eq!(
-        (listed.web_address.saved, listed.web_address.host),
-        (false, None)
-    );
 }

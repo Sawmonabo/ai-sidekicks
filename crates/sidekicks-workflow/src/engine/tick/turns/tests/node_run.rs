@@ -27,123 +27,6 @@ use crate::test_rows::{
     test_node_id,
 };
 
-/// The chain `T → A → B → C`.
-fn chain() -> (Vec<WorkflowNode>, Vec<WorkflowEdge>) {
-    let nodes = vec![
-        node("T", "test.trigger", 0, None),
-        node("A", "test.step", 1, None),
-        node("B", "test.step", 2, None),
-        node("C", "test.step", 3, None),
-    ];
-    let edges = vec![edge("T", "A", 0), edge("A", "B", 0), edge("B", "C", 0)];
-    (nodes, edges)
-}
-
-/// The earlier run's steps of the chain, each output one item naming its node.
-fn chain_steps() -> Vec<EarlierStep> {
-    vec![
-        ("T", 0, &[], vec![vec![named("T")]]),
-        ("A", 1, &[("T", 0)], vec![vec![named("A")]]),
-        ("B", 2, &[("A", 1)], vec![vec![named("B")]]),
-        ("C", 3, &[("B", 2)], vec![vec![named("C")]]),
-    ]
-}
-
-/// An item naming `node_id`.
-fn named(node_id: &str) -> WorkflowItem {
-    item(json!({ "node": node_id }))
-}
-
-/// The node run on `node_id` in `scope`.
-fn node_run(node_id: &str, scope: WorkflowNodeExecuteScope) -> WorkflowNodeRun {
-    WorkflowNodeRun {
-        node_id: test_node_id(node_id),
-        scope,
-    }
-}
-
-/// The plan the start makes of `node_run` of version `version_id` over the stored rows and
-/// `graph`, with no pins, reusing runs that worked in no project's repository.
-fn plan(
-    rows: &Connection,
-    graph: &RunGraph,
-    version_id: WorkflowVersionId,
-    node_run: &WorkflowNodeRun,
-) -> PartialRunPlan {
-    let version = WorkflowVersions::new(rows)
-        .read_version(version_id)
-        .expect("the run's version reads");
-    let pins = HashMap::new();
-    let (target, scope) = (&node_run.node_id, node_run.scope);
-    plan_partial_run(rows, &version, graph, target, scope, &pins, None).expect("the plan reads")
-}
-
-/// Starts `node_run` over `nodes` and `edges` once `before` stored the earlier run, on the plan
-/// the start makes of it.
-async fn start_node_run(
-    harness: &Harness,
-    (nodes, edges): (Vec<WorkflowNode>, Vec<WorkflowEdge>),
-    node_run: WorkflowNodeRun,
-    before: impl FnOnce(&Connection),
-) {
-    let version_id = harness.scope.workflow_version_id;
-    let planned = node_run.clone();
-    harness
-        .start_node_run(nodes, &edges, node_run, |rows, graph| {
-            before(rows);
-            plan(rows, graph, version_id, &planned)
-        })
-        .await;
-}
-
-/// `column` of this run's step of `node_id`, `None` while it has no row.
-fn column(harness: &Harness, node_id: &str, column: &str) -> Option<String> {
-    harness
-        .rows
-        .query_row(
-            &format!(
-                "SELECT {column} FROM workflow_steps WHERE workflow_run_id = ?1 AND node_id = ?2"
-            ),
-            params![harness.scope.run_id.text().as_str(), node_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .expect("the test reads this run's step")
-}
-
-/// `column` of this run's step of `node_id` read as a payload ref.
-fn payload_ref(harness: &Harness, node_id: &str, column_name: &str) -> WorkflowPayloadRef {
-    serde_json::from_str(&column(harness, node_id, column_name).expect("the step has a row"))
-        .expect("a stored payload ref reads")
-}
-
-/// Waits until this run has ended and every turn it took is over, and answers how it ended.
-async fn ended(harness: &mut Harness) -> String {
-    let run_id = harness.scope.run_id.text().as_str().to_owned();
-    let status = move |rows: &Connection| -> Option<String> {
-        rows.query_row(
-            "SELECT status FROM workflow_runs WHERE id = ?1 AND finished_at IS NOT NULL",
-            params![run_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .expect("the test reads the run")
-    };
-    harness.wait_until(|rows| status(rows).is_some()).await;
-    harness.wait_for_earlier_turns().await;
-    status(&harness.rows).expect("the run ended")
-}
-
-/// The nodes whose steps reached their executors, in the order they started.
-fn ran(harness: &Harness) -> Vec<String> {
-    harness
-        .events()
-        .into_iter()
-        .filter(|(_, event_type, ..)| event_type == "workflow.phase.started")
-        .map(|(.., payload)| payload["nodeId"].as_str().expect("a node id").to_owned())
-        .collect()
-}
-
 /// `A`'s earlier input and output, each stored as an artifact, are stored again under `A`'s
 /// earlier step in this run's session when the earlier run lives in another session, and its refs
 /// kept as they are when both share the session; `A`'s skip records them and `B` runs on its
@@ -259,4 +142,121 @@ async fn a_reused_payload_of_another_session_is_stored_again(#[case] is_same_ses
         [stranded_id],
         "only the payload nothing names is deleted"
     );
+}
+
+/// The chain `T → A → B → C`.
+fn chain() -> (Vec<WorkflowNode>, Vec<WorkflowEdge>) {
+    let nodes = vec![
+        node("T", "test.trigger", 0, None),
+        node("A", "test.step", 1, None),
+        node("B", "test.step", 2, None),
+        node("C", "test.step", 3, None),
+    ];
+    let edges = vec![edge("T", "A", 0), edge("A", "B", 0), edge("B", "C", 0)];
+    (nodes, edges)
+}
+
+/// The earlier run's steps of the chain, each output one item naming its node.
+fn chain_steps() -> Vec<EarlierStep> {
+    vec![
+        ("T", 0, &[], vec![vec![named("T")]]),
+        ("A", 1, &[("T", 0)], vec![vec![named("A")]]),
+        ("B", 2, &[("A", 1)], vec![vec![named("B")]]),
+        ("C", 3, &[("B", 2)], vec![vec![named("C")]]),
+    ]
+}
+
+/// An item naming `node_id`.
+fn named(node_id: &str) -> WorkflowItem {
+    item(json!({ "node": node_id }))
+}
+
+/// The node run on `node_id` in `scope`.
+fn node_run(node_id: &str, scope: WorkflowNodeExecuteScope) -> WorkflowNodeRun {
+    WorkflowNodeRun {
+        node_id: test_node_id(node_id),
+        scope,
+    }
+}
+
+/// The plan the start makes of `node_run` of version `version_id` over the stored rows and
+/// `graph`, with no pins, reusing runs that worked in no project's repository.
+fn plan(
+    rows: &Connection,
+    graph: &RunGraph,
+    version_id: WorkflowVersionId,
+    node_run: &WorkflowNodeRun,
+) -> PartialRunPlan {
+    let version = WorkflowVersions::new(rows)
+        .read_version(version_id)
+        .expect("the run's version reads");
+    let pins = HashMap::new();
+    let (target, scope) = (&node_run.node_id, node_run.scope);
+    plan_partial_run(rows, &version, graph, target, scope, &pins, None).expect("the plan reads")
+}
+
+/// Starts `node_run` over `nodes` and `edges` once `before` stored the earlier run, on the plan
+/// the start makes of it.
+async fn start_node_run(
+    harness: &Harness,
+    (nodes, edges): (Vec<WorkflowNode>, Vec<WorkflowEdge>),
+    node_run: WorkflowNodeRun,
+    before: impl FnOnce(&Connection),
+) {
+    let version_id = harness.scope.workflow_version_id;
+    let planned = node_run.clone();
+    harness
+        .start_node_run(nodes, &edges, node_run, |rows, graph| {
+            before(rows);
+            plan(rows, graph, version_id, &planned)
+        })
+        .await;
+}
+
+/// `column` of this run's step of `node_id`, `None` while it has no row.
+fn column(harness: &Harness, node_id: &str, column: &str) -> Option<String> {
+    harness
+        .rows
+        .query_row(
+            &format!(
+                "SELECT {column} FROM workflow_steps WHERE workflow_run_id = ?1 AND node_id = ?2"
+            ),
+            params![harness.scope.run_id.text().as_str(), node_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("the test reads this run's step")
+}
+
+/// `column` of this run's step of `node_id` read as a payload ref.
+fn payload_ref(harness: &Harness, node_id: &str, column_name: &str) -> WorkflowPayloadRef {
+    serde_json::from_str(&column(harness, node_id, column_name).expect("the step has a row"))
+        .expect("a stored payload ref reads")
+}
+
+/// Waits until this run has ended and every turn it took is over, and answers how it ended.
+async fn ended(harness: &mut Harness) -> String {
+    let run_id = harness.scope.run_id.text().as_str().to_owned();
+    let status = move |rows: &Connection| -> Option<String> {
+        rows.query_row(
+            "SELECT status FROM workflow_runs WHERE id = ?1 AND finished_at IS NOT NULL",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("the test reads the run")
+    };
+    harness.wait_until(|rows| status(rows).is_some()).await;
+    harness.wait_for_earlier_turns().await;
+    status(&harness.rows).expect("the run ended")
+}
+
+/// The nodes whose steps reached their executors, in the order they started.
+fn ran(harness: &Harness) -> Vec<String> {
+    harness
+        .events()
+        .into_iter()
+        .filter(|(_, event_type, ..)| event_type == "workflow.phase.started")
+        .map(|(.., payload)| payload["nodeId"].as_str().expect("a node id").to_owned())
+        .collect()
 }

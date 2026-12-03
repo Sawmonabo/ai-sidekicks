@@ -37,6 +37,16 @@ pub(crate) struct WorkflowGateCards {
     answers: EngineAnswers,
 }
 
+/// A chain card's Decline, `Stop them all`, which stops every run of the chain through the run
+/// controls rather than through a wait's answer, so this bridge does not take it.
+#[derive(Debug, thiserror::Error)]
+#[error("a chain card's Decline stops the chain through the run controls, not a wait's answer")]
+#[expect(
+    dead_code,
+    reason = "the workflow engine's composition, which builds the bridge and registers it"
+)]
+struct ChainDeclineNotAWaitAnswer;
+
 impl WorkflowGateCards {
     /// The bridge raising through `approvals` and answering through the engine's `answers`.
     #[expect(
@@ -47,16 +57,6 @@ impl WorkflowGateCards {
         Self { approvals, answers }
     }
 }
-
-/// A chain card's Decline, `Stop them all`, which stops every run of the chain through the run
-/// controls rather than through a wait's answer, so this bridge does not take it.
-#[derive(Debug, thiserror::Error)]
-#[error("a chain card's Decline stops the chain through the run controls, not a wait's answer")]
-#[expect(
-    dead_code,
-    reason = "the workflow engine's composition, which builds the bridge and registers it"
-)]
-struct ChainDeclineNotAWaitAnswer;
 
 impl ApprovalCardRaiser for WorkflowGateCards {
     fn raise(&self, request: WorkflowApprovalCardRequest) -> BoxFuture<'_, Result<(), PortError>> {

@@ -56,10 +56,6 @@ const HELPER_STOPS: [(&str, Option<HelperStopOutcome>); 5] = [
     ("helper-refused", None),
 ];
 
-fn daemon() -> InterventionActor {
-    InterventionActor::Daemon(DaemonInterventionActor::Value)
-}
-
 /// A sweep reading the database at `path`, stopping helpers through `driver` and runs through
 /// `harness`'s interventions service, and appending through `appender`.
 pub(crate) fn sweep(
@@ -309,4 +305,8 @@ async fn a_bridged_run_is_stopped_by_the_run_engines_interrupt(#[case] interrupt
     };
     assert_eq!(outcomes, [expected]);
     assert_eq!(harness.stored_rows().len(), rows);
+}
+
+fn daemon() -> InterventionActor {
+    InterventionActor::Daemon(DaemonInterventionActor::Value)
 }

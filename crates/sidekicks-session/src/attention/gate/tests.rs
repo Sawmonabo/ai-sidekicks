@@ -17,84 +17,6 @@ use crate::attention::schema::schema_parts;
 
 const MUTED_AT: &str = "2026-10-28T12:00:00.000Z";
 
-/// A fresh database with the attention tables, its writer raising the change counts after each
-/// commit, and those counts.
-struct Harness {
-    database: TestDatabase,
-    writer: DatabaseWriter,
-}
-
-impl Harness {
-    async fn new() -> Self {
-        let database = TestDatabase::new(schema_parts());
-        let (after_commit, _changes) = attention_changes_after_commits();
-        let writer = DatabaseWriter::open(
-            database.opener(),
-            DatabaseWriterOptions {
-                after_commits: vec![after_commit],
-                ..DatabaseWriterOptions::default()
-            },
-        )
-        .await
-        .expect("the writer opens its database");
-        Self { database, writer }
-    }
-
-    /// An open entry `id` of `session_id` raised by `trigger`.
-    fn insert_entry(&self, id: &str, session_id: SessionId, trigger: AttentionTrigger) {
-        let severity = match trigger {
-            AttentionTrigger::PendingApproval | AttentionTrigger::PendingInput => "actionable",
-            AttentionTrigger::RunCompleted
-            | AttentionTrigger::RunFailed
-            | AttentionTrigger::WorkflowNotify
-            | AttentionTrigger::ProviderBuild => "informational",
-        };
-        self.database
-            .reader()
-            .execute(
-                "INSERT INTO attention_entries
-                   (id, moment_id, session_id, trigger, severity, source_event_id, created_at)
-                 VALUES (?1, ?1, ?2, ?3, ?4, ?1, '2026-10-28T12:00:01.000Z')",
-                params![
-                    id,
-                    session_id.to_string(),
-                    <&'static str>::from(trigger),
-                    severity
-                ],
-            )
-            .expect("the test entry is inserted");
-    }
-
-    /// Each entry's stored banner state and web-address state, `None` where it has no row.
-    fn delivery_of(&self, entry_id: &str) -> (Option<String>, Option<String>) {
-        self.database
-            .reader()
-            .query_row(
-                "SELECT banner_state, web_address_state FROM attention_deliveries
-                  WHERE entry_id = ?1",
-                [entry_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("the entry's delivery row is written")
-    }
-}
-
-fn decided(
-    entry_id: &str,
-    session_id: SessionId,
-    settings: Option<&NotificationSettings>,
-    trigger: AttentionTrigger,
-    muted_at: Option<&str>,
-) -> DeliveryDecision {
-    DeliveryDecision {
-        entry_id: entry_id.to_owned(),
-        session_id,
-        decision: decide(settings, trigger, muted_at.is_some(), false, false),
-        merged_into: None,
-        muted_at: muted_at.map(str::to_owned),
-    }
-}
-
 // The settings file cannot be read: the gate withholds every channel rather than deciding by the
 // defaults. Killed by failing open to the defaults.
 #[tokio::test]
@@ -233,4 +155,82 @@ async fn a_decision_for_a_session_purged_after_the_read_writes_no_delivery_and_n
         )
         .expect("the delivery rows are counted");
     assert_eq!(delivery_rows, 0);
+}
+
+/// A fresh database with the attention tables, its writer raising the change counts after each
+/// commit, and those counts.
+struct Harness {
+    database: TestDatabase,
+    writer: DatabaseWriter,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let database = TestDatabase::new(schema_parts());
+        let (after_commit, _changes) = attention_changes_after_commits();
+        let writer = DatabaseWriter::open(
+            database.opener(),
+            DatabaseWriterOptions {
+                after_commits: vec![after_commit],
+                ..DatabaseWriterOptions::default()
+            },
+        )
+        .await
+        .expect("the writer opens its database");
+        Self { database, writer }
+    }
+
+    /// An open entry `id` of `session_id` raised by `trigger`.
+    fn insert_entry(&self, id: &str, session_id: SessionId, trigger: AttentionTrigger) {
+        let severity = match trigger {
+            AttentionTrigger::PendingApproval | AttentionTrigger::PendingInput => "actionable",
+            AttentionTrigger::RunCompleted
+            | AttentionTrigger::RunFailed
+            | AttentionTrigger::WorkflowNotify
+            | AttentionTrigger::ProviderBuild => "informational",
+        };
+        self.database
+            .reader()
+            .execute(
+                "INSERT INTO attention_entries
+                   (id, moment_id, session_id, trigger, severity, source_event_id, created_at)
+                 VALUES (?1, ?1, ?2, ?3, ?4, ?1, '2026-10-28T12:00:01.000Z')",
+                params![
+                    id,
+                    session_id.to_string(),
+                    <&'static str>::from(trigger),
+                    severity
+                ],
+            )
+            .expect("the test entry is inserted");
+    }
+
+    /// Each entry's stored banner state and web-address state, `None` where it has no row.
+    fn delivery_of(&self, entry_id: &str) -> (Option<String>, Option<String>) {
+        self.database
+            .reader()
+            .query_row(
+                "SELECT banner_state, web_address_state FROM attention_deliveries
+                  WHERE entry_id = ?1",
+                [entry_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the entry's delivery row is written")
+    }
+}
+
+fn decided(
+    entry_id: &str,
+    session_id: SessionId,
+    settings: Option<&NotificationSettings>,
+    trigger: AttentionTrigger,
+    muted_at: Option<&str>,
+) -> DeliveryDecision {
+    DeliveryDecision {
+        entry_id: entry_id.to_owned(),
+        session_id,
+        decision: decide(settings, trigger, muted_at.is_some(), false, false),
+        merged_into: None,
+        muted_at: muted_at.map(str::to_owned),
+    }
 }

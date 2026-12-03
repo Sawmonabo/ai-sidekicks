@@ -80,22 +80,6 @@ pub(crate) struct CodexGoalRunEndGuard {
     session_id: SessionId,
 }
 
-impl CodexGoalRunEndGuard {
-    /// The guard of `session_id`'s goal run's ending on `run_routes`.
-    pub(crate) fn new(run_routes: Arc<CodexRunRoutes>, session_id: SessionId) -> Self {
-        Self {
-            run_routes,
-            session_id,
-        }
-    }
-}
-
-impl Drop for CodexGoalRunEndGuard {
-    fn drop(&mut self) {
-        self.run_routes.end_goal_run_ending(self.session_id);
-    }
-}
-
 /// The run routes of one Codex driver, shared by its sessions.
 #[derive(Default)]
 pub(crate) struct CodexRunRoutes {
@@ -346,5 +330,21 @@ impl CodexRunRoutes {
 
     fn lock(&self) -> MutexGuard<'_, Routes> {
         lock(&self.routes)
+    }
+}
+
+impl CodexGoalRunEndGuard {
+    /// The guard of `session_id`'s goal run's ending on `run_routes`.
+    pub(crate) fn new(run_routes: Arc<CodexRunRoutes>, session_id: SessionId) -> Self {
+        Self {
+            run_routes,
+            session_id,
+        }
+    }
+}
+
+impl Drop for CodexGoalRunEndGuard {
+    fn drop(&mut self) {
+        self.run_routes.end_goal_run_ending(self.session_id);
     }
 }

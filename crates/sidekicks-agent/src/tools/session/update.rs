@@ -36,19 +36,6 @@ const CHANGES: &[&str] = &[
     "unlink",
 ];
 
-/// The words a model reads about a list of tags.
-fn tags_words() -> String {
-    format!(
-        "Tags, lowercase, no spaces; \"/\" nests them (\"billing/stripe\"). Each at most \
-         {SESSION_NAME_MAX_LEN} characters."
-    )
-}
-
-/// States in the schema that an update names at least one change.
-fn require_a_change(schema: &mut schemars::Schema) {
-    require_one_of(schema, CHANGES);
-}
-
 /// `session_update`'s arguments: the session and at least one change to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -185,6 +172,17 @@ pub enum SessionChange {
     },
 }
 
+/// What `session_update` did to one session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionUpdateResult {
+    /// The session's name after the update.
+    pub name: String,
+    /// The session's id.
+    pub id: String,
+    /// The changes made, in the order made.
+    pub changes: Vec<SessionChange>,
+}
+
 impl fmt::Display for SessionChange {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -201,17 +199,6 @@ impl fmt::Display for SessionChange {
     }
 }
 
-/// What `session_update` did to one session.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionUpdateResult {
-    /// The session's name after the update.
-    pub name: String,
-    /// The session's id.
-    pub id: String,
-    /// The changes made, in the order made.
-    pub changes: Vec<SessionChange>,
-}
-
 impl fmt::Display for SessionUpdateResult {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let changes: Vec<String> = self.changes.iter().map(ToString::to_string).collect();
@@ -223,4 +210,16 @@ impl fmt::Display for SessionUpdateResult {
             changes.join(", ")
         )
     }
+}
+/// The words a model reads about a list of tags.
+fn tags_words() -> String {
+    format!(
+        "Tags, lowercase, no spaces; \"/\" nests them (\"billing/stripe\"). Each at most \
+         {SESSION_NAME_MAX_LEN} characters."
+    )
+}
+
+/// States in the schema that an update names at least one change.
+fn require_a_change(schema: &mut schemars::Schema) {
+    require_one_of(schema, CHANGES);
 }

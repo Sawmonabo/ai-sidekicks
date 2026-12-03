@@ -58,6 +58,13 @@ pub(crate) struct TerminalControl {
     pub(super) exit_reported: watch::Sender<bool>,
 }
 
+/// A write handed to a terminal, waiting for its write queue to take it; dropping it leaves the
+/// write in line.
+pub struct WriteTaken {
+    pub(super) answer: oneshot::Receiver<Result<(), TerminalWriteError>>,
+    pub(super) control: Arc<TerminalControl>,
+}
+
 impl TerminalControl {
     /// The process id of the program the terminal started, where the system gives one.
     pub(crate) fn process_id(&self) -> Option<u32> {
@@ -70,6 +77,7 @@ impl TerminalControl {
     pub(crate) async fn write(&self, bytes: Bytes) -> Result<(), TerminalWriteError> {
         let (answer, answered) = oneshot::channel();
         self.hand_over(QueuedWrite::awaiting_written(bytes, answer))?;
+        self.waker.wake();
         answered
             .await
             .unwrap_or_else(|_loop_ended| Err(self.ended_write_error()))
@@ -104,10 +112,13 @@ impl TerminalControl {
         } else {
             self.hand_over(QueuedWrite::awaiting_take(bytes, taken))?;
         }
+        // When the write queue is full, the loop can take the key only from the signal-key queue.
+        // Publish it there before waking the loop.
+        self.waker.wake();
         Ok(write_taken)
     }
 
-    /// Puts `write` in the intake and wakes the loop to take it.
+    /// Puts `write` in the intake. The caller wakes the loop after publishing the whole write.
     fn hand_over(&self, write: QueuedWrite) -> Result<(), TerminalWriteError> {
         if self.is_closing() {
             return Err(TerminalWriteError::Closed);
@@ -115,7 +126,6 @@ impl TerminalControl {
         if self.writes.send(write).is_err() {
             return Err(self.ended_write_error());
         }
-        self.waker.wake();
         Ok(())
     }
 
@@ -282,13 +292,6 @@ impl TerminalControl {
             .lock()
             .expect("no panic holds a terminal's lock, since a panic ends the daemon")
     }
-}
-
-/// A write handed to a terminal, waiting for its write queue to take it; dropping it leaves the
-/// write in line.
-pub struct WriteTaken {
-    pub(super) answer: oneshot::Receiver<Result<(), TerminalWriteError>>,
-    pub(super) control: Arc<TerminalControl>,
 }
 
 impl WriteTaken {

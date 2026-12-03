@@ -78,6 +78,13 @@ struct ClaudeNewestDoctorReadings {
     files_of_session: HashMap<SessionId, blake3::Hash>,
 }
 
+/// A set of files' newest reading: of which content, its place in the order asked, and the run.
+struct ClaudeNewestDoctorReading {
+    content: blake3::Hash,
+    asked: u64,
+    reading: ClaudeDoctorReading,
+}
+
 impl ClaudeNewestDoctorReadings {
     // Marks `session_id` a reader of `files`, dropping the reading of the set it read before where
     // no other session reads that one.
@@ -95,13 +102,6 @@ impl ClaudeNewestDoctorReadings {
             self.by_files.remove(&files);
         }
     }
-}
-
-/// A set of files' newest reading: of which content, its place in the order asked, and the run.
-struct ClaudeNewestDoctorReading {
-    content: blake3::Hash,
-    asked: u64,
-    reading: ClaudeDoctorReading,
 }
 
 impl ClaudeDoctorReadings {

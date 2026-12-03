@@ -31,9 +31,6 @@ use crate::driver::codex::transport::connection::CodexAppServerConnection;
 use crate::driver::contract::error::{DriverError, bound_failure_detail};
 use crate::driver::run_control::SteerTurnEndedError;
 
-#[cfg(test)]
-mod tests;
-
 /// Codex's request that adds input to a running turn.
 pub(crate) const CODEX_TURN_STEER_METHOD: &str = "turn/steer";
 
@@ -64,6 +61,16 @@ pub(crate) struct CodexSteerSend {
     previous: Option<Shared<BoxFuture<'static, ()>>>,
     /// Dropped once this steer is answered, which lets the next one go.
     answered: oneshot::Sender<()>,
+}
+
+/// What an ended turn's unechoed steers come to: those the person's own hook refused, each with its
+/// words, and those a pause or a retry stopped the turn under, which the queue gives back.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CodexEndedTurnSteers {
+    /// The refused steers' messages and their hooks' words, in send order.
+    pub(crate) refused: Vec<(QueueItemId, FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>)>,
+    /// The messages of the steers Codex dropped unsent, in send order.
+    pub(crate) dropped: Vec<QueueItemId>,
 }
 
 /// Registers the steer `message_id` on `run_id`'s newest live turn, on the session's task, before
@@ -170,46 +177,6 @@ pub(crate) async fn steer_codex_run(
     Err(error)
 }
 
-// Writes a registered steer with `input` once the steer before it was answered.
-async fn send_codex_steer(
-    send: CodexSteerSend,
-    input: Vec<UserInput>,
-) -> Result<CodexSteerAcknowledgment, CodexError> {
-    if let Some(previous) = send.previous {
-        previous.await;
-    }
-    let reply = send
-        .connection
-        .request(
-            CODEX_TURN_STEER_METHOD,
-            &TurnSteerParams {
-                thread_id: send.thread_id,
-                input,
-                expected_turn_id: send.targeted_turn_id.clone(),
-                // The message's own id, never re-minted, so its echo names it.
-                client_user_message_id: Some(send.message_id.to_string()),
-                additional_context: None,
-                responsesapi_client_metadata: None,
-                responsesapi_client_metadata_patch: None,
-            },
-        )
-        .await;
-    drop(send.answered);
-    Ok(CodexSteerAcknowledgment {
-        targeted_turn_id: send.targeted_turn_id,
-        acknowledged_turn_id: read_steered_turn_id(&reply?),
-    })
-}
-
-// A steer's failed send as the driver reports it: a refusal because its turn had ended or is not
-// one a steer reaches fails with `SteerTurnEnded`, and one past Codex's input limit is refused.
-fn read_steer_failure(run_id: RunId, error: CodexError) -> DriverError {
-    if is_steer_turn_gone(&error) {
-        return SteerTurnEndedError { run_id }.into();
-    }
-    message_too_large_refusal(&error).map_or_else(|| error.into(), DriverError::from)
-}
-
 /// Takes back a steer Codex did not take, on the session's task: it is no longer waited for on
 /// its turn, so no interrupt lists it as canceled.
 pub(crate) fn withdraw_codex_steer(
@@ -264,16 +231,6 @@ pub(crate) fn remember_codex_prompt_hook_run(
         .push(hook_run);
 }
 
-/// What an ended turn's unechoed steers come to: those the person's own hook refused, each with its
-/// words, and those a pause or a retry stopped the turn under, which the queue gives back.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct CodexEndedTurnSteers {
-    /// The refused steers' messages and their hooks' words, in send order.
-    pub(crate) refused: Vec<(QueueItemId, FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>)>,
-    /// The messages of the steers Codex dropped unsent, in send order.
-    pub(crate) dropped: Vec<QueueItemId>,
-}
-
 /// Takes, on the session's task, the steers the turn `turn_id`, which ended `ending`, still holds
 /// unechoed: those the person's own `userPromptSubmit` hook kept out of it, each with its hook's
 /// words, and, when a pause or a retry stopped it, the rest as dropped. An interrupt's turn keeps
@@ -319,6 +276,46 @@ pub(crate) fn take_blocked_codex_steers(
     CodexEndedTurnSteers { refused, dropped }
 }
 
+// Writes a registered steer with `input` once the steer before it was answered.
+async fn send_codex_steer(
+    send: CodexSteerSend,
+    input: Vec<UserInput>,
+) -> Result<CodexSteerAcknowledgment, CodexError> {
+    if let Some(previous) = send.previous {
+        previous.await;
+    }
+    let reply = send
+        .connection
+        .request(
+            CODEX_TURN_STEER_METHOD,
+            &TurnSteerParams {
+                thread_id: send.thread_id,
+                input,
+                expected_turn_id: send.targeted_turn_id.clone(),
+                // The message's own id, never re-minted, so its echo names it.
+                client_user_message_id: Some(send.message_id.to_string()),
+                additional_context: None,
+                responsesapi_client_metadata: None,
+                responsesapi_client_metadata_patch: None,
+            },
+        )
+        .await;
+    drop(send.answered);
+    Ok(CodexSteerAcknowledgment {
+        targeted_turn_id: send.targeted_turn_id,
+        acknowledged_turn_id: read_steered_turn_id(&reply?),
+    })
+}
+
+// A steer's failed send as the driver reports it: a refusal because its turn had ended or is not
+// one a steer reaches fails with `SteerTurnEnded`, and one past Codex's input limit is refused.
+fn read_steer_failure(run_id: RunId, error: CodexError) -> DriverError {
+    if is_steer_turn_gone(&error) {
+        return SteerTurnEndedError { run_id }.into();
+    }
+    message_too_large_refusal(&error).map_or_else(|| error.into(), DriverError::from)
+}
+
 // Each prompt's refusal in order, the opening's first: the words of every handler that ran on it
 // where one blocked or stopped it, `None` where all let it through. Codex reports one run per
 // handler for every prompt, in the handlers' configured order, and a handler's run id is the same
@@ -362,3 +359,6 @@ fn is_steer_turn_gone(error: &CodexError) -> bool {
                 .any(|refusal| message.contains(refusal))
     )
 }
+
+#[cfg(test)]
+mod tests;

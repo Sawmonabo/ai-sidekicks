@@ -61,13 +61,6 @@ pub(super) fn read_record(folder: &Path, path: &Path) -> io::Result<Option<Vec<u
     Ok(Some(sealed))
 }
 
-fn oversized_record() -> io::Error {
-    io::Error::new(
-        ErrorKind::InvalidData,
-        "sealed command channel record exceeds the size limit",
-    )
-}
-
 /// Writes `sealed` to `folder` under `name` through a temporary file renamed into place. Blocks.
 pub(super) fn write_record(folder: &Path, name: &str, sealed: &[u8]) -> io::Result<()> {
     if sealed.len() > SEALED_RECORD_BYTES {
@@ -75,4 +68,11 @@ pub(super) fn write_record(folder: &Path, name: &str, sealed: &[u8]) -> io::Resu
     }
     create_file_atomically(&folder.join(name), sealed, 0o600, LeftoverSweep::Unswept)
         .map_err(io::Error::other)
+}
+
+fn oversized_record() -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidData,
+        "sealed command channel record exceeds the size limit",
+    )
 }

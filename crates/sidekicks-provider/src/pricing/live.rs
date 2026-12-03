@@ -193,6 +193,18 @@ impl LivePricing {
         self.hand_over_held(&rows, &held).await;
     }
 
+    /// The sign-in kind the accounts' reads observed for `account_id`, `None` where none is read
+    /// yet. Fails as no accounts' reads are registered or the read fails.
+    pub(crate) async fn read_sign_in_kind(
+        &self,
+        account_id: &ProviderAccountId,
+    ) -> Result<Option<ProviderAuthMode>, BoxedError> {
+        self.provider_accounts
+            .require_port()?
+            .read_observed_auth_mode(account_id.clone())
+            .await
+    }
+
     // Prices `key_requests` as the repricing prices a key, setting each of its rows' pricing.
     async fn price_key(
         &self,
@@ -250,18 +262,6 @@ impl LivePricing {
                 }
             }
         }
-    }
-
-    /// The sign-in kind the accounts' reads observed for `account_id`, `None` where none is read
-    /// yet. Fails as no accounts' reads are registered or the read fails.
-    pub(crate) async fn read_sign_in_kind(
-        &self,
-        account_id: &ProviderAccountId,
-    ) -> Result<Option<ProviderAuthMode>, BoxedError> {
-        self.provider_accounts
-            .require_port()?
-            .read_observed_auth_mode(account_id.clone())
-            .await
     }
 
     async fn record_cost(&self, request: PricedRequest) -> Result<(), BoxedError> {
@@ -441,6 +441,13 @@ mod tests {
     // A rule that prices a key whose row prices its speed, each request by the request quote.
     struct QuotePricer;
 
+    // The usage record's cost write and the repricing's intake, each keeping what it was handed.
+    #[derive(Default)]
+    struct Handed {
+        costs: Mutex<Vec<PricedRequest>>,
+        held: Mutex<Vec<HeldRequest>>,
+    }
+
     impl RequestPricer for QuotePricer {
         fn needs_sign_in_kind(&self) -> bool {
             false
@@ -497,13 +504,6 @@ mod tests {
                 Err(_refusal) => RequestPricing::HeldForPrice,
             }
         }
-    }
-
-    // The usage record's cost write and the repricing's intake, each keeping what it was handed.
-    #[derive(Default)]
-    struct Handed {
-        costs: Mutex<Vec<PricedRequest>>,
-        held: Mutex<Vec<HeldRequest>>,
     }
 
     impl UsageSink for Handed {

@@ -26,8 +26,6 @@ pub(super) mod observe;
 pub(super) mod plugins;
 mod project_file;
 pub(in crate::driver::codex) mod server_entry;
-#[cfg(test)]
-mod tests;
 mod write;
 
 /// One attached project root and the folder Codex reads it at on this computer.
@@ -68,27 +66,6 @@ pub(crate) struct CodexMcpConfigReading {
     pub(crate) person_plugin_keys: Vec<String>,
 }
 
-impl CodexMcpConfigReading {
-    /// The transport `binding`'s view declares; `None` where it declares none Codex compares.
-    pub(crate) fn transport_of(
-        &self,
-        binding: &McpServerBindingRef,
-    ) -> Option<&CodexServerTransport> {
-        self.transports
-            .iter()
-            .find(|(declared, _transport)| declared == binding)
-            .map(|(_binding, transport)| transport)
-    }
-
-    /// The key of the plugin `binding` is a server of; `None` for any other binding.
-    pub(crate) fn plugin_key_of(&self, binding: &McpServerBindingRef) -> Option<&str> {
-        self.plugin_keys
-            .iter()
-            .find(|(declared, _key)| declared == binding)
-            .map(|(_binding, key)| key.as_str())
-    }
-}
-
 /// The binding one place's config loads under one name: an attached root's, or the person's home
 /// folder's where no root is attached.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +85,27 @@ pub(crate) struct CodexRootConfigRead {
     pub(crate) root: Option<PlacedPath>,
     /// The reply, its layers included.
     pub(crate) read: CodexConfigRead<Map<String, Value>>,
+}
+
+impl CodexMcpConfigReading {
+    /// The transport `binding`'s view declares; `None` where it declares none Codex compares.
+    pub(crate) fn transport_of(
+        &self,
+        binding: &McpServerBindingRef,
+    ) -> Option<&CodexServerTransport> {
+        self.transports
+            .iter()
+            .find(|(declared, _transport)| declared == binding)
+            .map(|(_binding, transport)| transport)
+    }
+
+    /// The key of the plugin `binding` is a server of; `None` for any other binding.
+    pub(crate) fn plugin_key_of(&self, binding: &McpServerBindingRef) -> Option<&str> {
+        self.plugin_keys
+            .iter()
+            .find(|(declared, _key)| declared == binding)
+            .map(|(_binding, key)| key.as_str())
+    }
 }
 
 /// Reads the person's Codex MCP config over `connection`, a service on the person's own Codex
@@ -152,3 +150,6 @@ pub(crate) async fn read_codex_mcp_config(
     }
     Ok(reading)
 }
+
+#[cfg(test)]
+mod tests;

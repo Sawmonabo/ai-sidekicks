@@ -21,39 +21,6 @@ use crate::account::registry::{
 use crate::driver::contract::account::ProviderMemoryImportLegs;
 use crate::driver::schema::schema_parts;
 
-/// Every file under `folder` with its bytes, by its path under `folder`; a link reads as its
-/// target, so a changed link changes the snapshot too.
-pub(crate) fn snapshot(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut files = BTreeMap::new();
-    let mut pending = vec![folder.to_path_buf()];
-    while let Some(next) = pending.pop() {
-        for entry in fs::read_dir(&next).expect("a folder lists") {
-            let path = entry.expect("an entry reads").path();
-            let relative = path
-                .strip_prefix(folder)
-                .expect("under the folder")
-                .to_owned();
-            let metadata = fs::symlink_metadata(&path).expect("an entry is looked at");
-            if metadata.is_dir() {
-                files.insert(relative, Vec::new());
-                pending.push(path);
-            } else if metadata.is_symlink() {
-                let target = fs::read_link(&path).expect("a link reads");
-                files.insert(relative, target.into_os_string().into_encoded_bytes());
-            } else {
-                files.insert(relative, fs::read(&path).expect("a file reads"));
-            }
-        }
-    }
-    files
-}
-
-/// Writes `bytes` at `path`, its folders made.
-pub(crate) fn write(path: &Path, bytes: &[u8]) {
-    fs::create_dir_all(path.parent().expect("a file has a folder")).expect("its folder is made");
-    fs::write(path, bytes).expect("the file is written");
-}
-
 /// One person's own home and one daemon's data folder, both temporary, with a registry over a test
 /// database whose homes are minted in that data folder.
 pub(crate) struct Fixture {
@@ -117,6 +84,39 @@ impl Fixture {
         )
         .await
     }
+}
+
+/// Every file under `folder` with its bytes, by its path under `folder`; a link reads as its
+/// target, so a changed link changes the snapshot too.
+pub(crate) fn snapshot(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).expect("a folder lists") {
+            let path = entry.expect("an entry reads").path();
+            let relative = path
+                .strip_prefix(folder)
+                .expect("under the folder")
+                .to_owned();
+            let metadata = fs::symlink_metadata(&path).expect("an entry is looked at");
+            if metadata.is_dir() {
+                files.insert(relative, Vec::new());
+                pending.push(path);
+            } else if metadata.is_symlink() {
+                let target = fs::read_link(&path).expect("a link reads");
+                files.insert(relative, target.into_os_string().into_encoded_bytes());
+            } else {
+                files.insert(relative, fs::read(&path).expect("a file reads"));
+            }
+        }
+    }
+    files
+}
+
+/// Writes `bytes` at `path`, its folders made.
+pub(crate) fn write(path: &Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().expect("a file has a folder")).expect("its folder is made");
+    fs::write(path, bytes).expect("the file is written");
 }
 
 /// The count of an `imported` outcome, `None` for `nothingToImport`.

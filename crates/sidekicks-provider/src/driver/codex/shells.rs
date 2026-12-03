@@ -27,6 +27,47 @@ pub(crate) enum CodexShellKind {
     Cmd,
 }
 
+/// The shells Codex runs a session's lines and hooks with, read once per driver.
+#[derive(Clone, Debug)]
+pub(crate) struct CodexShells {
+    /// The kind of the session's shell, which runs the session's hook commands.
+    pub(crate) session_kind: CodexShellKind,
+    /// Every path Codex may start a command's `-c` shell at: the zsh, bash and sh it finds, which
+    /// a command's `shell` argument picks among and the session's shell is one of when it is of
+    /// those kinds, and the ultimate fallback, which an unknown `shell` argument takes.
+    pub(crate) line_shells: Arc<[PathBuf]>,
+}
+
+// Codex's search for its shells: the account's login shell, a search along the search path and a
+// check that a path is a file.
+struct ShellSearch<'l, S, F> {
+    login_shell: Option<&'l Path>,
+    search: S,
+    is_file: F,
+}
+
+/// The shells Codex runs lines with, searched along `base_environment`'s `PATH`, the environment
+/// Codex starts from. Reads the user database and the file system.
+pub(crate) fn read_codex_shells(base_environment: &[(String, String)]) -> CodexShells {
+    let login_shell = login_shell()
+        .inspect_err(|error| {
+            tracing::warn!(
+                error = error as &(dyn std::error::Error + 'static),
+                "the account's login shell could not be read, so Codex's shells are taken from \
+                 the fallback shells"
+            );
+        })
+        .ok()
+        .flatten();
+    let search = |name: &str| find_executables(name, base_environment, Path::new(""), &[]).next();
+    ShellSearch {
+        login_shell: login_shell.as_deref(),
+        search,
+        is_file: Path::is_file,
+    }
+    .codex_shells()
+}
+
 impl CodexShellKind {
     // The kinds Codex hands a line with `-c`, which a command's `shell` argument may name.
     const LINE_KINDS: [Self; 3] = [Self::Zsh, Self::Bash, Self::Sh];
@@ -65,47 +106,6 @@ impl CodexShellKind {
             Self::Cmd => &["cmd"],
         }
     }
-}
-
-/// The shells Codex runs a session's lines and hooks with, read once per driver.
-#[derive(Clone, Debug)]
-pub(crate) struct CodexShells {
-    /// The kind of the session's shell, which runs the session's hook commands.
-    pub(crate) session_kind: CodexShellKind,
-    /// Every path Codex may start a command's `-c` shell at: the zsh, bash and sh it finds, which
-    /// a command's `shell` argument picks among and the session's shell is one of when it is of
-    /// those kinds, and the ultimate fallback, which an unknown `shell` argument takes.
-    pub(crate) line_shells: Arc<[PathBuf]>,
-}
-
-/// The shells Codex runs lines with, searched along `base_environment`'s `PATH`, the environment
-/// Codex starts from. Reads the user database and the file system.
-pub(crate) fn read_codex_shells(base_environment: &[(String, String)]) -> CodexShells {
-    let login_shell = login_shell()
-        .inspect_err(|error| {
-            tracing::warn!(
-                error = error as &(dyn std::error::Error + 'static),
-                "the account's login shell could not be read, so Codex's shells are taken from \
-                 the fallback shells"
-            );
-        })
-        .ok()
-        .flatten();
-    let search = |name: &str| find_executables(name, base_environment, Path::new(""), &[]).next();
-    ShellSearch {
-        login_shell: login_shell.as_deref(),
-        search,
-        is_file: Path::is_file,
-    }
-    .codex_shells()
-}
-
-// Codex's search for its shells: the account's login shell, a search along the search path and a
-// check that a path is a file.
-struct ShellSearch<'l, S, F> {
-    login_shell: Option<&'l Path>,
-    search: S,
-    is_file: F,
 }
 
 impl<S: Fn(&str) -> Option<PathBuf>, F: Fn(&Path) -> bool> ShellSearch<'_, S, F> {

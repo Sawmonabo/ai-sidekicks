@@ -36,6 +36,8 @@ use crate::provider_session::errors::ProviderSessionError;
 use crate::service::RunQueue;
 use crate::undo::{UndoStopError, UndoStopSet, UndoStops};
 
+mod steps;
+
 /// How long an undo waits out a pause or a resume of the session's lead already under way.
 pub const UNDO_PAUSE_WAIT_BOUND: Duration = Duration::from_secs(60);
 
@@ -175,49 +177,20 @@ pub struct UndoService {
     undos: KeyedLock<SessionId>,
 }
 
-impl UndoService {
-    /// The service over `queue`, interrupting the lead through `interventions` and stopping what
-    /// started after the point through `stops`.
-    pub fn new(
-        queue: Arc<RunQueue>,
-        interventions: Arc<InterventionService>,
-        stops: UndoStops,
-    ) -> Self {
-        Self {
-            queue,
-            interventions,
-            stops,
-            undos: KeyedLock::new(),
-        }
-    }
+// A conversation the undo's key recorded cut, with the resend its record keeps.
+struct RecordedConversation {
+    resend: Option<SessionRestoreResend>,
+}
 
-    /// Undoes as `request` asks, in order, once every earlier undo of the session has ended: holds
-    /// the session; answers the conversation applied with nothing cut again where the undo's key
-    /// already recorded its cut, sending the resend recorded with it, and the files applied too
-    /// where it recorded them all put back, else finishes them to the checkpoint the key kept while
-    /// no lead turn has started since the cut, and once one has stops nothing and answers what the
-    /// recorded put-back did, its reason led by that turn; waits out a pause or resume of the lead
-    /// already under way, at most [`UNDO_PAUSE_WAIT_BOUND`], a paused lead resting as it is;
-    /// answers [`SessionRestoreOutcome::StopsChanged`] with nothing moved when more runs after the
-    /// point than the person agreed to stop, a live lead turn a restore of the files alone ends
-    /// among it; with the conversation in scope, closes a fork an earlier cut left unrecorded and
-    /// running, opens the session's process where none is and, where the provider's cut needs it
-    /// asked first, asks whether its conversation already ends at the point, so a cut it already
-    /// made is only recorded, while a provider that refuses a cut for a message it does not hold is
-    /// asked once the cut comes back so refused; stops every command and agent started after the
-    /// point and waits for their ends; settles the cut turns' open held calls `stopped`; ends a
-    /// starting, running or waiting lead's turn by the undo's own interrupt, its waiting messages
-    /// kept waiting; takes the files' after-captures; keeps the edited message for a restart, then
-    /// cuts the conversation with the companions; puts the files back and records them beside the
-    /// cut; and lets go the hold, sending the resend once the cut applied, under the undo's key, so
-    /// a retry sends it once. Each part that did not go back is named in the report, a step that
-    /// failed once a stop ran as nothing restored with its cause, a conversation the key recorded
-    /// cut still reading applied, and a resend that was not sent as
-    /// [`SessionRestoreOutcome::ResendUnapplied`]. Fails as [`UndoError`] says, the hold let go
-    /// first.
-    pub async fn undo(&self, request: UndoRequest<'_>) -> Result<SessionRestoreOutcome, UndoError> {
-        run_undo(self, &self.undos, request).await
-    }
+// What the undo's steps after the stops take.
+struct HeldAfterStops<'files, Reach> {
+    session_id: SessionId,
+    scope: UndoScope<'files>,
+    undo_key: ClientUuid,
+    companions: RollbackCompanions,
+    point: UndoPoint<Reach>,
+    conversation: Option<ConversationLeg<Reach>>,
+    live_turn: Option<RunId>,
 }
 
 // Where an undo goes back to, as its steps read it once.
@@ -365,6 +338,51 @@ trait UndoSteps: Sync {
 struct HeldUndo {
     outcome: SessionRestoreOutcome,
     resend: Option<SessionRestoreResend>,
+}
+
+impl UndoService {
+    /// The service over `queue`, interrupting the lead through `interventions` and stopping what
+    /// started after the point through `stops`.
+    pub fn new(
+        queue: Arc<RunQueue>,
+        interventions: Arc<InterventionService>,
+        stops: UndoStops,
+    ) -> Self {
+        Self {
+            queue,
+            interventions,
+            stops,
+            undos: KeyedLock::new(),
+        }
+    }
+
+    /// Undoes as `request` asks, in order, once every earlier undo of the session has ended: holds
+    /// the session; answers the conversation applied with nothing cut again where the undo's key
+    /// already recorded its cut, sending the resend recorded with it, and the files applied too
+    /// where it recorded them all put back, else finishes them to the checkpoint the key kept while
+    /// no lead turn has started since the cut, and once one has stops nothing and answers what the
+    /// recorded put-back did, its reason led by that turn; waits out a pause or resume of the lead
+    /// already under way, at most [`UNDO_PAUSE_WAIT_BOUND`], a paused lead resting as it is;
+    /// answers [`SessionRestoreOutcome::StopsChanged`] with nothing moved when more runs after the
+    /// point than the person agreed to stop, a live lead turn a restore of the files alone ends
+    /// among it; with the conversation in scope, closes a fork an earlier cut left unrecorded and
+    /// running, opens the session's process where none is and, where the provider's cut needs it
+    /// asked first, asks whether its conversation already ends at the point, so a cut it already
+    /// made is only recorded, while a provider that refuses a cut for a message it does not hold is
+    /// asked once the cut comes back so refused; stops every command and agent started after the
+    /// point and waits for their ends; settles the cut turns' open held calls `stopped`; ends a
+    /// starting, running or waiting lead's turn by the undo's own interrupt, its waiting messages
+    /// kept waiting; takes the files' after-captures; keeps the edited message for a restart, then
+    /// cuts the conversation with the companions; puts the files back and records them beside the
+    /// cut; and lets go the hold, sending the resend once the cut applied, under the undo's key, so
+    /// a retry sends it once. Each part that did not go back is named in the report, a step that
+    /// failed once a stop ran as nothing restored with its cause, a conversation the key recorded
+    /// cut still reading applied, and a resend that was not sent as
+    /// [`SessionRestoreOutcome::ResendUnapplied`]. Fails as [`UndoError`] says, the hold let go
+    /// first.
+    pub async fn undo(&self, request: UndoRequest<'_>) -> Result<SessionRestoreOutcome, UndoError> {
+        run_undo(self, &self.undos, request).await
+    }
 }
 
 // Runs `request` through `steps` as `UndoService::undo` says, once `undos` lets it take its
@@ -611,17 +629,6 @@ async fn run_held<Steps: UndoSteps>(
     .await
 }
 
-// What the undo's steps after the stops take.
-struct HeldAfterStops<'files, Reach> {
-    session_id: SessionId,
-    scope: UndoScope<'files>,
-    undo_key: ClientUuid,
-    companions: RollbackCompanions,
-    point: UndoPoint<Reach>,
-    conversation: Option<ConversationLeg<Reach>>,
-    live_turn: Option<RunId>,
-}
-
 // The undo's steps once its stops have run: a step that fails is the undo's outcome, nothing
 // restored with its cause.
 async fn held_after_stops<Steps: UndoSteps>(
@@ -785,11 +792,6 @@ fn recorded_files_answer(
     }
 }
 
-// A conversation the undo's key recorded cut, with the resend its record keeps.
-struct RecordedConversation {
-    resend: Option<SessionRestoreResend>,
-}
-
 // The outcome of an undo whose step after its stops failed with `failure`: each part in `scope`
 // failing with that cause, but a `recorded` conversation, which reads applied and sends its resend.
 fn failed_after_stops(
@@ -859,6 +861,5 @@ fn reason_of(error: &dyn std::error::Error) -> NonEmptyText {
     NonEmptyText::new(error.to_string()).expect("every error the undo meets says why in words")
 }
 
-mod steps;
 #[cfg(test)]
 mod tests;

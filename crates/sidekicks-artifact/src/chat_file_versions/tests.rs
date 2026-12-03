@@ -47,220 +47,10 @@ struct Fixture {
     _workspaces: TempDir,
 }
 
-/// `artifact.read` of the stored id `id` at `version`, whole when it is not `None`'s handle.
-async fn read(store: &ArtifactTestStore, id: &str, version: Option<u64>) -> ArtifactReadResponse {
-    read_artifact(
-        &store.reads,
-        &store.payloads,
-        ArtifactReadRequest {
-            artifact_id: ArtifactId::new(id).expect("a stored id reads"),
-            version: version.and_then(SafeInt::new),
-            payload_selection: ArtifactPayloadSelection::Whole {},
-        },
-    )
-    .await
-    .expect("the artifact reads")
-}
-
 /// Keeps each instant stored with the count of versions recorded when it was stored.
 struct CountingWatermark {
     reader: Mutex<rusqlite::Connection>,
     stored: Mutex<Vec<(SystemTime, i64)>>,
-}
-
-impl ManagedWritesWatermark for CountingWatermark {
-    fn store(&self, instant: SystemTime) -> BoxFuture<'_, ()> {
-        let recorded = self
-            .reader
-            .lock()
-            .expect("no test thread panics holding the reader")
-            .query_row("SELECT count(*) FROM artifact_manifests", [], |row| {
-                row.get(0)
-            })
-            .expect("the test counts the versions");
-        self.stored
-            .lock()
-            .expect("no test thread panics holding the instants")
-            .push((instant, recorded));
-        Box::pin(async {})
-    }
-}
-
-async fn fixture() -> Fixture {
-    let store = ArtifactTestStore::open().await;
-    let workspaces = tempfile::tempdir().expect("the test makes a temporary folder");
-    let workspace = workspaces.path().join(store.session_id.to_string());
-    std::fs::create_dir_all(&workspace).expect("the test makes the chat's workspace");
-    let rows = store.database.reader();
-    insert_held_managed_mount(
-        &rows,
-        FOLDER_MOUNT_ID,
-        &workspace,
-        store.session_id.text().as_str(),
-    );
-    rows.execute(
-        "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, created_at, \
-         updated_at) VALUES ('founding', ?1, ?2, 'boundRoot', '2026-10-14T09:30:00.000Z', \
-         '2026-10-14T09:30:00.000Z')",
-        params![store.session_id.text().as_str(), FOLDER_MOUNT_ID],
-    )
-    .expect("the chat's workspace is admitted");
-    let watermark = Arc::new(CountingWatermark {
-        reader: Mutex::new(store.database.reader()),
-        stored: Mutex::default(),
-    });
-    let versions = ChatFileVersions::new(
-        Arc::clone(&store.appender),
-        Arc::clone(&store.reads),
-        MountOccupancyReader::new(Arc::clone(&store.reads)),
-        Arc::clone(&store.payloads),
-        store.spool_folder().to_path_buf(),
-        workspaces.path().to_path_buf(),
-        Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),
-        Arc::clone(&watermark) as Arc<dyn ManagedWritesWatermark>,
-    );
-    Fixture {
-        store,
-        versions,
-        watermark,
-        workspace,
-        _workspaces: workspaces,
-    }
-}
-
-impl Fixture {
-    /// Sends `reports` on a closed channel and records them all.
-    async fn record_reports(&self, reports: impl IntoIterator<Item = ManagedWorkspaceReport>) {
-        let reports = Vec::from_iter(reports);
-        let (reports_sender, receiver) = mpsc::channel(reports.len());
-        for report in reports {
-            reports_sender
-                .send(report)
-                .await
-                .expect("the reports wait for their reader");
-        }
-        drop(reports_sender);
-        self.versions.record_reported_writes(receiver).await;
-    }
-
-    /// Each instant stored so far, with the count of versions recorded when it was stored.
-    fn stored_instants(&self) -> Vec<(SystemTime, i64)> {
-        self.watermark
-            .stored
-            .lock()
-            .expect("no test thread panics holding the instants")
-            .clone()
-    }
-
-    /// Writes `bytes` to `name` in the workspace, as the chat would.
-    fn write_file(&self, name: &str, bytes: &str) {
-        std::fs::write(self.workspace.join(name), bytes).expect("the test writes a file");
-    }
-
-    /// Admits the chat [`FRESH_SESSION_ID`] holding the folder, bound to it after its own chat.
-    fn add_fresh_holder(&self) -> SessionId {
-        let connection = self.store.database.reader();
-        insert_session_row(&connection, FRESH_SESSION_ID, None, None);
-        connection
-            .execute_batch(&format!(
-                "INSERT INTO managed_folder_holds (repo_mount_id, session_id) \
-                 VALUES ('{FOLDER_MOUNT_ID}', '{FRESH_SESSION_ID}');
-                 INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, \
-                 created_at, updated_at) VALUES ('fresh', '{FRESH_SESSION_ID}', \
-                 '{FOLDER_MOUNT_ID}', 'boundRoot', '2026-10-14T09:31:00.000Z', \
-                 '2026-10-14T09:31:00.000Z')"
-            ))
-            .expect("the fresh chat's hold and workspace are admitted");
-        SessionId::new(FRESH_SESSION_ID).expect("a session id")
-    }
-
-    /// The watch's report of a write to `name`.
-    async fn report(&self, name: &str, kind: ManagedWorkspaceWriteKind) {
-        self.versions
-            .take_reported_write(ManagedWorkspaceWrite {
-                session_id: self.store.session_id,
-                relative_path: PathBuf::from(name),
-                kind,
-            })
-            .await
-            .expect("the report is kept");
-    }
-
-    /// Opens `session_id`'s file tool's call `call_id` on `name`.
-    async fn open_call(&self, session_id: SessionId, call_id: &str, name: &str) {
-        self.versions
-            .open_file_tool_write(FileToolWriteOpened {
-                session_id,
-                call_id: call_id.to_owned(),
-                path: self.workspace.join(name),
-            })
-            .await
-            .expect("the call is held");
-    }
-
-    /// Settles `session_id`'s file tool's call `call_id` on `name` with `outcome`.
-    async fn settle_call(
-        &self,
-        session_id: SessionId,
-        call_id: &str,
-        name: &str,
-        outcome: FileToolWriteOutcome,
-    ) {
-        self.versions
-            .settle_file_tool_write(FileToolWriteSettled {
-                session_id,
-                call_id: call_id.to_owned(),
-                path: self.workspace.join(name),
-                outcome,
-            })
-            .await
-            .expect("the call settles");
-    }
-
-    /// The session's file entries, each with its path, its newest media type and its count.
-    async fn file_entries(&self) -> Vec<(String, serde_json::Value, u64)> {
-        list_artifacts(&self.store.reads, self.store.session_id)
-            .await
-            .expect("the list reads")
-            .artifacts
-            .into_iter()
-            .map(|entry| {
-                let ArtifactListEntry::File {
-                    manifest,
-                    path,
-                    version_count,
-                } = entry
-                else {
-                    panic!("a chat's write lists as a file: {entry:?}");
-                };
-                let media_type = manifest.metadata.as_map()["mediaType"].0.clone();
-                (path.as_str().to_owned(), media_type, version_count.get())
-            })
-            .collect()
-    }
-
-    /// Every version's bytes of `name`, oldest first, read as `artifact.read` answers them.
-    async fn version_bytes(&self, name: &str) -> Vec<String> {
-        let rows = self.store.read_rows(
-            "SELECT id || ' ' || version_number FROM artifact_manifests \
-             WHERE workspace_path = ?1 ORDER BY version_number",
-            name,
-        );
-        let mut versions = Vec::new();
-        for row in rows {
-            let (id, version) = row.split_once(' ').expect("the row joins id and version");
-            let version = version.parse().expect("a version number reads");
-            let ArtifactReadResponse::Inline(inline) = read(&self.store, id, Some(version)).await
-            else {
-                panic!("a small payload reads inline");
-            };
-            versions.push(
-                String::from_utf8(inline.payload.into_bytes().to_vec())
-                    .expect("the test writes text"),
-            );
-        }
-        versions
-    }
 }
 
 /// Repeated watch reports leave one version per change, and old versions keep their bytes.
@@ -544,4 +334,214 @@ async fn a_shared_chat_folders_writes_are_one_history_each_recorded_on_its_write
 /// A file tool's claim of the whole text `text`.
 fn text_claim(text: &str) -> FileToolWriteOutcome {
     FileToolWriteOutcome::Claimed(FileToolWriteClaim::Text(text.to_owned()))
+}
+
+impl ManagedWritesWatermark for CountingWatermark {
+    fn store(&self, instant: SystemTime) -> BoxFuture<'_, ()> {
+        let recorded = self
+            .reader
+            .lock()
+            .expect("no test thread panics holding the reader")
+            .query_row("SELECT count(*) FROM artifact_manifests", [], |row| {
+                row.get(0)
+            })
+            .expect("the test counts the versions");
+        self.stored
+            .lock()
+            .expect("no test thread panics holding the instants")
+            .push((instant, recorded));
+        Box::pin(async {})
+    }
+}
+
+async fn fixture() -> Fixture {
+    let store = ArtifactTestStore::open().await;
+    let workspaces = tempfile::tempdir().expect("the test makes a temporary folder");
+    let workspace = workspaces.path().join(store.session_id.to_string());
+    std::fs::create_dir_all(&workspace).expect("the test makes the chat's workspace");
+    let rows = store.database.reader();
+    insert_held_managed_mount(
+        &rows,
+        FOLDER_MOUNT_ID,
+        &workspace,
+        store.session_id.text().as_str(),
+    );
+    rows.execute(
+        "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, created_at, \
+         updated_at) VALUES ('founding', ?1, ?2, 'boundRoot', '2026-10-14T09:30:00.000Z', \
+         '2026-10-14T09:30:00.000Z')",
+        params![store.session_id.text().as_str(), FOLDER_MOUNT_ID],
+    )
+    .expect("the chat's workspace is admitted");
+    let watermark = Arc::new(CountingWatermark {
+        reader: Mutex::new(store.database.reader()),
+        stored: Mutex::default(),
+    });
+    let versions = ChatFileVersions::new(
+        Arc::clone(&store.appender),
+        Arc::clone(&store.reads),
+        MountOccupancyReader::new(Arc::clone(&store.reads)),
+        Arc::clone(&store.payloads),
+        store.spool_folder().to_path_buf(),
+        workspaces.path().to_path_buf(),
+        Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),
+        Arc::clone(&watermark) as Arc<dyn ManagedWritesWatermark>,
+    );
+    Fixture {
+        store,
+        versions,
+        watermark,
+        workspace,
+        _workspaces: workspaces,
+    }
+}
+
+impl Fixture {
+    /// Sends `reports` on a closed channel and records them all.
+    async fn record_reports(&self, reports: impl IntoIterator<Item = ManagedWorkspaceReport>) {
+        let reports = Vec::from_iter(reports);
+        let (reports_sender, receiver) = mpsc::channel(reports.len());
+        for report in reports {
+            reports_sender
+                .send(report)
+                .await
+                .expect("the reports wait for their reader");
+        }
+        drop(reports_sender);
+        self.versions.record_reported_writes(receiver).await;
+    }
+
+    /// Each instant stored so far, with the count of versions recorded when it was stored.
+    fn stored_instants(&self) -> Vec<(SystemTime, i64)> {
+        self.watermark
+            .stored
+            .lock()
+            .expect("no test thread panics holding the instants")
+            .clone()
+    }
+
+    /// Writes `bytes` to `name` in the workspace, as the chat would.
+    fn write_file(&self, name: &str, bytes: &str) {
+        std::fs::write(self.workspace.join(name), bytes).expect("the test writes a file");
+    }
+
+    /// Admits the chat [`FRESH_SESSION_ID`] holding the folder, bound to it after its own chat.
+    fn add_fresh_holder(&self) -> SessionId {
+        let connection = self.store.database.reader();
+        insert_session_row(&connection, FRESH_SESSION_ID, None, None);
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO managed_folder_holds (repo_mount_id, session_id) \
+                 VALUES ('{FOLDER_MOUNT_ID}', '{FRESH_SESSION_ID}');
+                 INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, \
+                 created_at, updated_at) VALUES ('fresh', '{FRESH_SESSION_ID}', \
+                 '{FOLDER_MOUNT_ID}', 'boundRoot', '2026-10-14T09:31:00.000Z', \
+                 '2026-10-14T09:31:00.000Z')"
+            ))
+            .expect("the fresh chat's hold and workspace are admitted");
+        SessionId::new(FRESH_SESSION_ID).expect("a session id")
+    }
+
+    /// The watch's report of a write to `name`.
+    async fn report(&self, name: &str, kind: ManagedWorkspaceWriteKind) {
+        self.versions
+            .take_reported_write(ManagedWorkspaceWrite {
+                session_id: self.store.session_id,
+                relative_path: PathBuf::from(name),
+                kind,
+            })
+            .await
+            .expect("the report is kept");
+    }
+
+    /// Opens `session_id`'s file tool's call `call_id` on `name`.
+    async fn open_call(&self, session_id: SessionId, call_id: &str, name: &str) {
+        self.versions
+            .open_file_tool_write(FileToolWriteOpened {
+                session_id,
+                call_id: call_id.to_owned(),
+                path: self.workspace.join(name),
+            })
+            .await
+            .expect("the call is held");
+    }
+
+    /// Settles `session_id`'s file tool's call `call_id` on `name` with `outcome`.
+    async fn settle_call(
+        &self,
+        session_id: SessionId,
+        call_id: &str,
+        name: &str,
+        outcome: FileToolWriteOutcome,
+    ) {
+        self.versions
+            .settle_file_tool_write(FileToolWriteSettled {
+                session_id,
+                call_id: call_id.to_owned(),
+                path: self.workspace.join(name),
+                outcome,
+            })
+            .await
+            .expect("the call settles");
+    }
+
+    /// The session's file entries, each with its path, its newest media type and its count.
+    async fn file_entries(&self) -> Vec<(String, serde_json::Value, u64)> {
+        list_artifacts(&self.store.reads, self.store.session_id)
+            .await
+            .expect("the list reads")
+            .artifacts
+            .into_iter()
+            .map(|entry| {
+                let ArtifactListEntry::File {
+                    manifest,
+                    path,
+                    version_count,
+                } = entry
+                else {
+                    panic!("a chat's write lists as a file: {entry:?}");
+                };
+                let media_type = manifest.metadata.as_map()["mediaType"].0.clone();
+                (path.as_str().to_owned(), media_type, version_count.get())
+            })
+            .collect()
+    }
+
+    /// Every version's bytes of `name`, oldest first, read as `artifact.read` answers them.
+    async fn version_bytes(&self, name: &str) -> Vec<String> {
+        let rows = self.store.read_rows(
+            "SELECT id || ' ' || version_number FROM artifact_manifests \
+             WHERE workspace_path = ?1 ORDER BY version_number",
+            name,
+        );
+        let mut versions = Vec::new();
+        for row in rows {
+            let (id, version) = row.split_once(' ').expect("the row joins id and version");
+            let version = version.parse().expect("a version number reads");
+            let ArtifactReadResponse::Inline(inline) = read(&self.store, id, Some(version)).await
+            else {
+                panic!("a small payload reads inline");
+            };
+            versions.push(
+                String::from_utf8(inline.payload.into_bytes().to_vec())
+                    .expect("the test writes text"),
+            );
+        }
+        versions
+    }
+}
+
+/// `artifact.read` of the stored id `id` at `version`, whole when it is not `None`'s handle.
+async fn read(store: &ArtifactTestStore, id: &str, version: Option<u64>) -> ArtifactReadResponse {
+    read_artifact(
+        &store.reads,
+        &store.payloads,
+        ArtifactReadRequest {
+            artifact_id: ArtifactId::new(id).expect("a stored id reads"),
+            version: version.and_then(SafeInt::new),
+            payload_selection: ArtifactPayloadSelection::Whole {},
+        },
+    )
+    .await
+    .expect("the artifact reads")
 }

@@ -3,8 +3,6 @@
 //! The frames are untrusted, so each is read into structs that name only the members read, each
 //! member read leniently, and a block that reads as nothing known is left out.
 
-mod helper_calls;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::marker::PhantomData;
@@ -45,6 +43,8 @@ use crate::lenient_json::{
 use crate::port::tool_traces::{ToolTrace, ToolTraces, record_tool_traces};
 use crate::run::delivery::{DeliveryOperation, LateAppendableRow};
 use crate::tool_call_arguments::{KeptToolCallArguments, ToolCallArgumentStore};
+
+mod helper_calls;
 
 pub(crate) use self::helper_calls::{ClaudeHelperToolCall, ClaudeHelperToolCalls};
 
@@ -200,6 +200,100 @@ pub(crate) struct ClaudeOpenToolCall {
     arguments: Option<KeptToolCallArguments>,
 }
 
+/// How a tool call ended: with its result, or failed, with why when no result came.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeToolCallOutcome {
+    /// It answered.
+    Completed,
+    /// It failed.
+    Failed {
+        /// Why it ended with no result, where none came.
+        end_cause: Option<ToolCallEndCause>,
+    },
+}
+
+/// One row read off a message frame, with how it pairs in the reorder buffer.
+pub(crate) struct ClaudeMessageRow {
+    /// The tool call the row belongs to, `None` on a thinking or text row.
+    pub(crate) tool_call_id: Option<String>,
+    /// Where the row stands in its call's pair.
+    pub(crate) pairing_role: ReorderPairingRole,
+    /// The row and its stored body.
+    pub(crate) row: ClaudeMessageRowKind,
+}
+
+/// A message frame's row: a thinking summary, which takes its own drop-when-full append, or a
+/// row that takes the stamp when late, with its body.
+pub(crate) enum ClaudeMessageRowKind {
+    /// An assistant's thinking summary and its text.
+    Thinking {
+        /// The row's payload, without the stamp.
+        payload: RunAgentOutputPayload,
+        /// The summary.
+        content: String,
+    },
+    /// A message, a tool call or a tool result.
+    Session {
+        /// The row.
+        row: LateAppendableRow,
+        /// Its stored body.
+        body: ClaudeMessageBody,
+    },
+}
+
+/// A row's stored body: text, or a file-changing call's whole patch, which the patch read pages.
+pub(crate) enum ClaudeMessageBody {
+    /// The message's text, the call's input as JSON, or the result's words.
+    Text(String),
+    /// The change the call made.
+    Patch(WholePatchFile),
+}
+
+/// The rows of one `user` frame of the lead, the tool calls it answered with an error and the
+/// held calls it answered with a stand-in. A result naming a call the lead never started carries
+/// no row, since no tool is named.
+pub(crate) struct ClaudeUserFrameReading {
+    /// The rows.
+    pub(crate) rows: Vec<ClaudeMessageRow>,
+    /// Each call Claude Code answered with an error, by its id, with the words it sent the model.
+    pub(crate) failed_results: Vec<(String, String)>,
+    /// Each held call's stand-in result, by the call's id, with the stand-in's words.
+    pub(crate) held_stand_ins: Vec<(String, String)>,
+    /// The trace of each call the frame answered, while `Record traces` is on.
+    pub(crate) traces: Vec<ClaudeKeptTrace>,
+}
+
+/// How one tool call closes in its session, failed or completed, with its stored body.
+pub(crate) struct ClaudeToolCallClose {
+    /// The session.
+    pub(crate) session_id: SessionId,
+    /// Whether the call failed.
+    pub(crate) is_error: bool,
+    /// The result's words or patch.
+    pub(crate) body: ClaudeMessageBody,
+}
+
+/// A call's trace whose arguments are still kept, in memory or on disk, until it is recorded.
+pub(crate) struct ClaudeKeptTrace {
+    session_id: SessionId,
+    call_id: String,
+    tool_name: String,
+    arguments: KeptToolCallArguments,
+    result: Box<RawValue>,
+}
+
+impl ClaudeMessageRow {
+    /// The provider operation the row belongs to: its tool call, opened by its invocation.
+    pub(crate) fn operation(&self) -> Option<DeliveryOperation<'_>> {
+        self.tool_call_id
+            .as_deref()
+            .map(|correlation_key| DeliveryOperation {
+                correlation_key,
+                is_opening: self.pairing_role == ReorderPairingRole::Initiation,
+            })
+    }
+}
+
 impl ClaudeOpenToolCall {
     /// A call of `tool_name` that `run` started at `started_at`, on the wall clock.
     pub(crate) fn new(tool_name: EventText, run: ClaudeBoundRun, started_at: Timestamp) -> Self {
@@ -249,81 +343,6 @@ impl ClaudeOpenToolCall {
     pub(crate) fn tool_name(&self) -> &EventText {
         &self.tool_name
     }
-}
-
-/// How a tool call ended: with its result, or failed, with why when no result came.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeToolCallOutcome {
-    /// It answered.
-    Completed,
-    /// It failed.
-    Failed {
-        /// Why it ended with no result, where none came.
-        end_cause: Option<ToolCallEndCause>,
-    },
-}
-
-/// One row read off a message frame, with how it pairs in the reorder buffer.
-pub(crate) struct ClaudeMessageRow {
-    /// The tool call the row belongs to, `None` on a thinking or text row.
-    pub(crate) tool_call_id: Option<String>,
-    /// Where the row stands in its call's pair.
-    pub(crate) pairing_role: ReorderPairingRole,
-    /// The row and its stored body.
-    pub(crate) row: ClaudeMessageRowKind,
-}
-
-impl ClaudeMessageRow {
-    /// The provider operation the row belongs to: its tool call, opened by its invocation.
-    pub(crate) fn operation(&self) -> Option<DeliveryOperation<'_>> {
-        self.tool_call_id
-            .as_deref()
-            .map(|correlation_key| DeliveryOperation {
-                correlation_key,
-                is_opening: self.pairing_role == ReorderPairingRole::Initiation,
-            })
-    }
-}
-
-/// A message frame's row: a thinking summary, which takes its own drop-when-full append, or a
-/// row that takes the stamp when late, with its body.
-pub(crate) enum ClaudeMessageRowKind {
-    /// An assistant's thinking summary and its text.
-    Thinking {
-        /// The row's payload, without the stamp.
-        payload: RunAgentOutputPayload,
-        /// The summary.
-        content: String,
-    },
-    /// A message, a tool call or a tool result.
-    Session {
-        /// The row.
-        row: LateAppendableRow,
-        /// Its stored body.
-        body: ClaudeMessageBody,
-    },
-}
-
-/// A row's stored body: text, or a file-changing call's whole patch, which the patch read pages.
-pub(crate) enum ClaudeMessageBody {
-    /// The message's text, the call's input as JSON, or the result's words.
-    Text(String),
-    /// The change the call made.
-    Patch(WholePatchFile),
-}
-
-/// The rows of one `user` frame of the lead, the tool calls it answered with an error and the
-/// held calls it answered with a stand-in. A result naming a call the lead never started carries
-/// no row, since no tool is named.
-pub(crate) struct ClaudeUserFrameReading {
-    /// The rows.
-    pub(crate) rows: Vec<ClaudeMessageRow>,
-    /// Each call Claude Code answered with an error, by its id, with the words it sent the model.
-    pub(crate) failed_results: Vec<(String, String)>,
-    /// Each held call's stand-in result, by the call's id, with the stand-in's words.
-    pub(crate) held_stand_ins: Vec<(String, String)>,
-    /// The trace of each call the frame answered, while `Record traces` is on.
-    pub(crate) traces: Vec<ClaudeKeptTrace>,
 }
 
 impl ClaudeMessageFrame {
@@ -681,16 +700,6 @@ pub(crate) fn read_claude_user_rows(
     reading
 }
 
-/// How one tool call closes in its session, failed or completed, with its stored body.
-pub(crate) struct ClaudeToolCallClose {
-    /// The session.
-    pub(crate) session_id: SessionId,
-    /// Whether the call failed.
-    pub(crate) is_error: bool,
-    /// The result's words or patch.
-    pub(crate) body: ClaudeMessageBody,
-}
-
 // The row that closes `opened`, the call `call_id`, on the run that started it, timed from its
 // start to `now`, a completion carrying a patch naming its file in `omittedPatches`; `None` for an
 // id no row can carry.
@@ -793,15 +802,6 @@ fn is_tool_call_block(block: &ClaudeContentBlock) -> bool {
         block.block_type.as_deref(),
         Some("tool_use" | "server_tool_use")
     )
-}
-
-/// A call's trace whose arguments are still kept, in memory or on disk, until it is recorded.
-pub(crate) struct ClaudeKeptTrace {
-    session_id: SessionId,
-    call_id: String,
-    tool_name: String,
-    arguments: KeptToolCallArguments,
-    result: Box<RawValue>,
 }
 
 impl ClaudeKeptTrace {

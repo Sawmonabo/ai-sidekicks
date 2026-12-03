@@ -125,23 +125,6 @@ pub(crate) struct ClaudeOneTurnSpend {
     pub(crate) model_costs: Option<Vec<ClaudeModelCost>>,
 }
 
-impl ClaudeOneTurnSpend {
-    /// Takes `observation`'s spend: its message's reading raises that message, a new one appended,
-    /// and a lead `result`'s figures are taken.
-    pub(crate) fn read_frame(&mut self, observation: &ClaudeInboundFrameObservation) {
-        if let Some(message) = &observation.message_usage {
-            match (self.messages.iter_mut()).find(|kept| kept.message_id == message.message_id) {
-                Some(kept) => kept.raise(message),
-                None => self.messages.push(message.clone()),
-            }
-        }
-        if observation.subagent_id.is_none() && is_claude_result_frame_kind(&observation.frame_kind)
-        {
-            self.model_costs.clone_from(&observation.model_costs);
-        }
-    }
-}
-
 /// How one unkept turn ended: its reply or failure, and its process's spend, `None` where no
 /// process came up.
 #[derive(Debug)]
@@ -166,26 +149,6 @@ struct UserFrame {
 struct UserFrameMessage {
     #[serde(default)]
     content: Value,
-}
-
-// The text of a compaction summary's echo: its content as one string, else its text blocks joined.
-fn read_compaction_summary(frame_text: &str) -> Option<String> {
-    let frame = serde_json::from_str::<UserFrame>(frame_text).ok()?;
-    if frame.is_replay != Some(false) {
-        return None;
-    }
-    match frame.message?.content {
-        Value::String(text) => Some(text),
-        Value::Array(blocks) => Some(
-            blocks
-                .iter()
-                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|block| block.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => None,
-    }
 }
 
 // The members of a lead `result` frame the reply reads.
@@ -374,6 +337,38 @@ pub(crate) async fn answer_unwatched(
     .await;
 }
 
+/// The answer of a process no one watches to a request it holds: a tool ask is denied, since no one
+/// can approve it, and every other request passes, a helper-limit callback where no session's
+/// limit counts the process; a process that names no tool server sends no message for one.
+pub(crate) fn compose_unwatched_answer(body: &ClaudeInboundRequestBody) -> Value {
+    match body {
+        ClaudeInboundRequestBody::CanUseTool(_) => {
+            json!({"behavior": "deny", "message": CLAUDE_ONE_TURN_ASK_DENIAL})
+        }
+        ClaudeInboundRequestBody::McpMessage(_)
+        | ClaudeInboundRequestBody::HookCallback(_)
+        | ClaudeInboundRequestBody::RequestUserDialog(_)
+        | ClaudeInboundRequestBody::Unrouted { .. } => json!({}),
+    }
+}
+
+impl ClaudeOneTurnSpend {
+    /// Takes `observation`'s spend: its message's reading raises that message, a new one appended,
+    /// and a lead `result`'s figures are taken.
+    pub(crate) fn read_frame(&mut self, observation: &ClaudeInboundFrameObservation) {
+        if let Some(message) = &observation.message_usage {
+            match (self.messages.iter_mut()).find(|kept| kept.message_id == message.message_id) {
+                Some(kept) => kept.raise(message),
+                None => self.messages.push(message.clone()),
+            }
+        }
+        if observation.subagent_id.is_none() && is_claude_result_frame_kind(&observation.frame_kind)
+        {
+            self.model_costs.clone_from(&observation.model_costs);
+        }
+    }
+}
+
 // What a lead frame says of the reply, as Claude Code reads a turn: an assistant message's id, its
 // block and the refusal it ends on, a refusal no other model took, and another model taking the
 // refused turn, which retracts the refusal. A streamed message's frame is the block the response
@@ -422,18 +417,23 @@ fn read_lead_frame(frame: &ClaudeStreamFrame, reading: &mut OneTurnReading) {
     }
 }
 
-/// The answer of a process no one watches to a request it holds: a tool ask is denied, since no one
-/// can approve it, and every other request passes, a helper-limit callback where no session's
-/// limit counts the process; a process that names no tool server sends no message for one.
-pub(crate) fn compose_unwatched_answer(body: &ClaudeInboundRequestBody) -> Value {
-    match body {
-        ClaudeInboundRequestBody::CanUseTool(_) => {
-            json!({"behavior": "deny", "message": CLAUDE_ONE_TURN_ASK_DENIAL})
-        }
-        ClaudeInboundRequestBody::McpMessage(_)
-        | ClaudeInboundRequestBody::HookCallback(_)
-        | ClaudeInboundRequestBody::RequestUserDialog(_)
-        | ClaudeInboundRequestBody::Unrouted { .. } => json!({}),
+// The text of a compaction summary's echo: its content as one string, else its text blocks joined.
+fn read_compaction_summary(frame_text: &str) -> Option<String> {
+    let frame = serde_json::from_str::<UserFrame>(frame_text).ok()?;
+    if frame.is_replay != Some(false) {
+        return None;
+    }
+    match frame.message?.content {
+        Value::String(text) => Some(text),
+        Value::Array(blocks) => Some(
+            blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => None,
     }
 }
 

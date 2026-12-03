@@ -51,6 +51,22 @@ pub(crate) enum PictureFormat {
     Jpeg,
 }
 
+/// The size of the `format` picture stored at `path`, or `None` when its header cannot be read
+/// within [`PICTURE_METADATA_MAX_BYTES`]. Blocks while it reads the file; fails only when the file
+/// cannot be opened or read.
+pub(crate) fn read_picture_size(
+    path: &Path,
+    format: PictureFormat,
+) -> io::Result<Option<ArtifactPictureSize>> {
+    let file = File::open(path)?;
+    Ok(match format {
+        PictureFormat::Png => read_png_size(read_prefix(file)?),
+        PictureFormat::Gif => read_gif_size(read_prefix(file)?),
+        PictureFormat::Webp => read_webp_size(BufReader::new(file)),
+        PictureFormat::Jpeg => read_jpeg_size(read_prefix(file)?),
+    })
+}
+
 impl PictureFormat {
     /// The picture format bytes read as `format` are, or `None` for any format the size read does
     /// not take.
@@ -71,22 +87,6 @@ impl PictureFormat {
             None
         }
     }
-}
-
-/// The size of the `format` picture stored at `path`, or `None` when its header cannot be read
-/// within [`PICTURE_METADATA_MAX_BYTES`]. Blocks while it reads the file; fails only when the file
-/// cannot be opened or read.
-pub(crate) fn read_picture_size(
-    path: &Path,
-    format: PictureFormat,
-) -> io::Result<Option<ArtifactPictureSize>> {
-    let file = File::open(path)?;
-    Ok(match format {
-        PictureFormat::Png => read_png_size(read_prefix(file)?),
-        PictureFormat::Gif => read_gif_size(read_prefix(file)?),
-        PictureFormat::Webp => read_webp_size(BufReader::new(file)),
-        PictureFormat::Jpeg => read_jpeg_size(read_prefix(file)?),
-    })
 }
 
 // The file's first [`PICTURE_METADATA_MAX_BYTES`] bytes, held in memory.
@@ -196,6 +196,40 @@ mod tests {
 
     /// More metadata than a size read touches, so a header after it lies past the bound.
     const PAST_THE_BOUND: usize = PICTURE_METADATA_MAX_BYTES + 1;
+
+    #[rstest]
+    #[case::a_wide_rotated_jpeg_cut_at_its_scan(
+        cut_after_scan_header(&jpeg(20_000, 1, Some(6))),
+        Some((1, 20_000))
+    )]
+    #[case::a_jpeg_whose_frame_is_past_the_bound(
+        jpeg_with_profile(jpeg(8, 4, None), PAST_THE_BOUND),
+        None
+    )]
+    #[case::a_png_wider_than_a_row_of_the_bound(png_header(1_400_000, 1), Some((1_400_000, 1)))]
+    #[case::an_animated_png(animated_png(8, 4), Some((8, 4)))]
+    #[case::a_png_turned_a_quarter(png(8, 4, &[(b"eXIf", exif(6, 0))]), Some((4, 8)))]
+    #[case::a_png_whose_exif_is_past_the_bound(
+        png(8, 4, &[(b"eXIf", exif(6, PAST_THE_BOUND))]),
+        None
+    )]
+    #[case::a_gif(gif(8, 4, 16), Some((8, 4)))]
+    #[case::a_gif_whose_frame_is_past_the_bound(gif(8, 4, PAST_THE_BOUND), None)]
+    #[case::a_webp_turned_a_quarter(webp(8, 4, Some(exif(6, 0)), None), Some((4, 8)))]
+    #[case::a_webp_whose_image_is_past_a_profile_of_the_bound(
+        webp(8, 4, None, Some(vec![0; PAST_THE_BOUND])),
+        Some((8, 4))
+    )]
+    #[case::a_webp_whose_exif_is_past_the_bound(
+        webp(8, 4, Some(exif(6, PAST_THE_BOUND)), None),
+        None
+    )]
+    fn a_picture_stores_the_size_it_is_drawn_at(
+        #[case] bytes: Vec<u8>,
+        #[case] expected: Option<(u64, u64)>,
+    ) {
+        assert_eq!(stored_size(&bytes), expected);
+    }
 
     /// A big-endian TIFF directory holding only `orientation`, padded with zeros to `length`.
     fn exif(orientation: u8, length: usize) -> Vec<u8> {
@@ -374,39 +408,5 @@ mod tests {
         read_picture_size(&path, format)
             .expect("the test's file opens")
             .map(|size| (size.width.get(), size.height.get()))
-    }
-
-    #[rstest]
-    #[case::a_wide_rotated_jpeg_cut_at_its_scan(
-        cut_after_scan_header(&jpeg(20_000, 1, Some(6))),
-        Some((1, 20_000))
-    )]
-    #[case::a_jpeg_whose_frame_is_past_the_bound(
-        jpeg_with_profile(jpeg(8, 4, None), PAST_THE_BOUND),
-        None
-    )]
-    #[case::a_png_wider_than_a_row_of_the_bound(png_header(1_400_000, 1), Some((1_400_000, 1)))]
-    #[case::an_animated_png(animated_png(8, 4), Some((8, 4)))]
-    #[case::a_png_turned_a_quarter(png(8, 4, &[(b"eXIf", exif(6, 0))]), Some((4, 8)))]
-    #[case::a_png_whose_exif_is_past_the_bound(
-        png(8, 4, &[(b"eXIf", exif(6, PAST_THE_BOUND))]),
-        None
-    )]
-    #[case::a_gif(gif(8, 4, 16), Some((8, 4)))]
-    #[case::a_gif_whose_frame_is_past_the_bound(gif(8, 4, PAST_THE_BOUND), None)]
-    #[case::a_webp_turned_a_quarter(webp(8, 4, Some(exif(6, 0)), None), Some((4, 8)))]
-    #[case::a_webp_whose_image_is_past_a_profile_of_the_bound(
-        webp(8, 4, None, Some(vec![0; PAST_THE_BOUND])),
-        Some((8, 4))
-    )]
-    #[case::a_webp_whose_exif_is_past_the_bound(
-        webp(8, 4, Some(exif(6, PAST_THE_BOUND)), None),
-        None
-    )]
-    fn a_picture_stores_the_size_it_is_drawn_at(
-        #[case] bytes: Vec<u8>,
-        #[case] expected: Option<(u64, u64)>,
-    ) {
-        assert_eq!(stored_size(&bytes), expected);
     }
 }

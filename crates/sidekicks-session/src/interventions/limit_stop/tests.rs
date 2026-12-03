@@ -1,9 +1,6 @@
 //! The daemon's own interrupt of a run at a limit through the service, over the interventions'
 //! test harness: its row, its bound and late outcome and its read before the dispatch.
 
-pub(crate) mod owed_limit;
-mod restart;
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -27,30 +24,8 @@ use crate::run::engine::tests::hold_cut;
 use crate::run::limit_interrupter::{LimitInterruptFailure, LimitInterrupter};
 use crate::run::state_change::RunStateChange;
 
-// Records an `accepted` interrupt of the harness's run at `limit`, naming the cut `turn_number`,
-// accepted at version 1, as its write would, and answers its id.
-fn record_accepted_row(
-    harness: &Harness,
-    limit: RunLimit,
-    turn_number: Option<SafeInt<1>>,
-) -> InterventionId {
-    let record = serde_json::to_string(&LimitInterruptRecord { limit, turn_number })
-        .expect("a limit's record serializes");
-    let id = mint_uuid_v7().to_string();
-    harness
-        .database
-        .reader()
-        .execute(
-            &format!(
-                "INSERT INTO interventions (id, target_run_id, type, state, payload,
-                   expected_run_version, client_idempotency_key, created_at)
-                 VALUES (?1, ?2, 'interrupt', 'accepted', ?3, 1, ?1, {DATABASE_NOW_SQL})"
-            ),
-            params![id, harness.run_id.text().as_str(), record],
-        )
-        .expect("the test records the pending interrupt");
-    InterventionId::new(&id).expect("a minted UUID is an intervention id")
-}
+pub(crate) mod owed_limit;
+mod restart;
 
 // Hands the harness's engine its service, as the daemon's start does.
 pub(crate) fn hand_service_to_engine(harness: &Harness) {
@@ -235,4 +210,29 @@ async fn an_unanswered_step_hand_keeps_its_cut_until_the_providers_end() {
         )
         .expect("the turn's end is stored");
     assert_eq!(cause, "stepLimit");
+}
+
+// Records an `accepted` interrupt of the harness's run at `limit`, naming the cut `turn_number`,
+// accepted at version 1, as its write would, and answers its id.
+fn record_accepted_row(
+    harness: &Harness,
+    limit: RunLimit,
+    turn_number: Option<SafeInt<1>>,
+) -> InterventionId {
+    let record = serde_json::to_string(&LimitInterruptRecord { limit, turn_number })
+        .expect("a limit's record serializes");
+    let id = mint_uuid_v7().to_string();
+    harness
+        .database
+        .reader()
+        .execute(
+            &format!(
+                "INSERT INTO interventions (id, target_run_id, type, state, payload,
+                   expected_run_version, client_idempotency_key, created_at)
+                 VALUES (?1, ?2, 'interrupt', 'accepted', ?3, 1, ?1, {DATABASE_NOW_SQL})"
+            ),
+            params![id, harness.run_id.text().as_str(), record],
+        )
+        .expect("the test records the pending interrupt");
+    InterventionId::new(&id).expect("a minted UUID is an intervention id")
 }

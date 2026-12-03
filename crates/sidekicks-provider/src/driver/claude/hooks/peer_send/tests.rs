@@ -40,91 +40,9 @@ struct Helpers {
     is_failing: bool,
 }
 
-impl Helpers {
-    fn answer(&self, is_match: impl Fn(&(&str, &str)) -> bool) -> Lookup<'_> {
-        if self.is_failing {
-            return async { Err(UNREAD_CAUSE.into()) }.boxed();
-        }
-        let found = self
-            .helpers
-            .iter()
-            .find(|helper| is_match(helper))
-            .map(|(id, _)| AgentTreeHelper {
-                child_handle: ChildHandle::new("child-1".to_owned()).expect("a handle"),
-                subagent_id: (*id).to_owned(),
-                provider_path: None,
-                own_run_id: RunId::new("0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b5e")
-                    .expect("a valid run id"),
-                own_run_state: RunState::Running,
-                own_run_stop_trigger: None,
-            });
-        async move { Ok(found) }.boxed()
-    }
-}
-
-impl AgentTreeLookup for Helpers {
-    fn helper_by_subagent_id(
-        &self,
-        _session_id: SessionId,
-        _provider_name: ProviderId,
-        subagent_id: String,
-    ) -> Lookup<'_> {
-        self.answer(|(id, _)| *id == subagent_id)
-    }
-
-    fn helper_by_name(&self, _session_id: SessionId, name: String) -> Lookup<'_> {
-        self.answer(|(_, helper_name)| *helper_name == name)
-    }
-
-    fn helper_by_provider_path(&self, _session_id: SessionId, _path: String) -> Lookup<'_> {
-        async { Ok(None) }.boxed()
-    }
-}
-
 // A directory holding one session, `planner` (`s-4a10`), reached by its name and by a `did:`
 // address.
 struct OneSessionDirectory;
-
-impl SessionDirectoryLookup for OneSessionDirectory {
-    fn sessions_named(
-        &self,
-        target: String,
-    ) -> BoxFuture<'_, Result<Vec<DirectoryMatch>, Box<dyn Error + Send + Sync>>> {
-        let listed = ["planner", "did:plc:planner"]
-            .contains(&target.as_str())
-            .then(|| DirectoryMatch {
-                id: "s-4a10".to_owned(),
-                name: "planner".to_owned(),
-            });
-        async move { Ok(listed.into_iter().collect()) }.boxed()
-    }
-}
-
-// Writes `contents` as the registry file of `process_id` under `config_folder`.
-fn write_registry_file(config_folder: &Path, process_id: u32, contents: &str) {
-    let registry = config_folder.join("sessions");
-    std::fs::create_dir_all(&registry).expect("the registry folder is made");
-    std::fs::write(registry.join(format!("{process_id}.json")), contents)
-        .expect("the registry file is written");
-}
-
-// A message from `planner` (`s-4a10`) that the daemon delivered, starting its turn or taken in by
-// one under way.
-fn planner_arrival(is_turn_start: bool) -> SessionMessageArrival {
-    SessionMessageArrival {
-        session_id: fixed_session_id(),
-        run_id: None,
-        message_id: "message-1".to_owned(),
-        sender_message_id: None,
-        from: format!("uds:{DAEMON_INBOX}"),
-        from_session: Some("s-4a10".to_owned()),
-        from_name: Some("planner".to_owned()),
-        hop_chain: Vec::new(),
-        sender_process_id: None,
-        body: Some("go on".to_owned()),
-        is_turn_start,
-    }
-}
 
 /// Which messages from other sessions the open turn holds.
 #[derive(Clone, Copy, Debug)]
@@ -132,33 +50,6 @@ enum TurnMessages {
     None,
     Started,
     Absorbed,
-}
-
-// The check of a call to `to` in a turn holding `messages`, reading `helpers`, `directory` and
-// the registries under `folders`.
-fn check(
-    to: &str,
-    messages: TurnMessages,
-    helpers: Option<Helpers>,
-    directory: Option<Arc<dyn SessionDirectoryLookup>>,
-    folders: Vec<PathBuf>,
-) -> ClaudePeerSendCheck<'_> {
-    let mut senders = ClaudeTurnSenders::default();
-    match messages {
-        TurnMessages::None => {}
-        TurnMessages::Started => senders.observe(&planner_arrival(true)),
-        TurnMessages::Absorbed => senders.observe(&planner_arrival(false)),
-    }
-    ClaudePeerSendCheck {
-        session_id: fixed_session_id(),
-        caller_process_id: CALLER_PROCESS_ID,
-        to,
-        senders,
-        daemon_inbox: DAEMON_INBOX,
-        agent_tree: helpers.map(|helpers| Arc::new(helpers) as Arc<dyn AgentTreeLookup>),
-        directory,
-        registry_folders: async move { Ok(folders) }.boxed(),
-    }
 }
 
 /// The answer a case expects.
@@ -274,5 +165,114 @@ async fn a_message_call_passes_to_a_helper_and_is_denied_to_another_session() {
             },
         };
         assert_eq!(answer, expected, "{to}");
+    }
+}
+
+impl Helpers {
+    fn answer(&self, is_match: impl Fn(&(&str, &str)) -> bool) -> Lookup<'_> {
+        if self.is_failing {
+            return async { Err(UNREAD_CAUSE.into()) }.boxed();
+        }
+        let found = self
+            .helpers
+            .iter()
+            .find(|helper| is_match(helper))
+            .map(|(id, _)| AgentTreeHelper {
+                child_handle: ChildHandle::new("child-1".to_owned()).expect("a handle"),
+                subagent_id: (*id).to_owned(),
+                provider_path: None,
+                own_run_id: RunId::new("0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b5e")
+                    .expect("a valid run id"),
+                own_run_state: RunState::Running,
+                own_run_stop_trigger: None,
+            });
+        async move { Ok(found) }.boxed()
+    }
+}
+
+impl AgentTreeLookup for Helpers {
+    fn helper_by_subagent_id(
+        &self,
+        _session_id: SessionId,
+        _provider_name: ProviderId,
+        subagent_id: String,
+    ) -> Lookup<'_> {
+        self.answer(|(id, _)| *id == subagent_id)
+    }
+
+    fn helper_by_name(&self, _session_id: SessionId, name: String) -> Lookup<'_> {
+        self.answer(|(_, helper_name)| *helper_name == name)
+    }
+
+    fn helper_by_provider_path(&self, _session_id: SessionId, _path: String) -> Lookup<'_> {
+        async { Ok(None) }.boxed()
+    }
+}
+
+impl SessionDirectoryLookup for OneSessionDirectory {
+    fn sessions_named(
+        &self,
+        target: String,
+    ) -> BoxFuture<'_, Result<Vec<DirectoryMatch>, Box<dyn Error + Send + Sync>>> {
+        let listed = ["planner", "did:plc:planner"]
+            .contains(&target.as_str())
+            .then(|| DirectoryMatch {
+                id: "s-4a10".to_owned(),
+                name: "planner".to_owned(),
+            });
+        async move { Ok(listed.into_iter().collect()) }.boxed()
+    }
+}
+
+// Writes `contents` as the registry file of `process_id` under `config_folder`.
+fn write_registry_file(config_folder: &Path, process_id: u32, contents: &str) {
+    let registry = config_folder.join("sessions");
+    std::fs::create_dir_all(&registry).expect("the registry folder is made");
+    std::fs::write(registry.join(format!("{process_id}.json")), contents)
+        .expect("the registry file is written");
+}
+
+// A message from `planner` (`s-4a10`) that the daemon delivered, starting its turn or taken in by
+// one under way.
+fn planner_arrival(is_turn_start: bool) -> SessionMessageArrival {
+    SessionMessageArrival {
+        session_id: fixed_session_id(),
+        run_id: None,
+        message_id: "message-1".to_owned(),
+        sender_message_id: None,
+        from: format!("uds:{DAEMON_INBOX}"),
+        from_session: Some("s-4a10".to_owned()),
+        from_name: Some("planner".to_owned()),
+        hop_chain: Vec::new(),
+        sender_process_id: None,
+        body: Some("go on".to_owned()),
+        is_turn_start,
+    }
+}
+
+// The check of a call to `to` in a turn holding `messages`, reading `helpers`, `directory` and
+// the registries under `folders`.
+fn check(
+    to: &str,
+    messages: TurnMessages,
+    helpers: Option<Helpers>,
+    directory: Option<Arc<dyn SessionDirectoryLookup>>,
+    folders: Vec<PathBuf>,
+) -> ClaudePeerSendCheck<'_> {
+    let mut senders = ClaudeTurnSenders::default();
+    match messages {
+        TurnMessages::None => {}
+        TurnMessages::Started => senders.observe(&planner_arrival(true)),
+        TurnMessages::Absorbed => senders.observe(&planner_arrival(false)),
+    }
+    ClaudePeerSendCheck {
+        session_id: fixed_session_id(),
+        caller_process_id: CALLER_PROCESS_ID,
+        to,
+        senders,
+        daemon_inbox: DAEMON_INBOX,
+        agent_tree: helpers.map(|helpers| Arc::new(helpers) as Arc<dyn AgentTreeLookup>),
+        directory,
+        registry_folders: async move { Ok(folders) }.boxed(),
     }
 }

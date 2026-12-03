@@ -104,16 +104,6 @@ pub(crate) enum ClaudeConnectorListReading {
     Read(ClaudeConnectorMarks),
 }
 
-impl ClaudeConnectorListReading {
-    /// The list's marks; `None` where it was not read.
-    pub(crate) fn into_marks(self) -> Option<ClaudeConnectorMarks> {
-        match self {
-            Self::Read(marks) => Some(marks),
-            Self::NotFetched | Self::Unread => None,
-        }
-    }
-}
-
 /// Reads each account's connector list for its organization marks, with the account's sign-in.
 pub(crate) struct ClaudeOrganizationMarks {
     sign_in: ClaudeSignInReader,
@@ -128,28 +118,40 @@ pub(crate) struct ClaudeConnectorMarks {
     listed_rows: Vec<Option<ServerAddressIdentity>>,
 }
 
-impl ClaudeConnectorMarks {
-    /// How many connectors Claude Code lists from the list, one per address and one per additional
-    /// account, less those it suppresses as duplicates of a server configured at one of
-    /// `configured_addresses`, matched by the connector's address.
-    pub(crate) fn listed_row_count(&self, configured_addresses: &[ServerAddressIdentity]) -> usize {
-        self.listed_rows
-            .iter()
-            .filter(|address| {
-                address
-                    .as_ref()
-                    .is_none_or(|address| !configured_addresses.contains(address))
-            })
-            .count()
-    }
+// The connector list's body: its entries under `data`, every other member skipped.
+#[derive(Deserialize)]
+struct ConnectorList {
+    #[serde(default, deserialize_with = "read_lenient")]
+    data: Option<LenientList<ConnectorListEntry>>,
+}
 
-    /// Whether the organization manages the connector `connector_id` names; `None` for a
-    /// connector the list does not hold.
-    pub(crate) fn mark(&self, connector_id: &str) -> Option<bool> {
-        self.by_connector_id
-            .get(&normalize_connector_id(connector_id))
-            .copied()
-    }
+// One entry of the list, by the members its mark and its match need.
+#[derive(Deserialize)]
+struct ConnectorListEntry {
+    #[serde(default, deserialize_with = "read_lenient")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    url: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    enterprise_managed: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    additional_install: Option<bool>,
+}
+
+lenient_object!(ConnectorListEntry);
+
+// The request's header values, the token's held only until the read ends.
+struct ConnectorListRequest {
+    authorization: HeaderValue,
+    user_agent: HeaderValue,
+    client_capabilities: HeaderValue,
+}
+
+// One failed try: the status the list answered, the transport's error, or a body past its cap.
+enum AttemptFailure {
+    Status(StatusCode),
+    Transport(reqwest::Error),
+    TooLarge { max_bytes: usize },
 }
 
 impl ClaudeOrganizationMarks {
@@ -231,6 +233,40 @@ impl ClaudeOrganizationMarks {
     }
 }
 
+impl ClaudeConnectorListReading {
+    /// The list's marks; `None` where it was not read.
+    pub(crate) fn into_marks(self) -> Option<ClaudeConnectorMarks> {
+        match self {
+            Self::Read(marks) => Some(marks),
+            Self::NotFetched | Self::Unread => None,
+        }
+    }
+}
+
+impl ClaudeConnectorMarks {
+    /// How many connectors Claude Code lists from the list, one per address and one per additional
+    /// account, less those it suppresses as duplicates of a server configured at one of
+    /// `configured_addresses`, matched by the connector's address.
+    pub(crate) fn listed_row_count(&self, configured_addresses: &[ServerAddressIdentity]) -> usize {
+        self.listed_rows
+            .iter()
+            .filter(|address| {
+                address
+                    .as_ref()
+                    .is_none_or(|address| !configured_addresses.contains(address))
+            })
+            .count()
+    }
+
+    /// Whether the organization manages the connector `connector_id` names; `None` for a
+    /// connector the list does not hold.
+    pub(crate) fn mark(&self, connector_id: &str) -> Option<bool> {
+        self.by_connector_id
+            .get(&normalize_connector_id(connector_id))
+            .copied()
+    }
+}
+
 /// The marks of the connector list `body` holds; `None`, logged, where it is not a JSON object.
 pub(crate) fn read_connector_list(body: &[u8]) -> Option<ClaudeConnectorMarks> {
     let list: ConnectorList = match serde_json::from_slice(body) {
@@ -269,20 +305,6 @@ pub(crate) fn claude_api_base(environment: &[(String, String)]) -> Option<String
             None
         }
     }
-}
-
-// The request's header values, the token's held only until the read ends.
-struct ConnectorListRequest {
-    authorization: HeaderValue,
-    user_agent: HeaderValue,
-    client_capabilities: HeaderValue,
-}
-
-// One failed try: the status the list answered, the transport's error, or a body past its cap.
-enum AttemptFailure {
-    Status(StatusCode),
-    Transport(reqwest::Error),
-    TooLarge { max_bytes: usize },
 }
 
 impl AttemptFailure {
@@ -446,28 +468,6 @@ fn log_final_failure(failure: &AttemptFailure, attempts: u32) {
         ),
     }
 }
-
-// The connector list's body: its entries under `data`, every other member skipped.
-#[derive(Deserialize)]
-struct ConnectorList {
-    #[serde(default, deserialize_with = "read_lenient")]
-    data: Option<LenientList<ConnectorListEntry>>,
-}
-
-// One entry of the list, by the members its mark and its match need.
-#[derive(Deserialize)]
-struct ConnectorListEntry {
-    #[serde(default, deserialize_with = "read_lenient")]
-    id: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    url: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    enterprise_managed: Option<bool>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    additional_install: Option<bool>,
-}
-
-lenient_object!(ConnectorListEntry);
 
 // Each entry's mark by its normalized id, as Claude Code indexes its list: the first entry per
 // normalized address is a row, a later one at that address its sibling read with the row's mark,

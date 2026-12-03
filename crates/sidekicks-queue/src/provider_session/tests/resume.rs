@@ -5,9 +5,6 @@
 //! notice. A held lead's continue is tested in `answer`, the helpers a relaunch re-attaches in
 //! `reattach`.
 
-mod answer;
-mod reattach;
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -36,40 +33,12 @@ use tokio::time::timeout;
 
 use super::{Opening, READ_STATEMENT_CAPACITY, WAIT};
 use crate::provider_session::resumed_runs::ResumedRuns;
+
+mod answer;
+mod reattach;
+
 /// The recurring job the wake's test stores for the session.
 const CRON: &str = "0 9 * * 1";
-
-// Writes an event of `event_type` on `run_id` at `sequence` of the session's log, its turn number
-// in its column where it has one, as the append would, and answers its id.
-fn insert_run_event(
-    database: &TestDatabase,
-    session_id: SessionId,
-    sequence: i64,
-    (event_type, run_id, turn_number): (SessionEventType, RunId, Option<i64>),
-    payload: &Value,
-) -> String {
-    let event_id = mint_uuid_v7().to_string();
-    database
-        .reader()
-        .execute(
-            "INSERT INTO session_events (id, session_id, sequence, occurred_at, monotonic_ns,
-               category, type, payload, run_id, run_version, turn_number)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, 1, ?9)",
-            params![
-                event_id,
-                session_id.text().as_str(),
-                sequence,
-                WireInstant::now().as_str(),
-                event_type.category().as_str(),
-                event_type.as_str(),
-                payload.to_string(),
-                run_id.text().as_str(),
-                turn_number,
-            ],
-        )
-        .expect("the test writes the run's event");
-    event_id
-}
 
 // The provider's answer for each run a resume named reaches the resumed runs' ingress before the
 // resumed binding is recorded, whether the driver answers on the binding the queue minted or a
@@ -293,4 +262,36 @@ async fn only_a_relaunch_opens_status_legs_and_a_composed_resume_opens_none() {
         1,
         "the relaunch opens its binding's legs"
     );
+}
+
+// Writes an event of `event_type` on `run_id` at `sequence` of the session's log, its turn number
+// in its column where it has one, as the append would, and answers its id.
+fn insert_run_event(
+    database: &TestDatabase,
+    session_id: SessionId,
+    sequence: i64,
+    (event_type, run_id, turn_number): (SessionEventType, RunId, Option<i64>),
+    payload: &Value,
+) -> String {
+    let event_id = mint_uuid_v7().to_string();
+    database
+        .reader()
+        .execute(
+            "INSERT INTO session_events (id, session_id, sequence, occurred_at, monotonic_ns,
+               category, type, payload, run_id, run_version, turn_number)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, 1, ?9)",
+            params![
+                event_id,
+                session_id.text().as_str(),
+                sequence,
+                WireInstant::now().as_str(),
+                event_type.category().as_str(),
+                event_type.as_str(),
+                payload.to_string(),
+                run_id.text().as_str(),
+                turn_number,
+            ],
+        )
+        .expect("the test writes the run's event");
+    event_id
 }

@@ -18,11 +18,6 @@
 //! in `@` or a name word of `set`, `setenv` or `unset`, whose `:q` reference quotes every character
 //! of the value.
 
-mod bash;
-mod cmd;
-mod csh;
-mod powershell;
-
 use std::ops::Range;
 
 use sidekicks_contracts::workflow::definition::expression_template::{
@@ -30,6 +25,11 @@ use sidekicks_contracts::workflow::definition::expression_template::{
 };
 
 use super::{ShellGrammar, ShellLineReader};
+
+mod bash;
+mod cmd;
+mod csh;
+mod powershell;
 
 /// What every fill variable's name starts with, its number following.
 const FILL_VARIABLE_PREFIX: &str = "SIDEKICKS_VALUE_";
@@ -41,25 +41,6 @@ const PLACEHOLDER_STEM: &str = "Sidekicksfill";
 /// cmd.exe's own cap, in UTF-16 units, on one inherited variable and on its line after every
 /// expansion.
 const CMD_EXPANSION_LIMIT: usize = 8_191;
-
-/// The name of the environment variable that carries fill `number`, counted from 1 in line order:
-/// `SIDEKICKS_VALUE_<number>`.
-pub fn fill_variable_name(number: usize) -> String {
-    format!("{FILL_VARIABLE_PREFIX}{number}")
-}
-
-/// The shell's own cap, in UTF-16 units, on one value it inherits and on its line after every
-/// expansion, which a launch checks besides the system's caps: cmd.exe's 8,191, since it ignores a
-/// longer inherited variable; `None` for every other shell.
-pub fn shell_expansion_limit(shell: ShellGrammar) -> Option<usize> {
-    match shell {
-        ShellGrammar::Cmd => Some(CMD_EXPANSION_LIMIT),
-        ShellGrammar::Posix(_)
-        | ShellGrammar::Fish
-        | ShellGrammar::Csh
-        | ShellGrammar::PowerShell => None,
-    }
-}
 
 /// Why a fill is refused: the rule of the place a reading found it in.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -188,6 +169,25 @@ type FillPlacing = Result<FillPlace, FillRefusal>;
 pub struct CommandLineFills {
     line: String,
     placeholders: Vec<Range<usize>>,
+}
+
+/// The name of the environment variable that carries fill `number`, counted from 1 in line order:
+/// `SIDEKICKS_VALUE_<number>`.
+pub fn fill_variable_name(number: usize) -> String {
+    format!("{FILL_VARIABLE_PREFIX}{number}")
+}
+
+/// The shell's own cap, in UTF-16 units, on one value it inherits and on its line after every
+/// expansion, which a launch checks besides the system's caps: cmd.exe's 8,191, since it ignores a
+/// longer inherited variable; `None` for every other shell.
+pub fn shell_expansion_limit(shell: ShellGrammar) -> Option<usize> {
+    match shell {
+        ShellGrammar::Cmd => Some(CMD_EXPANSION_LIMIT),
+        ShellGrammar::Posix(_)
+        | ShellGrammar::Fish
+        | ShellGrammar::Csh
+        | ShellGrammar::PowerShell => None,
+    }
 }
 
 impl CommandLineFills {

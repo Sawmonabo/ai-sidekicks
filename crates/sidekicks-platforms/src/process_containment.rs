@@ -13,6 +13,24 @@ use crate::linux::process_containment as system;
 #[cfg(target_os = "windows")]
 use crate::windows::process_containment as system;
 
+/// Whether [`take_in_orphans`] makes this process a child subreaper: on Linux only, since no
+/// other system offers one.
+#[cfg(any(test, feature = "test-support"))]
+pub const CAN_TAKE_IN_ORPHANS: bool = cfg!(target_os = "linux");
+
+/// One shell's own hold, which ends the shell's whole tree when it drops: on Linux the cgroup the
+/// daemon made in its own delegated cgroup and moved the shell into, ended off the runtime's
+/// workers; on Windows a job of its own, nested in the daemon's, that lets nothing leave it;
+/// nothing on macOS, or where the daemon runs without its own hold, which its start logged.
+pub struct ShellContainment {
+    /// The shell's cgroup; `None` where none could be made.
+    #[cfg(target_os = "linux")]
+    _cgroup: Option<crate::linux::process_containment::ShellCgroup>,
+    /// The shell's job; `None` where none could be made.
+    #[cfg(target_os = "windows")]
+    _job: Option<crate::windows::process_containment::ShellJob>,
+}
+
 /// Puts the daemon's own process under its hold of every process it starts: on Windows a new job
 /// that ends every process in it once its last handle closes and lets a child that asks leave it,
 /// unless an outer job refuses it; on Linux a child subreaper that no other process of the account
@@ -36,11 +54,6 @@ pub fn take_in_orphans() -> io::Result<()> {
     Ok(())
 }
 
-/// Whether [`take_in_orphans`] makes this process a child subreaper: on Linux only, since no
-/// other system offers one.
-#[cfg(any(test, feature = "test-support"))]
-pub const CAN_TAKE_IN_ORPHANS: bool = cfg!(target_os = "linux");
-
 /// The folder the daemon works in for its whole life, set at its start before any child or
 /// terminal host starts, so a child that inherits it holds no folder a person may remove: `/` on
 /// macOS and Linux, the system folder on Windows.
@@ -49,19 +62,6 @@ pub fn stable_working_folder() -> PathBuf {
     return PathBuf::from("/");
     #[cfg(target_os = "windows")]
     crate::windows::known_folder::system_folder()
-}
-
-/// One shell's own hold, which ends the shell's whole tree when it drops: on Linux the cgroup the
-/// daemon made in its own delegated cgroup and moved the shell into, ended off the runtime's
-/// workers; on Windows a job of its own, nested in the daemon's, that lets nothing leave it;
-/// nothing on macOS, or where the daemon runs without its own hold, which its start logged.
-pub struct ShellContainment {
-    /// The shell's cgroup; `None` where none could be made.
-    #[cfg(target_os = "linux")]
-    _cgroup: Option<crate::linux::process_containment::ShellCgroup>,
-    /// The shell's job; `None` where none could be made.
-    #[cfg(target_os = "windows")]
-    _job: Option<crate::windows::process_containment::ShellJob>,
 }
 
 impl ShellContainment {

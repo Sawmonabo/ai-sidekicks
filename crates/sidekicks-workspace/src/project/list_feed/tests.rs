@@ -78,61 +78,6 @@ impl CountedActivity {
     }
 }
 
-// A project and one of its sessions, the session found in it through its create request.
-fn insert_project_session(connection: &Connection, project_id: ProjectId, session_id: SessionId) {
-    connection
-        .execute(
-            "INSERT INTO projects (id, name, slug, folder_path, state, setup, created_at, \
-             updated_at) VALUES (?1, 'app', ?1, '/repos/app', 'active', \
-             '{\"filesToCopy\":[],\"commands\":[]}', ?2, ?2)",
-            params![project_id.text().as_str(), PARENT_ROWS_AT],
-        )
-        .expect("the test stores a project");
-    insert_session_row(connection, session_id.text().as_str(), None, None);
-    connection
-        .execute(
-            "INSERT INTO session_create_requests (client_idempotency_key, session_id, \
-             project_id, execution_mode, provider_account_id) \
-             VALUES (?1, ?1, ?2, ?3, 'account-a')",
-            params![
-                session_id.text().as_str(),
-                project_id.text().as_str(),
-                <&'static str>::from(ExecutionMode::ProvisionedWorktree)
-            ],
-        )
-        .expect("the test stores the session's create request");
-}
-
-async fn append_archived(log: &TestLog, session_id: SessionId) {
-    let event = serde_json::from_value(json!({
-        "type": "session.archived",
-        "payload": { "sessionId": session_id, "newState": "archived" },
-    }))
-    .expect("the test writes a session.archived event");
-    log.service
-        .append(
-            test_envelope(session_id, &event),
-            EventLogAppendOptions::default(),
-        )
-        .await
-        .expect("the event is appended");
-}
-
-type ProjectListStream = LatestValueFeed<ProjectList, Box<dyn FnOnce() + Send>>;
-
-async fn open_list(feed: &Arc<ProjectListFeed>) -> Result<ProjectListStream, HandlerError> {
-    let feed = Arc::clone(feed);
-    LatestValueFeed::open(move |outlet| async move { feed.open(outlet).await }).await
-}
-
-fn running_count(list: &ProjectList) -> SafeInt<0> {
-    list.projects
-        .first()
-        .expect("the list holds the project")
-        .session_tally
-        .running
-}
-
 // Kills a read per change (a fourth read reaches the third hold), a send of an unchanged list,
 // a failed read that leaves its subscription open, and a held list kept past a failure (the
 // reopen would answer without reading).
@@ -239,4 +184,59 @@ async fn a_burst_reads_once_an_unchanged_list_is_not_sent_and_a_failed_read_ends
         running_count(&reread),
         SafeInt::new(1).expect("one is a safe integer")
     );
+}
+
+// A project and one of its sessions, the session found in it through its create request.
+fn insert_project_session(connection: &Connection, project_id: ProjectId, session_id: SessionId) {
+    connection
+        .execute(
+            "INSERT INTO projects (id, name, slug, folder_path, state, setup, created_at, \
+             updated_at) VALUES (?1, 'app', ?1, '/repos/app', 'active', \
+             '{\"filesToCopy\":[],\"commands\":[]}', ?2, ?2)",
+            params![project_id.text().as_str(), PARENT_ROWS_AT],
+        )
+        .expect("the test stores a project");
+    insert_session_row(connection, session_id.text().as_str(), None, None);
+    connection
+        .execute(
+            "INSERT INTO session_create_requests (client_idempotency_key, session_id, \
+             project_id, execution_mode, provider_account_id) \
+             VALUES (?1, ?1, ?2, ?3, 'account-a')",
+            params![
+                session_id.text().as_str(),
+                project_id.text().as_str(),
+                <&'static str>::from(ExecutionMode::ProvisionedWorktree)
+            ],
+        )
+        .expect("the test stores the session's create request");
+}
+
+async fn append_archived(log: &TestLog, session_id: SessionId) {
+    let event = serde_json::from_value(json!({
+        "type": "session.archived",
+        "payload": { "sessionId": session_id, "newState": "archived" },
+    }))
+    .expect("the test writes a session.archived event");
+    log.service
+        .append(
+            test_envelope(session_id, &event),
+            EventLogAppendOptions::default(),
+        )
+        .await
+        .expect("the event is appended");
+}
+
+type ProjectListStream = LatestValueFeed<ProjectList, Box<dyn FnOnce() + Send>>;
+
+async fn open_list(feed: &Arc<ProjectListFeed>) -> Result<ProjectListStream, HandlerError> {
+    let feed = Arc::clone(feed);
+    LatestValueFeed::open(move |outlet| async move { feed.open(outlet).await }).await
+}
+
+fn running_count(list: &ProjectList) -> SafeInt<0> {
+    list.projects
+        .first()
+        .expect("the list holds the project")
+        .session_tally
+        .running
 }

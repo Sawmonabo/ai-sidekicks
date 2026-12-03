@@ -45,6 +45,34 @@ struct RawReplies {
     kept: HashMap<RequestId, (String, Value)>,
 }
 
+/// The ids of the server's requests detached from a closing connection, each until the client's
+/// answer to it is dropped; shared by the connection's handler and its transport.
+pub(super) type DetachedRequests = Arc<Mutex<HashSet<RequestId>>>;
+
+/// A transport that notes each request it sends in the connection's raw copy, around the
+/// transport that carries it, and drops the answer to each detached request.
+pub(super) struct RawCopyTransport<T> {
+    pub(super) inner: T,
+    pub(super) raw: RawReplyCopy,
+    pub(super) detached: DetachedRequests,
+}
+
+/// A stdio server's standard output as rmcp reads it, one whole line at a time: each line repaired
+/// as text a provider sends is, kept in the raw copy, and handed on with its newline. A line past
+/// rmcp's own line bound of 16 MiB, its newline counted as rmcp counts it, is dropped, since rmcp
+/// drops it too.
+pub(super) struct RawLineTee<R> {
+    inner: R,
+    raw: RawReplyCopy,
+    /// The line read so far.
+    line: Vec<u8>,
+    is_discarding: bool,
+    /// Repaired lines not yet handed on, from `handed_on`.
+    pending: Vec<u8>,
+    handed_on: usize,
+    is_ended: bool,
+}
+
 impl RawReplyCopy {
     /// Notes `message` as it goes out: a request the client reads raw has its reply kept.
     pub(super) fn note_sent(&self, message: &ClientJsonRpcMessage) {
@@ -110,18 +138,6 @@ impl RawReplyCopy {
     }
 }
 
-/// The ids of the server's requests detached from a closing connection, each until the client's
-/// answer to it is dropped; shared by the connection's handler and its transport.
-pub(super) type DetachedRequests = Arc<Mutex<HashSet<RequestId>>>;
-
-/// A transport that notes each request it sends in the connection's raw copy, around the
-/// transport that carries it, and drops the answer to each detached request.
-pub(super) struct RawCopyTransport<T> {
-    pub(super) inner: T,
-    pub(super) raw: RawReplyCopy,
-    pub(super) detached: DetachedRequests,
-}
-
 impl<T: Transport<RoleClient>> Transport<RoleClient> for RawCopyTransport<T> {
     type Error = T::Error;
 
@@ -155,22 +171,6 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for RawCopyTransport<T> {
 
 /// The byte order mark rmcp strips from the start of a line before it reads it.
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
-
-/// A stdio server's standard output as rmcp reads it, one whole line at a time: each line repaired
-/// as text a provider sends is, kept in the raw copy, and handed on with its newline. A line past
-/// rmcp's own line bound of 16 MiB, its newline counted as rmcp counts it, is dropped, since rmcp
-/// drops it too.
-pub(super) struct RawLineTee<R> {
-    inner: R,
-    raw: RawReplyCopy,
-    /// The line read so far.
-    line: Vec<u8>,
-    is_discarding: bool,
-    /// Repaired lines not yet handed on, from `handed_on`.
-    pending: Vec<u8>,
-    handed_on: usize,
-    is_ended: bool,
-}
 
 impl<R> RawLineTee<R> {
     /// A tee over `inner` feeding `raw`.

@@ -83,43 +83,6 @@ struct SharedPortList {
     listening_follow: Option<CancellationToken>,
 }
 
-impl SharedPortList {
-    fn position(&self, port: Port) -> Option<usize> {
-        self.ports.iter().position(|shared| shared.port == port)
-    }
-
-    fn frame(&self) -> PreviewPortShareListFrame {
-        let ports = self
-            .ports
-            .iter()
-            .map(|shared| {
-                let listener = self
-                    .listening
-                    .get(&shared.port)
-                    .filter(|listener| is_reached_by_loopback_connect(listener.bound_address));
-                PreviewSharedPort {
-                    port: shared.port,
-                    framework: listener.and_then(|listener| listener.framework.clone()),
-                    listening: listener.is_some(),
-                    added_at: shared.added_at.clone(),
-                }
-            })
-            .collect();
-        PreviewPortShareListFrame { ports }
-    }
-
-    // Tells the listening source and every reader of a change to the list.
-    fn announce_list(&self) {
-        self.listed
-            .send_replace(self.ports.iter().map(|shared| shared.port).collect());
-        self.announce_frame();
-    }
-
-    fn announce_frame(&self) {
-        self.readers.send(&self.frame());
-    }
-}
-
 impl SharedPorts {
     /// The list as the table keeps it, each port with a fresh close signal; `listening_source`
     /// says what listens on each port while anyone reads the list. Fails with
@@ -331,6 +294,43 @@ impl SharedPorts {
                 }
             }
         })
+    }
+}
+
+impl SharedPortList {
+    fn position(&self, port: Port) -> Option<usize> {
+        self.ports.iter().position(|shared| shared.port == port)
+    }
+
+    fn frame(&self) -> PreviewPortShareListFrame {
+        let ports = self
+            .ports
+            .iter()
+            .map(|shared| {
+                let listener = self
+                    .listening
+                    .get(&shared.port)
+                    .filter(|listener| is_reached_by_loopback_connect(listener.bound_address));
+                PreviewSharedPort {
+                    port: shared.port,
+                    framework: listener.and_then(|listener| listener.framework.clone()),
+                    listening: listener.is_some(),
+                    added_at: shared.added_at.clone(),
+                }
+            })
+            .collect();
+        PreviewPortShareListFrame { ports }
+    }
+
+    // Tells the listening source and every reader of a change to the list.
+    fn announce_list(&self) {
+        self.listed
+            .send_replace(self.ports.iter().map(|shared| shared.port).collect());
+        self.announce_frame();
+    }
+
+    fn announce_frame(&self) {
+        self.readers.send(&self.frame());
     }
 }
 

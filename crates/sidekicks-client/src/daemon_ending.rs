@@ -62,18 +62,6 @@ pub struct DaemonEndingTerms {
     pub end_process: ProcessEnding,
 }
 
-/// The real bounds, and the daemon's process ended alone, the lasting sessions it started spared.
-impl Default for DaemonEndingTerms {
-    fn default() -> Self {
-        Self {
-            flush_wait: DAEMON_FLUSH_WAIT,
-            drain_bound: Duration::from_millis(DAEMON_STOP_DRAIN_BOUND_MS),
-            kill_grace: DAEMON_KILL_GRACE,
-            end_process: Arc::new(PinnedProcess::stop_sparing_lasting_sessions),
-        }
-    }
-}
-
 /// Which end took effect, so the caller can say what happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DaemonEnd {
@@ -144,6 +132,28 @@ pub async fn end_daemon(
         .await
         .map_err(DaemonEndingError::StaleStopRecord)?;
     Ok(ended)
+}
+
+/// Ends `process`, a daemon that never answered, through `terms`' ending at once, with a grace that
+/// still covers the drain it may be running; answers the end that took effect. Fails as
+/// [`DaemonEndingError::End`] and [`DaemonEndingError::EndTask`] name.
+pub async fn end_unanswered_process(
+    terms: &DaemonEndingTerms,
+    process: PinnedProcess,
+) -> Result<ChildEnd, DaemonEndingError> {
+    end_process(terms, process, terms.drain_bound + terms.kill_grace).await
+}
+
+/// The real bounds, and the daemon's process ended alone, the lasting sessions it started spared.
+impl Default for DaemonEndingTerms {
+    fn default() -> Self {
+        Self {
+            flush_wait: DAEMON_FLUSH_WAIT,
+            drain_bound: Duration::from_millis(DAEMON_STOP_DRAIN_BOUND_MS),
+            kill_grace: DAEMON_KILL_GRACE,
+            end_process: Arc::new(PinnedProcess::stop_sparing_lasting_sessions),
+        }
+    }
 }
 
 /// Ends the daemon `connector` reaches with `verb`, within `terms`; answers which end took effect.
@@ -323,16 +333,6 @@ async fn send(client: &JsonRpcClient, verb: DaemonEndingVerb) -> Result<(), Clie
         DaemonEndingVerb::Restart => Either::Right(client.call::<DaemonRestart>(&EmptyPayload {})),
     };
     answer.await.map(|_accepted| ())
-}
-
-/// Ends `process`, a daemon that never answered, through `terms`' ending at once, with a grace that
-/// still covers the drain it may be running; answers the end that took effect. Fails as
-/// [`DaemonEndingError::End`] and [`DaemonEndingError::EndTask`] name.
-pub async fn end_unanswered_process(
-    terms: &DaemonEndingTerms,
-    process: PinnedProcess,
-) -> Result<ChildEnd, DaemonEndingError> {
-    end_process(terms, process, terms.drain_bound + terms.kill_grace).await
 }
 
 /// Ends `process` with `grace` through `terms`' ending, on the blocking pool.

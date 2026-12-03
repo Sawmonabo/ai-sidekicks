@@ -16,17 +16,6 @@ use crate::shell_commands::{
     folded_program_name, is_option,
 };
 
-/// The subcommand a git command runs, and whether its options change what git itself runs. The
-/// subcommand's `Display` writes its text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GitSubcommandReading<W> {
-    /// The first word past git's own options, `None` when every word is one of them.
-    pub subcommand: Option<W>,
-    /// Whether an option before the subcommand sets configuration or the folder git's own programs
-    /// come from (`-c`, `--config-env`, `--exec-path`), which can make any subcommand run anything.
-    pub changes_what_runs: bool,
-}
-
 // The options before git's subcommand that take the next word as their value.
 const GIT_OPTIONS_WITH_VALUE: &[&str] = &[
     "-C",
@@ -61,6 +50,28 @@ const PUSH_DESTRUCTIVE_LETTERS: &[char] = &['f', 'd'];
 // The long option of `git branch` that deletes, and its short ones (`d`, `D`).
 const BRANCH_DELETE_OPTIONS: &[&str] = &["--delete"];
 const BRANCH_DELETE_LETTERS: &[char] = &['d', 'D'];
+
+// The short options of git's subcommands that take a value, as git's `-h` option tables and its
+// manual pages list them: in a cluster, the rest of the word past such a letter is its value.
+const GIT_VALUE_LETTERS: &[(&str, &[char])] = &[
+    ("push", &['o']),
+    ("branch", &['u']),
+    ("rebase", &['x', 'X', 's', 'S', 'C']),
+    ("grep", &['e', 'f', 'm', 'A', 'B', 'C', 'O']),
+    ("difftool", &['x', 't']),
+    ("clone", &['o', 'b', 'u', 'c', 'j']),
+];
+
+/// The subcommand a git command runs, and whether its options change what git itself runs. The
+/// subcommand's `Display` writes its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitSubcommandReading<W> {
+    /// The first word past git's own options, `None` when every word is one of them.
+    pub subcommand: Option<W>,
+    /// Whether an option before the subcommand sets configuration or the folder git's own programs
+    /// come from (`-c`, `--config-env`, `--exec-path`), which can make any subcommand run anything.
+    pub changes_what_runs: bool,
+}
 
 /// Whether the line `reading` holds runs a force push or a branch delete anywhere, the lines its
 /// listed programs hand a shell, the here-document or here-string a shell reads as its input on
@@ -114,32 +125,6 @@ pub fn covers_destructive_git(rule: &ProviderAskRule) -> bool {
         && subcommand.is_none_or(|subcommand| DESTRUCTIVE_GIT_SUBCOMMANDS.contains(&subcommand))
 }
 
-// The name of the program a subject's first word, as written, runs, as the list matches it: the
-// text past its last `/`, or with no `/` the name zsh's `=name` names.
-fn program_name_of(written: &str) -> &str {
-    match written.rsplit_once('/') {
-        Some((_, name)) => name,
-        None => written.strip_prefix('=').unwrap_or(written),
-    }
-}
-
-// Whether `name` runs git on a file system that ignores case or on Windows: `git` in any case,
-// with a trailing `.exe` in any case or none.
-fn names_git(name: &str) -> bool {
-    folded_program_name(name) == "git"
-}
-
-// The short options of git's subcommands that take a value, as git's `-h` option tables and its
-// manual pages list them: in a cluster, the rest of the word past such a letter is its value.
-const GIT_VALUE_LETTERS: &[(&str, &[char])] = &[
-    ("push", &['o']),
-    ("branch", &['u']),
-    ("rebase", &['x', 'X', 's', 'S', 'C']),
-    ("grep", &['e', 'f', 'm', 'A', 'B', 'C', 'O']),
-    ("difftool", &['x', 't']),
-    ("clone", &['o', 'b', 'u', 'c', 'j']),
-];
-
 /// The short options of git's `subcommand` that take a value, read from git's `-h` option tables
 /// and manual pages; none for a subcommand whose values these readers never reach.
 pub fn git_value_letters(subcommand: impl WordText) -> &'static [char] {
@@ -186,6 +171,21 @@ pub fn is_git_option_among(
         }
     }
     false
+}
+
+// The name of the program a subject's first word, as written, runs, as the list matches it: the
+// text past its last `/`, or with no `/` the name zsh's `=name` names.
+fn program_name_of(written: &str) -> &str {
+    match written.rsplit_once('/') {
+        Some((_, name)) => name,
+        None => written.strip_prefix('=').unwrap_or(written),
+    }
+}
+
+// Whether `name` runs git on a file system that ignores case or on Windows: `git` in any case,
+// with a trailing `.exe` in any case or none.
+fn names_git(name: &str) -> bool {
+    folded_program_name(name) == "git"
 }
 
 // Whether a command of `reading` is a destructive git command, or a line not read whole shows

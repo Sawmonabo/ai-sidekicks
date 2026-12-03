@@ -34,42 +34,6 @@ use crate::runtime_binding::test_store::test_provider_account_id;
 /// The thread of a memory consolidation worker, which Codex holds neither loaded nor stored.
 const WORKER_THREAD: &str = "worker-1";
 
-impl ExportingSession {
-    // Registers the session's usage record as its service's repricing intake.
-    pub(super) fn register_repricing(&self) {
-        let dependencies = self.live.scripted.service.dependencies();
-        let repricing = Arc::clone(&self.usage);
-        assert!(dependencies.request_held.register(repricing as _).is_ok());
-    }
-
-    // Exports one response on `thread_id` observed at `observed_at_ms`, then answers the two
-    // walks of its thread, the export's and the next export's retry, with a listing that lacks it.
-    async fn export_unlisted(&mut self, thread_id: &str, observed_at_ms: u64) {
-        let record = stamped_record(thread_id, &counts(300, 20), observed_at_ms);
-        self.export_records(vec![record]).await;
-        let unlisted = json!({"data": [], "nextCursor": null});
-        let list = self.live.scripted.next_request("thread/list").await;
-        self.live.scripted.script.answer(&list, &unlisted);
-        self.export_records(Vec::new()).await;
-        let list = self.live.scripted.next_request("thread/list").await;
-        self.live.scripted.script.answer(&list, &unlisted);
-    }
-}
-
-// The input and output of each request handed to the repricing as no session's.
-fn sessionless(session: &ExportingSession) -> Vec<(Option<u64>, Option<u64>)> {
-    lock(&session.usage.sessionless)
-        .iter()
-        .map(|request| {
-            let count = |figure: Option<SafeInt<0>>| figure.map(SafeInt::get);
-            (
-                count(request.spend.input_tokens),
-                count(request.spend.output_tokens),
-            )
-        })
-        .collect()
-}
-
 // A response on a thread no listing names, which nothing joins and Codex holds neither loaded nor
 // stored, is its account's spend outside any session: handed to the repricing once on the
 // service's account, and on no session's receipt; the thread's next response is charged from the
@@ -117,6 +81,51 @@ async fn a_response_no_session_will_ever_hold_is_charged_to_its_account_once() {
     );
     assert!(lock(&session.usage.metered).is_empty());
     assert_eq!(refused(&recorded), 0);
+}
+
+// A charge the session's task makes once the daemon's stop began, of a hand-over its record let go
+// can no longer file, is written before the driver's shutdown ends, since the shutdown waits for
+// the sessions' tasks before the export tasks their charges are written on. Real time once the
+// session is set up, under the stop's own bound. Killed by waiting on the export tasks first
+// (nothing written as the shutdown ends).
+#[tokio::test]
+async fn a_charge_a_session_makes_as_the_daemon_stops_is_written_before_the_stop_ends() {
+    let mut session = ExportingSession::start(&[TEST_TURN]).await;
+    session.register_repricing();
+    // The daemon's driver writes its sessions' charges on its own export tasks, as here.
+    let spend = Arc::clone(
+        session
+            .live
+            .scripted
+            .service
+            .dependencies()
+            .exports
+            .sessionless_spend(),
+    );
+    session.live.driver.export_tasks = spend.tasks().clone();
+    let hand_over = vec![off_stream_response(read_unix_time_ms())];
+    let region_read = let_go_ahead_of(&mut session, hand_over).await;
+    tokio::time::resume();
+    let parts = Arc::clone(session.live.driver.parts().expect("the driver composes"));
+
+    let shutdown = session
+        .live
+        .driver
+        .shutdown(DaemonStopIntent::Restart, daemon_stop_deadline());
+    tokio::pin!(shutdown);
+    // The stop leaves the session's slot just before it waits on the driver's tasks.
+    tokio::select! {
+        () = &mut shutdown => panic!("the stop waits for the session's charge"),
+        _left = poll_until(|| parts.slots.held_sessions(), Vec::is_empty) => {}
+    }
+    session
+        .live
+        .scripted
+        .script
+        .answer(&region_read, &json!({"config": {}, "origins": {}}));
+    shutdown.await;
+
+    assert_eq!(sessionless(&session), [(Some(300), Some(20))]);
 }
 
 // A response on the session's turn that no stream states, of 300 input and 20 output tokens at
@@ -178,47 +187,38 @@ async fn let_go_ahead_of(
     region_read.expect("the hand-over's charge reads its region")
 }
 
-// A charge the session's task makes once the daemon's stop began, of a hand-over its record let go
-// can no longer file, is written before the driver's shutdown ends, since the shutdown waits for
-// the sessions' tasks before the export tasks their charges are written on. Real time once the
-// session is set up, under the stop's own bound. Killed by waiting on the export tasks first
-// (nothing written as the shutdown ends).
-#[tokio::test]
-async fn a_charge_a_session_makes_as_the_daemon_stops_is_written_before_the_stop_ends() {
-    let mut session = ExportingSession::start(&[TEST_TURN]).await;
-    session.register_repricing();
-    // The daemon's driver writes its sessions' charges on its own export tasks, as here.
-    let spend = Arc::clone(
-        session
-            .live
-            .scripted
-            .service
-            .dependencies()
-            .exports
-            .sessionless_spend(),
-    );
-    session.live.driver.export_tasks = spend.tasks().clone();
-    let hand_over = vec![off_stream_response(read_unix_time_ms())];
-    let region_read = let_go_ahead_of(&mut session, hand_over).await;
-    tokio::time::resume();
-    let parts = Arc::clone(session.live.driver.parts().expect("the driver composes"));
-
-    let shutdown = session
-        .live
-        .driver
-        .shutdown(DaemonStopIntent::Restart, daemon_stop_deadline());
-    tokio::pin!(shutdown);
-    // The stop leaves the session's slot just before it waits on the driver's tasks.
-    tokio::select! {
-        () = &mut shutdown => panic!("the stop waits for the session's charge"),
-        _left = poll_until(|| parts.slots.held_sessions(), Vec::is_empty) => {}
+impl ExportingSession {
+    // Registers the session's usage record as its service's repricing intake.
+    pub(super) fn register_repricing(&self) {
+        let dependencies = self.live.scripted.service.dependencies();
+        let repricing = Arc::clone(&self.usage);
+        assert!(dependencies.request_held.register(repricing as _).is_ok());
     }
-    session
-        .live
-        .scripted
-        .script
-        .answer(&region_read, &json!({"config": {}, "origins": {}}));
-    shutdown.await;
 
-    assert_eq!(sessionless(&session), [(Some(300), Some(20))]);
+    // Exports one response on `thread_id` observed at `observed_at_ms`, then answers the two
+    // walks of its thread, the export's and the next export's retry, with a listing that lacks it.
+    async fn export_unlisted(&mut self, thread_id: &str, observed_at_ms: u64) {
+        let record = stamped_record(thread_id, &counts(300, 20), observed_at_ms);
+        self.export_records(vec![record]).await;
+        let unlisted = json!({"data": [], "nextCursor": null});
+        let list = self.live.scripted.next_request("thread/list").await;
+        self.live.scripted.script.answer(&list, &unlisted);
+        self.export_records(Vec::new()).await;
+        let list = self.live.scripted.next_request("thread/list").await;
+        self.live.scripted.script.answer(&list, &unlisted);
+    }
+}
+
+// The input and output of each request handed to the repricing as no session's.
+fn sessionless(session: &ExportingSession) -> Vec<(Option<u64>, Option<u64>)> {
+    lock(&session.usage.sessionless)
+        .iter()
+        .map(|request| {
+            let count = |figure: Option<SafeInt<0>>| figure.map(SafeInt::get);
+            (
+                count(request.spend.input_tokens),
+                count(request.spend.output_tokens),
+            )
+        })
+        .collect()
 }

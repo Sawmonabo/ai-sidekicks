@@ -31,16 +31,6 @@ pub(crate) struct ClaudeSessionListing {
     pub(crate) agents: Vec<ProviderAgent>,
 }
 
-// The read's command line: a process that keeps nothing, loading no MCP file of the person's unless
-// an administrator's MCP file is present, under which the flag makes Claude Code exit at start.
-fn compose_claude_command_read_arguments(has_managed_mcp_file: bool) -> Vec<String> {
-    let mut arguments = compose_claude_control_only_arguments(None);
-    if !has_managed_mcp_file {
-        arguments.push(CLAUDE_NO_MCP_SERVERS.to_owned());
-    }
-    arguments
-}
-
 /// Reads the commands and agents a session in `working_directory` on `provider_account_id`'s
 /// account lists, from a process that keeps nothing sent `initialize` alone, offering
 /// `definitions` as its agents, and then closed. Every hook of the person's is off, so a
@@ -71,4 +61,13 @@ pub(crate) async fn read_claude_session_listing(
         commands: read_claude_listed_command_rows(reply.as_deref()),
         agents: read_claude_initialize_declaration(reply.as_deref()).agents,
     })
+}
+// The read's command line: a process that keeps nothing, loading no MCP file of the person's unless
+// an administrator's MCP file is present, under which the flag makes Claude Code exit at start.
+fn compose_claude_command_read_arguments(has_managed_mcp_file: bool) -> Vec<String> {
+    let mut arguments = compose_claude_control_only_arguments(None);
+    if !has_managed_mcp_file {
+        arguments.push(CLAUDE_NO_MCP_SERVERS.to_owned());
+    }
+    arguments
 }

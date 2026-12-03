@@ -43,6 +43,16 @@ pub struct Named {
 #[serde(deny_unknown_fields)]
 pub struct Nothing {}
 
+/// A subscribe method taking and emitting `Named`.
+pub struct NamedSubscribe;
+
+/// A feed sending each value its channel carries once its gate opens, finished once the sender is
+/// dropped, counting the values it took.
+struct ChannelFeed {
+    values: mpsc::UnboundedReceiver<Value>,
+    taken: Arc<AtomicUsize>,
+}
+
 /// The context of a call on connection `transport`, from a caller the system could not name,
 /// recorded as no mutating call.
 pub fn context(transport: u64) -> HandlerContext {
@@ -55,9 +65,6 @@ pub fn context(transport: u64) -> HandlerContext {
         after_reply: AfterReply::default(),
     }
 }
-
-/// A subscribe method taking and emitting `Named`.
-pub struct NamedSubscribe;
 
 impl Method for NamedSubscribe {
     type Params = Named;
@@ -79,13 +86,6 @@ impl Method for NamedSubscribe {
 
 impl SubscriptionMethod for NamedSubscribe {
     type Emission = Named;
-}
-
-/// A feed sending each value its channel carries once its gate opens, finished once the sender is
-/// dropped, counting the values it took.
-struct ChannelFeed {
-    values: mpsc::UnboundedReceiver<Value>,
-    taken: Arc<AtomicUsize>,
 }
 
 impl EncodedFeed for ChannelFeed {

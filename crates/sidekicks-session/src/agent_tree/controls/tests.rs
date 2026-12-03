@@ -50,6 +50,126 @@ use crate::interventions::service::tests::{Harness, applied, harness};
 use crate::run::engine::test_fixture::insert_run;
 use crate::run::pause::{RUN_PAUSE_STATEMENT_CAPACITY, RunPauseControl};
 
+// A handle the target run holds no child under, and a stale version of the run the child
+// belongs to, are each refused by the interrupt and by the pause before anything is sent: the
+// drivers have no expectation, so a dispatch fails the test, and no intervention row is written.
+// Killed by dropping the parent check or the version check.
+#[rstest]
+#[case::a_child_of_another_run(false, 1, RefusalCode::AgentChildRunNotFound)]
+#[case::a_stale_parent_version(true, 2, RefusalCode::AgentRunVersionStale)]
+#[tokio::test]
+async fn a_child_control_refuses_the_wrong_parent_and_a_stale_version(
+    #[case] is_own_parent: bool,
+    #[case] version: u64,
+    #[case] code: RefusalCode,
+    #[values(false, true)] is_pause: bool,
+) {
+    let child = child_of_a_run(
+        MockProviderDriver::new(),
+        MockProviderDriver::new(),
+        "running",
+    )
+    .await;
+    let target = if is_own_parent {
+        child.parent_run_id
+    } else {
+        child.other_run_id
+    };
+
+    let error = if is_pause {
+        child.set_paused(target, version, true).await.map(drop)
+    } else {
+        child.interrupt(target, version).await.map(drop)
+    }
+    .expect_err("the control is refused");
+
+    assert_eq!(refusal_code(error), code);
+    assert_eq!(
+        child.harness.stored_rows(),
+        Vec::<(String, String, Option<String>)>::new()
+    );
+}
+
+// A running child whose driver confirms the interrupt answers `interrupted`; one whose driver
+// got it with no answer back is refused `providerRefused`, never answered as interrupted.
+// Killed by answering an unconfirmed interrupt with the child's state.
+#[rstest]
+#[case::confirmed(true)]
+#[case::unanswered(false)]
+#[tokio::test]
+async fn an_interrupt_answers_interrupted_only_when_the_provider_confirms_it(
+    #[case] is_confirmed: bool,
+) {
+    let mut driver = MockProviderDriver::new();
+    driver
+        .expect_apply_intervention()
+        .times(1)
+        .returning(move |_| {
+            async move {
+                if is_confirmed {
+                    Ok(applied())
+                } else {
+                    Err(unanswered())
+                }
+            }
+            .boxed()
+        });
+    let child = child_of_a_run(driver, MockProviderDriver::new(), "running").await;
+
+    let answer = child.interrupt(child.parent_run_id, 1).await;
+
+    if is_confirmed {
+        assert_eq!(
+            answer.expect("the interrupt is answered"),
+            RunState::Interrupted
+        );
+    } else {
+        let error = answer.expect_err("an unconfirmed interrupt is refused");
+        assert!(
+            matches!(
+                error,
+                ChildRunControlError::Refused {
+                    reason: AgentChildRunControlRefusedReason::ProviderRefused
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            refusal_code(error),
+            RefusalCode::AgentChildRunControlRefused
+        );
+    }
+}
+
+// A child already standing in the set is answered as it stands with no driver called: a pause
+// of a paused child takes no second hold, and a continue of a running one sends nothing. Killed
+// by a second hold taken.
+#[rstest]
+#[case::a_pause_of_a_paused_child("paused", true)]
+#[case::a_continue_of_a_running_child("running", false)]
+#[tokio::test]
+async fn a_set_the_child_stands_in_calls_no_driver(
+    #[case] child_state: &str,
+    #[case] paused: bool,
+) {
+    let mut pause_driver = MockProviderDriver::new();
+    pause_driver.expect_pause_run().times(0);
+    pause_driver.expect_resume_run().times(0);
+    let child = child_of_a_run(MockProviderDriver::new(), pause_driver, child_state).await;
+
+    let answer = child
+        .set_paused(child.parent_run_id, 1, paused)
+        .await
+        .expect("the set is answered");
+
+    let expected = if paused {
+        child.held()
+    } else {
+        child.not_held(false)
+    };
+    assert_eq!(answer, expected);
+}
+
 // Controls reading the database at `path`, a whole session's log readable, acting through
 // `harness`'s interventions service and `providers`' drivers, pausing and continuing through
 // `pause_driver` with no messages waiting, and appending to `database`'s log.
@@ -249,124 +369,4 @@ fn refusal_code(error: ChildRunControlError) -> RefusalCode {
             panic!("expected a refusal, got {other:?}")
         }
     }
-}
-
-// A handle the target run holds no child under, and a stale version of the run the child
-// belongs to, are each refused by the interrupt and by the pause before anything is sent: the
-// drivers have no expectation, so a dispatch fails the test, and no intervention row is written.
-// Killed by dropping the parent check or the version check.
-#[rstest]
-#[case::a_child_of_another_run(false, 1, RefusalCode::AgentChildRunNotFound)]
-#[case::a_stale_parent_version(true, 2, RefusalCode::AgentRunVersionStale)]
-#[tokio::test]
-async fn a_child_control_refuses_the_wrong_parent_and_a_stale_version(
-    #[case] is_own_parent: bool,
-    #[case] version: u64,
-    #[case] code: RefusalCode,
-    #[values(false, true)] is_pause: bool,
-) {
-    let child = child_of_a_run(
-        MockProviderDriver::new(),
-        MockProviderDriver::new(),
-        "running",
-    )
-    .await;
-    let target = if is_own_parent {
-        child.parent_run_id
-    } else {
-        child.other_run_id
-    };
-
-    let error = if is_pause {
-        child.set_paused(target, version, true).await.map(drop)
-    } else {
-        child.interrupt(target, version).await.map(drop)
-    }
-    .expect_err("the control is refused");
-
-    assert_eq!(refusal_code(error), code);
-    assert_eq!(
-        child.harness.stored_rows(),
-        Vec::<(String, String, Option<String>)>::new()
-    );
-}
-
-// A running child whose driver confirms the interrupt answers `interrupted`; one whose driver
-// got it with no answer back is refused `providerRefused`, never answered as interrupted.
-// Killed by answering an unconfirmed interrupt with the child's state.
-#[rstest]
-#[case::confirmed(true)]
-#[case::unanswered(false)]
-#[tokio::test]
-async fn an_interrupt_answers_interrupted_only_when_the_provider_confirms_it(
-    #[case] is_confirmed: bool,
-) {
-    let mut driver = MockProviderDriver::new();
-    driver
-        .expect_apply_intervention()
-        .times(1)
-        .returning(move |_| {
-            async move {
-                if is_confirmed {
-                    Ok(applied())
-                } else {
-                    Err(unanswered())
-                }
-            }
-            .boxed()
-        });
-    let child = child_of_a_run(driver, MockProviderDriver::new(), "running").await;
-
-    let answer = child.interrupt(child.parent_run_id, 1).await;
-
-    if is_confirmed {
-        assert_eq!(
-            answer.expect("the interrupt is answered"),
-            RunState::Interrupted
-        );
-    } else {
-        let error = answer.expect_err("an unconfirmed interrupt is refused");
-        assert!(
-            matches!(
-                error,
-                ChildRunControlError::Refused {
-                    reason: AgentChildRunControlRefusedReason::ProviderRefused
-                }
-            ),
-            "{error:?}"
-        );
-        assert_eq!(
-            refusal_code(error),
-            RefusalCode::AgentChildRunControlRefused
-        );
-    }
-}
-
-// A child already standing in the set is answered as it stands with no driver called: a pause
-// of a paused child takes no second hold, and a continue of a running one sends nothing. Killed
-// by a second hold taken.
-#[rstest]
-#[case::a_pause_of_a_paused_child("paused", true)]
-#[case::a_continue_of_a_running_child("running", false)]
-#[tokio::test]
-async fn a_set_the_child_stands_in_calls_no_driver(
-    #[case] child_state: &str,
-    #[case] paused: bool,
-) {
-    let mut pause_driver = MockProviderDriver::new();
-    pause_driver.expect_pause_run().times(0);
-    pause_driver.expect_resume_run().times(0);
-    let child = child_of_a_run(MockProviderDriver::new(), pause_driver, child_state).await;
-
-    let answer = child
-        .set_paused(child.parent_run_id, 1, paused)
-        .await
-        .expect("the set is answered");
-
-    let expected = if paused {
-        child.held()
-    } else {
-        child.not_held(false)
-    };
-    assert_eq!(answer, expected);
 }

@@ -37,6 +37,18 @@ const WORKFLOW_RUNS_FOLDER_NAME: &str = "runs";
 // The folder in the data folder that holds the programs the daemon fetches for itself.
 const TOOLS_FOLDER_NAME: &str = "tools";
 
+/// One workflow run's own folder in the data folder, with the folder names of its workflow and its
+/// run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowRunFolder {
+    /// The name of its workflow's folder, the workflow definition's id.
+    pub definition: String,
+    /// The name of the run's folder, the workflow run's id.
+    pub run: String,
+    /// The run's folder.
+    pub folder: PathBuf,
+}
+
 /// The service's data folder under `home`, which holds its store, its logs and its lock.
 pub fn data_folder(home: &Path) -> PathBuf {
     home.join(DAEMON_DATA_FOLDER_NAME)
@@ -96,18 +108,6 @@ pub fn workflow_run_folder(
         .join(definition_id.text().as_str())
         .join(WORKFLOW_RUNS_FOLDER_NAME)
         .join(workflow_run_id.text().as_str())
-}
-
-/// One workflow run's own folder in the data folder, with the folder names of its workflow and its
-/// run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkflowRunFolder {
-    /// The name of its workflow's folder, the workflow definition's id.
-    pub definition: String,
-    /// The name of the run's folder, the workflow run's id.
-    pub run: String,
-    /// The run's folder.
-    pub folder: PathBuf,
 }
 
 /// Every workflow run's own folder in `data_folder` (`workflows/<definition>/runs/<run>`), none

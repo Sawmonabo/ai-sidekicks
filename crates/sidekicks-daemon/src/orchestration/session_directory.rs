@@ -90,13 +90,6 @@ pub(crate) enum SessionOrigin {
     OnItsOwn(StandaloneTerminalActivity),
 }
 
-impl SessionOrigin {
-    /// Whether a person typed the session in a terminal.
-    pub(crate) fn is_typed_in_terminal(self) -> bool {
-        !matches!(self, Self::Hosted)
-    }
-}
-
 /// One session a session tool can name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SessionDirectoryEntry {
@@ -176,6 +169,24 @@ pub(crate) enum SessionDirectoryError {
     /// This machine has no row, so its sessions have no computer to name.
     #[error("this machine's row is not recorded")]
     NoLocalMachine,
+}
+
+// One driver's sessions typed in a terminal as its two lists read: those its shared service holds
+// and those that run on their own.
+struct DriverTerminalSessions<'registry> {
+    provider: &'registry ProviderId,
+    in_service: Result<Vec<TerminalProviderSession>, DriverError>,
+    standalone: Result<Vec<StandaloneTerminalSession>, DriverError>,
+}
+
+// One hosted session's directory facts as its row and its lead's binding give them.
+struct HostedSession {
+    id: SessionId,
+    name: Option<String>,
+    state: SessionState,
+    project: Option<String>,
+    provider: ProviderId,
+    model: String,
 }
 
 impl SessionDirectory {
@@ -380,30 +391,6 @@ impl SessionDirectory {
     }
 }
 
-// The project name a session typed in a terminal in `folder` reads under, as a project there would
-// be named.
-fn folder_project_name(folder: &Path) -> String {
-    project_name_of(folder).as_str().to_owned()
-}
-
-// One driver's sessions typed in a terminal as its two lists read: those its shared service holds
-// and those that run on their own.
-struct DriverTerminalSessions<'registry> {
-    provider: &'registry ProviderId,
-    in_service: Result<Vec<TerminalProviderSession>, DriverError>,
-    standalone: Result<Vec<StandaloneTerminalSession>, DriverError>,
-}
-
-// One hosted session's directory facts as its row and its lead's binding give them.
-struct HostedSession {
-    id: SessionId,
-    name: Option<String>,
-    state: SessionState,
-    project: Option<String>,
-    provider: ProviderId,
-    model: String,
-}
-
 /// The session `reference` names for a tool `caller` calls, by the first rule that matches: the
 /// caller itself where the tool refuses it, an id, `"this"` where it names the caller, a name one
 /// session has; a name several share is refused with each holder, and anything else, an address
@@ -466,6 +453,19 @@ pub(crate) fn resolve_session_reference<'directory>(
                 .collect();
             Err(shared_name(reference, &holders))
         }
+    }
+}
+
+// The project name a session typed in a terminal in `folder` reads under, as a project there would
+// be named.
+fn folder_project_name(folder: &Path) -> String {
+    project_name_of(folder).as_str().to_owned()
+}
+
+impl SessionOrigin {
+    /// Whether a person typed the session in a terminal.
+    pub(crate) fn is_typed_in_terminal(self) -> bool {
+        !matches!(self, Self::Hosted)
     }
 }
 

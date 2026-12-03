@@ -14,15 +14,6 @@ use crate::credential_store::seal::TestSeal;
 const SERVICE: &str = "ai-sidekicks-workflow-secrets";
 const OTHER_SERVICE: &str = "ai-sidekicks-notification-secrets";
 
-// The items of `service` in `items_file`, sealed through `seal` or plain.
-fn keychain(
-    items_file: &Arc<SecretItemsFile>,
-    seal: Option<&Arc<TestSeal>>,
-    service: &str,
-) -> FileSecretKeychain {
-    items_file.keychain(service, seal.map(|seal| Arc::clone(seal) as _))
-}
-
 /// A file this run cannot read refuses every call, names none of its values, and is left byte
 /// for byte: one cut short, one with no form (an older build's), and one in the other form,
 /// so a sealed run never serves or rewrites a plain file, nor a plain run a sealed one.
@@ -218,4 +209,13 @@ async fn the_first_call_removes_a_cut_short_writes_leftover() {
 
     assert!(read.is_none());
     assert!(!leftover.exists());
+}
+
+// The items of `service` in `items_file`, sealed through `seal` or plain.
+fn keychain(
+    items_file: &Arc<SecretItemsFile>,
+    seal: Option<&Arc<TestSeal>>,
+    service: &str,
+) -> FileSecretKeychain {
+    items_file.keychain(service, seal.map(|seal| Arc::clone(seal) as _))
 }

@@ -51,6 +51,29 @@ pub(crate) struct RunQueueMethods {
     pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
 }
 
+/// Why a page of a queue's stream could not be read.
+#[derive(Debug, thiserror::Error)]
+enum QueueStreamError {
+    /// The read pool did not run the read.
+    #[error(transparent)]
+    Pool(#[from] DatabaseReadError),
+    /// The read itself failed.
+    #[error(transparent)]
+    Read(#[from] QueueChangeReadError),
+    /// The session's newest sequence could not be read.
+    #[error(transparent)]
+    Log(#[from] SessionLogReadError),
+}
+
+/// One queue's changes as its stream reads them.
+struct QueueRecord {
+    pool: Arc<DatabaseReadPool>,
+    signals: Arc<QueueChangeSignals>,
+    read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
+    queue: QueueKey,
+    change_count: watch::Receiver<u64>,
+}
+
 /// Registers `agent.queueItem.create`, `.list`, `.cancel`, `.reorder` and `.subscribe` over
 /// `methods`. Fails the start when one is already registered.
 pub(crate) fn register_run_queue(
@@ -126,29 +149,6 @@ pub(crate) fn register_run_queue(
             .boxed()
         },
     )
-}
-
-/// Why a page of a queue's stream could not be read.
-#[derive(Debug, thiserror::Error)]
-enum QueueStreamError {
-    /// The read pool did not run the read.
-    #[error(transparent)]
-    Pool(#[from] DatabaseReadError),
-    /// The read itself failed.
-    #[error(transparent)]
-    Read(#[from] QueueChangeReadError),
-    /// The session's newest sequence could not be read.
-    #[error(transparent)]
-    Log(#[from] SessionLogReadError),
-}
-
-/// One queue's changes as its stream reads them.
-struct QueueRecord {
-    pool: Arc<DatabaseReadPool>,
-    signals: Arc<QueueChangeSignals>,
-    read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
-    queue: QueueKey,
-    change_count: watch::Receiver<u64>,
 }
 
 impl QueueRecord {

@@ -32,13 +32,6 @@ pub trait WindowlessAppStarter: Send + Sync {
     fn launch_app(&self) -> BoxFuture<'static, io::Result<WindowlessLaunch>>;
 }
 
-impl WindowlessAppStarter for Spawner {
-    fn launch_app(&self) -> BoxFuture<'static, io::Result<WindowlessLaunch>> {
-        let spawner = self.clone();
-        Box::pin(async move { launch_app_windowless(&spawner).await })
-    }
-}
-
 /// Starts the app with no window when a decision wrote a pending banner and no app of this machine
 /// listens: it counts this machine's open machine-wide attention subscriptions and keeps at most
 /// one start in flight.
@@ -60,6 +53,17 @@ struct LaunchState {
     has_logged_unsupported: bool,
     // Whether a start failed since one last succeeded, which logs later failures at debug.
     start_failure_episode: FailureEpisode,
+}
+
+/// A machine-wide attention subscription from this machine, counted until it drops.
+pub struct LocalSubscriptionHold {
+    state: Arc<Mutex<LaunchState>>,
+}
+
+// A start in flight, lifted when it drops unless a subscription's open lifted it first.
+struct InFlightStart {
+    state: Arc<Mutex<LaunchState>>,
+    number: u64,
 }
 
 impl BannerLauncher {
@@ -106,21 +110,17 @@ impl BannerLauncher {
     }
 }
 
-/// A machine-wide attention subscription from this machine, counted until it drops.
-pub struct LocalSubscriptionHold {
-    state: Arc<Mutex<LaunchState>>,
+impl WindowlessAppStarter for Spawner {
+    fn launch_app(&self) -> BoxFuture<'static, io::Result<WindowlessLaunch>> {
+        let spawner = self.clone();
+        Box::pin(async move { launch_app_windowless(&spawner).await })
+    }
 }
 
 impl Drop for LocalSubscriptionHold {
     fn drop(&mut self) {
         lock(&self.state).local_subscriptions -= 1;
     }
-}
-
-// A start in flight, lifted when it drops unless a subscription's open lifted it first.
-struct InFlightStart {
-    state: Arc<Mutex<LaunchState>>,
-    number: u64,
 }
 
 impl InFlightStart {

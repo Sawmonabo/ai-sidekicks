@@ -39,28 +39,26 @@ use crate::port::running_command_publisher::{
 };
 use crate::run::delivery::{InboundDelivery, LateAppendableRow};
 
+use self::drawing::drawn_row;
+use self::feed::OutputRing;
+use self::refusals::not_in_foreground;
+
 mod drawing;
 mod feed;
 mod refusals;
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 mod wrappers;
 
-use drawing::drawn_row;
-use feed::OutputRing;
 pub(crate) use feed::RunningCommandFeed;
 #[cfg(test)]
 pub(crate) use feed::{next_sent_frame, next_sent_set_where};
-use refusals::not_in_foreground;
 pub(crate) use refusals::takes_no_input;
-
-#[cfg(any(test, feature = "test-support"))]
-mod test_support;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::{
     TEST_COMMAND_BINDING, TestCommandStart, test_bound_running_command_sets,
     unbound_running_command_sets,
 };
-#[cfg(test)]
-mod tests;
 
 /// The binding a session runs on now, where it has one, which the person's acts on its commands go
 /// to.
@@ -77,30 +75,6 @@ pub trait CommandEndingAppender: Send + Sync {
         ending: AgentCommandEndedPayload,
         summary: Option<String>,
     ) -> BoxFuture<'_, ()>;
-}
-
-impl<Dispatch: InboundDispatch + ?Sized> CommandEndingAppender for Dispatch {
-    fn append(
-        &self,
-        binding_id: RuntimeBindingId,
-        ending: AgentCommandEndedPayload,
-        summary: Option<String>,
-    ) -> BoxFuture<'_, ()> {
-        let dispatched = self.dispatch(InboundDelivery::AfterRunRow {
-            binding_id,
-            row: LateAppendableRow::AgentCommandEnded(ending),
-            content: summary,
-        });
-        async move {
-            if let Err(error) = dispatched.await {
-                tracing::warn!(
-                    error = &*error as &(dyn Error + 'static),
-                    "a command's ending was not appended"
-                );
-            }
-        }
-        .boxed()
-    }
 }
 
 /// The wrapper a channel record comes from, and what it says of its command.
@@ -125,32 +99,6 @@ pub struct CommandInput {
 /// by its command's exit or never shown is, answers empty, so its git or ssh never waits on it.
 pub(crate) struct PromptAnswer(Option<Box<dyn FnOnce(String) + Send>>);
 
-impl PromptAnswer {
-    /// The answer that `answer` takes.
-    pub(crate) fn new(answer: impl FnOnce(String) + Send + 'static) -> Self {
-        Self(Some(Box::new(answer)))
-    }
-
-    fn answer(mut self, text: String) {
-        if let Some(answer) = self.0.take() {
-            answer(text);
-        }
-    }
-
-    // Drops the answer unsent, for a prompt whose askpass has ended.
-    fn dismiss(mut self) {
-        self.0.take();
-    }
-}
-
-impl Drop for PromptAnswer {
-    fn drop(&mut self) {
-        if let Some(answer) = self.0.take() {
-            answer(String::new());
-        }
-    }
-}
-
 /// The running commands of every session, and what their subscribers read.
 pub struct RunningCommandSets {
     sessions: Arc<Mutex<HashMap<SessionId, SessionCommands>>>,
@@ -171,19 +119,6 @@ struct SessionCommands {
     /// The channel each of the session's processes is followed on, by the run it runs alone, `None`
     /// for the session's own, which a stop of a wrapper reaches it through.
     channels: HashMap<Option<RunId>, Weak<CommandChannel>>,
-}
-
-impl Default for SessionCommands {
-    fn default() -> Self {
-        Self {
-            rows: Vec::new(),
-            unpaired: Vec::new(),
-            commands_version: 0,
-            changed: watch::Sender::new(()),
-            apart_runs: HashSet::new(),
-            channels: HashMap::new(),
-        }
-    }
 }
 
 struct CommandRow {
@@ -610,6 +545,56 @@ impl RunningCommandSets {
     }
 }
 
+impl PromptAnswer {
+    /// The answer that `answer` takes.
+    pub(crate) fn new(answer: impl FnOnce(String) + Send + 'static) -> Self {
+        Self(Some(Box::new(answer)))
+    }
+
+    fn answer(mut self, text: String) {
+        if let Some(answer) = self.0.take() {
+            answer(text);
+        }
+    }
+
+    // Drops the answer unsent, for a prompt whose askpass has ended.
+    fn dismiss(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for PromptAnswer {
+    fn drop(&mut self) {
+        if let Some(answer) = self.0.take() {
+            answer(String::new());
+        }
+    }
+}
+
+impl<Dispatch: InboundDispatch + ?Sized> CommandEndingAppender for Dispatch {
+    fn append(
+        &self,
+        binding_id: RuntimeBindingId,
+        ending: AgentCommandEndedPayload,
+        summary: Option<String>,
+    ) -> BoxFuture<'_, ()> {
+        let dispatched = self.dispatch(InboundDelivery::AfterRunRow {
+            binding_id,
+            row: LateAppendableRow::AgentCommandEnded(ending),
+            content: summary,
+        });
+        async move {
+            if let Err(error) = dispatched.await {
+                tracing::warn!(
+                    error = &*error as &(dyn Error + 'static),
+                    "a command's ending was not appended"
+                );
+            }
+        }
+        .boxed()
+    }
+}
+
 impl RunningCommandPublisher for RunningCommandSets {
     fn publish_output(&self, session_id: SessionId, command_id: CommandId, data: String) {
         let mut sessions = self.lock();
@@ -727,6 +712,19 @@ impl RunningCommandPublisher for RunningCommandSets {
     }
 }
 
+impl Default for SessionCommands {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            unpaired: Vec::new(),
+            commands_version: 0,
+            changed: watch::Sender::new(()),
+            apart_runs: HashSet::new(),
+            channels: HashMap::new(),
+        }
+    }
+}
+
 impl SessionCommands {
     fn index(&self, command_id: &CommandId) -> Option<usize> {
         self.rows
@@ -805,3 +803,5 @@ fn is_channel_row(row: &CommandRow, apart_run: Option<RunId>, apart_runs: &HashS
         None => !apart_runs.contains(&row.start.run_id),
     }
 }
+#[cfg(test)]
+mod tests;

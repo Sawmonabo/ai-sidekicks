@@ -82,6 +82,9 @@ unsafe extern "C" {
     fn mbr_uid_to_uuid(user: libc::uid_t, uuid: *mut u8) -> libc::c_int;
 }
 
+// What `acl_get_fd_np` or `acl_get_qualifier` answered, freed once when dropped.
+struct AclObject(*mut c_void);
+
 /// Removes every entry of the access list of the open file or folder `file`, its inherited ones
 /// included, leaving its owner and mode alone, as `chmod -N` does; on a volume that keeps no access
 /// lists there is none to remove. Fails with the system's error.
@@ -172,9 +175,6 @@ fn account_uuid(user: libc::uid_t) -> io::Result<[u8; 16]> {
         code => Err(io::Error::from_raw_os_error(code)),
     }
 }
-
-// What `acl_get_fd_np` or `acl_get_qualifier` answered, freed once when dropped.
-struct AclObject(*mut c_void);
 
 impl Drop for AclObject {
     fn drop(&mut self) {

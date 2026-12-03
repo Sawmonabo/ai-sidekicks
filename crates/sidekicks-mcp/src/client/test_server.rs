@@ -66,6 +66,12 @@ pub(super) struct TestServer {
     pub(super) session_id: SessionId,
 }
 
+/// A sink that keeps each handle with how many `tasks/get` the server had received by then.
+pub(super) struct CountingSink {
+    received: Arc<Mutex<Vec<(Instant, Value)>>>,
+    recorded: Mutex<Vec<(usize, McpTaskHandleObservation)>>,
+}
+
 impl TestServer {
     /// Each request of `method` received, in order, with its instant.
     pub(super) fn requests(&self, method: &str) -> Vec<(Instant, Value)> {
@@ -284,24 +290,6 @@ pub(super) async fn start_test_server(
     )
 }
 
-// Writes each line with its newline; false once the client's end is gone.
-async fn write_lines(writer: &mut (impl AsyncWriteExt + Unpin), lines: Vec<String>) -> bool {
-    for mut text in lines {
-        text.push('\n');
-        if writer.write_all(text.as_bytes()).await.is_err() {
-            return false;
-        }
-    }
-    true
-}
-
-// The reply line answering request `id` with `reply`'s `result` or `error` member.
-fn reply_line(mut reply: Value, id: &Value) -> String {
-    reply["jsonrpc"] = json!("2.0");
-    reply["id"] = id.clone();
-    reply.to_string()
-}
-
 /// A client whose questions card is `card`.
 pub(super) fn test_client() -> (McpClient, Arc<QuestionCard>) {
     let card = Arc::new(QuestionCard::default());
@@ -318,12 +306,6 @@ pub(super) fn test_client() -> (McpClient, Arc<QuestionCard>) {
         .expect("the client builds"),
         card,
     )
-}
-
-/// A sink that keeps each handle with how many `tasks/get` the server had received by then.
-pub(super) struct CountingSink {
-    received: Arc<Mutex<Vec<(Instant, Value)>>>,
-    recorded: Mutex<Vec<(usize, McpTaskHandleObservation)>>,
 }
 
 impl CountingSink {
@@ -460,21 +442,6 @@ pub(super) fn v2_task_server(
     })
 }
 
-/// Task `task-1` with `state`'s status and payload members.
-fn v2_task(state: &Value) -> Value {
-    let mut task = json!({
-        "taskId": "task-1",
-        "createdAt": "2026-10-24T12:00:00Z",
-        "lastUpdatedAt": "2026-10-24T12:00:00Z",
-        "ttlMs": 60_000,
-        "pollIntervalMs": 5_000,
-    });
-    task.as_object_mut()
-        .expect("an object")
-        .extend(state.as_object().expect("an object").clone());
-    task
-}
-
 /// A task waiting on the elicitations `keys`, each asking [`board_form`].
 pub(super) fn input_required(keys: &[&str]) -> Value {
     let requests: Map<String, Value> = keys
@@ -502,4 +469,37 @@ pub(super) fn tracked_end() -> McpToolCallEnd {
     McpToolCallEnd::Answered {
         result: serde_json::from_value(text_result("tracked")).expect("an object"),
     }
+}
+
+// Writes each line with its newline; false once the client's end is gone.
+async fn write_lines(writer: &mut (impl AsyncWriteExt + Unpin), lines: Vec<String>) -> bool {
+    for mut text in lines {
+        text.push('\n');
+        if writer.write_all(text.as_bytes()).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+// The reply line answering request `id` with `reply`'s `result` or `error` member.
+fn reply_line(mut reply: Value, id: &Value) -> String {
+    reply["jsonrpc"] = json!("2.0");
+    reply["id"] = id.clone();
+    reply.to_string()
+}
+
+/// Task `task-1` with `state`'s status and payload members.
+fn v2_task(state: &Value) -> Value {
+    let mut task = json!({
+        "taskId": "task-1",
+        "createdAt": "2026-10-24T12:00:00Z",
+        "lastUpdatedAt": "2026-10-24T12:00:00Z",
+        "ttlMs": 60_000,
+        "pollIntervalMs": 5_000,
+    });
+    task.as_object_mut()
+        .expect("an object")
+        .extend(state.as_object().expect("an object").clone());
+    task
 }

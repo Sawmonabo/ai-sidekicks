@@ -10,6 +10,10 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use strum::IntoStaticStr;
 
+/// How many distinct diagnostics one provider connection logs; their wire types are named by the
+/// provider, so the set of those already logged is bounded.
+const ONCE_REPORTED_DIAGNOSTICS_LIMIT: usize = 32;
+
 /// The closed set of diagnostic kinds; each names its counter, so a kind is never unmetered, and
 /// converts to its lowerCamelCase name on the log line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, IntoStaticStr)]
@@ -258,10 +262,6 @@ pub fn emit_driver_diagnostic(record: &DriverDiagnosticRecord) {
     );
 }
 
-/// How many distinct diagnostics one provider connection logs; their wire types are named by the
-/// provider, so the set of those already logged is bounded.
-const ONCE_REPORTED_DIAGNOSTICS_LIMIT: usize = 32;
-
 /// The diagnostics one provider connection has logged, by kind and wire type, so one that keeps
 /// arriving (an unmapped notification on every frame) is logged once, not once per frame. Past
 /// the limit one last record says later ones go unlogged.
@@ -309,9 +309,6 @@ impl OnceReportedDiagnostics {
         false
     }
 }
-
-#[cfg(any(test, feature = "test-support"))]
-pub use recorded_events::RecordedEvents;
 
 /// Test support: records the fields of every log event a test thread raises, so a test reads a
 /// diagnostic's `counter` and other fields as the service log would carry them.
@@ -414,6 +411,9 @@ mod recorded_events {
         }
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub use recorded_events::RecordedEvents;
 
 #[cfg(test)]
 mod tests {

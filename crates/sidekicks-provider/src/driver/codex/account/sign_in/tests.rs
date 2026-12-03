@@ -31,49 +31,6 @@ const DEVICE_LOGIN: &str = "login-device";
 /// How long a test waits on the daemon.
 const WAIT: Duration = Duration::from_secs(10);
 
-// The legs over the scripted service, which serves the account's home, so every act runs on it,
-// with the registry's database and folder they keep.
-async fn legs_holding(
-    scripted: &ScriptedCodexService,
-) -> (Arc<CodexAccountLegs>, (TestDatabase, tempfile::TempDir)) {
-    let folder = tempfile::tempdir().expect("a scratch folder is made");
-    let database = TestDatabase::new(schema_parts());
-    let (registry, _writer) = open_test_registry(&database, folder.path()).await;
-    let accounts = Arc::new(PortRegistration::new("provider account registry"));
-    assert!(accounts.register(Arc::new(registry)).is_ok());
-    let legs = CodexAccountLegs::new(
-        CodexServiceRegistry::holding(scripted),
-        Arc::clone(&scripted.dependencies),
-        CodexRateLimitFiling::new(Arc::new(PortRegistration::new("usage"))),
-        accounts,
-        Arc::new(NothingServed),
-        Arc::new(PortRegistration::new("account home lock")),
-    );
-    (legs, (database, folder))
-}
-
-fn home(scripted: &ScriptedCodexService) -> CredentialHome {
-    CredentialHome::at(scripted.service.home().codex_home.clone())
-}
-
-// Answers the login's start with `reply` as Codex does, answering the start's params.
-async fn answer_start(socket: &mut CopySocket, reply: Value) -> Value {
-    let start = next_socket_request(socket).await;
-    assert_eq!(start["method"], "account/login/start");
-    send_on_socket(socket, json!({"id": start["id"], "result": reply})).await;
-    start["params"].clone()
-}
-
-fn device_reply() -> Value {
-    json!({"type": "chatgptDeviceCode", "loginId": DEVICE_LOGIN,
-        "verificationUrl": "https://auth.openai.com/codex/device", "userCode": "ABCD-1234"})
-}
-
-fn completed(login_id: Option<&str>, success: bool) -> Value {
-    json!({"jsonrpc": "2.0", "method": "account/login/completed",
-        "params": {"loginId": login_id, "success": success, "error": null}})
-}
-
 // Killed by the arm read from anything but the argument (Codex is sent `chatgpt`), by a completion
 // with no id or another id taken as this login's, and by a device code or bound dropped from the
 // handle.
@@ -209,4 +166,47 @@ async fn a_cancel_sends_codex_s_own_cancel_for_this_login(
         .expect("the stand-in ran");
     assert_eq!(cancel["method"], "account/login/cancel");
     assert_eq!(cancel["params"], json!({"loginId": DEVICE_LOGIN}));
+}
+
+// The legs over the scripted service, which serves the account's home, so every act runs on it,
+// with the registry's database and folder they keep.
+async fn legs_holding(
+    scripted: &ScriptedCodexService,
+) -> (Arc<CodexAccountLegs>, (TestDatabase, tempfile::TempDir)) {
+    let folder = tempfile::tempdir().expect("a scratch folder is made");
+    let database = TestDatabase::new(schema_parts());
+    let (registry, _writer) = open_test_registry(&database, folder.path()).await;
+    let accounts = Arc::new(PortRegistration::new("provider account registry"));
+    assert!(accounts.register(Arc::new(registry)).is_ok());
+    let legs = CodexAccountLegs::new(
+        CodexServiceRegistry::holding(scripted),
+        Arc::clone(&scripted.dependencies),
+        CodexRateLimitFiling::new(Arc::new(PortRegistration::new("usage"))),
+        accounts,
+        Arc::new(NothingServed),
+        Arc::new(PortRegistration::new("account home lock")),
+    );
+    (legs, (database, folder))
+}
+
+fn home(scripted: &ScriptedCodexService) -> CredentialHome {
+    CredentialHome::at(scripted.service.home().codex_home.clone())
+}
+
+// Answers the login's start with `reply` as Codex does, answering the start's params.
+async fn answer_start(socket: &mut CopySocket, reply: Value) -> Value {
+    let start = next_socket_request(socket).await;
+    assert_eq!(start["method"], "account/login/start");
+    send_on_socket(socket, json!({"id": start["id"], "result": reply})).await;
+    start["params"].clone()
+}
+
+fn device_reply() -> Value {
+    json!({"type": "chatgptDeviceCode", "loginId": DEVICE_LOGIN,
+        "verificationUrl": "https://auth.openai.com/codex/device", "userCode": "ABCD-1234"})
+}
+
+fn completed(login_id: Option<&str>, success: bool) -> Value {
+    json!({"jsonrpc": "2.0", "method": "account/login/completed",
+        "params": {"loginId": login_id, "success": success, "error": null}})
 }

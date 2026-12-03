@@ -29,6 +29,9 @@ const PASTE: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0003";
 /// How long the program may take to show each line the test waits for.
 const OUTPUT_BOUND: Duration = Duration::from_secs(30);
 
+/// The `shell` mode's stand-in's test, which the test shell starts through.
+const SHELL_MODE_STAND_IN: &str = "write::tests::the_shell_mode_stand_in_starts_the_launched_shell";
+
 /// Hands the screen copy's answers to the shell's input, as the shell's own listener does.
 #[derive(Clone)]
 struct AnswerThroughInput(Arc<ShellInput>);
@@ -99,9 +102,6 @@ async fn read_until(output: &mut TerminalOutput, text: &mut String, marker: &str
     .expect("the marker arrives in time")
     .expect("the output holds the marker");
 }
-
-/// The `shell` mode's stand-in's test, which the test shell starts through.
-const SHELL_MODE_STAND_IN: &str = "write::tests::the_shell_mode_stand_in_starts_the_launched_shell";
 
 #[test]
 #[ignore = "run only as the shell mode's stand-in, in a test shell's terminal"]

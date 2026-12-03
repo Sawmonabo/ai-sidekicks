@@ -23,6 +23,16 @@ use tokio::task::JoinError;
 
 use crate::database_file::WRITE_AHEAD_LOG_SUFFIX;
 
+// What a running daemon's record holds, and how a clean stop's record starts.
+const RUNNING_RECORD: &str = "running";
+const CLEAN_PREFIX: &str = "clean ";
+
+// The record's file beside the database file.
+const LAST_RUN_SUFFIX: &str = ".last-run";
+
+// The record is the person's alone.
+const LAST_RUN_RECORD_MODE: u32 = 0o600;
+
 /// How the last run on the database file ended, as its record tells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastRunEnd {
@@ -52,16 +62,6 @@ pub enum LastRunError {
     #[error("the database file's last-run record task ended before it finished")]
     Interrupted(#[source] JoinError),
 }
-
-// What a running daemon's record holds, and how a clean stop's record starts.
-const RUNNING_RECORD: &str = "running";
-const CLEAN_PREFIX: &str = "clean ";
-
-// The record's file beside the database file.
-const LAST_RUN_SUFFIX: &str = ".last-run";
-
-// The record is the person's alone.
-const LAST_RUN_RECORD_MODE: u32 = 0o600;
 
 /// Reads how the last run on the file at `database_path` ended. Fails when the file system refuses
 /// a read; a record of another form reads [`LastRunEnd::Unknown`].

@@ -34,13 +34,6 @@ pub(crate) struct ClaudeOneShotExit {
     pub(crate) error_output: Option<String>,
 }
 
-impl ClaudeOneShotExit {
-    /// Whether it exited with code 0, which an end by a signal never is.
-    pub(crate) fn is_success(&self) -> bool {
-        self.exit.signal_number.is_none() && self.exit.exit_code == 0
-    }
-}
-
 /// Why a one-shot command's exit was not read.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ClaudeOneShotError {
@@ -133,4 +126,10 @@ pub(crate) async fn run_claude_one_shot(
         output,
         error_output,
     })
+}
+impl ClaudeOneShotExit {
+    /// Whether it exited with code 0, which an end by a signal never is.
+    pub(crate) fn is_success(&self) -> bool {
+        self.exit.signal_number.is_none() && self.exit.exit_code == 0
+    }
 }

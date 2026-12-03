@@ -124,6 +124,32 @@ pub(crate) enum ServiceLogFileError {
     },
 }
 
+// Both sides of the log, each behind its own lock; neither lock is held while the other is taken.
+struct ServiceLogSides {
+    standard_error: Mutex<StandardErrorSide>,
+    file: Option<Mutex<FileSide>>,
+}
+
+struct StandardErrorSide {
+    writer: Box<dyn Write + Send>,
+    is_open: bool,
+}
+
+// The file side: the file writer, the file it holds open, and when it turns next.
+struct FileSide {
+    writer: ArcFileLogWriter,
+    folder: PathBuf,
+    live_file: PathBuf,
+    // The next local midnight, when the next file is begun.
+    next_day_at: Timestamp,
+    byte_count: u64,
+    // Whether a turn, write or flush failed and was told, and no line has landed since.
+    is_failing: bool,
+}
+
+// The fmt layer's writer: one line goes to both sides whole, and the writer never fails.
+struct ServiceLogWriter(Arc<ServiceLogSides>);
+
 impl ServiceLog {
     /// The files of this log, never installed, for a test that starts the daemon over it.
     #[cfg(test)]
@@ -306,29 +332,6 @@ fn service_log_filter() -> Targets {
         .with_default(LevelFilter::WARN)
 }
 
-// Both sides of the log, each behind its own lock; neither lock is held while the other is taken.
-struct ServiceLogSides {
-    standard_error: Mutex<StandardErrorSide>,
-    file: Option<Mutex<FileSide>>,
-}
-
-struct StandardErrorSide {
-    writer: Box<dyn Write + Send>,
-    is_open: bool,
-}
-
-// The file side: the file writer, the file it holds open, and when it turns next.
-struct FileSide {
-    writer: ArcFileLogWriter,
-    folder: PathBuf,
-    live_file: PathBuf,
-    // The next local midnight, when the next file is begun.
-    next_day_at: Timestamp,
-    byte_count: u64,
-    // Whether a turn, write or flush failed and was told, and no line has landed since.
-    is_failing: bool,
-}
-
 impl ServiceLogSides {
     fn write_line(&self, line: &[u8]) {
         self.write_standard_error(line);
@@ -502,9 +505,6 @@ fn notice_line(notice: &str, failure: &io::Error) -> String {
         module_path!(),
     )
 }
-
-// The fmt layer's writer: one line goes to both sides whole, and the writer never fails.
-struct ServiceLogWriter(Arc<ServiceLogSides>);
 
 impl<'writer> MakeWriter<'writer> for ServiceLogWriter {
     type Writer = &'writer ServiceLogSides;

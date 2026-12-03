@@ -19,6 +19,14 @@ use crate::{Pty, ShellStartConfirmation};
 /// waited for before its exit is reported anyway.
 pub const HELPER_PROGRAM_TIME_LIMIT: Duration = Duration::from_secs(5);
 
+/// The argument, after the console helper's own and before the process id, that asks the helper
+/// how many input events wait unread on that process's console rather than to send it a break.
+pub const CONSOLE_WAITING_INPUT_ARGUMENT: &str = "input";
+
+/// The start of the line the console helper writes the waiting input count on.
+#[cfg(target_os = "windows")]
+const WAITING_INPUT_LINE_START: &str = "waiting-input-events ";
+
 /// A signal the daemon sends a shell's program, named as POSIX names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalSignal {
@@ -113,13 +121,26 @@ pub struct TerminalMasterReading {
     pub is_canonical: bool,
 }
 
-impl TerminalMasterReading {
-    /// Whether the terminal is set as a password prompt sets it: a line at a time with echo off. A
-    /// full-screen program turns line input off with echo, so it is not one.
-    #[cfg(unix)]
-    pub(crate) fn is_password_prompt(&self) -> bool {
-        self.is_canonical && !self.is_echo_on
-    }
+/// A program a test runs in a terminal, with its arguments.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Debug)]
+pub struct TestProgram {
+    /// The program.
+    pub program: String,
+    /// Its arguments, in order.
+    pub arguments: Vec<String>,
+}
+
+/// A test program that ends abnormally, and the exit the system reports for it.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Debug)]
+pub struct AbnormalExit {
+    /// The program.
+    pub program: TestProgram,
+    /// The exit code the terminal reports.
+    pub exit_code: i64,
+    /// The signal the terminal reports, where the system reports one.
+    pub signal_code: Option<i32>,
 }
 
 /// The device number of a terminal's program side, which tells a descriptor open on that terminal
@@ -175,6 +196,23 @@ pub struct TerminalWaker {
     pub(crate) is_woken: Arc<AtomicBool>,
 }
 
+/// Whether a terminal refuses its input now: its watch sets it when the terminal could take none
+/// of a waiting write, and clears it once a write goes through or no write waits, so the read loop
+/// sends a key typed while the input is backed up as its signal instead.
+#[derive(Clone, Debug, Default)]
+pub struct TerminalInputRefusal {
+    is_refused: Arc<AtomicBool>,
+}
+
+impl TerminalMasterReading {
+    /// Whether the terminal is set as a password prompt sets it: a line at a time with echo off. A
+    /// full-screen program turns line input off with echo, so it is not one.
+    #[cfg(unix)]
+    pub(crate) fn is_password_prompt(&self) -> bool {
+        self.is_canonical && !self.is_echo_on
+    }
+}
+
 impl TerminalWaker {
     /// Makes a waker with the poller its loop waits on. Fails when the system cannot make the
     /// poller.
@@ -203,14 +241,6 @@ impl TerminalWaker {
     }
 }
 
-/// Whether a terminal refuses its input now: its watch sets it when the terminal could take none
-/// of a waiting write, and clears it once a write goes through or no write waits, so the read loop
-/// sends a key typed while the input is backed up as its signal instead.
-#[derive(Clone, Debug, Default)]
-pub struct TerminalInputRefusal {
-    is_refused: Arc<AtomicBool>,
-}
-
 impl TerminalInputRefusal {
     /// A terminal taking its input, as every terminal starts.
     pub fn new() -> Self {
@@ -228,14 +258,6 @@ impl TerminalInputRefusal {
         is_refused && !was_refused
     }
 }
-
-/// The argument, after the console helper's own and before the process id, that asks the helper
-/// how many input events wait unread on that process's console rather than to send it a break.
-pub const CONSOLE_WAITING_INPUT_ARGUMENT: &str = "input";
-
-/// The start of the line the console helper writes the waiting input count on.
-#[cfg(target_os = "windows")]
-const WAITING_INPUT_LINE_START: &str = "waiting-input-events ";
 
 /// The line the console helper writes `waiting_input_events` on, for [`read_waiting_input_line`].
 #[cfg(target_os = "windows")]
@@ -256,26 +278,4 @@ pub(crate) fn read_waiting_input_line(output: &[u8]) -> io::Result<u32> {
                 "the console helper wrote no waiting input count",
             )
         })
-}
-
-/// A program a test runs in a terminal, with its arguments.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Debug)]
-pub struct TestProgram {
-    /// The program.
-    pub program: String,
-    /// Its arguments, in order.
-    pub arguments: Vec<String>,
-}
-
-/// A test program that ends abnormally, and the exit the system reports for it.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Debug)]
-pub struct AbnormalExit {
-    /// The program.
-    pub program: TestProgram,
-    /// The exit code the terminal reports.
-    pub exit_code: i64,
-    /// The signal the terminal reports, where the system reports one.
-    pub signal_code: Option<i32>,
 }

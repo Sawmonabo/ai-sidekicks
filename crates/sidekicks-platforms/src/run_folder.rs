@@ -21,12 +21,6 @@ pub(crate) const SERVICE_STATUS_FILE_NAME: &str = "service-status.json";
 // The askpass program's socket's name in the run folder.
 const ASKPASS_SOCKET_FILE_NAME: &str = "askpass.sock";
 
-/// Where the askpass program's socket goes in `run_folder` on macOS and Linux; nothing binds it on
-/// Windows, so nothing stands there.
-pub fn askpass_socket_path(run_folder: &Path) -> PathBuf {
-    run_folder.join(ASKPASS_SOCKET_FILE_NAME)
-}
-
 /// The run folder, the daemon's local socket, its token file and its status file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DaemonRunFolder {
@@ -83,4 +77,10 @@ pub enum RunFolderRefused {
         /// The account let in, as SDDL text, or the kind of entry that names none.
         account: String,
     },
+}
+
+/// Where the askpass program's socket goes in `run_folder` on macOS and Linux; nothing binds it on
+/// Windows, so nothing stands there.
+pub fn askpass_socket_path(run_folder: &Path) -> PathBuf {
+    run_folder.join(ASKPASS_SOCKET_FILE_NAME)
 }

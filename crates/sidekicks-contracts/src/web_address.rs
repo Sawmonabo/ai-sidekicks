@@ -37,6 +37,20 @@ pub enum WebAddressFault {
     Scheme,
 }
 
+/// The start an `http:` or `https:` address must be written with, after its leading whitespace,
+/// so `http:example.com` is refused rather than read as a host.
+const HTTP_START_PATTERN: &str =
+    concat!("^[", ecmascript_whitespace!(), "]*[hH][tT][tT][pP][sS]?://");
+
+/// Text with no NUL, which the URL parser would otherwise percent-encode into the kept address.
+const NUL_FREE_PATTERN: &str = "^[^\\x00]*$";
+
+/// An `http:` or `https:` address, written with its `//`. The schema states the scheme only; the
+/// Rust parser also refuses an address the URL standard cannot parse.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct WebAddress(String);
+
 /// Judges one parsed address against the rule: the fault, or `None` when it passes. The fault
 /// names the class of the problem and never echoes the address, so it is safe to log.
 pub fn web_address_fault(address: &Url) -> Option<WebAddressFault> {
@@ -45,15 +59,6 @@ pub fn web_address_fault(address: &Url) -> Option<WebAddressFault> {
         .iter()
         .any(|allowed| allowed.strip_suffix(':') == Some(scheme));
     (!is_web).then_some(WebAddressFault::Scheme)
-}
-
-/// The address as kept: trimmed, with the ASCII tabs and line breaks the URL parser skips taken
-/// out, so the kept text names the host the parser read.
-fn kept_text(trimmed: &str) -> String {
-    trimmed
-        .chars()
-        .filter(|character| !matches!(character, '\t' | '\n' | '\r'))
-        .collect()
 }
 
 /// An `https:` address with no NUL, of at most `MAX` code points as sent (`usize::MAX` leaves it
@@ -110,20 +115,6 @@ impl<const MAX: usize> JsonSchema for HttpsAddress<MAX> {
     }
 }
 
-/// The start an `http:` or `https:` address must be written with, after its leading whitespace,
-/// so `http:example.com` is refused rather than read as a host.
-const HTTP_START_PATTERN: &str =
-    concat!("^[", ecmascript_whitespace!(), "]*[hH][tT][tT][pP][sS]?://");
-
-/// Text with no NUL, which the URL parser would otherwise percent-encode into the kept address.
-const NUL_FREE_PATTERN: &str = "^[^\\x00]*$";
-
-/// An `http:` or `https:` address, written with its `//`. The schema states the scheme only; the
-/// Rust parser also refuses an address the URL standard cannot parse.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
-pub struct WebAddress(String);
-
 impl WebAddress {
     /// `text` as kept when it is an `http:` or `https:` address written with its `//`, else
     /// `None`.
@@ -165,6 +156,15 @@ impl JsonSchema for WebAddress {
         // The pattern holds the start; the `web-url` format, the parse JavaScript's `URL` runs.
         json_schema!({ "type": "string", "format": "web-url", "pattern": HTTP_START_PATTERN })
     }
+}
+
+/// The address as kept: trimmed, with the ASCII tabs and line breaks the URL parser skips taken
+/// out, so the kept text names the host the parser read.
+fn kept_text(trimmed: &str) -> String {
+    trimmed
+        .chars()
+        .filter(|character| !matches!(character, '\t' | '\n' | '\r'))
+        .collect()
 }
 
 /// The TypeScript module of the web-address rule.

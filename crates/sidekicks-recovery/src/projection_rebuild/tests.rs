@@ -1,8 +1,5 @@
 //! The rebuild's partial-write boundary and the attention delivery records it preserves.
 
-mod approvals;
-mod attention;
-
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -32,8 +29,167 @@ use super::{
     ProjectionRebuildService,
 };
 
+mod approvals;
+mod attention;
+
 const PINNED_ROWS_TABLE_SQL: &str =
     "CREATE TABLE pinned_rows (session_id TEXT NOT NULL, sequence INTEGER NOT NULL) STRICT";
+// What goes wrong at one event's fold or read.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    // A guard that matches no row.
+    Guard,
+    // A statement naming a table no one made, which SQLite fails as no constraint.
+    MissingTable,
+}
+
+// A row per pinned event, its own fold too. The event at `faulted`'s sequence writes its fault
+// first, so the fault's statement sits on the boundary between that event and the one before.
+#[derive(Clone, Copy)]
+struct PinnedRows {
+    faulted: Option<(i64, Fault)>,
+}
+
+// How a rebuild ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    // A projection failure naming the event at this sequence: its rows refused, or its row
+    // unreadable.
+    RefusedAt(i64),
+    // A failure of the store, no event's.
+    StoreFailed,
+    // Folded, its rows reflecting the log up to this sequence.
+    Folded(i64),
+}
+// Report the failing event or preserve the actual partial fold point.
+#[rstest]
+#[case::a_refused_guard(Some((1, Fault::Guard)), None, Outcome::RefusedAt(1), "stale", -1)]
+#[case::a_store_failure(
+    Some((1, Fault::MissingTable)),
+    None,
+    Outcome::StoreFailed,
+    "rebuilding",
+    -1
+)]
+#[case::ended_before_an_event(None, Some(2), Outcome::Folded(1), "stale", 1)]
+#[tokio::test]
+async fn a_rebuild_leaves_its_cursor_where_its_fold_ended(
+    #[case] faulted: Option<(i64, Fault)>,
+    #[case] before_sequence: Option<i64>,
+    #[case] outcome: Outcome,
+    #[case] cursor_state: &str,
+    #[case] cursor_sequence: i64,
+) {
+    let database = rebuild_database();
+    let writer = Arc::new(
+        DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
+            .await
+            .expect("the writer opens its database"),
+    );
+    database
+        .reader()
+        .execute_batch(PINNED_ROWS_TABLE_SQL)
+        .expect("the projection's table is made");
+    let session_id = test_session_id();
+    // Three events, at sequences 0, 1 and 2.
+    writer
+        .append_events(
+            (0..3).map(|_| session_event_row(&session_id)).collect(),
+            Vec::new(),
+        )
+        .await
+        .expect("the session's events are stored");
+    let service = rebuild_service(&database, writer, vec![Box::new(PinnedRows { faulted })]);
+
+    let rebuilt = service
+        .rebuild(
+            ProjectionRebuildRequest {
+                session_id,
+                is_forced: true,
+                before_sequence,
+                stop: None,
+            },
+            None,
+        )
+        .await;
+
+    let ended = match rebuilt {
+        Ok(response) => Outcome::Folded(response.as_of_sequence),
+        Err(ProjectionRebuildError::ProjectionFailure(failure)) => {
+            let failure = failure.original();
+            match failure.cause {
+                ProjectionFailureCause::RowsRefused(_) => Outcome::RefusedAt(failure.sequence),
+                ProjectionFailureCause::Unreadable(_)
+                | ProjectionFailureCause::NotItsVariant(_)
+                | ProjectionFailureCause::Contradicted(_) => {
+                    panic!("the fold failed otherwise: {:?}", failure.cause)
+                }
+            }
+        }
+        Err(ProjectionRebuildError::Write(_)) => Outcome::StoreFailed,
+        Err(error) => panic!("the rebuild failed otherwise: {error}"),
+    };
+    assert_eq!(ended, outcome);
+    assert_eq!(
+        cursor(&database.reader(), session_id),
+        (cursor_state.to_owned(), cursor_sequence)
+    );
+}
+
+impl SessionProjection for PinnedRows {
+    fn name(&self) -> &'static str {
+        "pinned rows"
+    }
+
+    fn event_types(&self) -> &[SessionEventType] {
+        &[SessionEventType::SessionPinned]
+    }
+
+    fn clear_statements(&self, session_id: &SessionId) -> Vec<WriteStatement> {
+        vec![statement(
+            "DELETE FROM pinned_rows WHERE session_id = ?",
+            StatementBindings::Positional(vec![Value::Text(session_id.to_string())]),
+            None,
+        )]
+    }
+
+    fn fold(&self, _session_id: &SessionId) -> Box<dyn SessionProjectionFold> {
+        Box::new(*self)
+    }
+}
+
+impl SessionProjectionFold for PinnedRows {
+    fn apply(
+        &mut self,
+        envelope: &EventEnvelope,
+        _event: &SessionEvent,
+        statements: &mut Vec<WriteStatement>,
+    ) -> Result<(), ProjectionContradiction> {
+        let sequence = i64::from(envelope.sequence);
+        match self.faulted {
+            Some((at, Fault::Guard)) if at == sequence => statements.push(statement(
+                "UPDATE pinned_rows SET sequence = sequence WHERE sequence < 0",
+                StatementBindings::None,
+                Some(1),
+            )),
+            Some((at, Fault::MissingTable)) if at == sequence => statements.push(statement(
+                "DELETE FROM pinned_rows_never_made",
+                StatementBindings::None,
+                None,
+            )),
+            Some(_) | None => {}
+        }
+        statements.push(statement(
+            "INSERT INTO pinned_rows (session_id, sequence) VALUES (?, ?)",
+            StatementBindings::Positional(vec![
+                Value::Text(envelope.session_id.to_string()),
+                Value::Integer(sequence),
+            ]),
+            None,
+        ));
+        Ok(())
+    }
+}
 
 /// A test database holding every table a projection here folds into.
 fn rebuild_database() -> TestDatabase {
@@ -124,162 +280,4 @@ fn statement(
         bindings,
         expected_row_count,
     }
-}
-
-// What goes wrong at one event's fold or read.
-#[derive(Clone, Copy, Debug)]
-enum Fault {
-    // A guard that matches no row.
-    Guard,
-    // A statement naming a table no one made, which SQLite fails as no constraint.
-    MissingTable,
-}
-
-// A row per pinned event, its own fold too. The event at `faulted`'s sequence writes its fault
-// first, so the fault's statement sits on the boundary between that event and the one before.
-#[derive(Clone, Copy)]
-struct PinnedRows {
-    faulted: Option<(i64, Fault)>,
-}
-
-impl SessionProjection for PinnedRows {
-    fn name(&self) -> &'static str {
-        "pinned rows"
-    }
-
-    fn event_types(&self) -> &[SessionEventType] {
-        &[SessionEventType::SessionPinned]
-    }
-
-    fn clear_statements(&self, session_id: &SessionId) -> Vec<WriteStatement> {
-        vec![statement(
-            "DELETE FROM pinned_rows WHERE session_id = ?",
-            StatementBindings::Positional(vec![Value::Text(session_id.to_string())]),
-            None,
-        )]
-    }
-
-    fn fold(&self, _session_id: &SessionId) -> Box<dyn SessionProjectionFold> {
-        Box::new(*self)
-    }
-}
-
-impl SessionProjectionFold for PinnedRows {
-    fn apply(
-        &mut self,
-        envelope: &EventEnvelope,
-        _event: &SessionEvent,
-        statements: &mut Vec<WriteStatement>,
-    ) -> Result<(), ProjectionContradiction> {
-        let sequence = i64::from(envelope.sequence);
-        match self.faulted {
-            Some((at, Fault::Guard)) if at == sequence => statements.push(statement(
-                "UPDATE pinned_rows SET sequence = sequence WHERE sequence < 0",
-                StatementBindings::None,
-                Some(1),
-            )),
-            Some((at, Fault::MissingTable)) if at == sequence => statements.push(statement(
-                "DELETE FROM pinned_rows_never_made",
-                StatementBindings::None,
-                None,
-            )),
-            Some(_) | None => {}
-        }
-        statements.push(statement(
-            "INSERT INTO pinned_rows (session_id, sequence) VALUES (?, ?)",
-            StatementBindings::Positional(vec![
-                Value::Text(envelope.session_id.to_string()),
-                Value::Integer(sequence),
-            ]),
-            None,
-        ));
-        Ok(())
-    }
-}
-
-// How a rebuild ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Outcome {
-    // A projection failure naming the event at this sequence: its rows refused, or its row
-    // unreadable.
-    RefusedAt(i64),
-    // A failure of the store, no event's.
-    StoreFailed,
-    // Folded, its rows reflecting the log up to this sequence.
-    Folded(i64),
-}
-
-// Report the failing event or preserve the actual partial fold point.
-#[rstest]
-#[case::a_refused_guard(Some((1, Fault::Guard)), None, Outcome::RefusedAt(1), "stale", -1)]
-#[case::a_store_failure(
-    Some((1, Fault::MissingTable)),
-    None,
-    Outcome::StoreFailed,
-    "rebuilding",
-    -1
-)]
-#[case::ended_before_an_event(None, Some(2), Outcome::Folded(1), "stale", 1)]
-#[tokio::test]
-async fn a_rebuild_leaves_its_cursor_where_its_fold_ended(
-    #[case] faulted: Option<(i64, Fault)>,
-    #[case] before_sequence: Option<i64>,
-    #[case] outcome: Outcome,
-    #[case] cursor_state: &str,
-    #[case] cursor_sequence: i64,
-) {
-    let database = rebuild_database();
-    let writer = Arc::new(
-        DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
-            .await
-            .expect("the writer opens its database"),
-    );
-    database
-        .reader()
-        .execute_batch(PINNED_ROWS_TABLE_SQL)
-        .expect("the projection's table is made");
-    let session_id = test_session_id();
-    // Three events, at sequences 0, 1 and 2.
-    writer
-        .append_events(
-            (0..3).map(|_| session_event_row(&session_id)).collect(),
-            Vec::new(),
-        )
-        .await
-        .expect("the session's events are stored");
-    let service = rebuild_service(&database, writer, vec![Box::new(PinnedRows { faulted })]);
-
-    let rebuilt = service
-        .rebuild(
-            ProjectionRebuildRequest {
-                session_id,
-                is_forced: true,
-                before_sequence,
-                stop: None,
-            },
-            None,
-        )
-        .await;
-
-    let ended = match rebuilt {
-        Ok(response) => Outcome::Folded(response.as_of_sequence),
-        Err(ProjectionRebuildError::ProjectionFailure(failure)) => {
-            let failure = failure.original();
-            match failure.cause {
-                ProjectionFailureCause::RowsRefused(_) => Outcome::RefusedAt(failure.sequence),
-                ProjectionFailureCause::Unreadable(_)
-                | ProjectionFailureCause::NotItsVariant(_)
-                | ProjectionFailureCause::Contradicted(_) => {
-                    panic!("the fold failed otherwise: {:?}", failure.cause)
-                }
-            }
-        }
-        Err(ProjectionRebuildError::Write(_)) => Outcome::StoreFailed,
-        Err(error) => panic!("the rebuild failed otherwise: {error}"),
-    };
-    assert_eq!(ended, outcome);
-    assert_eq!(
-        cursor(&database.reader(), session_id),
-        (cursor_state.to_owned(), cursor_sequence)
-    );
 }

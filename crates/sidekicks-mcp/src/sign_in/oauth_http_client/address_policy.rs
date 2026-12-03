@@ -28,6 +28,24 @@ pub(super) enum ServerReach {
     Private,
 }
 
+/// The filter's judgment for one server: its reach and its own literal address, if it has one.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AddressPolicy {
+    /// What the server's address lets its calls reach.
+    pub(super) reach: ServerReach,
+    server_ip: Option<IpAddr>,
+}
+
+/// The class of an address the filter judges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AddressClass {
+    Public,
+    Loopback,
+    Private,
+    /// Link-local, unspecified, broadcast, multicast or reserved: never reached.
+    Blocked,
+}
+
 impl ServerReach {
     /// Whether an address of `class` is in this reach.
     pub(super) fn allows(self, class: AddressClass) -> bool {
@@ -38,14 +56,6 @@ impl ServerReach {
             AddressClass::Blocked => false,
         }
     }
-}
-
-/// The filter's judgment for one server: its reach and its own literal address, if it has one.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct AddressPolicy {
-    /// What the server's address lets its calls reach.
-    pub(super) reach: ServerReach,
-    server_ip: Option<IpAddr>,
 }
 
 impl AddressPolicy {
@@ -78,16 +88,6 @@ impl AddressPolicy {
 /// Whether `host` is a name cloud providers serve instance metadata under.
 pub(super) fn is_cloud_metadata_name(host: &str) -> bool {
     CLOUD_METADATA_HOSTS.contains(&host)
-}
-
-/// The class of an address the filter judges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AddressClass {
-    Public,
-    Loopback,
-    Private,
-    /// Link-local, unspecified, broadcast, multicast or reserved: never reached.
-    Blocked,
 }
 
 impl AddressClass {

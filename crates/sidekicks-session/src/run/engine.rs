@@ -10,28 +10,6 @@
 //! back a turn opening that meets an undo's write in progress, and moves a child run under the run
 //! whose call started it.
 
-mod continued_lead;
-mod ending;
-pub mod errors;
-mod host;
-mod interrupt_hands;
-mod limits;
-mod live;
-mod parent_correction;
-mod provider_started;
-mod resumed;
-mod running_wait;
-pub mod settle;
-mod start;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_fixture;
-#[cfg(test)]
-pub(crate) mod tests;
-pub(crate) mod turns;
-pub mod undo;
-mod unresolved_interventions;
-pub(crate) mod usage_tallies;
-
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -90,6 +68,26 @@ use crate::run::session_posture::SessionPostureSource;
 use crate::run::state_change::{RunStateChange, RunWriteCompanions, RunWriter};
 use crate::run::superseded::read_superseded_turns_guarded;
 use crate::transcript::turn_attribution::{RunTurnReads, TurnAttributionError};
+
+mod continued_lead;
+mod ending;
+pub mod errors;
+mod host;
+mod interrupt_hands;
+mod limits;
+mod live;
+mod parent_correction;
+mod provider_started;
+mod resumed;
+mod running_wait;
+pub mod settle;
+mod start;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixture;
+pub(crate) mod turns;
+pub mod undo;
+mod unresolved_interventions;
+pub(crate) mod usage_tallies;
 
 /// The statements the engine's reads prepare on a pooled connection: the run's row, the workspace
 /// a run's execution context bound it in, the live
@@ -826,3 +824,6 @@ fn run_marker_event(marker: RunMarker, run: &RunRead) -> SessionEvent {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

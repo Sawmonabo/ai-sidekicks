@@ -18,6 +18,32 @@ pub struct BlockingCredentialStore {
     calls: Arc<HeldCalls>,
 }
 
+// The calls the store and its entries share: whether they are released, how many arrived, and the
+// values kept.
+#[derive(Debug)]
+struct HeldCalls {
+    is_released: Mutex<bool>,
+    released: Condvar,
+    received: watch::Sender<usize>,
+    kept: Mutex<KeptValues>,
+}
+
+// Each entry's last written value, by service and account, the services whose values are kept
+// changed, and by service the writes left to land before one is refused.
+#[derive(Debug, Default)]
+struct KeptValues {
+    values: HashMap<(String, String), Vec<u8>>,
+    changed_services: HashSet<String>,
+    refused_writes: HashMap<String, usize>,
+}
+
+// One entry of the blocking store.
+#[derive(Debug)]
+struct BlockingCredential {
+    calls: Arc<HeldCalls>,
+    specifiers: (String, String),
+}
+
 impl BlockingCredentialStore {
     /// A store holding nothing and every call until it is released.
     pub fn new() -> Arc<Self> {
@@ -121,25 +147,6 @@ impl CredentialStoreApi for BlockingCredentialStore {
     }
 }
 
-// The calls the store and its entries share: whether they are released, how many arrived, and the
-// values kept.
-#[derive(Debug)]
-struct HeldCalls {
-    is_released: Mutex<bool>,
-    released: Condvar,
-    received: watch::Sender<usize>,
-    kept: Mutex<KeptValues>,
-}
-
-// Each entry's last written value, by service and account, the services whose values are kept
-// changed, and by service the writes left to land before one is refused.
-#[derive(Debug, Default)]
-struct KeptValues {
-    values: HashMap<(String, String), Vec<u8>>,
-    changed_services: HashSet<String>,
-    refused_writes: HashMap<String, usize>,
-}
-
 impl HeldCalls {
     fn answer_when_released(&self) {
         self.received.send_modify(|received| *received += 1);
@@ -159,13 +166,6 @@ impl HeldCalls {
     fn kept(&self) -> std::sync::MutexGuard<'_, KeptValues> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-// One entry of the blocking store.
-#[derive(Debug)]
-struct BlockingCredential {
-    calls: Arc<HeldCalls>,
-    specifiers: (String, String),
 }
 
 impl CredentialApi for BlockingCredential {

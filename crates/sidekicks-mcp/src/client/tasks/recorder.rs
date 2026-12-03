@@ -89,34 +89,6 @@ struct HandleScan {
     refusal: Option<McpTaskHandleRefusalReason>,
 }
 
-impl HandleScan {
-    fn of(handle: &str) -> Self {
-        let mut scanned_code_points = 0;
-        for character in handle.chars().take(MCP_TASK_ID_MAX_LENGTH + 1) {
-            scanned_code_points += 1;
-            let refusal = if scanned_code_points > MCP_TASK_ID_MAX_LENGTH {
-                Some(McpTaskHandleRefusalReason::HandleTooLong)
-            } else if character == '\0' {
-                Some(McpTaskHandleRefusalReason::HandleContainsNul)
-            } else if character == char::REPLACEMENT_CHARACTER {
-                Some(McpTaskHandleRefusalReason::HandleNotWellFormed)
-            } else {
-                None
-            };
-            if refusal.is_some() {
-                return Self {
-                    scanned_code_points,
-                    refusal,
-                };
-            }
-        }
-        Self {
-            scanned_code_points,
-            refusal: (scanned_code_points == 0).then_some(McpTaskHandleRefusalReason::HandleEmpty),
-        }
-    }
-}
-
 /// Stores each observed task handle on its dispatch's command receipt row. It never fails the
 /// turn: every failure is an outcome and a service-log warning, and leaves the columns `NULL`.
 pub(crate) struct McpTaskHandleRecorder {
@@ -200,6 +172,44 @@ impl McpTaskHandleRecorder {
     }
 }
 
+impl HandleScan {
+    fn of(handle: &str) -> Self {
+        let mut scanned_code_points = 0;
+        for character in handle.chars().take(MCP_TASK_ID_MAX_LENGTH + 1) {
+            scanned_code_points += 1;
+            let refusal = if scanned_code_points > MCP_TASK_ID_MAX_LENGTH {
+                Some(McpTaskHandleRefusalReason::HandleTooLong)
+            } else if character == '\0' {
+                Some(McpTaskHandleRefusalReason::HandleContainsNul)
+            } else if character == char::REPLACEMENT_CHARACTER {
+                Some(McpTaskHandleRefusalReason::HandleNotWellFormed)
+            } else {
+                None
+            };
+            if refusal.is_some() {
+                return Self {
+                    scanned_code_points,
+                    refusal,
+                };
+            }
+        }
+        Self {
+            scanned_code_points,
+            refusal: (scanned_code_points == 0).then_some(McpTaskHandleRefusalReason::HandleEmpty),
+        }
+    }
+}
+
+impl McpTaskHandleSink for McpTaskHandleRecorder {
+    fn record(&self, observation: McpTaskHandleObservation) -> BoxFuture<'_, ()> {
+        // The outcome is already logged; the sink's caller only waits for it to settle.
+        async move {
+            self.store(&observation).await;
+        }
+        .boxed()
+    }
+}
+
 /// Logs a refused handle by its length alone, never the handle, which is untrusted output of any
 /// size.
 fn refuse(
@@ -232,16 +242,6 @@ fn report_storage_failure(
         "the database failed to store a tool server's task handle"
     );
     McpTaskHandleRecordOutcome::StorageFailed
-}
-
-impl McpTaskHandleSink for McpTaskHandleRecorder {
-    fn record(&self, observation: McpTaskHandleObservation) -> BoxFuture<'_, ()> {
-        // The outcome is already logged; the sink's caller only waits for it to settle.
-        async move {
-            self.store(&observation).await;
-        }
-        .boxed()
-    }
 }
 
 #[cfg(test)]

@@ -81,6 +81,11 @@ pub enum DriverError {
 // The large payloads are boxed so every `Result` carrying the error stays small.
 const _: () = assert!(size_of::<DriverError>() <= 64);
 
+// One failure several waiters share, under each waiter's own answer.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct SharedDriverFailure(Arc<DriverError>);
+
 impl DriverError {
     /// `failure`, which several waiters share, as one of them answers it: a refusal, a request
     /// with no answer and a command that names no runnable build under their own code, words and
@@ -114,11 +119,6 @@ impl DriverError {
         }
     }
 }
-
-// One failure several waiters share, under each waiter's own answer.
-#[derive(Debug, thiserror::Error)]
-#[error(transparent)]
-struct SharedDriverFailure(Arc<DriverError>);
 
 // `refusal`'s words, code and detail, with no failure underneath.
 fn copy_refusal(refusal: &DomainError) -> DomainError {

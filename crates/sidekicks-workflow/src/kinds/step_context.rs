@@ -31,6 +31,22 @@ use crate::runs::step_action::StepActionApproval;
 use crate::secrets::redaction::RunRedaction;
 use crate::secrets::resolution::ResolvedStepSecret;
 
+/// The most log lines a step keeps, 10,000, so a step writing without end holds no more than
+/// that in memory; a line past it is counted, not kept, and the log's last line names the count.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tick's dispatch of each kind")
+)]
+const STEP_LOG_LINE_CAP: usize = 10_000;
+
+/// The most bytes one kept log line holds, 4 KiB, cut back to a whole character, so with
+/// [`STEP_LOG_LINE_CAP`] a step's log holds at most about 40 MiB.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tick's dispatch of each kind")
+)]
+const STEP_LOG_LINE_BYTE_CAP: usize = 4_096;
+
 /// Why a step's params could not be read or evaluated.
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(
@@ -159,22 +175,6 @@ pub(crate) struct StepRunVariable {
     /// Whether later runs of the workflow read it too.
     pub(crate) is_kept: bool,
 }
-
-/// The most log lines a step keeps, 10,000, so a step writing without end holds no more than
-/// that in memory; a line past it is counted, not kept, and the log's last line names the count.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tick's dispatch of each kind")
-)]
-const STEP_LOG_LINE_CAP: usize = 10_000;
-
-/// The most bytes one kept log line holds, 4 KiB, cut back to a whole character, so with
-/// [`STEP_LOG_LINE_CAP`] a step's log holds at most about 40 MiB.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tick's dispatch of each kind")
-)]
-const STEP_LOG_LINE_BYTE_CAP: usize = 4_096;
 
 /// What a step recorded since the step's driver last took its records, which it takes when woken
 /// and when the step ends.

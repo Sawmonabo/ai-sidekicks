@@ -38,6 +38,13 @@ use crate::delivery::{DeliveryError, QueueDelivery, reordered_of};
 use crate::provider_session::held_run_continue::{KeptMessages, KeptWords};
 use crate::recorder::QueueRecordError;
 
+// The provider sessions were dropped: the daemon is stopping, so no session opens.
+#[derive(Debug, thiserror::Error)]
+#[error("the daemon stopped before session {session_id} was opened")]
+struct SessionsStopped {
+    session_id: SessionId,
+}
+
 impl QueueDelivery {
     // The unhanded lead messages waiting for `run_id` of `session_id`, a continue that did not go
     // read again (one a resume keeps excepted), each marked handed by the continue to a provider
@@ -310,19 +317,6 @@ impl KeptMessages for QueueDelivery {
     }
 }
 
-// Whether `handed` is a message a continue kept while no provider process held its session: its
-// words go with the held lead's continue.
-fn is_kept_without_process(handed: &HandedMessage) -> bool {
-    matches!(handed.route, HandRoute::Continue { is_kept: true, .. }) && handed.process.is_none()
-}
-
-// The provider sessions were dropped: the daemon is stopping, so no session opens.
-#[derive(Debug, thiserror::Error)]
-#[error("the daemon stopped before session {session_id} was opened")]
-struct SessionsStopped {
-    session_id: SessionId,
-}
-
 impl ContinuedMessages for QueueDelivery {
     fn open_session(
         &self,
@@ -441,4 +435,9 @@ impl ContinuedMessages for QueueDelivery {
         let message_ids = message_ids.to_vec();
         Box::pin(async move { Ok(self.fail_kept_continue(run_id, &message_ids).await?) })
     }
+}
+// Whether `handed` is a message a continue kept while no provider process held its session: its
+// words go with the held lead's continue.
+fn is_kept_without_process(handed: &HandedMessage) -> bool {
+    matches!(handed.route, HandRoute::Continue { is_kept: true, .. }) && handed.process.is_none()
 }

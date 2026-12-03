@@ -49,16 +49,6 @@ const CLAUDE_UNWRAPPED_COMMAND_TOOLS: &[&str] = if RUNS_COMMAND_WRAPPER {
     ]
 };
 
-// Whether a call of `tool_name` runs its command with no wrapper here.
-fn runs_with_no_wrapper(tool_name: &str) -> bool {
-    CLAUDE_UNWRAPPED_COMMAND_TOOLS.contains(&tool_name)
-}
-
-/// The post-tool hooks' matcher: every tool whose command runs with no wrapper here.
-pub(crate) fn compose_command_capture_matcher() -> String {
-    format!("^({})$", CLAUDE_UNWRAPPED_COMMAND_TOOLS.join("|"))
-}
-
 /// A command a pre-tool hook's call runs, followed by its tool-use id from the hook on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClaudeCommandTarget {
@@ -83,6 +73,94 @@ pub(crate) enum ClaudeCommandLeg {
         /// Whether the call runs its command in the background.
         is_background: bool,
     },
+}
+
+/// How a command call ended, as its post-tool hook tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeCommandEnd {
+    /// The call left its command running in the background, so its window stays open.
+    Background,
+    /// The call's command ended so.
+    Ended(CommandWindowEnd),
+}
+
+// One command's window as the hooks follow it, with the process whose hook opened it and the
+// helper that called it, `None` on the lead.
+#[derive(Debug)]
+struct ClaudeCommandWindow {
+    process: ProviderProcessIdentity,
+    agent_id: Option<String>,
+    state: ClaudeCommandWindowState,
+}
+
+#[derive(Debug)]
+enum ClaudeCommandWindowState {
+    // The open is under way; the call's post hook only follows its answer.
+    Opening,
+    Open {
+        window: CommandWindowId,
+        has_post_hook: bool,
+        is_background: bool,
+    },
+    // A shell call the wrapper runs, until a wrapper's start of `line`, the text the wrapper names
+    // for `command`, pairs with it; `order` tells the session's notes of one line apart by age.
+    Noted {
+        line: String,
+        command: String,
+        is_background: bool,
+        order: u64,
+    },
+    // A call the daemon's own hook refused before its pre-tool hook came.
+    Refused,
+}
+
+/// What a closer answers for [`ClaudeCommandWindows::close`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeCommandClosing {
+    /// An open window, closed as its end says.
+    Window(CommandWindowId, CommandWindowEnd),
+    /// A shell call no wrapper paired, recorded as run uncovered.
+    Uncovered(CommandWindowStart),
+}
+
+/// Whose commands a backstop closes, all of one process's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeCommandOwner {
+    /// The lead's foreground commands, as its turn ends.
+    Lead,
+    /// The foreground commands of the helper this `agent_id` names, as it ends.
+    Helper(String),
+    /// Every command, background ones too, as the process ends.
+    Process,
+}
+
+/// A command whose entry went in, as an opening window or a note, before its open is spawned or
+/// awaited, so a closer on the session's task always finds it;
+/// [`ClaudeCommandWindows::open_then_answer`] opens it.
+#[must_use]
+pub(crate) struct ClaudeCommandOpening {
+    session_id: SessionId,
+    // The target whose window opens; `None` for a noted or a refused call, which opens none.
+    target: Option<ClaudeCommandTarget>,
+}
+
+/// The windows of every session's commands that run with no wrapper, each by its session and
+/// tool-use id from its open to its close, with the notes of the shell calls the wrapper runs.
+pub(crate) struct ClaudeCommandWindows {
+    capture: Arc<PortRegistration<Arc<dyn CommandCapture>>>,
+    windows: Mutex<HashMap<(SessionId, String), ClaudeCommandWindow>>,
+    // The next note's order, taken under the windows' lock.
+    next_note: AtomicU64,
+}
+
+// Whether a call of `tool_name` runs its command with no wrapper here.
+fn runs_with_no_wrapper(tool_name: &str) -> bool {
+    CLAUDE_UNWRAPPED_COMMAND_TOOLS.contains(&tool_name)
+}
+
+/// The post-tool hooks' matcher: every tool whose command runs with no wrapper here.
+pub(crate) fn compose_command_capture_matcher() -> String {
+    format!("^({})$", CLAUDE_UNWRAPPED_COMMAND_TOOLS.join("|"))
 }
 
 /// The command a pre-tool hook's call of `tool_name` runs, by the call `tool_use_id` of the helper
@@ -123,164 +201,6 @@ pub(crate) fn read_claude_command_target(
         agent_id: agent_id.map(str::to_owned),
         leg,
     })
-}
-
-/// How a command call ended, as its post-tool hook tells it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeCommandEnd {
-    /// The call left its command running in the background, so its window stays open.
-    Background,
-    /// The call's command ended so.
-    Ended(CommandWindowEnd),
-}
-
-impl ClaudeCommandEnd {
-    /// The end a `PostToolUse` hook tells from its tool response: `Background` where it names a
-    /// background task (a shell's `backgroundTaskId`, a `Monitor`'s `taskId`), otherwise an exit
-    /// of zero, since a non-zero exit reaches the failure hook.
-    pub(crate) fn read_after_tool(background_task_id: Option<&str>, task_id: Option<&str>) -> Self {
-        if filter_non_empty(background_task_id).is_some() || filter_non_empty(task_id).is_some() {
-            return Self::Background;
-        }
-        Self::Ended(CommandWindowEnd::Exited {
-            exit_code: Some(0),
-            signal: None,
-        })
-    }
-
-    /// The end a `PostToolUseFailure` hook tells from its `error`: the exit code its `Exit code N`
-    /// first line names, otherwise `Untold`, since a bare message leaves unknown whether anything
-    /// ran.
-    pub(crate) fn read_after_failed_tool(error: Option<&str>) -> Self {
-        let exit_code = error
-            .and_then(|error| error.lines().next())
-            .and_then(|line| line.strip_prefix("Exit code "))
-            .and_then(|code| code.trim().parse().ok());
-        Self::Ended(match exit_code {
-            Some(exit_code) => CommandWindowEnd::Exited {
-                exit_code: Some(exit_code),
-                signal: None,
-            },
-            None => CommandWindowEnd::Untold,
-        })
-    }
-}
-
-// One command's window as the hooks follow it, with the process whose hook opened it and the
-// helper that called it, `None` on the lead.
-#[derive(Debug)]
-struct ClaudeCommandWindow {
-    process: ProviderProcessIdentity,
-    agent_id: Option<String>,
-    state: ClaudeCommandWindowState,
-}
-
-#[derive(Debug)]
-enum ClaudeCommandWindowState {
-    // The open is under way; the call's post hook only follows its answer.
-    Opening,
-    Open {
-        window: CommandWindowId,
-        has_post_hook: bool,
-        is_background: bool,
-    },
-    // A shell call the wrapper runs, until a wrapper's start of `line`, the text the wrapper names
-    // for `command`, pairs with it; `order` tells the session's notes of one line apart by age.
-    Noted {
-        line: String,
-        command: String,
-        is_background: bool,
-        order: u64,
-    },
-    // A call the daemon's own hook refused before its pre-tool hook came.
-    Refused,
-}
-
-impl ClaudeCommandWindowState {
-    // Whether the call still runs in the foreground: still opening, refused, noted in the
-    // foreground, or open short of a post hook that left it in the background.
-    fn is_foreground(&self) -> bool {
-        match self {
-            Self::Opening | Self::Refused => true,
-            Self::Open { is_background, .. } | Self::Noted { is_background, .. } => !is_background,
-        }
-    }
-
-    // What closes for this state's entry, removed from the session's call `tool_use_id` as `end`
-    // says: an open window closes, and a noted call that ran is recorded as run uncovered.
-    fn into_closing(
-        self,
-        session_id: SessionId,
-        tool_use_id: String,
-        end: CommandWindowEnd,
-    ) -> Option<ClaudeCommandClosing> {
-        match self {
-            Self::Opening | Self::Refused => None,
-            Self::Open { window, .. } => Some(ClaudeCommandClosing::Window(window, end)),
-            // A call that never ran has nothing to name.
-            Self::Noted { .. } if end == CommandWindowEnd::Unrun => None,
-            Self::Noted { command, .. } => {
-                Some(ClaudeCommandClosing::Uncovered(CommandWindowStart {
-                    session_id,
-                    apart_run: None,
-                    command,
-                    tool_call_id: ToolCallId::new(tool_use_id).ok(),
-                }))
-            }
-        }
-    }
-}
-
-/// What a closer answers for [`ClaudeCommandWindows::close`].
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeCommandClosing {
-    /// An open window, closed as its end says.
-    Window(CommandWindowId, CommandWindowEnd),
-    /// A shell call no wrapper paired, recorded as run uncovered.
-    Uncovered(CommandWindowStart),
-}
-
-/// Whose commands a backstop closes, all of one process's.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeCommandOwner {
-    /// The lead's foreground commands, as its turn ends.
-    Lead,
-    /// The foreground commands of the helper this `agent_id` names, as it ends.
-    Helper(String),
-    /// Every command, background ones too, as the process ends.
-    Process,
-}
-
-impl ClaudeCommandOwner {
-    // Whether a backstop for this owner closes `entry`.
-    fn owns(&self, entry: &ClaudeCommandWindow) -> bool {
-        match self {
-            Self::Lead => entry.agent_id.is_none() && entry.state.is_foreground(),
-            Self::Helper(agent_id) => {
-                entry.agent_id.as_deref() == Some(agent_id.as_str()) && entry.state.is_foreground()
-            }
-            Self::Process => true,
-        }
-    }
-}
-
-/// A command whose entry went in, as an opening window or a note, before its open is spawned or
-/// awaited, so a closer on the session's task always finds it;
-/// [`ClaudeCommandWindows::open_then_answer`] opens it.
-#[must_use]
-pub(crate) struct ClaudeCommandOpening {
-    session_id: SessionId,
-    // The target whose window opens; `None` for a noted or a refused call, which opens none.
-    target: Option<ClaudeCommandTarget>,
-}
-
-/// The windows of every session's commands that run with no wrapper, each by its session and
-/// tool-use id from its open to its close, with the notes of the shell calls the wrapper runs.
-pub(crate) struct ClaudeCommandWindows {
-    capture: Arc<PortRegistration<Arc<dyn CommandCapture>>>,
-    windows: Mutex<HashMap<(SessionId, String), ClaudeCommandWindow>>,
-    // The next note's order, taken under the windows' lock.
-    next_note: AtomicU64,
 }
 
 impl ClaudeCommandWindows {
@@ -603,6 +523,86 @@ impl ClaudeCommandWindows {
                 }
             }
         });
+    }
+}
+
+impl ClaudeCommandEnd {
+    /// The end a `PostToolUse` hook tells from its tool response: `Background` where it names a
+    /// background task (a shell's `backgroundTaskId`, a `Monitor`'s `taskId`), otherwise an exit
+    /// of zero, since a non-zero exit reaches the failure hook.
+    pub(crate) fn read_after_tool(background_task_id: Option<&str>, task_id: Option<&str>) -> Self {
+        if filter_non_empty(background_task_id).is_some() || filter_non_empty(task_id).is_some() {
+            return Self::Background;
+        }
+        Self::Ended(CommandWindowEnd::Exited {
+            exit_code: Some(0),
+            signal: None,
+        })
+    }
+
+    /// The end a `PostToolUseFailure` hook tells from its `error`: the exit code its `Exit code N`
+    /// first line names, otherwise `Untold`, since a bare message leaves unknown whether anything
+    /// ran.
+    pub(crate) fn read_after_failed_tool(error: Option<&str>) -> Self {
+        let exit_code = error
+            .and_then(|error| error.lines().next())
+            .and_then(|line| line.strip_prefix("Exit code "))
+            .and_then(|code| code.trim().parse().ok());
+        Self::Ended(match exit_code {
+            Some(exit_code) => CommandWindowEnd::Exited {
+                exit_code: Some(exit_code),
+                signal: None,
+            },
+            None => CommandWindowEnd::Untold,
+        })
+    }
+}
+
+impl ClaudeCommandWindowState {
+    // Whether the call still runs in the foreground: still opening, refused, noted in the
+    // foreground, or open short of a post hook that left it in the background.
+    fn is_foreground(&self) -> bool {
+        match self {
+            Self::Opening | Self::Refused => true,
+            Self::Open { is_background, .. } | Self::Noted { is_background, .. } => !is_background,
+        }
+    }
+
+    // What closes for this state's entry, removed from the session's call `tool_use_id` as `end`
+    // says: an open window closes, and a noted call that ran is recorded as run uncovered.
+    fn into_closing(
+        self,
+        session_id: SessionId,
+        tool_use_id: String,
+        end: CommandWindowEnd,
+    ) -> Option<ClaudeCommandClosing> {
+        match self {
+            Self::Opening | Self::Refused => None,
+            Self::Open { window, .. } => Some(ClaudeCommandClosing::Window(window, end)),
+            // A call that never ran has nothing to name.
+            Self::Noted { .. } if end == CommandWindowEnd::Unrun => None,
+            Self::Noted { command, .. } => {
+                Some(ClaudeCommandClosing::Uncovered(CommandWindowStart {
+                    session_id,
+                    apart_run: None,
+                    command,
+                    tool_call_id: ToolCallId::new(tool_use_id).ok(),
+                }))
+            }
+        }
+    }
+}
+
+impl ClaudeCommandOwner {
+    // Whether a backstop for this owner closes `entry`.
+    fn owns(&self, entry: &ClaudeCommandWindow) -> bool {
+        match self {
+            Self::Lead => entry.agent_id.is_none() && entry.state.is_foreground(),
+            Self::Helper(agent_id) => {
+                entry.agent_id.as_deref() == Some(agent_id.as_str()) && entry.state.is_foreground()
+            }
+            Self::Process => true,
+        }
     }
 }
 

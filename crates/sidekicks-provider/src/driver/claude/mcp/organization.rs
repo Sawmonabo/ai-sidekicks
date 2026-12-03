@@ -34,6 +34,35 @@ const CLAUDE_MANAGED_MCP_FILE: &str = "managed-mcp.json";
 /// The managed setting holding the organization's server entries by name.
 pub(crate) const MANAGED_MCP_SERVERS_SETTING: &str = "managedMcpServers";
 
+/// An organization's servers as one account's process reports them: each one's declaration, and
+/// each `managedMcpServers` entry as written, its whole address, headers and `oauth` included. It
+/// derives no `Debug`, so no entry's values print.
+pub(crate) struct ClaudeOrganizationServers {
+    /// The servers, a remote one served with its address's host only.
+    pub(crate) servers: Vec<ClaudeMcpServer>,
+    /// Each `managedMcpServers` entry as written, by its server's name.
+    pub(crate) entries: BTreeMap<McpServerName, Map<String, Value>>,
+}
+
+// An organization's server entry as a listing reads it: a `managedMcpServers` entry as
+// `get_settings` reports it, where Claude Code keeps only an `http` or `sse` entry at an `https:`
+// address that names no program, no environment and no headers program, so its transport, its
+// address and its `oauth` are all it carries; or an entry of the administrator's MCP file, which
+// may also name a program.
+#[derive(Deserialize)]
+struct ClaudeManagedServerEntry {
+    #[serde(rename = "type", default)]
+    transport: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    oauth: ClaudeOAuthMember,
+}
+
 /// Whether Claude Code can read an administrator's MCP file in `managed_settings_folder`, the
 /// folder it reads its managed settings from; `false` where the system has none. Only the file's
 /// presence is checked, never its contents: a parse that disagreed with Claude Code's own would
@@ -147,16 +176,6 @@ pub(crate) async fn take_managed_entries(
             *server = entry_server;
         }
     }
-}
-
-/// An organization's servers as one account's process reports them: each one's declaration, and
-/// each `managedMcpServers` entry as written, its whole address, headers and `oauth` included. It
-/// derives no `Debug`, so no entry's values print.
-pub(crate) struct ClaudeOrganizationServers {
-    /// The servers, a remote one served with its address's host only.
-    pub(crate) servers: Vec<ClaudeMcpServer>,
-    /// Each `managedMcpServers` entry as written, by its server's name.
-    pub(crate) entries: BTreeMap<McpServerName, Map<String, Value>>,
 }
 
 /// The organization's servers among `rows`, an account's `mcp_status` rows, and in
@@ -294,25 +313,6 @@ pub(crate) fn remote_server_view(
         },
         _ => return None,
     })
-}
-
-// An organization's server entry as a listing reads it: a `managedMcpServers` entry as
-// `get_settings` reports it, where Claude Code keeps only an `http` or `sse` entry at an `https:`
-// address that names no program, no environment and no headers program, so its transport, its
-// address and its `oauth` are all it carries; or an entry of the administrator's MCP file, which
-// may also name a program.
-#[derive(Deserialize)]
-struct ClaudeManagedServerEntry {
-    #[serde(rename = "type", default)]
-    transport: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    command: Option<String>,
-    #[serde(default)]
-    args: Option<Vec<String>>,
-    #[serde(default)]
-    oauth: ClaudeOAuthMember,
 }
 
 // One organization server named `name`: a remote one served with its address's host alone and

@@ -16,11 +16,6 @@ use crate::turn_evidence::{
 const CLAUDE_TURN_ACCOUNTING_MEMBERS: [&str; 3] =
     ["num_turns", "duration_api_ms", "total_cost_usd"];
 
-/// Whether `value` is a number above zero; a parsed JSON number is always finite.
-pub(crate) fn is_positive_finite_number(value: &Value) -> bool {
-    value.as_f64().is_some_and(|number| number > 0.0)
-}
-
 /// Reads a settling `result` frame for typed evidence that a model turn happened. `num_turns`,
 /// `duration_api_ms`, `total_cost_usd` and `modelUsage` move together on a real turn and are all
 /// zero-valued on an intercepted one; the frame is untrusted provider output.
@@ -64,4 +59,8 @@ pub(crate) fn classify_claude_turn_evidence(terminal_frame: &Value) -> TurnEvide
         observations.push(TurnEvidenceClass::DeclaredTurnFailure);
     }
     observed_turn_evidence(&observations)
+}
+/// Whether `value` is a number above zero; a parsed JSON number is always finite.
+pub(crate) fn is_positive_finite_number(value: &Value) -> bool {
+    value.as_f64().is_some_and(|number| number > 0.0)
 }

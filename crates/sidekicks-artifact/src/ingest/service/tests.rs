@@ -26,95 +26,6 @@ use crate::ingest::limits::{
 use crate::refusals::ArtifactError;
 use crate::test_store::{ArtifactTestStore, refusal_code_of};
 
-fn service(store: &ArtifactTestStore) -> Arc<ArtifactIngestService> {
-    Arc::new(ArtifactIngestService::new(
-        Arc::clone(&store.appender),
-        Arc::clone(&store.reads),
-        Arc::clone(&store.payloads),
-        Arc::clone(&store.admission),
-        Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),
-    ))
-}
-
-fn start_request(
-    store: &ArtifactTestStore,
-    key: &ClientUuid,
-    declared_size_bytes: u64,
-) -> ArtifactIngestStartRequest {
-    ArtifactIngestStartRequest {
-        session_id: store.session_id,
-        run_id: Some(store.run_id),
-        file_name: BoundedText::new("notes.txt".to_owned()).expect("the name is in bounds"),
-        media_type: None,
-        declared_size_bytes: SafeInt::new(declared_size_bytes).expect("the size is safe"),
-        client_idempotency_key: key.clone(),
-    }
-}
-
-fn fresh_key() -> ClientUuid {
-    ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is a client UUID")
-}
-
-/// Starts a stream for a file of `declared_size_bytes` under a fresh key and answers its id.
-async fn start(
-    service: &ArtifactIngestService,
-    store: &ArtifactTestStore,
-    declared_size_bytes: u64,
-) -> NonEmptyText {
-    service
-        .start(start_request(store, &fresh_key(), declared_size_bytes))
-        .await
-        .expect("the stream starts")
-        .ingest_id
-}
-
-async fn write(
-    service: &ArtifactIngestService,
-    ingest_id: &NonEmptyText,
-    sequence_number: u64,
-    chunk: &[u8],
-) -> Result<ArtifactIngestWriteResponse, ArtifactError> {
-    service
-        .write(ArtifactIngestWriteRequest {
-            ingest_id: ingest_id.clone(),
-            sequence_number: SafeInt::new(sequence_number).expect("the number is safe"),
-            chunk: Bytes::new(ByteBuffer::copy_from_slice(chunk)).expect("the chunk is in bounds"),
-        })
-        .await
-}
-
-async fn complete(
-    service: &ArtifactIngestService,
-    ingest_id: &NonEmptyText,
-) -> Result<ArtifactIngestCompleteResponse, ArtifactError> {
-    service
-        .complete(
-            ArtifactIngestCompleteRequest {
-                ingest_id: ingest_id.clone(),
-            },
-            DeviceId::new("device".to_owned()).expect("the id is well formed"),
-        )
-        .await
-}
-
-/// The refusal's code and the `reason` its detail names.
-fn refusal_of(failure: &ArtifactError) -> (Option<RefusalCode>, Option<String>) {
-    let reason = failure
-        .refusal()
-        .and_then(|refusal| refusal.detail.as_ref())
-        .and_then(|detail| detail.get("reason"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    (refusal_code_of(failure), reason)
-}
-
-fn invalid(reason: &str) -> (Option<RefusalCode>, Option<String>) {
-    (
-        Some(RefusalCode::ArtifactIngestStreamInvalid),
-        Some(reason.to_owned()),
-    )
-}
-
 /// A broken sequence or excess payload ends its stream and removes its spool.
 #[tokio::test]
 async fn a_chunk_that_breaks_the_stream_ends_it() {
@@ -343,25 +254,6 @@ async fn a_write_dropped_mid_chunk_ends_its_stream_at_the_next_call() {
     assert_eq!(refusal_of(&after), invalid("unknownStream"));
 }
 
-// Sets the stream's opening back by `age`.
-fn age_stream(service: &ArtifactIngestService, ingest_id: &NonEmptyText, age: Duration) {
-    let mut registry = service.lock_registry();
-    match registry.streams.get_mut(ingest_id.as_str()) {
-        Some(IngestStream::Open(stream)) => stream.opened_at -= age,
-        Some(IngestStream::Completed(stream)) => stream.opened_at -= age,
-        None => panic!("the test ages a stream it started"),
-    }
-}
-
-// Writes a spool no stream holds, last written `age` ago, and answers its path.
-fn stray_spool(store: &ArtifactTestStore, age: Duration) -> std::path::PathBuf {
-    let path = store.spool_folder().join(mint_uuid_v7().to_string());
-    let file = std::fs::File::create(&path).expect("the test writes a stray spool");
-    file.set_modified(SystemTime::now() - age)
-        .expect("the test dates the stray spool");
-    path
-}
-
 /// A stream past its lifetime is ended by the next call on it or by the reaper, its spool with
 /// it; the reaper deletes a stray spool only once it has gone unwritten past its time to live.
 #[tokio::test]
@@ -399,4 +291,112 @@ async fn streams_and_spools_past_their_time_are_reaped() {
     assert!(service.lock_registry().streams.is_empty());
     assert!(!stale.exists());
     assert!(fresh.exists());
+}
+
+fn service(store: &ArtifactTestStore) -> Arc<ArtifactIngestService> {
+    Arc::new(ArtifactIngestService::new(
+        Arc::clone(&store.appender),
+        Arc::clone(&store.reads),
+        Arc::clone(&store.payloads),
+        Arc::clone(&store.admission),
+        Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),
+    ))
+}
+
+fn start_request(
+    store: &ArtifactTestStore,
+    key: &ClientUuid,
+    declared_size_bytes: u64,
+) -> ArtifactIngestStartRequest {
+    ArtifactIngestStartRequest {
+        session_id: store.session_id,
+        run_id: Some(store.run_id),
+        file_name: BoundedText::new("notes.txt".to_owned()).expect("the name is in bounds"),
+        media_type: None,
+        declared_size_bytes: SafeInt::new(declared_size_bytes).expect("the size is safe"),
+        client_idempotency_key: key.clone(),
+    }
+}
+
+fn fresh_key() -> ClientUuid {
+    ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is a client UUID")
+}
+
+/// Starts a stream for a file of `declared_size_bytes` under a fresh key and answers its id.
+async fn start(
+    service: &ArtifactIngestService,
+    store: &ArtifactTestStore,
+    declared_size_bytes: u64,
+) -> NonEmptyText {
+    service
+        .start(start_request(store, &fresh_key(), declared_size_bytes))
+        .await
+        .expect("the stream starts")
+        .ingest_id
+}
+
+async fn write(
+    service: &ArtifactIngestService,
+    ingest_id: &NonEmptyText,
+    sequence_number: u64,
+    chunk: &[u8],
+) -> Result<ArtifactIngestWriteResponse, ArtifactError> {
+    service
+        .write(ArtifactIngestWriteRequest {
+            ingest_id: ingest_id.clone(),
+            sequence_number: SafeInt::new(sequence_number).expect("the number is safe"),
+            chunk: Bytes::new(ByteBuffer::copy_from_slice(chunk)).expect("the chunk is in bounds"),
+        })
+        .await
+}
+
+async fn complete(
+    service: &ArtifactIngestService,
+    ingest_id: &NonEmptyText,
+) -> Result<ArtifactIngestCompleteResponse, ArtifactError> {
+    service
+        .complete(
+            ArtifactIngestCompleteRequest {
+                ingest_id: ingest_id.clone(),
+            },
+            DeviceId::new("device".to_owned()).expect("the id is well formed"),
+        )
+        .await
+}
+
+/// The refusal's code and the `reason` its detail names.
+fn refusal_of(failure: &ArtifactError) -> (Option<RefusalCode>, Option<String>) {
+    let reason = failure
+        .refusal()
+        .and_then(|refusal| refusal.detail.as_ref())
+        .and_then(|detail| detail.get("reason"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    (refusal_code_of(failure), reason)
+}
+
+fn invalid(reason: &str) -> (Option<RefusalCode>, Option<String>) {
+    (
+        Some(RefusalCode::ArtifactIngestStreamInvalid),
+        Some(reason.to_owned()),
+    )
+}
+
+// Sets the stream's opening back by `age`.
+fn age_stream(service: &ArtifactIngestService, ingest_id: &NonEmptyText, age: Duration) {
+    let mut registry = service.lock_registry();
+    match registry.streams.get_mut(ingest_id.as_str()) {
+        Some(IngestStream::Open(stream)) => stream.opened_at -= age,
+        Some(IngestStream::Completed(stream)) => stream.opened_at -= age,
+        None => panic!("the test ages a stream it started"),
+    }
+}
+
+// Writes a spool no stream holds, last written `age` ago, and answers its path.
+fn stray_spool(store: &ArtifactTestStore, age: Duration) -> std::path::PathBuf {
+    let path = store.spool_folder().join(mint_uuid_v7().to_string());
+    let file = std::fs::File::create(&path).expect("the test writes a stray spool");
+    file.set_modified(SystemTime::now() - age)
+        .expect("the test dates the stray spool");
+    path
 }

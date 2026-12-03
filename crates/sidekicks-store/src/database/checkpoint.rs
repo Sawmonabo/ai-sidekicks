@@ -11,17 +11,6 @@ pub(crate) enum CheckpointMode {
     Truncate,
 }
 
-impl CheckpointMode {
-    /// The mode as `PRAGMA wal_checkpoint(…)` spells it.
-    pub(crate) fn as_sql(self) -> &'static str {
-        match self {
-            Self::Noop => "NOOP",
-            Self::Passive => "PASSIVE",
-            Self::Truncate => "TRUNCATE",
-        }
-    }
-}
-
 /// What a WAL checkpoint reports, in SQLite's own terms; both counts are -1 when the database is
 /// not in WAL mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,4 +22,15 @@ pub(crate) struct CheckpointResult {
     /// Frames of the log moved into the database file since the log last restarted, by this
     /// checkpoint and every one before it.
     pub(crate) checkpointed_frames: i64,
+}
+
+impl CheckpointMode {
+    /// The mode as `PRAGMA wal_checkpoint(…)` spells it.
+    pub(crate) fn as_sql(self) -> &'static str {
+        match self {
+            Self::Noop => "NOOP",
+            Self::Passive => "PASSIVE",
+            Self::Truncate => "TRUNCATE",
+        }
+    }
 }

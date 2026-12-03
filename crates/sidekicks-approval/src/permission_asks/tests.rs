@@ -1,8 +1,6 @@
 //! The permission asks over the check's fixture, the run bound to a stand-in driver that records
 //! every answer it is handed and fails its first hand where a test says.
 
-mod orphaned;
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +39,8 @@ use crate::service::ApprovalServiceError;
 use crate::service::test_fixture::SETTLE_WAIT;
 use crate::service::tests::from_json;
 use crate::store::APPROVAL_REQUEST_READER_STATEMENT_CAPACITY;
+
+mod orphaned;
 
 /// The intake over the check's fixture, and every answer its driver was handed with the request
 /// id it was handed under.
@@ -157,47 +157,6 @@ impl AsksFixture {
 
     fn handed_under(&self) -> Vec<String> {
         lock(&self.handed_under).clone()
-    }
-}
-
-// An intake holding no ask, over `check`'s rows and the drivers in `providers`.
-fn intake(check: &CheckFixture, providers: &Arc<ProviderRegistry>) -> PermissionAsks {
-    PermissionAsks::new(PermissionAsksDeps {
-        reads: Arc::new(DatabaseReadPool::new(
-            check.approvals.database.path(),
-            APPROVAL_REQUEST_READER_STATEMENT_CAPACITY,
-        )),
-        approvals: Arc::clone(&check.approvals.service),
-        check: Arc::clone(&check.check),
-        rules: Arc::clone(&check.rules),
-        providers: Arc::clone(providers),
-    })
-}
-
-/// The device every answer in these tests comes from.
-pub(crate) fn device() -> DeviceId {
-    from_json(json!("device-1"))
-}
-
-fn command(line: &str) -> ProviderAskAction {
-    ProviderAskAction::Command {
-        command: line.to_owned(),
-    }
-}
-
-fn approval(card: &str) -> ApprovalResolveRequest {
-    from_json(json!({
-        "decision": "approved",
-        "approvalRequestId": card,
-        "clientResolutionId": mint_uuid_v7().to_string(),
-    }))
-}
-
-fn plain_allow() -> ProviderPermissionAnswer {
-    ProviderPermissionAnswer::Allow {
-        correction: None,
-        made_rule: None,
-        answered_by_rule: None,
     }
 }
 
@@ -668,4 +627,45 @@ async fn a_resend_records_the_rule_a_daemon_card_failed_to_record() {
     let [second_rule] = <[_; 1]>::try_from(rules_in_force().await).expect("one rule in force");
     assert_eq!(second_rule.text().as_str(), second_card.text().as_str());
     assert_eq!(revoked_rules(), [first_rule.text().as_str()]);
+}
+
+// An intake holding no ask, over `check`'s rows and the drivers in `providers`.
+fn intake(check: &CheckFixture, providers: &Arc<ProviderRegistry>) -> PermissionAsks {
+    PermissionAsks::new(PermissionAsksDeps {
+        reads: Arc::new(DatabaseReadPool::new(
+            check.approvals.database.path(),
+            APPROVAL_REQUEST_READER_STATEMENT_CAPACITY,
+        )),
+        approvals: Arc::clone(&check.approvals.service),
+        check: Arc::clone(&check.check),
+        rules: Arc::clone(&check.rules),
+        providers: Arc::clone(providers),
+    })
+}
+
+/// The device every answer in these tests comes from.
+pub(crate) fn device() -> DeviceId {
+    from_json(json!("device-1"))
+}
+
+fn command(line: &str) -> ProviderAskAction {
+    ProviderAskAction::Command {
+        command: line.to_owned(),
+    }
+}
+
+fn approval(card: &str) -> ApprovalResolveRequest {
+    from_json(json!({
+        "decision": "approved",
+        "approvalRequestId": card,
+        "clientResolutionId": mint_uuid_v7().to_string(),
+    }))
+}
+
+fn plain_allow() -> ProviderPermissionAnswer {
+    ProviderPermissionAnswer::Allow {
+        correction: None,
+        made_rule: None,
+        answered_by_rule: None,
+    }
 }

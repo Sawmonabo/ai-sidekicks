@@ -7,21 +7,6 @@
 //! A call's tool result, its refusal and its background task's end close its command's window.
 //! A frame of a turn no daemon run holds is recorded and dropped, a peer message published first.
 
-mod backgrounded;
-mod body;
-pub(crate) mod daemon_ends;
-pub(crate) mod dependencies;
-mod goals;
-mod helper_messages;
-mod helper_runs;
-mod message_frames;
-pub(crate) mod resumes;
-mod rows;
-mod run_end;
-mod session;
-mod taken_messages;
-mod tasks;
-
 use std::error::Error;
 use std::str::FromStr;
 use std::sync::Mutex;
@@ -41,7 +26,6 @@ use tokio::time::Instant;
 use self::body::{ClaudeFrameBody, read_frame_members};
 use self::dependencies::ClaudeStreamDependencies;
 use self::session::CLAUDE_LOGIN_REFUSAL;
-pub(crate) use self::session::{ClaudeFirstRequest, ClaudeSessionStream, ClaudeSessionStreams};
 use self::tasks::ClaudeExitHolds;
 use crate::driver::claude::DESCRIPTOR;
 use crate::driver::claude::capabilities::without_larger_window_mark;
@@ -70,6 +54,22 @@ use crate::run::delivery::{DeliveryBinding, InboundDelivery, LateAppendableRow, 
 use crate::run::state_entry::{RunStateEntry, RunStateReport};
 use crate::thread_frame_router::ThreadFrameRoute;
 
+mod backgrounded;
+mod body;
+pub(crate) mod daemon_ends;
+pub(crate) mod dependencies;
+mod goals;
+mod helper_messages;
+mod helper_runs;
+mod message_frames;
+pub(crate) mod resumes;
+mod rows;
+mod run_end;
+mod session;
+mod taken_messages;
+mod tasks;
+
+pub(crate) use self::session::{ClaudeFirstRequest, ClaudeSessionStream, ClaudeSessionStreams};
 /// What a frame left for the session's task to do beyond its deliveries.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeFrameAfter {

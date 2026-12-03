@@ -94,18 +94,6 @@ const NAME_WORD_BUILTINS: &[NameWordBuiltin] = &[
     },
 ];
 
-impl ShellLineReader {
-    /// `text`'s tree from the reader's parser, its bytes taken from what the reader has left as
-    /// `read` takes them; `None` for a string past the limit or past what is left.
-    fn parse_tree(&mut self, text: &str) -> Option<Tree> {
-        self.charge(text.len()).then(|| {
-            self.parser
-                .parse(text, None)
-                .expect("a parser with its language set and no cancellation always returns a tree")
-        })
-    }
-}
-
 /// The declaration builtins: the parser reads one as a declaration only when its bare name starts
 /// the command, so one reached any other way, through `builtin` or a quoted name, is a command.
 const DECLARATION_BUILTINS: &[&str] = &["declare", "typeset", "local", "export", "readonly"];
@@ -152,6 +140,18 @@ pub(super) fn place_fills(
         .into_iter()
         .map(|placeholder| place_fill(root, text, placeholder))
         .collect()
+}
+
+impl ShellLineReader {
+    /// `text`'s tree from the reader's parser, its bytes taken from what the reader has left as
+    /// `read` takes them; `None` for a string past the limit or past what is left.
+    fn parse_tree(&mut self, text: &str) -> Option<Tree> {
+        self.charge(text.len()).then(|| {
+            self.parser
+                .parse(text, None)
+                .expect("a parser with its language set and no cancellation always returns a tree")
+        })
+    }
 }
 
 /// Refuses a line holding a here-document whose body and end do not lie where bash reads them, or

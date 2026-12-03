@@ -21,22 +21,6 @@ pub(crate) enum CompactionWaitTerminal {
     BindingLost,
 }
 
-impl CompactionWaitTerminal {
-    /// Why a wait settled with no compaction, in words for the driver's diagnostic; `None` for
-    /// `Observed`.
-    pub(crate) const fn failure_detail(self) -> Option<&'static str> {
-        match self {
-            Self::Observed => None,
-            Self::NotCompacted => {
-                Some("the provider ended the compaction's turn without a compaction frame")
-            }
-            Self::BindingLost => {
-                Some("the binding stopped being live before a compaction frame arrived")
-            }
-        }
-    }
-}
-
 /// The settlement handed to one waiter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CompactionWaitSettlement {
@@ -100,5 +84,21 @@ impl PendingCompactionRegistry {
                 boundary_position: None,
             },
         );
+    }
+}
+
+impl CompactionWaitTerminal {
+    /// Why a wait settled with no compaction, in words for the driver's diagnostic; `None` for
+    /// `Observed`.
+    pub(crate) const fn failure_detail(self) -> Option<&'static str> {
+        match self {
+            Self::Observed => None,
+            Self::NotCompacted => {
+                Some("the provider ended the compaction's turn without a compaction frame")
+            }
+            Self::BindingLost => {
+                Some("the binding stopped being live before a compaction frame arrived")
+            }
+        }
     }
 }

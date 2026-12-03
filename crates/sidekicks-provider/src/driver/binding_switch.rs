@@ -236,7 +236,10 @@ mod tests {
             ..no_move()
         },
         1, false, None,
-        Err((RefusalCode::AgentProviderAxisInvalid, Some(("providerName", json!(PROVIDERS[1].provider_id())))))
+        Err((
+            RefusalCode::AgentProviderAxisInvalid,
+            Some(("providerName", json!(PROVIDERS[1].provider_id())))
+        ))
     )]
     #[case::speed_without_the_flag(
         AgentBindingSwitchTarget { output_speed: Some(test_token("on")), ..no_move() },

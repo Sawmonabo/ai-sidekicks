@@ -18,8 +18,6 @@
 //! folder's opens are still held. The discards a crash cut short are put right first, by the
 //! repair.
 
-mod repair;
-
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -46,7 +44,6 @@ use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::{HeldWorkEnd, KeyedLock};
 use sidekicks_std::settle_all::settle_all;
 
-pub use self::repair::{InterruptedKeptCopyFailure, InterruptedKeptCopyRepair};
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::branch_name_pattern::last_fatal_line;
 use crate::git::process::{GitError, GitRunner};
@@ -69,6 +66,12 @@ use crate::git::worktree::service::cleanup::{RetiredWorktreeKeeper, stop_file_wa
 use crate::git::worktree::service::{
     RecordRetirementOptions, WorktreeService, WorktreeServiceError,
 };
+
+mod repair;
+#[cfg(test)]
+pub(crate) mod test_owner;
+
+pub use self::repair::{InterruptedKeptCopyFailure, InterruptedKeptCopyRepair};
 
 /// What an owner keeps holding once its processes in a folder have ended, so none starts there
 /// again until it drops; its caller drops it once the folder's move or deletion has landed.
@@ -827,7 +830,5 @@ pub(crate) fn new_removed_worktree_id() -> RemovedWorktreeId {
     RemovedWorktreeId::try_from(mint_uuid_v7()).expect("a minted UUID is a removed worktree id")
 }
 
-#[cfg(test)]
-pub(crate) mod test_owner;
 #[cfg(test)]
 pub(crate) mod tests;

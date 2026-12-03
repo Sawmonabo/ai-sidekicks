@@ -12,11 +12,11 @@
 //! keychain call. A save writes the keychain first and memory after, so a refused write leaves the
 //! sign-in held as it was. A keychain refusal is never remembered, so the next read asks again.
 //!
-//! The custody also keeps the set of servers, by digest, that hold a sign-in, written under each server's
-//! lock by the save that keeps a sign-in, by every removal and by the start's seed from the items
-//! the keychain files, which marks only a server not yet read or written, so the set never reads
-//! a sign-in that is gone. A sign-out counts on the server, and an attempt's save that began
-//! before the latest sign-out is refused, so a sign-out is never undone by a sign-in it raced.
+//! The custody also keeps the set of servers, by digest, that hold a sign-in, written under each
+//! server's lock by the save that keeps a sign-in, by every removal and by the start's seed from
+//! the items the keychain files, which marks only a server not yet read or written. That keeps a
+//! sign-in that is gone out of the set. A sign-out counts on the server, and an attempt's save
+//! that began before the latest sign-out is refused, so a racing sign-in cannot undo it.
 //!
 //! Each server has one renewal hold, which every renewal of its sign-in takes before its custody,
 //! so two renewals never cross; a sign-out takes none and removes the sign-in at once. A renewal's
@@ -88,24 +88,6 @@ pub(crate) struct HeldSignIn {
     pub(crate) authorization_server_metadata_url: Option<String>,
 }
 
-// Prints whether a metadata address is held, never it or the server's address, either of which
-// may carry a secret.
-impl fmt::Debug for HeldSignIn {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("HeldSignIn")
-            .field("credentials", &self.credentials)
-            .field("dpop_key", &self.dpop_key)
-            .field("client_secret", &self.client_secret)
-            .field("owner_client_binding", &self.owner_client_binding)
-            .field(
-                "has_authorization_server_metadata_url",
-                &self.authorization_server_metadata_url.is_some(),
-            )
-            .finish_non_exhaustive()
-    }
-}
-
 /// Why a server's sign-in could not be read or kept.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SignInCustodyError {
@@ -159,8 +141,9 @@ pub struct SignInCustody {
     pub(super) renewals: KeyedLock<ServerAddressDigest>,
 }
 
-// One server's custody: its keychain account, its digest, what was last read or kept there, how many
-// sign-outs it had and the sign-in a refused renewal received, until it is taken to be revoked.
+// One server's custody: its keychain account, its digest, what was last read or kept there, how
+// many sign-outs it had and the sign-in a refused renewal received, until it is taken for
+// revocation.
 // The state's lock is held across the keychain call, so a read and a write on one server never
 // cross, and the count only moves under it.
 struct ServerCustody {
@@ -209,6 +192,20 @@ enum SecretsOnSave {
         // discovered.
         authorization_server_metadata_url: Option<String>,
     },
+}
+
+// A renewal's guard, which ends the renewal and forgets the sign-in it began from once rmcp drops
+// it.
+struct RenewalGuard(SharedRenewalState);
+
+/// One server's sign-in as rmcp's credential store, over the custody it came from.
+pub(crate) struct McpCredentialStore {
+    custody: Arc<SignInCustody>,
+    server: Arc<ServerCustody>,
+    // The server's address the store was made for, which a refused renewal with no sign-in to
+    // begin from keeps.
+    address: McpServerAddress,
+    secrets_on_save: SecretsOnSave,
 }
 
 impl SignInCustody {
@@ -471,16 +468,6 @@ impl SignInCustody {
     }
 }
 
-/// One server's sign-in as rmcp's credential store, over the custody it came from.
-pub(crate) struct McpCredentialStore {
-    custody: Arc<SignInCustody>,
-    server: Arc<ServerCustody>,
-    // The server's address the store was made for, which a refused renewal with no sign-in to
-    // begin from keeps.
-    address: McpServerAddress,
-    secrets_on_save: SecretsOnSave,
-}
-
 impl McpCredentialStore {
     /// This store, recording beside the sign-in an attempt's save keeps `metadata_address`, the
     /// authorization server metadata address the attempt read in place of discovery; a held
@@ -734,16 +721,6 @@ impl CredentialStore for McpCredentialStore {
     }
 }
 
-// A renewal's guard, which ends the renewal and forgets the sign-in it began from once rmcp drops
-// it.
-struct RenewalGuard(SharedRenewalState);
-
-impl Drop for RenewalGuard {
-    fn drop(&mut self) {
-        *lock(&self.0) = RenewalState::default();
-    }
-}
-
 /// The sign-in a keychain item holds. Fails with [`SignInCustodyError::Unreadable`], naming no
 /// value it read, when the item is not a sign-in.
 pub(crate) fn read_held_sign_in(item: &SecretString) -> Result<HeldSignIn, SignInCustodyError> {
@@ -754,6 +731,30 @@ pub(crate) fn read_held_sign_in(item: &SecretString) -> Result<HeldSignIn, SignI
             column: error.column(),
         }
     })
+}
+
+// Prints whether a metadata address is held, never it or the server's address, either of which
+// may carry a secret.
+impl fmt::Debug for HeldSignIn {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HeldSignIn")
+            .field("credentials", &self.credentials)
+            .field("dpop_key", &self.dpop_key)
+            .field("client_secret", &self.client_secret)
+            .field("owner_client_binding", &self.owner_client_binding)
+            .field(
+                "has_authorization_server_metadata_url",
+                &self.authorization_server_metadata_url.is_some(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for RenewalGuard {
+    fn drop(&mut self) {
+        *lock(&self.0) = RenewalState::default();
+    }
 }
 
 // rmcp's store error, which carries text alone: the refusal's words, which name no value.

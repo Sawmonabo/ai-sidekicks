@@ -35,16 +35,6 @@ pub enum StopIntent {
     Sessions(BTreeSet<SessionId>),
 }
 
-impl StopIntent {
-    /// Whether this intent covers `session_id`: a whole one covers every session.
-    pub fn names(&self, session_id: &SessionId) -> bool {
-        match self {
-            Self::Whole => true,
-            Self::Sessions(sessions) => sessions.contains(session_id),
-        }
-    }
-}
-
 /// Why the stop intent could not be written or removed; what the file held before stays.
 #[derive(Debug, thiserror::Error)]
 pub enum StopIntentError {
@@ -158,6 +148,16 @@ impl StopIntentFile {
         write_file_atomically(&self.path, contents, STOP_INTENT_MODE)
             .await
             .map_err(StopIntentError::Write)
+    }
+}
+
+impl StopIntent {
+    /// Whether this intent covers `session_id`: a whole one covers every session.
+    pub fn names(&self, session_id: &SessionId) -> bool {
+        match self {
+            Self::Whole => true,
+            Self::Sessions(sessions) => sessions.contains(session_id),
+        }
     }
 }
 

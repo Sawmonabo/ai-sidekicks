@@ -6,12 +6,6 @@
 //! what an exit drops from a session is in `dropped_turns`, and the resume in place a session's
 //! task runs is in `in_place_resume`.
 
-pub(crate) mod build_move;
-pub(crate) mod dropped_turns;
-pub(crate) mod in_place_resume;
-#[cfg(test)]
-mod tests;
-
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -30,6 +24,8 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 
+use self::build_move::ServiceRestart;
+use self::in_place_resume::{CodexInPlaceResumeCall, CodexReleasedConversations};
 use crate::driver::codex::DESCRIPTOR;
 use crate::driver::codex::rate_limits::CodexRateLimitFiling;
 use crate::driver::codex::run::turn_end_waiters::CodexRecordExit;
@@ -65,8 +61,9 @@ use crate::run::delivery::InboundDelivery;
 use crate::run::state_entry::ProviderProcessExit;
 use crate::runtime_binding::store::mint_runtime_binding_id;
 
-use self::build_move::ServiceRestart;
-use self::in_place_resume::{CodexInPlaceResumeCall, CodexReleasedConversations};
+pub(crate) mod build_move;
+pub(crate) mod dropped_turns;
+pub(crate) mod in_place_resume;
 
 /// Answers whether the runtime that still wrote a conversation let it go, so a refused resume is
 /// tried again; `false` ends the tries.
@@ -342,33 +339,6 @@ impl CodexServiceRecovery {
         self.report_sessions_gone(service);
     }
 
-    // Tells the queue the process of every session on `service`, which stays down, is gone, and
-    // answers those sessions. Every resume the service's recoveries owed them is let go first, so
-    // each reads down by the notice and the queue forgets it.
-    fn report_sessions_gone(&self, service: &CodexService) -> HashSet<SessionId> {
-        let sessions: HashSet<SessionId> = service
-            .attached_sessions()
-            .iter()
-            .map(CodexSessionInboundSender::session_id)
-            .collect();
-        let owed = self.lock().owed_resumes.remove(&service.id());
-        for (generation, session_id) in owed
-            .into_iter()
-            .flatten()
-            .flat_map(|(generation, owed)| owed.into_iter().map(move |id| (generation, id)))
-        {
-            self.dependencies
-                .slots
-                .settle_resume(session_id, generation);
-        }
-        if let Some(listener) = self.dependencies.process_gone.port() {
-            for session_id in &sessions {
-                listener.process_gone(*session_id);
-            }
-        }
-        sessions
-    }
-
     /// The person's restart of `session_id`'s service: one its crash loop left down starts again
     /// and its recovery resumes every conversation on it, this session's among them, whose result
     /// it answers; on a service that runs, the session's conversation is resumed in place. Either
@@ -425,6 +395,33 @@ impl CodexServiceRecovery {
         Ok(self
             .resume_session(service, &inbound, never_left(), None)
             .await)
+    }
+
+    // Tells the queue the process of every session on `service`, which stays down, is gone, and
+    // answers those sessions. Every resume the service's recoveries owed them is let go first, so
+    // each reads down by the notice and the queue forgets it.
+    fn report_sessions_gone(&self, service: &CodexService) -> HashSet<SessionId> {
+        let sessions: HashSet<SessionId> = service
+            .attached_sessions()
+            .iter()
+            .map(CodexSessionInboundSender::session_id)
+            .collect();
+        let owed = self.lock().owed_resumes.remove(&service.id());
+        for (generation, session_id) in owed
+            .into_iter()
+            .flatten()
+            .flat_map(|(generation, owed)| owed.into_iter().map(move |id| (generation, id)))
+        {
+            self.dependencies
+                .slots
+                .settle_resume(session_id, generation);
+        }
+        if let Some(listener) = self.dependencies.process_gone.port() {
+            for session_id in &sessions {
+                listener.process_gone(*session_id);
+            }
+        }
+        sessions
     }
 
     /// Resumes every conversation the service holds, each inside its session's slot, reports each
@@ -823,3 +820,6 @@ fn report_restarted(
         details,
     });
 }
+
+#[cfg(test)]
+mod tests;

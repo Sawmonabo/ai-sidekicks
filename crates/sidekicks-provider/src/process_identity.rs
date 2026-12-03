@@ -2,6 +2,13 @@
 
 use sidekicks_contracts::session::id::SessionId;
 
+/// The provider process a test's session runs.
+#[cfg(any(test, feature = "test-support"))]
+pub const TEST_PROVIDER_PROCESS: ProviderProcessIdentity = ProviderProcessIdentity {
+    process_id: 7,
+    spawn_sequence: 1,
+};
+
 /// One provider process as the daemon started it: the operating system's id for it, which a later
 /// process may reuse, and the daemon-wide count of its spawn, which no later spawn repeats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,13 +24,6 @@ pub trait ProviderProcessIds: Send + Sync {
     /// The identity of `session_id`'s provider process, or `None` while none runs.
     fn process_identity(&self, session_id: &SessionId) -> Option<ProviderProcessIdentity>;
 }
-
-/// The provider process a test's session runs.
-#[cfg(any(test, feature = "test-support"))]
-pub const TEST_PROVIDER_PROCESS: ProviderProcessIdentity = ProviderProcessIdentity {
-    process_id: 7,
-    spawn_sequence: 1,
-};
 
 /// A test's session's provider process, as the test sets it; none runs until it sets one.
 #[cfg(any(test, feature = "test-support"))]

@@ -59,6 +59,9 @@ use crate::events::session::read::{
     resolve_event_cursor,
 };
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixture;
+
 /// The most events a read after a cursor returns when the caller names no limit.
 const DEFAULT_EVENT_READ_LIMIT: u32 = 100;
 
@@ -214,19 +217,6 @@ pub enum EventLogReadError {
     Pool(#[from] DatabaseReadError),
 }
 
-impl EventLogReadError {
-    /// Whether the read failed because the read pool is closed, as it is at the daemon's stop.
-    pub fn is_pool_closed(&self) -> bool {
-        match self {
-            Self::Pool(DatabaseReadError::Closed) => true,
-            Self::Pool(DatabaseReadError::Open(_) | DatabaseReadError::Join(_))
-            | Self::CursorUnresolvable(_)
-            | Self::Read(_)
-            | Self::CursorOutOfRange(_) => false,
-        }
-    }
-}
-
 /// Where a follow of a session's log starts.
 #[derive(Clone, Debug)]
 pub enum FollowStart {
@@ -247,12 +237,6 @@ pub enum EventLogFollowError {
     /// The cursor could not be resolved, or the read failed.
     #[error(transparent)]
     Read(#[from] EventLogReadError),
-}
-
-impl From<DatabaseReadError> for EventLogFollowError {
-    fn from(error: DatabaseReadError) -> Self {
-        Self::Read(error.into())
-    }
 }
 
 /// One page a change stream reads of a session's log: the session's head when the page's read
@@ -364,6 +348,12 @@ struct ReceiptPlace {
     preceding_ids: Vec<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     row_index: usize,
     prelude: Range<usize>,
+}
+
+/// A write once queued, with where each append's receipt sits in it.
+struct QueuedAppend {
+    pending: PendingWrite,
+    receipts: Vec<ReceiptPlace>,
 }
 
 impl EventLogService {
@@ -761,11 +751,23 @@ impl EventLogService {
         Ok(QueuedAppend { pending, receipts })
     }
 }
+impl From<DatabaseReadError> for EventLogFollowError {
+    fn from(error: DatabaseReadError) -> Self {
+        Self::Read(error.into())
+    }
+}
 
-/// A write once queued, with where each append's receipt sits in it.
-struct QueuedAppend {
-    pending: PendingWrite,
-    receipts: Vec<ReceiptPlace>,
+impl EventLogReadError {
+    /// Whether the read failed because the read pool is closed, as it is at the daemon's stop.
+    pub fn is_pool_closed(&self) -> bool {
+        match self {
+            Self::Pool(DatabaseReadError::Closed) => true,
+            Self::Pool(DatabaseReadError::Open(_) | DatabaseReadError::Join(_))
+            | Self::CursorUnresolvable(_)
+            | Self::Read(_)
+            | Self::CursorOutOfRange(_) => false,
+        }
+    }
 }
 
 /// Each append's receipt of a queued write once it committed, in the order the appends were given,
@@ -861,7 +863,5 @@ pub(crate) fn compose_rows(
     Ok(rows)
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_fixture;
 #[cfg(test)]
 pub(crate) mod tests;

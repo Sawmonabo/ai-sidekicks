@@ -7,27 +7,6 @@
 //! up; a service the daemon started that answers nothing for two minutes is ended as a crash; a
 //! service draining toward its exit refuses new work while its turns run on.
 
-pub(crate) mod away;
-pub(crate) mod connection_events;
-pub(crate) mod drain;
-pub(crate) mod events;
-mod launch;
-mod loaded_threads;
-pub(crate) mod own_record;
-mod rate_limit_readings;
-pub(crate) mod reconnect;
-pub(crate) mod refusals;
-pub(crate) mod routing;
-mod runner;
-pub(crate) mod running_turns;
-pub(crate) mod start;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) mod test_service;
-#[cfg(test)]
-mod tests;
-mod transition;
-mod windows_sandbox;
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -96,9 +75,31 @@ use crate::process_identity::ProviderProcessIdentity;
 use crate::process_registry::ProviderProcessRegistry;
 use crate::spawned_version::{ResolvedProviderExecutable, SpawnedProviderVersionReading};
 
+pub(crate) mod away;
+pub(crate) mod connection_events;
+pub(crate) mod drain;
+pub(crate) mod events;
+mod launch;
+mod loaded_threads;
+pub(crate) mod own_record;
+mod rate_limit_readings;
+pub(crate) mod reconnect;
+pub(crate) mod refusals;
+pub(crate) mod routing;
+mod runner;
+pub(crate) mod running_turns;
+pub(crate) mod start;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_service;
+mod transition;
+mod windows_sandbox;
+
 /// How long a resume waits for a conversation to unload from a service: the one it leaves for a
 /// new build, or the one closing it.
 pub(crate) const CODEX_UNLOAD_TIMEOUT: Duration = CODEX_REQUEST_TIMEOUT;
+
+// The next service id; ids never repeat within a daemon.
+static NEXT_SERVICE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Resolves the configured Codex command again at every start, so a restart runs what the command
 /// names now.
@@ -179,14 +180,6 @@ pub(crate) struct CodexServiceSocket {
     pub(crate) home_socket: PathBuf,
 }
 
-impl CodexServiceSocket {
-    /// Whether the service listens on the home's own control socket, which it names with a bare
-    /// `unix://`.
-    pub(crate) fn is_home_socket(&self) -> bool {
-        self.path == self.home_socket
-    }
-}
-
 /// The accounts one service runs on through its life.
 #[derive(Clone)]
 pub(crate) enum CodexAccountTimeline {
@@ -196,22 +189,9 @@ pub(crate) enum CodexAccountTimeline {
     Switching(Arc<CodexSwitchingAccount>),
 }
 
-impl CodexAccountTimeline {
-    /// The account run on at `at_ms`, in Unix milliseconds.
-    pub(crate) fn account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
-        match self {
-            Self::Fixed(provider_account_id) => provider_account_id.clone(),
-            Self::Switching(switching) => switching.carried_account_at(at_ms),
-        }
-    }
-}
-
 /// One service's identity among a driver's services, for the conversation release's bookkeeping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CodexServiceId(u64);
-
-// The next service id; ids never repeat within a daemon.
-static NEXT_SERVICE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The connection, version and process of the service while it is up.
 #[derive(Default)]
@@ -260,6 +240,24 @@ pub(crate) struct CodexService {
     exec_relay: OnceLock<Arc<CodexExecRelay>>,
     // What the daemon last saw of the conversations people typed in a terminal on it.
     terminal_conversations: Arc<CodexTerminalConversations>,
+}
+
+impl CodexAccountTimeline {
+    /// The account run on at `at_ms`, in Unix milliseconds.
+    pub(crate) fn account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
+        match self {
+            Self::Fixed(provider_account_id) => provider_account_id.clone(),
+            Self::Switching(switching) => switching.carried_account_at(at_ms),
+        }
+    }
+}
+
+impl CodexServiceSocket {
+    /// Whether the service listens on the home's own control socket, which it names with a bare
+    /// `unix://`.
+    pub(crate) fn is_home_socket(&self) -> bool {
+        self.path == self.home_socket
+    }
 }
 
 impl CodexService {
@@ -889,3 +887,6 @@ impl CodexService {
         let _reached = availability.wait_for(is_reached).await;
     }
 }
+
+#[cfg(test)]
+mod tests;

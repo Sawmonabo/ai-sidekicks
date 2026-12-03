@@ -37,6 +37,17 @@ use crate::provider_session::errors::ProviderSessionError;
 use crate::service::undo::{ConversationCut, ConversationCutError, ProviderCut};
 use crate::test_items::Form;
 
+/// The refusal the provider that checks each cut first answers a message it does not hold with.
+const NOT_HELD: &str = "target not found";
+
+/// The person's edit of the pressed message.
+static EDITED: LazyLock<SessionRestoreResend> = LazyLock::new(|| SessionRestoreResend {
+    content: MessageText::new("Look closer".to_owned()).expect("a test message"),
+    attachments: None,
+    skills: None,
+    output_speed_for_turn: None,
+});
+
 /// How a retried undo's first attempt ended, or what came between it and the retry.
 #[derive(Clone, Copy, Debug)]
 enum FirstAttempt {
@@ -59,46 +70,6 @@ enum FirstAttempt {
     ReturnedWithCut,
     /// The resend was kept and the daemon stopped before the cut was recorded.
     ReturnedWithoutCut,
-}
-
-/// The refusal the provider that checks each cut first answers a message it does not hold with.
-const NOT_HELD: &str = "target not found";
-
-/// Companions whose one statement matches no row, so the rollback's write that holds them fails.
-fn refusing_companions() -> RollbackCompanions {
-    let mut write = RunWriteCompanions::default();
-    write.statements = vec![WriteStatement {
-        sql: Cow::Borrowed("SELECT 1 WHERE 0"),
-        bindings: StatementBindings::None,
-        expected_row_count: Some(1),
-    }];
-    RollbackCompanions {
-        write,
-        ..RollbackCompanions::default()
-    }
-}
-
-/// The person's edit of the pressed message.
-static EDITED: LazyLock<SessionRestoreResend> = LazyLock::new(|| SessionRestoreResend {
-    content: MessageText::new("Look closer".to_owned()).expect("a test message"),
-    attachments: None,
-    skills: None,
-    output_speed_for_turn: None,
-});
-
-/// The session's draft, empty where none is kept.
-fn draft(fixture: &Fixture) -> Vec<String> {
-    let reader = fixture.database.reader();
-    let mut statement = reader
-        .prepare("SELECT text FROM session_drafts WHERE session_id = ?1")
-        .expect("the test reads the draft");
-    statement
-        .query_map(params![fixture.session_id.text().as_str()], |row| {
-            row.get(0)
-        })
-        .expect("the test reads the draft")
-        .collect::<rusqlite::Result<_>>()
-        .expect("the draft reads")
 }
 
 // A retried undo ends as the undo asked for. A fork the first attempt left running, its rollback
@@ -524,4 +495,32 @@ async fn a_retried_undo_ends_applied(#[case] first_attempt: FirstAttempt) {
             assert_eq!(scene.rewinds.load(Ordering::SeqCst), 1);
         }
     }
+}
+/// Companions whose one statement matches no row, so the rollback's write that holds them fails.
+fn refusing_companions() -> RollbackCompanions {
+    let mut write = RunWriteCompanions::default();
+    write.statements = vec![WriteStatement {
+        sql: Cow::Borrowed("SELECT 1 WHERE 0"),
+        bindings: StatementBindings::None,
+        expected_row_count: Some(1),
+    }];
+    RollbackCompanions {
+        write,
+        ..RollbackCompanions::default()
+    }
+}
+
+/// The session's draft, empty where none is kept.
+fn draft(fixture: &Fixture) -> Vec<String> {
+    let reader = fixture.database.reader();
+    let mut statement = reader
+        .prepare("SELECT text FROM session_drafts WHERE session_id = ?1")
+        .expect("the test reads the draft");
+    statement
+        .query_map(params![fixture.session_id.text().as_str()], |row| {
+            row.get(0)
+        })
+        .expect("the test reads the draft")
+        .collect::<rusqlite::Result<_>>()
+        .expect("the draft reads")
 }

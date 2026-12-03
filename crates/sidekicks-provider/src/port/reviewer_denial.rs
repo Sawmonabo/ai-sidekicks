@@ -1,9 +1,6 @@
 //! Where a driver hands a block the provider's own reviewer made at Reviewed, so the approval
 //! pipeline records it once and can later allow it once through the driver's `override_denial`.
 
-#[cfg(test)]
-pub(crate) mod recording;
-
 use std::error::Error;
 
 use futures::future::BoxFuture;
@@ -11,6 +8,9 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+
+#[cfg(test)]
+pub(crate) mod recording;
 
 /// One action the provider's reviewer blocked: the tool call it blocked (absent for an action that
 /// is no call, such as a network request), the reviewer's reason (absent where it gave none),

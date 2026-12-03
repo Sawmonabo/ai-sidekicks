@@ -101,15 +101,6 @@ pub enum StepSecretRefusal {
     Pool(#[from] DatabaseReadError),
 }
 
-impl StepSecretRefusal {
-    /// Whether a failure lies under the refusal: the keychain's, or a failed read's; a reference
-    /// that did not resolve has none.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the tick's step launch"))]
-    pub(crate) fn has_failure_underneath(&self) -> bool {
-        !matches!(self, Self::NotFound { .. })
-    }
-}
-
 /// The code a refusal answers, its details and the keychain's failure underneath, where there is
 /// one.
 struct CodedSecretRefusal {
@@ -119,6 +110,49 @@ struct CodedSecretRefusal {
     details: Value,
     /// The keychain's failure underneath.
     failure: Option<Box<dyn Error + Send + Sync>>,
+}
+
+/// Resolves the secrets of a node of kind `spec` whose params are `params`, in a run working in
+/// `project` or in none: each string a param holds whole, nested ones included, that sits on a leaf
+/// `spec` marks sensitive is looked up, under its path's text. Reads nothing when no string is
+/// sensitive. Fails as [`find_step_secrets`] and [`resolve_step_secrets`] do.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the tick's dispatch, which resolves a step's secrets when it launches"
+    )
+)]
+pub(crate) async fn resolve_node_secrets(
+    pool: &DatabaseReadPool,
+    store: &WorkflowSecretStore,
+    project: Option<&ProjectId>,
+    spec: &WorkflowNodeKindSpec,
+    params: &JsonRecord,
+) -> Result<Vec<ResolvedStepSecret>, StepSecretRefusal> {
+    let mut sensitive = Vec::new();
+    let Ok(()) = walk_param_strings(params, |path, text| {
+        if is_sensitive_leaf(&spec.params, &path.param, &path.segments) {
+            sensitive.push((path.to_string(), text.to_owned()));
+        }
+        Ok::<(), Infallible>(())
+    });
+    if sensitive.is_empty() {
+        return Ok(Vec::new());
+    }
+    let project = project.copied();
+    let found = pool
+        .read(ReadLength::Short, move |connection| {
+            find_step_secrets(
+                connection,
+                project.as_ref(),
+                sensitive
+                    .iter()
+                    .map(|(parameter, value)| (parameter.as_str(), value.as_str())),
+            )
+        })
+        .await?;
+    resolve_step_secrets(store, found).await
 }
 
 /// The code and details of a reference that did not resolve and of a keychain that could not be
@@ -189,47 +223,13 @@ impl From<StepSecretRefusal> for WorkflowStepError {
     }
 }
 
-/// Resolves the secrets of a node of kind `spec` whose params are `params`, in a run working in
-/// `project` or in none: each string a param holds whole, nested ones included, that sits on a leaf
-/// `spec` marks sensitive is looked up, under its path's text. Reads nothing when no string is
-/// sensitive. Fails as [`find_step_secrets`] and [`resolve_step_secrets`] do.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick's dispatch, which resolves a step's secrets when it launches"
-    )
-)]
-pub(crate) async fn resolve_node_secrets(
-    pool: &DatabaseReadPool,
-    store: &WorkflowSecretStore,
-    project: Option<&ProjectId>,
-    spec: &WorkflowNodeKindSpec,
-    params: &JsonRecord,
-) -> Result<Vec<ResolvedStepSecret>, StepSecretRefusal> {
-    let mut sensitive = Vec::new();
-    let Ok(()) = walk_param_strings(params, |path, text| {
-        if is_sensitive_leaf(&spec.params, &path.param, &path.segments) {
-            sensitive.push((path.to_string(), text.to_owned()));
-        }
-        Ok::<(), Infallible>(())
-    });
-    if sensitive.is_empty() {
-        return Ok(Vec::new());
+impl StepSecretRefusal {
+    /// Whether a failure lies under the refusal: the keychain's, or a failed read's; a reference
+    /// that did not resolve has none.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the tick's step launch"))]
+    pub(crate) fn has_failure_underneath(&self) -> bool {
+        !matches!(self, Self::NotFound { .. })
     }
-    let project = project.copied();
-    let found = pool
-        .read(ReadLength::Short, move |connection| {
-            find_step_secrets(
-                connection,
-                project.as_ref(),
-                sensitive
-                    .iter()
-                    .map(|(parameter, value)| (parameter.as_str(), value.as_str())),
-            )
-        })
-        .await?;
-    resolve_step_secrets(store, found).await
 }
 
 /// Whether the string at `segments` below the param `param` sits on a leaf of `specs` marked

@@ -76,37 +76,21 @@ enum OwnRootStep {
     StillNotRoot,
 }
 
-/// The three calls, looked up together the first time; `Unsupported` on a macOS that lacks any of
-/// them, so every caller refuses.
-fn responsibility_calls() -> io::Result<ResponsibilityCalls> {
-    static CALLS: OnceLock<Option<ResponsibilityCalls>> = OnceLock::new();
-    CALLS
-        .get_or_init(|| {
-            let responsible_unique_id =
-                look_up_symbol(c"responsibility_get_uniqueid_responsible_for_pid")?;
-            let responsible_id = look_up_symbol(c"responsibility_get_pid_responsible_for_pid")?;
-            let disclaim = look_up_symbol(c"responsibility_spawnattrs_setdisclaim")?;
-            // SAFETY: each symbol is libquarantine's function of exactly the signature it is cast
-            // to.
-            unsafe {
-                Some(ResponsibilityCalls {
-                    responsible_unique_id: std::mem::transmute::<
-                        *mut libc::c_void,
-                        ResponsibleUniqueIdCall,
-                    >(responsible_unique_id),
-                    responsible_id: std::mem::transmute::<*mut libc::c_void, ResponsibleIdCall>(
-                        responsible_id,
-                    ),
-                    disclaim: std::mem::transmute::<*mut libc::c_void, DisclaimCall>(disclaim),
-                })
-            }
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "this macOS has no call naming a process's responsible process",
-            )
-        })
+/// A program prepared to replace this process as its own responsible process: every array built
+/// and every call found beforehand, so [`OwnRootStart::exec`] makes the one system call.
+pub(crate) struct OwnRootStart {
+    /// `POSIX_SPAWN_SETEXEC` with the disclaim attribute.
+    attributes: SpawnAttributes,
+    /// The program's path.
+    program: CString,
+    /// The strings `argument_pointers` points into, kept alive with them.
+    _arguments: Vec<CString>,
+    /// The arguments, `NULL`-terminated.
+    argument_pointers: Vec<*mut c_char>,
+    /// The strings `environment_pointers` points into, kept alive with them.
+    _environment: Vec<CString>,
+    /// The environment as `NAME=value` entries, `NULL`-terminated.
+    environment_pointers: Vec<*mut c_char>,
 }
 
 /// The unique id of the process responsible for process `id`; `None` for an id of 0 or past
@@ -143,41 +127,34 @@ pub(crate) fn read_responsible_id(id: u32) -> io::Result<Option<u32>> {
     failure_reading(id)
 }
 
-/// What a responsibility read that answered its failure value means: `None` when process `id` is
-/// gone, the system's error otherwise.
-fn failure_reading<T>(id: u32) -> io::Result<Option<T>> {
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ESRCH) => Ok(None),
-        Some(0) | None => Err(io::Error::other(format!(
-            "process {id}'s responsible process could not be read, and the system gave no reason"
-        ))),
-        Some(_) => Err(error),
+/// Makes this program its own responsible process: when it is not yet, and no other instance of
+/// this program is responsible for it, it re-runs itself in place with the same id, arguments and
+/// environment and the start begins again from the first line of `main`. Called first, while only
+/// the main thread runs and before any folder change. Fails with [`OwnRootError::ThreadsRunning`]
+/// when other threads run, [`OwnRootError::StillNotRoot`] when a re-run did not take,
+/// [`OwnRootError::Read`] when a read fails, a responsible process whose program file is gone
+/// among them, and [`OwnRootError::Exec`] when the re-run cannot start.
+pub fn become_own_root() -> Result<(), OwnRootError> {
+    let count = read_thread_count().map_err(OwnRootError::Read)?;
+    if count > 1 {
+        return Err(OwnRootError::ThreadsRunning { count });
     }
-}
-
-/// Sets `errno` to zero, so a call that answers its failure value without setting it is told
-/// apart from one that failed for a reason.
-fn clear_errno() {
-    // SAFETY: `__error` returns this thread's `errno`, which only this thread writes.
-    unsafe { *libc::__error() = 0 };
-}
-
-/// A program prepared to replace this process as its own responsible process: every array built
-/// and every call found beforehand, so [`OwnRootStart::exec`] makes the one system call.
-pub(crate) struct OwnRootStart {
-    /// `POSIX_SPAWN_SETEXEC` with the disclaim attribute.
-    attributes: SpawnAttributes,
-    /// The program's path.
-    program: CString,
-    /// The strings `argument_pointers` points into, kept alive with them.
-    _arguments: Vec<CString>,
-    /// The arguments, `NULL`-terminated.
-    argument_pointers: Vec<*mut c_char>,
-    /// The strings `environment_pointers` points into, kept alive with them.
-    _environment: Vec<CString>,
-    /// The environment as `NAME=value` entries, `NULL`-terminated.
-    environment_pointers: Vec<*mut c_char>,
+    let id = std::process::id();
+    let marker = std::env::var_os(OWN_ROOT_MARKER);
+    let has_re_run = is_own_marker(marker.as_deref(), id);
+    if marker.is_some() {
+        // SAFETY: only this thread runs, checked above, so nothing reads the environment while it
+        // changes.
+        unsafe { std::env::remove_var(OWN_ROOT_MARKER) };
+    }
+    match read_own_root_step(id, has_re_run).map_err(OwnRootError::Read)? {
+        OwnRootStep::Start | OwnRootStep::StayUnder => Ok(()),
+        OwnRootStep::StillNotRoot => Err(OwnRootError::StillNotRoot),
+        OwnRootStep::ReRun => {
+            let start = this_program_as_own_root(id).map_err(OwnRootError::Exec)?;
+            Err(OwnRootError::Exec(start.exec()))
+        }
+    }
 }
 
 impl OwnRootStart {
@@ -282,34 +259,57 @@ fn spawn_own_root_child(
     Ok(u32::try_from(pid).expect("a started process's id is positive"))
 }
 
-/// Makes this program its own responsible process: when it is not yet, and no other instance of
-/// this program is responsible for it, it re-runs itself in place with the same id, arguments and
-/// environment and the start begins again from the first line of `main`. Called first, while only
-/// the main thread runs and before any folder change. Fails with [`OwnRootError::ThreadsRunning`]
-/// when other threads run, [`OwnRootError::StillNotRoot`] when a re-run did not take,
-/// [`OwnRootError::Read`] when a read fails, a responsible process whose program file is gone
-/// among them, and [`OwnRootError::Exec`] when the re-run cannot start.
-pub fn become_own_root() -> Result<(), OwnRootError> {
-    let count = read_thread_count().map_err(OwnRootError::Read)?;
-    if count > 1 {
-        return Err(OwnRootError::ThreadsRunning { count });
+/// The three calls, looked up together the first time; `Unsupported` on a macOS that lacks any of
+/// them, so every caller refuses.
+fn responsibility_calls() -> io::Result<ResponsibilityCalls> {
+    static CALLS: OnceLock<Option<ResponsibilityCalls>> = OnceLock::new();
+    CALLS
+        .get_or_init(|| {
+            let responsible_unique_id =
+                look_up_symbol(c"responsibility_get_uniqueid_responsible_for_pid")?;
+            let responsible_id = look_up_symbol(c"responsibility_get_pid_responsible_for_pid")?;
+            let disclaim = look_up_symbol(c"responsibility_spawnattrs_setdisclaim")?;
+            // SAFETY: each symbol is libquarantine's function of exactly the signature it is cast
+            // to.
+            unsafe {
+                Some(ResponsibilityCalls {
+                    responsible_unique_id: std::mem::transmute::<
+                        *mut libc::c_void,
+                        ResponsibleUniqueIdCall,
+                    >(responsible_unique_id),
+                    responsible_id: std::mem::transmute::<*mut libc::c_void, ResponsibleIdCall>(
+                        responsible_id,
+                    ),
+                    disclaim: std::mem::transmute::<*mut libc::c_void, DisclaimCall>(disclaim),
+                })
+            }
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this macOS has no call naming a process's responsible process",
+            )
+        })
+}
+
+/// What a responsibility read that answered its failure value means: `None` when process `id` is
+/// gone, the system's error otherwise.
+fn failure_reading<T>(id: u32) -> io::Result<Option<T>> {
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(None),
+        Some(0) | None => Err(io::Error::other(format!(
+            "process {id}'s responsible process could not be read, and the system gave no reason"
+        ))),
+        Some(_) => Err(error),
     }
-    let id = std::process::id();
-    let marker = std::env::var_os(OWN_ROOT_MARKER);
-    let has_re_run = is_own_marker(marker.as_deref(), id);
-    if marker.is_some() {
-        // SAFETY: only this thread runs, checked above, so nothing reads the environment while it
-        // changes.
-        unsafe { std::env::remove_var(OWN_ROOT_MARKER) };
-    }
-    match read_own_root_step(id, has_re_run).map_err(OwnRootError::Read)? {
-        OwnRootStep::Start | OwnRootStep::StayUnder => Ok(()),
-        OwnRootStep::StillNotRoot => Err(OwnRootError::StillNotRoot),
-        OwnRootStep::ReRun => {
-            let start = this_program_as_own_root(id).map_err(OwnRootError::Exec)?;
-            Err(OwnRootError::Exec(start.exec()))
-        }
-    }
+}
+
+/// Sets `errno` to zero, so a call that answers its failure value without setting it is told
+/// apart from one that failed for a reason.
+fn clear_errno() {
+    // SAFETY: `__error` returns this thread's `errno`, which only this thread writes.
+    unsafe { *libc::__error() = 0 };
 }
 
 /// Whether `marker` is the one this process set before re-running itself: the marker names the

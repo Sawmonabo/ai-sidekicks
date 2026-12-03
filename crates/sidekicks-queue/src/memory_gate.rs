@@ -73,30 +73,6 @@ pub(crate) struct ProviderStartEstimate {
     starting_bytes: u64,
 }
 
-impl ProviderStartEstimate {
-    /// The estimate of one start of `descriptor`'s provider: a conversation joining a running
-    /// process of it where `joins_running_process` and the provider runs conversations that way,
-    /// else a new process.
-    pub(crate) fn new(descriptor: &ProviderDescriptor, joins_running_process: bool) -> Self {
-        let conversation_bytes = descriptor
-            .memory
-            .conversation_bytes
-            .filter(|_| joins_running_process);
-        Self {
-            provider_id: descriptor.id,
-            is_conversation: conversation_bytes.is_some(),
-            starting_bytes: conversation_bytes.unwrap_or(descriptor.memory.process_bytes),
-        }
-    }
-
-    fn estimated_kind(&self) -> EstimatedKind {
-        EstimatedKind::Provider {
-            provider_id: self.provider_id,
-            is_conversation: self.is_conversation,
-        }
-    }
-}
-
 /// The interpreter a script step runs in.
 #[expect(dead_code, reason = "the workflow engine's bun and Python steps")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -160,31 +136,6 @@ enum EstimatedKind {
         is_conversation: bool,
     },
     Script(ScriptRuntime),
-}
-
-impl AdmissionWork {
-    fn estimated_kind(&self) -> Option<EstimatedKind> {
-        match self {
-            Self::Provider { start, .. } => Some(start.estimated_kind()),
-            Self::Script { runtime, .. } => Some(EstimatedKind::Script(*runtime)),
-            Self::QuickCode { .. } | Self::Ingest { .. } => None,
-        }
-    }
-
-    fn workflow_node_key(&self) -> Option<&str> {
-        match self {
-            Self::Provider {
-                workflow_node_key, ..
-            }
-            | Self::Script {
-                workflow_node_key, ..
-            } => workflow_node_key.as_deref(),
-            Self::QuickCode {
-                workflow_node_key, ..
-            } => Some(workflow_node_key),
-            Self::Ingest { .. } => None,
-        }
-    }
 }
 
 /// Where an admission stands: in the line, holding its reservation, or parked on a person or a
@@ -259,13 +210,6 @@ struct GateShared {
     changed: Arc<Notify>,
 }
 
-impl Drop for GateShared {
-    fn drop(&mut self) {
-        // The weighing task holds only a weak reference; waking it lets it see the gate is gone.
-        self.changed.notify_one();
-    }
-}
-
 /// What one weigh found: nothing waits, the head waits until an instant, or a fresh reading of
 /// the machine's available memory is needed.
 enum Weighed {
@@ -278,6 +222,12 @@ enum Weighed {
 /// Made inside a tokio runtime, whose task does the weighing.
 pub struct MemoryGate {
     shared: Arc<GateShared>,
+}
+
+/// One entry's place in the gate, from joining the line until it is dropped.
+pub(crate) struct MemoryAdmission {
+    shared: Arc<GateShared>,
+    id: EntryId,
 }
 
 impl MemoryGate {
@@ -340,12 +290,6 @@ impl MemoryGate {
     pub(crate) fn weigh(&self) {
         self.shared.changed.notify_one();
     }
-}
-
-/// One entry's place in the gate, from joining the line until it is dropped.
-pub(crate) struct MemoryAdmission {
-    shared: Arc<GateShared>,
-    id: EntryId,
 }
 
 impl MemoryAdmission {
@@ -438,6 +382,62 @@ impl MemoryAdmission {
         allowed: &[MemoryAdmissionState],
     ) -> Result<(), MemoryAdmissionError> {
         require(self.shared.lock().entry(self.id), act, allowed)
+    }
+}
+
+impl ProviderStartEstimate {
+    /// The estimate of one start of `descriptor`'s provider: a conversation joining a running
+    /// process of it where `joins_running_process` and the provider runs conversations that way,
+    /// else a new process.
+    pub(crate) fn new(descriptor: &ProviderDescriptor, joins_running_process: bool) -> Self {
+        let conversation_bytes = descriptor
+            .memory
+            .conversation_bytes
+            .filter(|_| joins_running_process);
+        Self {
+            provider_id: descriptor.id,
+            is_conversation: conversation_bytes.is_some(),
+            starting_bytes: conversation_bytes.unwrap_or(descriptor.memory.process_bytes),
+        }
+    }
+
+    fn estimated_kind(&self) -> EstimatedKind {
+        EstimatedKind::Provider {
+            provider_id: self.provider_id,
+            is_conversation: self.is_conversation,
+        }
+    }
+}
+
+impl AdmissionWork {
+    fn estimated_kind(&self) -> Option<EstimatedKind> {
+        match self {
+            Self::Provider { start, .. } => Some(start.estimated_kind()),
+            Self::Script { runtime, .. } => Some(EstimatedKind::Script(*runtime)),
+            Self::QuickCode { .. } | Self::Ingest { .. } => None,
+        }
+    }
+
+    fn workflow_node_key(&self) -> Option<&str> {
+        match self {
+            Self::Provider {
+                workflow_node_key, ..
+            }
+            | Self::Script {
+                workflow_node_key, ..
+            } => workflow_node_key.as_deref(),
+            Self::QuickCode {
+                workflow_node_key, ..
+            } => Some(workflow_node_key),
+            Self::Ingest { .. } => None,
+        }
+    }
+}
+
+impl Drop for GateShared {
+    fn drop(&mut self) {
+        // The weighing task holds only a weak reference; waking it lets it see the gate is gone.
+        self.changed.notify_one();
     }
 }
 

@@ -53,32 +53,90 @@ use super::{
     CONNECTION_CLOSE_WAIT, GatewayServices, SupervisionDisconnectReason, SupervisionHooks,
 };
 
-/// The contract of `method` the gateway's gates read: the protocol's own subscription cancel, or
-/// the method a contract table declares.
-fn method_contract(method: &str) -> Option<&'static MethodDescriptor> {
-    if method == SUBSCRIPTION_CANCEL_METHOD {
-        Some(const { &<SubscriptionCancel as Method>::DESCRIPTOR })
-    } else {
-        method_descriptor(method)
-    }
-}
-
-/// Whether `method` takes no call slot: the daemon answers it without waiting on another call, so
-/// a client sends it past the cap.
-fn is_slotless(method: &str) -> bool {
-    method_contract(method).is_some_and(|descriptor| !descriptor.takes_call_slot)
-}
-
-/// Whether `method` is a slotless method whose running calls are counted: every one but
-/// `terminal.write`, which is bounded instead by its handler's per-shell window, past which it
-/// answers [`RefusalCode::TerminalWriteLimitReached`].
-fn is_counted(method: &str) -> bool {
-    is_slotless(method) && method != <TerminalWrite as Method>::DESCRIPTOR.method
-}
-
 /// The most replies to messages that took no call slot lane 0 holds unsent; past it the reader
 /// takes no further message until one is cut, though it still reads frames.
 const SLOTLESS_REPLIES_MAX: usize = 100;
+
+/// How a connection's close stands: open, closing for its first reason, or reported.
+#[derive(Clone, Copy)]
+enum CloseState {
+    Open,
+    Closing(SupervisionDisconnectReason),
+    Disconnected,
+}
+
+/// A connection's close: the first reason wins, every error is logged and each one before the
+/// disconnect reported, and the disconnect is reported once.
+pub(crate) struct ConnectionClose {
+    transport: TransportId,
+    hooks: Arc<dyn SupervisionHooks>,
+    state: Mutex<CloseState>,
+    /// Canceled once a close is asked for, which stops the reader.
+    requested: CancellationToken,
+}
+
+/// Every call in flight on one connection by its request id, so `$/cancelRequest` reaches each
+/// call under that id; each call leaves as it answers.
+#[derive(Default)]
+struct CancelTable {
+    calls: Mutex<HashMap<JsonRpcId, Vec<(u64, CancellationToken)>>>,
+}
+
+/// The reading side of one connection and what its calls share.
+struct ConnectionReader {
+    transport: TransportId,
+    caller_process: Option<PinnedProcess>,
+    services: Arc<GatewayServices>,
+    outbox: Arc<Outbox>,
+    close: Arc<ConnectionClose>,
+    /// Every call's cancellation is a child of this one, canceled as the connection closes.
+    calls: CancellationToken,
+    /// The connection's call slots, one per call in flight.
+    call_slots: Arc<Semaphore>,
+    /// The places of replies to messages that took no slot, held until each reply is cut.
+    slotless_replies: Arc<Semaphore>,
+    /// One count per counted slotless call still running, held until its reply takes its place.
+    slotless_running: Arc<Semaphore>,
+    cancel_table: Arc<CancelTable>,
+    incoming: IncomingLanes,
+    next_call: u64,
+}
+
+/// What the reader holds before it takes a message: a reply place for a refusal it answers
+/// itself, and a running count for the counted request at the head of the queue.
+#[derive(Default)]
+struct Reserve {
+    place: Option<OwnedSemaphorePermit>,
+    running: Option<OwnedSemaphorePermit>,
+}
+
+/// A subscription cancel or a stop past its envelope gates, waiting for a running count with its
+/// credit unreturned.
+struct CountedRequest {
+    lane: LaneId,
+    credit_due: u32,
+    id: JsonRpcId,
+    request: Request,
+}
+
+/// One dispatched call waiting for its answer.
+struct PendingCall {
+    id: JsonRpcId,
+    call: u64,
+    /// The call's slot; `None` for a slotless method, whose reply takes a place once it is ready.
+    permit: Option<OwnedSemaphorePermit>,
+    /// A counted slotless call's running count, given up once its reply holds its place.
+    running: Option<OwnedSemaphorePermit>,
+    transport: TransportId,
+    services: Arc<GatewayServices>,
+    outbox: Arc<Outbox>,
+    close: Arc<ConnectionClose>,
+    connection_calls: CancellationToken,
+    cancel_table: Arc<CancelTable>,
+    slotless_replies: Arc<Semaphore>,
+    /// What the handler left to run once its result is queued.
+    after_reply: AfterReply,
+}
 
 /// Serves one accepted connection until it closes, its replies and streams going out through
 /// `outbox`: the reader runs here, the writer on its own task. Every close reports exactly one
@@ -139,24 +197,6 @@ pub(crate) async fn serve_connection<S>(
     }
 }
 
-/// How a connection's close stands: open, closing for its first reason, or reported.
-#[derive(Clone, Copy)]
-enum CloseState {
-    Open,
-    Closing(SupervisionDisconnectReason),
-    Disconnected,
-}
-
-/// A connection's close: the first reason wins, every error is logged and each one before the
-/// disconnect reported, and the disconnect is reported once.
-pub(crate) struct ConnectionClose {
-    transport: TransportId,
-    hooks: Arc<dyn SupervisionHooks>,
-    state: Mutex<CloseState>,
-    /// Canceled once a close is asked for, which stops the reader.
-    requested: CancellationToken,
-}
-
 impl ConnectionClose {
     fn new(transport: TransportId, hooks: Arc<dyn SupervisionHooks>) -> Self {
         Self {
@@ -214,82 +254,6 @@ impl ConnectionClose {
     fn lock(&self) -> MutexGuard<'_, CloseState> {
         lock(&self.state)
     }
-}
-
-/// Every call in flight on one connection by its request id, so `$/cancelRequest` reaches each
-/// call under that id; each call leaves as it answers.
-#[derive(Default)]
-struct CancelTable {
-    calls: Mutex<HashMap<JsonRpcId, Vec<(u64, CancellationToken)>>>,
-}
-
-impl CancelTable {
-    fn insert(&self, id: JsonRpcId, call: u64, cancellation: CancellationToken) {
-        self.lock()
-            .entry(id)
-            .or_default()
-            .push((call, cancellation));
-    }
-
-    fn remove(&self, id: &JsonRpcId, call: u64) {
-        let mut calls = self.lock();
-        if let Some(entries) = calls.get_mut(id) {
-            entries.retain(|(number, _token)| *number != call);
-            if entries.is_empty() {
-                calls.remove(id);
-            }
-        }
-    }
-
-    /// Cancels every call in flight under `id`; an unknown or answered id is ignored.
-    fn cancel(&self, id: &JsonRpcId) {
-        if let Some(entries) = self.lock().get(id) {
-            for (_call, cancellation) in entries {
-                cancellation.cancel();
-            }
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<JsonRpcId, Vec<(u64, CancellationToken)>>> {
-        lock(&self.calls)
-    }
-}
-
-/// The reading side of one connection and what its calls share.
-struct ConnectionReader {
-    transport: TransportId,
-    caller_process: Option<PinnedProcess>,
-    services: Arc<GatewayServices>,
-    outbox: Arc<Outbox>,
-    close: Arc<ConnectionClose>,
-    /// Every call's cancellation is a child of this one, canceled as the connection closes.
-    calls: CancellationToken,
-    /// The connection's call slots, one per call in flight.
-    call_slots: Arc<Semaphore>,
-    /// The places of replies to messages that took no slot, held until each reply is cut.
-    slotless_replies: Arc<Semaphore>,
-    /// One count per counted slotless call still running, held until its reply takes its place.
-    slotless_running: Arc<Semaphore>,
-    cancel_table: Arc<CancelTable>,
-    incoming: IncomingLanes,
-    next_call: u64,
-}
-
-/// What the reader holds before it takes a message: a reply place for a refusal it answers
-/// itself, and a running count for the counted request at the head of the queue.
-#[derive(Default)]
-struct Reserve {
-    place: Option<OwnedSemaphorePermit>,
-    running: Option<OwnedSemaphorePermit>,
-}
-
-/// A subscription cancel or a stop past its envelope gates, waiting for a running count with its
-/// credit unreturned.
-struct CountedRequest {
-    lane: LaneId,
-    credit_due: u32,
-    id: JsonRpcId,
-    request: Request,
 }
 
 impl ConnectionReader {
@@ -642,25 +606,6 @@ impl ConnectionReader {
     }
 }
 
-/// One dispatched call waiting for its answer.
-struct PendingCall {
-    id: JsonRpcId,
-    call: u64,
-    /// The call's slot; `None` for a slotless method, whose reply takes a place once it is ready.
-    permit: Option<OwnedSemaphorePermit>,
-    /// A counted slotless call's running count, given up once its reply holds its place.
-    running: Option<OwnedSemaphorePermit>,
-    transport: TransportId,
-    services: Arc<GatewayServices>,
-    outbox: Arc<Outbox>,
-    close: Arc<ConnectionClose>,
-    connection_calls: CancellationToken,
-    cancel_table: Arc<CancelTable>,
-    slotless_replies: Arc<Semaphore>,
-    /// What the handler left to run once its result is queued.
-    after_reply: AfterReply,
-}
-
 impl PendingCall {
     /// Awaits the dispatch, leaves the cancel table, and queues the answer: a result, an error, or
     /// a subscription's acknowledgment followed by its stream.
@@ -745,6 +690,61 @@ impl PendingCall {
             ),
         }
     }
+}
+
+impl CancelTable {
+    fn insert(&self, id: JsonRpcId, call: u64, cancellation: CancellationToken) {
+        self.lock()
+            .entry(id)
+            .or_default()
+            .push((call, cancellation));
+    }
+
+    fn remove(&self, id: &JsonRpcId, call: u64) {
+        let mut calls = self.lock();
+        if let Some(entries) = calls.get_mut(id) {
+            entries.retain(|(number, _token)| *number != call);
+            if entries.is_empty() {
+                calls.remove(id);
+            }
+        }
+    }
+
+    /// Cancels every call in flight under `id`; an unknown or answered id is ignored.
+    fn cancel(&self, id: &JsonRpcId) {
+        if let Some(entries) = self.lock().get(id) {
+            for (_call, cancellation) in entries {
+                cancellation.cancel();
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<JsonRpcId, Vec<(u64, CancellationToken)>>> {
+        lock(&self.calls)
+    }
+}
+
+/// The contract of `method` the gateway's gates read: the protocol's own subscription cancel, or
+/// the method a contract table declares.
+fn method_contract(method: &str) -> Option<&'static MethodDescriptor> {
+    if method == SUBSCRIPTION_CANCEL_METHOD {
+        Some(const { &<SubscriptionCancel as Method>::DESCRIPTOR })
+    } else {
+        method_descriptor(method)
+    }
+}
+
+/// Whether `method` takes no call slot: the daemon answers it without waiting on another call, so
+/// a client sends it past the cap.
+fn is_slotless(method: &str) -> bool {
+    method_contract(method).is_some_and(|descriptor| !descriptor.takes_call_slot)
+}
+
+/// Whether `method` is a slotless method whose running calls are counted: every one but
+/// `terminal.write`, which is bounded instead by its handler's per-shell window, past which it
+/// answers [`RefusalCode::TerminalWriteLimitReached`].
+fn is_counted(method: &str) -> bool {
+    is_slotless(method) && method != <TerminalWrite as Method>::DESCRIPTOR.method
 }
 
 /// Queues the error response `failure` maps to under `id`; a response past its cap closes the

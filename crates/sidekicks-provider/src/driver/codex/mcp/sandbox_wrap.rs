@@ -236,52 +236,6 @@ mod tests {
     /// The session's service home in every case.
     const SERVICE_HOME: &str = "/data/codex-homes/account-1";
 
-    fn settings_at(level: PermissionLevel) -> CodexThreadSettings {
-        let folders = CodexProfileFolders {
-            working_directory: PathBuf::from("/work/app.feature"),
-            git_common_folder: Some(PathBuf::from("/work/app/.git")),
-            deny_paths: vec![PathBuf::from("/home/person/.ssh")],
-            command_channel_folder: PathBuf::from("/data/command-channels/session"),
-        };
-        CodexThreadSettings {
-            working_directory: folders.working_directory.clone(),
-            model: "gpt-5".to_owned(),
-            model_context_window: None,
-            level,
-            profile_folders: folders,
-            command_environment: Vec::new(),
-            subagent_policy: None,
-            helper_roles: Vec::new(),
-            tool_servers: Vec::new(),
-            base_instructions: None,
-            auto_memory: None,
-        }
-    }
-
-    fn github_entry() -> Map<String, Value> {
-        serde_json::from_value(json!({
-            "command": "github-server",
-            "args": ["--stdio"],
-            "env": { "GITHUB_TOKEN": "SECRET-VALUE" },
-            "env_vars": ["API_KEY", { "name": "ORG_NAME", "source": "local" }],
-            "cwd": "/work/elsewhere",
-            "startup_timeout_sec": 20,
-        }))
-        .expect("the test's entry is an object")
-    }
-
-    // The value a `-c key=value` argument sets `key` to, read back as Codex reads it: as TOML.
-    fn override_value(arguments: &[String], key: &str) -> toml::Value {
-        let prefix = format!("{key}=");
-        let written = arguments
-            .iter()
-            .find_map(|argument| argument.strip_prefix(&prefix))
-            .expect("the arguments set the key");
-        let mut read: toml::Table =
-            toml::from_str(&format!("value = {written}")).expect("the switch's value is TOML");
-        read.remove("value").expect("the value was read")
-    }
-
     #[test]
     fn the_wrap_runs_the_server_in_the_sandbox_with_no_value_on_its_command_line() {
         let native_command = CodexNativeCommand {
@@ -389,5 +343,51 @@ mod tests {
             untouched.insert(member.to_owned(), entry[member].clone());
         }
         assert_eq!(untouched, entry);
+    }
+
+    fn settings_at(level: PermissionLevel) -> CodexThreadSettings {
+        let folders = CodexProfileFolders {
+            working_directory: PathBuf::from("/work/app.feature"),
+            git_common_folder: Some(PathBuf::from("/work/app/.git")),
+            deny_paths: vec![PathBuf::from("/home/person/.ssh")],
+            command_channel_folder: PathBuf::from("/data/command-channels/session"),
+        };
+        CodexThreadSettings {
+            working_directory: folders.working_directory.clone(),
+            model: "gpt-5".to_owned(),
+            model_context_window: None,
+            level,
+            profile_folders: folders,
+            command_environment: Vec::new(),
+            subagent_policy: None,
+            helper_roles: Vec::new(),
+            tool_servers: Vec::new(),
+            base_instructions: None,
+            auto_memory: None,
+        }
+    }
+
+    fn github_entry() -> Map<String, Value> {
+        serde_json::from_value(json!({
+            "command": "github-server",
+            "args": ["--stdio"],
+            "env": { "GITHUB_TOKEN": "SECRET-VALUE" },
+            "env_vars": ["API_KEY", { "name": "ORG_NAME", "source": "local" }],
+            "cwd": "/work/elsewhere",
+            "startup_timeout_sec": 20,
+        }))
+        .expect("the test's entry is an object")
+    }
+
+    // The value a `-c key=value` argument sets `key` to, read back as Codex reads it: as TOML.
+    fn override_value(arguments: &[String], key: &str) -> toml::Value {
+        let prefix = format!("{key}=");
+        let written = arguments
+            .iter()
+            .find_map(|argument| argument.strip_prefix(&prefix))
+            .expect("the arguments set the key");
+        let mut read: toml::Table =
+            toml::from_str(&format!("value = {written}")).expect("the switch's value is TOML");
+        read.remove("value").expect("the value was read")
     }
 }

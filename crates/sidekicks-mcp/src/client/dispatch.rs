@@ -18,10 +18,6 @@
 //! - An end without the server's answer while the client stops came from the stop, so nothing is
 //!   written and the receipt stays in flight.
 
-pub mod restart_sweep;
-mod resume;
-pub mod workflow_step;
-
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
@@ -46,8 +42,9 @@ use crate::command_receipts::{
     CommandOutcome, CommandReceiptError, CommandReceiptId, CommandReceiptStore,
 };
 
-#[cfg(test)]
-mod tests;
+pub mod restart_sweep;
+mod resume;
+pub mod workflow_step;
 
 /// The daemon's one tool call dispatch: the receipts every call is recorded in, and the recorder
 /// each accepted task's handle is stored through.
@@ -132,6 +129,13 @@ enum CallerCancel {
         /// Whether the server refused the cancel.
         is_refused: bool,
     },
+}
+
+/// One call's handle sink: it keeps the handle the server accepted the call under, so the
+/// session's close can cancel the task, and stores it through the recorder.
+struct CallHandleSink<'recorder> {
+    recorder: &'recorder McpTaskHandleRecorder,
+    handle: Mutex<Option<(McpTaskGeneration, String)>>,
 }
 
 impl McpToolDispatch {
@@ -263,6 +267,33 @@ impl McpToolDispatch {
     }
 }
 
+impl McpDispatchedCall {
+    /// Writes the call's end inline and returns it with how the write went: `Settled` when the
+    /// dispatch wrote it itself, `ClientStopping` when the end came without the server's answer
+    /// as the client stopped, and the store's error, a backgrounded call's refusal among them,
+    /// when the write fails.
+    pub(crate) async fn complete(
+        self,
+    ) -> (
+        Result<McpToolCallEnd, McpToolCallError>,
+        Result<(), McpCallCompletionError>,
+    ) {
+        let written = match self.settled_write {
+            Some(Ok(())) => Err(McpCallCompletionError::Settled),
+            Some(Err(error)) => Err(McpCallCompletionError::Write(error)),
+            None if self.standing.is_stopping() && !has_server_answer(&self.end) => {
+                Err(McpCallCompletionError::ClientStopping)
+            }
+            None => self
+                .receipts
+                .complete(self.receipt_id, self.outcome)
+                .await
+                .map_err(McpCallCompletionError::Write),
+        };
+        (self.end, written)
+    }
+}
+
 /// Races `ending`, a sent call's end on `following`'s connection, against the session's close and
 /// the caller's cancel. The close drops a call the server has not accepted as a task, which tells
 /// the server it is canceled, and cancels an accepted one on the connection followed, its end read
@@ -346,40 +377,6 @@ async fn race_call(
             },
         }
     }
-}
-
-impl McpDispatchedCall {
-    /// Writes the call's end inline and returns it with how the write went: `Settled` when the
-    /// dispatch wrote it itself, `ClientStopping` when the end came without the server's answer
-    /// as the client stopped, and the store's error, a backgrounded call's refusal among them,
-    /// when the write fails.
-    pub(crate) async fn complete(
-        self,
-    ) -> (
-        Result<McpToolCallEnd, McpToolCallError>,
-        Result<(), McpCallCompletionError>,
-    ) {
-        let written = match self.settled_write {
-            Some(Ok(())) => Err(McpCallCompletionError::Settled),
-            Some(Err(error)) => Err(McpCallCompletionError::Write(error)),
-            None if self.standing.is_stopping() && !has_server_answer(&self.end) => {
-                Err(McpCallCompletionError::ClientStopping)
-            }
-            None => self
-                .receipts
-                .complete(self.receipt_id, self.outcome)
-                .await
-                .map_err(McpCallCompletionError::Write),
-        };
-        (self.end, written)
-    }
-}
-
-/// One call's handle sink: it keeps the handle the server accepted the call under, so the
-/// session's close can cancel the task, and stores it through the recorder.
-struct CallHandleSink<'recorder> {
-    recorder: &'recorder McpTaskHandleRecorder,
-    handle: Mutex<Option<(McpTaskGeneration, String)>>,
 }
 
 impl CallHandleSink<'_> {
@@ -554,3 +551,6 @@ fn outcome_of(end: &Result<McpToolCallEnd, McpToolCallError>) -> CommandOutcome 
         ) => CommandOutcome::Unknown,
     }
 }
+
+#[cfg(test)]
+mod tests;

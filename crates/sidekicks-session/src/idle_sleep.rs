@@ -16,13 +16,6 @@
 //! wakes the session once its process exited; triggers while waking join the one resume and are
 //! answered in arrival order, each failed when the resume fails, which leaves the session asleep.
 
-mod check;
-mod holds;
-pub mod kept_schedules;
-pub mod openings;
-#[cfg(test)]
-mod tests;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, Mutex, Weak};
@@ -59,6 +52,11 @@ use crate::idle_sleep::kept_schedules::{
     replace_schedules_statements,
 };
 use crate::idle_sleep::openings::{SessionProcessFollower, SessionProcessWaker};
+
+mod check;
+mod holds;
+pub mod kept_schedules;
+pub mod openings;
 
 /// The statements the idle sleep prepares on a pooled connection: a session's live runs, its
 /// waiting messages, its state, its lead's binding, and every session's kept schedules.
@@ -201,43 +199,11 @@ enum StopOutcome {
     NeverSleeps,
 }
 
-impl SessionSleep {
-    // A session whose state this daemon does not know: a wake asks its driver.
-    fn unknown() -> Self {
-        Self {
-            phase: SleepPhase::Asleep,
-            registered_holds: 0,
-            armed_wake: None,
-            served_fire: None,
-            kept_schedules: Vec::new(),
-            are_schedules_stored: true,
-            is_store_failure_logged: false,
-        }
-    }
-}
-
 /// A hold a part of the daemon keeps on a session's process, a voice call's: while it lives the
 /// session never sleeps, and its drop starts the session's idle clock.
 pub struct SleepHold {
     idle_sleep: Weak<SessionIdleSleep>,
     session_id: SessionId,
-}
-
-impl Drop for SleepHold {
-    fn drop(&mut self) {
-        let Some(idle_sleep) = self.idle_sleep.upgrade() else {
-            return;
-        };
-        let mut sessions = lock(&idle_sleep.sessions);
-        if let Some(entry) = sessions.get_mut(&self.session_id) {
-            entry.registered_holds = entry.registered_holds.saturating_sub(1);
-            if entry.registered_holds == 0
-                && let SleepPhase::Awake { idle_since } = &mut entry.phase
-            {
-                *idle_since = Some(Instant::now());
-            }
-        }
-    }
 }
 
 impl SessionIdleSleep {
@@ -707,6 +673,38 @@ impl SessionIdleSleep {
     }
 }
 
+impl SessionSleep {
+    // A session whose state this daemon does not know: a wake asks its driver.
+    fn unknown() -> Self {
+        Self {
+            phase: SleepPhase::Asleep,
+            registered_holds: 0,
+            armed_wake: None,
+            served_fire: None,
+            kept_schedules: Vec::new(),
+            are_schedules_stored: true,
+            is_store_failure_logged: false,
+        }
+    }
+}
+
+impl Drop for SleepHold {
+    fn drop(&mut self) {
+        let Some(idle_sleep) = self.idle_sleep.upgrade() else {
+            return;
+        };
+        let mut sessions = lock(&idle_sleep.sessions);
+        if let Some(entry) = sessions.get_mut(&self.session_id) {
+            entry.registered_holds = entry.registered_holds.saturating_sub(1);
+            if entry.registered_holds == 0
+                && let SleepPhase::Awake { idle_since } = &mut entry.phase
+            {
+                *idle_since = Some(Instant::now());
+            }
+        }
+    }
+}
+
 impl SessionProcessFollower for SessionIdleSleep {
     fn follow_awake(&self, session_id: SessionId) {
         let mut sessions = lock(&self.sessions);
@@ -757,3 +755,6 @@ fn answer_triggers(kept: Vec<oneshot::Sender<WakeOutcome>>, outcome: &WakeOutcom
         trigger.send(outcome.clone()).unwrap_or_default();
     }
 }
+
+#[cfg(test)]
+mod tests;

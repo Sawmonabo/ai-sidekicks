@@ -34,6 +34,17 @@ use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::usage_sink::UsageSink;
 use crate::pricing::live::LivePricing;
 
+/// A resting session's copy: the connection of its own it runs on, where that connection's
+/// notifications arrive, its conversation, the model it runs and the tier its fork declared.
+pub(crate) struct CodexRestingCopy {
+    pub(crate) connection: CodexAppServerConnection,
+    pub(crate) frames: mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    pub(crate) thread_id: String,
+    pub(crate) model: String,
+    pub(crate) declared_tier: Option<ProviderOutputSpeedState>,
+    pub(crate) working_directory: PathBuf,
+}
+
 impl CodexSideQuestions {
     /// Asks `params`' question on a read-only copy of the resting session's stored conversation,
     /// which `resume` names with the session's settings and account: forked on the account's
@@ -182,17 +193,6 @@ pub(crate) async fn fork_resting_copy(
             working_directory: settings.working_directory,
         },
     ))
-}
-
-/// A resting session's copy: the connection of its own it runs on, where that connection's
-/// notifications arrive, its conversation, the model it runs and the tier its fork declared.
-pub(crate) struct CodexRestingCopy {
-    pub(crate) connection: CodexAppServerConnection,
-    pub(crate) frames: mpsc::UnboundedReceiver<CodexDetachedFrame>,
-    pub(crate) thread_id: String,
-    pub(crate) model: String,
-    pub(crate) declared_tier: Option<ProviderOutputSpeedState>,
-    pub(crate) working_directory: PathBuf,
 }
 
 // Reads a resting session's copy's frames until its turn ended and delivers its answer, each usage

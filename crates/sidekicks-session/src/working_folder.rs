@@ -16,11 +16,6 @@
 //! - Every change to the pending move appends `session.pendingWorkingFolder.changed` in the same
 //!   write, so every window of the session follows the move that waits.
 
-mod pending;
-mod sweep;
-#[cfg(test)]
-mod tests;
-
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -68,6 +63,9 @@ use sidekicks_workspace::schema::MountOrigin;
 use crate::refusals::working_folder_missing;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 use crate::working_folder::pending::PendingMove;
+
+mod pending;
+mod sweep;
 
 /// The statements the working folders' reads keep prepared on each read connection: a session's
 /// pending move, every pending move, a session's workspace, a session's live run, the removed tree
@@ -516,3 +514,6 @@ fn held_for(
 ) -> Option<&SessionAppendHold> {
     append_hold.filter(|hold| *hold.key() == session_id)
 }
+
+#[cfg(test)]
+mod tests;

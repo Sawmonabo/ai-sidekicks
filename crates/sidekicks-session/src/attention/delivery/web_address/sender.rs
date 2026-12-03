@@ -29,9 +29,6 @@
 //! message is due again at once. The person's calls on the address and its secret, and the test
 //! message, hold the same lock the attempt takes while it reads them.
 
-pub mod secrets;
-mod test_message;
-
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -78,6 +75,9 @@ use crate::attention::delivery::web_address::queue::{
 };
 use crate::attention::delivery::web_address::{SIGNING_SECRET_ACCOUNT, WEB_ADDRESS_ACCOUNT};
 use crate::attention::read::AttentionReadError;
+
+pub mod secrets;
+mod test_message;
 
 /// The statements the sender prepares on a read connection: the deliveries still to pick up, the
 /// messages waiting, the next one due, the earliest due, every pending delivery and the channels'

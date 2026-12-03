@@ -16,6 +16,14 @@ use sidekicks_provider::account::memory_import::import_memory;
 
 use super::ProviderAccountMethodSources;
 
+// Every provider the daemon runs is built with its memory import legs, so an import that finds
+// none is the daemon's own fault.
+#[derive(Debug, thiserror::Error)]
+#[error("the provider {} has no memory import legs", provider.as_str())]
+struct MemoryImportLegsMissing {
+    provider: ProviderId,
+}
+
 /// Registers `provider.account.memory.import`: refused as the registry and the import refuse, a
 /// repeat `provider.account.memory.alreadyImported`; a provider the daemon runs with no memory
 /// import legs is the daemon's own failure. Fails the start when the method is already registered.
@@ -53,12 +61,4 @@ pub(super) fn register_provider_account_memory_import(
             .boxed()
         },
     )
-}
-
-// Every provider the daemon runs is built with its memory import legs, so an import that finds
-// none is the daemon's own fault.
-#[derive(Debug, thiserror::Error)]
-#[error("the provider {} has no memory import legs", provider.as_str())]
-struct MemoryImportLegsMissing {
-    provider: ProviderId,
 }

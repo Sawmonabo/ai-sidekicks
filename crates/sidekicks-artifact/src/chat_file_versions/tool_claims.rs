@@ -35,26 +35,6 @@ enum TextEncoding {
     Utf16Le,
 }
 
-impl TextEncoding {
-    // The encoding a file starting with `leading` is read in, with its mark's length.
-    fn of_leading(leading: &[u8]) -> (Self, usize) {
-        if leading.starts_with(UTF16LE_BOM) {
-            (Self::Utf16Le, UTF16LE_BOM.len())
-        } else if leading.starts_with(UTF8_BOM) {
-            (Self::Utf8, UTF8_BOM.len())
-        } else {
-            (Self::Utf8, 0)
-        }
-    }
-
-    fn bom(self) -> &'static [u8] {
-        match self {
-            Self::Utf8 => UTF8_BOM,
-            Self::Utf16Le => UTF16LE_BOM,
-        }
-    }
-}
-
 /// How a file on disk spells its text: its encoding, whether it starts with a byte-order mark,
 /// and whether its lines end in CRLF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +62,29 @@ pub(super) enum ClaimedVersion {
     Rebuilt(Vec<u8>),
     /// No version: the file is gone, is in neither encoding, or differs unexplained.
     Nothing,
+}
+
+/// The lengths a claim's spellings are built from: its UTF-8 bytes, its UTF-16 units and its LFs,
+/// each of which a CRLF file spells one unit longer.
+struct ClaimSizes {
+    utf8_bytes: u64,
+    utf16_units: u64,
+    line_feeds: u64,
+}
+
+/// The claim's code units, read as the disk's are compared.
+enum ClaimUnits<'claim> {
+    Utf8(std::str::Bytes<'claim>),
+    Utf16Le(std::str::EncodeUtf16<'claim>),
+}
+
+/// The disk's code units compared with the claim's as they are read, each CRLF pair taken as LF;
+/// a CR or an odd byte at a chunk's end waits for the next chunk.
+struct UnitCompare<'claim> {
+    claim: ClaimUnits<'claim>,
+    encoding: TextEncoding,
+    is_carriage_return_held: bool,
+    held_byte: Option<u8>,
 }
 
 /// The version `claim` keeps of the file at `path`: the disk's bytes when they hold it, else, when
@@ -222,60 +225,24 @@ pub(super) fn rebuild_claim(claim: &str, form: TextForm) -> Vec<u8> {
     bytes
 }
 
-fn push_encoded(bytes: &mut Vec<u8>, text: &str, encoding: TextEncoding) {
-    match encoding {
-        TextEncoding::Utf8 => bytes.extend_from_slice(text.as_bytes()),
-        TextEncoding::Utf16Le => {
-            for unit in text.encode_utf16() {
-                bytes.extend_from_slice(&unit.to_le_bytes());
-            }
+impl TextEncoding {
+    // The encoding a file starting with `leading` is read in, with its mark's length.
+    fn of_leading(leading: &[u8]) -> (Self, usize) {
+        if leading.starts_with(UTF16LE_BOM) {
+            (Self::Utf16Le, UTF16LE_BOM.len())
+        } else if leading.starts_with(UTF8_BOM) {
+            (Self::Utf8, UTF8_BOM.len())
+        } else {
+            (Self::Utf8, 0)
         }
     }
-}
 
-fn without_bom(claim: &str) -> &str {
-    claim.strip_prefix('\u{FEFF}').unwrap_or(claim)
-}
-
-// Whether the first 4096 characters hold more CRLF pairs than lone LFs; none when any character
-// fails to decode.
-fn favors_crlf(characters: impl Iterator<Item = Option<char>>) -> Option<bool> {
-    let (mut crlf_pairs, mut lone_line_feeds) = (0_usize, 0_usize);
-    let mut is_after_carriage_return = false;
-    for (index, character) in characters.enumerate() {
-        let character = character?;
-        if index < LINE_ENDING_SAMPLE_CHARS && character == '\n' {
-            if is_after_carriage_return {
-                crlf_pairs += 1;
-            } else {
-                lone_line_feeds += 1;
-            }
-        }
-        is_after_carriage_return = character == '\r';
-    }
-    Some(crlf_pairs > lone_line_feeds)
-}
-
-// Reads into `chunk` until it is full or the file ends, returning how much it read.
-fn fill_chunk(file: &mut impl Read, chunk: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0;
-    while filled < chunk.len() {
-        match file.read(&mut chunk[filled..]) {
-            Ok(0) => break,
-            Ok(read) => filled += read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+    fn bom(self) -> &'static [u8] {
+        match self {
+            Self::Utf8 => UTF8_BOM,
+            Self::Utf16Le => UTF16LE_BOM,
         }
     }
-    Ok(filled)
-}
-
-/// The lengths a claim's spellings are built from: its UTF-8 bytes, its UTF-16 units and its LFs,
-/// each of which a CRLF file spells one unit longer.
-struct ClaimSizes {
-    utf8_bytes: u64,
-    utf16_units: u64,
-    line_feeds: u64,
 }
 
 impl ClaimSizes {
@@ -300,12 +267,6 @@ impl ClaimSizes {
     }
 }
 
-/// The claim's code units, read as the disk's are compared.
-enum ClaimUnits<'claim> {
-    Utf8(std::str::Bytes<'claim>),
-    Utf16Le(std::str::EncodeUtf16<'claim>),
-}
-
 impl Iterator for ClaimUnits<'_> {
     type Item = u16;
 
@@ -315,15 +276,6 @@ impl Iterator for ClaimUnits<'_> {
             Self::Utf16Le(units) => units.next(),
         }
     }
-}
-
-/// The disk's code units compared with the claim's as they are read, each CRLF pair taken as LF;
-/// a CR or an odd byte at a chunk's end waits for the next chunk.
-struct UnitCompare<'claim> {
-    claim: ClaimUnits<'claim>,
-    encoding: TextEncoding,
-    is_carriage_return_held: bool,
-    held_byte: Option<u8>,
 }
 
 impl<'claim> UnitCompare<'claim> {
@@ -401,6 +353,54 @@ impl<'claim> UnitCompare<'claim> {
     fn expect(&mut self, unit: u16) -> bool {
         self.claim.next() == Some(unit)
     }
+}
+
+fn push_encoded(bytes: &mut Vec<u8>, text: &str, encoding: TextEncoding) {
+    match encoding {
+        TextEncoding::Utf8 => bytes.extend_from_slice(text.as_bytes()),
+        TextEncoding::Utf16Le => {
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn without_bom(claim: &str) -> &str {
+    claim.strip_prefix('\u{FEFF}').unwrap_or(claim)
+}
+
+// Whether the first 4096 characters hold more CRLF pairs than lone LFs; none when any character
+// fails to decode.
+fn favors_crlf(characters: impl Iterator<Item = Option<char>>) -> Option<bool> {
+    let (mut crlf_pairs, mut lone_line_feeds) = (0_usize, 0_usize);
+    let mut is_after_carriage_return = false;
+    for (index, character) in characters.enumerate() {
+        let character = character?;
+        if index < LINE_ENDING_SAMPLE_CHARS && character == '\n' {
+            if is_after_carriage_return {
+                crlf_pairs += 1;
+            } else {
+                lone_line_feeds += 1;
+            }
+        }
+        is_after_carriage_return = character == '\r';
+    }
+    Some(crlf_pairs > lone_line_feeds)
+}
+
+// Reads into `chunk` until it is full or the file ends, returning how much it read.
+fn fill_chunk(file: &mut impl Read, chunk: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < chunk.len() {
+        match file.read(&mut chunk[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
 }
 
 #[cfg(test)]

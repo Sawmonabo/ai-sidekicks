@@ -215,6 +215,21 @@ pub(super) async fn measure_codex_compaction_limit(
     Ok(limit.saturating_add(catalog.fallback_buffer_tokens))
 }
 
+/// Removes the calibration folder under `data_folder` and whatever scratch a crashed run left in
+/// it; a folder that cannot be removed is logged and left, since the next daemon run tries again.
+pub(super) async fn remove_left_calibration_folder(data_folder: &Path) {
+    let folder = data_folder.join(CALIBRATION_FOLDER_NAME);
+    if let Err(error) = tokio::fs::remove_dir_all(&folder).await
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            error = &error as &(dyn std::error::Error + 'static),
+            folder = %folder.display(),
+            "the codex calibration folder a former run left could not be removed"
+        );
+    }
+}
+
 /// Runs `run` in the scratch folder `folder`, made first, and removes the folder after it, failed
 /// or not. Fails with the run's own failure, else when the folder could not be made or removed.
 async fn run_in_scratch_folder<Output>(
@@ -435,21 +450,6 @@ fn read_fallback_buffer(dump: &str, model_id: &str) -> u64 {
         .and_then(|row| row.model_messages?.token_budget)
         .filter(|budget| budget.enabled)
         .map_or(0, |budget| budget.auto_compact_fallback_buffer_tokens)
-}
-
-/// Removes the calibration folder under `data_folder` and whatever scratch a crashed run left in
-/// it; a folder that cannot be removed is logged and left, since the next daemon run tries again.
-pub(super) async fn remove_left_calibration_folder(data_folder: &Path) {
-    let folder = data_folder.join(CALIBRATION_FOLDER_NAME);
-    if let Err(error) = tokio::fs::remove_dir_all(&folder).await
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(
-            error = &error as &(dyn std::error::Error + 'static),
-            folder = %folder.display(),
-            "the codex calibration folder a former run left could not be removed"
-        );
-    }
 }
 
 #[cfg(test)]

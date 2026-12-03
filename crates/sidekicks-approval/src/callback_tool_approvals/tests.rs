@@ -56,17 +56,6 @@ const READ_TOOL: &str = "session_list";
 const SEND_TOOL: &str = "session_send";
 const START_TOOL: &str = "workflow_start";
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "a workflow start's reader answers `None` for arguments that name no workflow"
-)]
-fn named_workflow(_arguments: &Map<String, serde_json::Value>) -> Option<WorkflowDefinitionId> {
-    Some(
-        WorkflowDefinitionId::new("0190c8a0-0000-7000-8000-000000000002")
-            .expect("the text is a version 7 UUID"),
-    )
-}
-
 /// The seam under test over the fixture, with each provider's id by whether it asks before the
 /// app's own tools itself.
 struct SeamFixture {
@@ -255,26 +244,6 @@ impl SeamFixture {
             .approvals
             .execute(&format!("UPDATE sessions SET permission_level = '{level}'"));
     }
-}
-
-// The posture at the level whose wire word is `mode`, writing nowhere.
-fn posture_at(mode: &str) -> ExecutionPosture {
-    from_json(json!({
-        "mode": mode,
-        "credentialPolicyRef": CURATED_CREDENTIAL_POLICY_REF,
-        "writableRoots": [],
-    }))
-}
-
-async fn settled<T>(call: JoinHandle<T>) -> T {
-    tokio::time::timeout(SETTLE_WAIT, call)
-        .await
-        .expect("the call settles")
-        .expect("the call's task ends")
-}
-
-fn allow(basis: CallbackToolApprovalBasis) -> CallbackToolApprovalOutcome {
-    CallbackToolApprovalOutcome::Allow { basis }
 }
 
 // A call of the app's own tools is gated by the calling session's stored level, never its run's
@@ -607,4 +576,35 @@ async fn a_steps_card_settles_a_decline_apart_from_a_refusal() {
             at: past,
         }
     );
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a workflow start's reader answers `None` for arguments that name no workflow"
+)]
+fn named_workflow(_arguments: &Map<String, serde_json::Value>) -> Option<WorkflowDefinitionId> {
+    Some(
+        WorkflowDefinitionId::new("0190c8a0-0000-7000-8000-000000000002")
+            .expect("the text is a version 7 UUID"),
+    )
+}
+
+// The posture at the level whose wire word is `mode`, writing nowhere.
+fn posture_at(mode: &str) -> ExecutionPosture {
+    from_json(json!({
+        "mode": mode,
+        "credentialPolicyRef": CURATED_CREDENTIAL_POLICY_REF,
+        "writableRoots": [],
+    }))
+}
+
+async fn settled<T>(call: JoinHandle<T>) -> T {
+    tokio::time::timeout(SETTLE_WAIT, call)
+        .await
+        .expect("the call settles")
+        .expect("the call's task ends")
+}
+
+fn allow(basis: CallbackToolApprovalBasis) -> CallbackToolApprovalOutcome {
+    CallbackToolApprovalOutcome::Allow { basis }
 }

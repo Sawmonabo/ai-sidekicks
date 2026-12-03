@@ -13,12 +13,6 @@ use sidekicks_contracts::wire::text::TextError;
 /// The AAGUID an authenticator that names none sends.
 const NAMELESS_AAGUID: &str = "00000000-0000-0000-0000-000000000000";
 
-/// Fetches the AAGUID list's JSON text.
-pub trait AuthenticatorList: Clone + Send + Sync + 'static {
-    /// The list as fetched; fails when it could not be fetched in time.
-    fn fetch_list(&self) -> impl Future<Output = Result<String, AuthenticatorListError>> + Send;
-}
-
 /// Why the list could not be fetched.
 #[derive(Debug, thiserror::Error)]
 pub enum AuthenticatorListError {
@@ -48,6 +42,12 @@ enum AuthenticatorListUnread {
 #[derive(Deserialize)]
 struct AuthenticatorEntry {
     name: String,
+}
+
+/// Fetches the AAGUID list's JSON text.
+pub trait AuthenticatorList: Clone + Send + Sync + 'static {
+    /// The list as fetched; fails when it could not be fetched in time.
+    fn fetch_list(&self) -> impl Future<Output = Result<String, AuthenticatorListError>> + Send;
 }
 
 /// The provider name the list gives `aaguid`, or `None` for the all-zero AAGUID, one the list
@@ -90,9 +90,6 @@ fn find_name(
         None => Ok(None),
     }
 }
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) use worker_list::WorkerAuthenticatorList;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_list {
@@ -156,3 +153,6 @@ mod worker_list {
         }
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use worker_list::WorkerAuthenticatorList;

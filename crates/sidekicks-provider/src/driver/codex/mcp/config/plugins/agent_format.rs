@@ -32,6 +32,43 @@ const RELATIVE_PREFIX: &str = "./";
 // Headers the client owns, which Codex drops from a server's entry.
 const CLIENT_OWNED_HEADERS: [&str; 2] = ["authorization", "mcp-session-id"];
 
+// The servers' file.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AgentFormatMcpFile {
+    #[serde(rename = "$schema")]
+    schema: String,
+    mcp_servers: BTreeMap<String, Value>,
+}
+
+// One server of the servers' file. Its values may carry credentials and are never printed.
+#[derive(Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+enum AgentFormatServer {
+    #[serde(rename = "stdio")]
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        cwd: Option<String>,
+    },
+    #[serde(rename = "streamable-http")]
+    StreamableHttp {
+        url: String,
+        headers: Option<BTreeMap<String, String>>,
+    },
+    #[serde(rename = "sse")]
+    Sse {},
+}
+
+// The plugin's folder and its data folder, which a server's entry names.
+struct PluginFolders {
+    root: PathBuf,
+    data: PathBuf,
+}
+
 /// The servers of the plugin at `plugin_root`, which logs name by `plugin_key`, by name, as
 /// entries of Codex's config, where its root `plugin.json` names this format's schema; `None`
 /// where it has no such manifest and Codex reads the plugin in its own format. A server Codex
@@ -128,43 +165,6 @@ pub(super) async fn read_agent_format_servers(
         servers.retain(|_name, entry| entry.get("command").is_none());
     }
     Ok(Some(servers))
-}
-
-// The servers' file.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AgentFormatMcpFile {
-    #[serde(rename = "$schema")]
-    schema: String,
-    mcp_servers: BTreeMap<String, Value>,
-}
-
-// One server of the servers' file. Its values may carry credentials and are never printed.
-#[derive(Deserialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-enum AgentFormatServer {
-    #[serde(rename = "stdio")]
-    Stdio {
-        command: String,
-        #[serde(default)]
-        args: Vec<String>,
-        #[serde(default)]
-        env: BTreeMap<String, String>,
-        cwd: Option<String>,
-    },
-    #[serde(rename = "streamable-http")]
-    StreamableHttp {
-        url: String,
-        headers: Option<BTreeMap<String, String>>,
-    },
-    #[serde(rename = "sse")]
-    Sse {},
-}
-
-// The plugin's folder and its data folder, which a server's entry names.
-struct PluginFolders {
-    root: PathBuf,
-    data: PathBuf,
 }
 
 impl PluginFolders {

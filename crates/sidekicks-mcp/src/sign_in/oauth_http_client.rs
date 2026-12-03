@@ -87,63 +87,6 @@ pub struct OAuthHttpPools {
     private: reqwest::Client,
 }
 
-impl OAuthHttpPools {
-    /// The pools over the system's resolver, leaving the hosts of the environment's proxies
-    /// unfiltered. Fails when reqwest cannot build a pool.
-    pub fn new() -> Result<Self, reqwest::Error> {
-        let proxy_hosts: Arc<[String]> = PROXY_VARIABLES
-            .iter()
-            .filter_map(|variable| std::env::var(variable).ok())
-            .filter_map(|proxy| proxy_host(&proxy))
-            .collect();
-        let lookup: Arc<dyn Resolve> = Arc::new(SystemLookup);
-        Self::with_lookup(&lookup, &proxy_hosts)
-    }
-
-    // The pools resolving through `lookup`, with `unfiltered_hosts` left alone.
-    fn with_lookup(
-        lookup: &Arc<dyn Resolve>,
-        unfiltered_hosts: &Arc<[String]>,
-    ) -> Result<Self, reqwest::Error> {
-        let build = |reach| {
-            reqwest::Client::builder()
-                .pool_max_idle_per_host(IDLE_CONNECTIONS_PER_HOST)
-                .redirect(reqwest::redirect::Policy::none())
-                .dns_resolver(Arc::new(FilteredResolver {
-                    reach,
-                    lookup: Arc::clone(lookup),
-                    unfiltered_hosts: Arc::clone(unfiltered_hosts),
-                }))
-                .build()
-        };
-        Ok(Self {
-            public: build(ServerReach::Public)?,
-            loopback: build(ServerReach::Loopback)?,
-            private: build(ServerReach::Private)?,
-        })
-    }
-
-    /// A new client for one authorization manager of the server at `address`, judged by the
-    /// server's folded address, with an empty key slot and nonce slot.
-    pub(crate) fn server_client(&self, address: &McpServerAddress) -> ServerOAuthHttpClient {
-        let server = Url::parse(&fold_server_address(address))
-            .expect("a folded server address parses as a web address");
-        let policy = AddressPolicy::of_server(&server);
-        let http = match policy.reach {
-            ServerReach::Public => &self.public,
-            ServerReach::Loopback => &self.loopback,
-            ServerReach::Private => &self.private,
-        };
-        ServerOAuthHttpClient {
-            http: http.clone(),
-            policy,
-            dpop_key: Mutex::new(None),
-            nonce: Mutex::new(None),
-            registration: Mutex::new(RegistrationOutcome::NotSent),
-        }
-    }
-}
-
 /// One authorization manager's OAuth client for one server: the pool its address allows, the
 /// server's `DPoP` key slot and authorization-server nonce slot, and what its last registration
 /// request got.
@@ -231,6 +174,74 @@ pub(crate) enum OAuthCallError {
     #[error(transparent)]
     Send(#[from] DpopSendError),
 }
+
+impl OAuthHttpPools {
+    /// The pools over the system's resolver, leaving the hosts of the environment's proxies
+    /// unfiltered. Fails when reqwest cannot build a pool.
+    pub fn new() -> Result<Self, reqwest::Error> {
+        let proxy_hosts: Arc<[String]> = PROXY_VARIABLES
+            .iter()
+            .filter_map(|variable| std::env::var(variable).ok())
+            .filter_map(|proxy| proxy_host(&proxy))
+            .collect();
+        let lookup: Arc<dyn Resolve> = Arc::new(SystemLookup);
+        Self::with_lookup(&lookup, &proxy_hosts)
+    }
+
+    // The pools resolving through `lookup`, with `unfiltered_hosts` left alone.
+    fn with_lookup(
+        lookup: &Arc<dyn Resolve>,
+        unfiltered_hosts: &Arc<[String]>,
+    ) -> Result<Self, reqwest::Error> {
+        let build = |reach| {
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(IDLE_CONNECTIONS_PER_HOST)
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(FilteredResolver {
+                    reach,
+                    lookup: Arc::clone(lookup),
+                    unfiltered_hosts: Arc::clone(unfiltered_hosts),
+                }))
+                .build()
+        };
+        Ok(Self {
+            public: build(ServerReach::Public)?,
+            loopback: build(ServerReach::Loopback)?,
+            private: build(ServerReach::Private)?,
+        })
+    }
+
+    /// A new client for one authorization manager of the server at `address`, judged by the
+    /// server's folded address, with an empty key slot and nonce slot.
+    pub(crate) fn server_client(&self, address: &McpServerAddress) -> ServerOAuthHttpClient {
+        let server = Url::parse(&fold_server_address(address))
+            .expect("a folded server address parses as a web address");
+        let policy = AddressPolicy::of_server(&server);
+        let http = match policy.reach {
+            ServerReach::Public => &self.public,
+            ServerReach::Loopback => &self.loopback,
+            ServerReach::Private => &self.private,
+        };
+        ServerOAuthHttpClient {
+            http: http.clone(),
+            policy,
+            dpop_key: Mutex::new(None),
+            nonce: Mutex::new(None),
+            registration: Mutex::new(RegistrationOutcome::NotSent),
+        }
+    }
+}
+
+// Resolves names, keeping only the addresses a pool's reach allows; a name with none left is
+// refused, and the proxies' hosts are left alone.
+struct FilteredResolver {
+    reach: ServerReach,
+    lookup: Arc<dyn Resolve>,
+    unfiltered_hosts: Arc<[String]>,
+}
+
+// Resolves names with the operating system's resolver.
+struct SystemLookup;
 
 impl ServerOAuthHttpClient {
     /// Signs the server's token, pushed authorization and revocation requests with `dpop_key` from
@@ -453,14 +464,6 @@ fn proxy_host(proxy: &str) -> Option<String> {
     Url::parse(&proxy).ok()?.host_str().map(normalized_host)
 }
 
-// Resolves names, keeping only the addresses a pool's reach allows; a name with none left is
-// refused, and the proxies' hosts are left alone.
-struct FilteredResolver {
-    reach: ServerReach,
-    lookup: Arc<dyn Resolve>,
-    unfiltered_hosts: Arc<[String]>,
-}
-
 impl Resolve for FilteredResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let reach = self.reach;
@@ -487,9 +490,6 @@ impl Resolve for FilteredResolver {
         })
     }
 }
-
-// Resolves names with the operating system's resolver.
-struct SystemLookup;
 
 impl Resolve for SystemLookup {
     fn resolve(&self, name: Name) -> Resolving {

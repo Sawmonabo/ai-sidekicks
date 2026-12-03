@@ -6,11 +6,6 @@
 //! onto another account relaunches it the same way, on that account, in `account_move`. What an
 //! ended process leaves is in `ended_process`, and the resume that brings it back in `relaunch`.
 
-pub(crate) mod account_move;
-pub(crate) mod ended_process;
-
-mod relaunch;
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
@@ -59,6 +54,11 @@ use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::run_host::RunHost;
 use crate::run::delivery::InboundDelivery;
 use crate::run::state_entry::ProviderProcessExit;
+
+pub(crate) mod account_move;
+pub(crate) mod ended_process;
+
+mod relaunch;
 
 // Every session's crash window and the sessions the driver brings back itself.
 #[derive(Default)]
@@ -114,12 +114,6 @@ pub(crate) enum ClaudeSessionStanding {
 // person's restart, a close or the daemon's stop.
 struct ClaudeHeldStageLeft(ClaudeSlotSettled);
 
-impl Drop for ClaudeHeldStageLeft {
-    fn drop(&mut self) {
-        drop(self.0.set(()));
-    }
-}
-
 /// Every Claude Code session's restarts after an exit, and its moves to a new build.
 pub(crate) struct ClaudeSessionRestarts {
     slots: ClaudeSessionSlots,
@@ -129,6 +123,14 @@ pub(crate) struct ClaudeSessionRestarts {
     establishment: Weak<ClaudeSessionEstablishment>,
     ports: Arc<DriverPorts>,
     table: Mutex<ClaudeRestartTable>,
+}
+
+// A relaunch marked as its session's stage; dropping it takes the mark out and settles whoever
+// waits for the relaunch.
+struct ClaudeRelaunchMark<'restarts> {
+    restarts: &'restarts ClaudeSessionRestarts,
+    session_id: SessionId,
+    settled: ClaudeSlotSettled,
 }
 
 impl ClaudeSessionRestarts {
@@ -699,12 +701,10 @@ impl ClaudeSessionRestarts {
     }
 }
 
-// A relaunch marked as its session's stage; dropping it takes the mark out and settles whoever
-// waits for the relaunch.
-struct ClaudeRelaunchMark<'restarts> {
-    restarts: &'restarts ClaudeSessionRestarts,
-    session_id: SessionId,
-    settled: ClaudeSlotSettled,
+impl Drop for ClaudeHeldStageLeft {
+    fn drop(&mut self) {
+        drop(self.0.set(()));
+    }
 }
 
 impl Drop for ClaudeRelaunchMark<'_> {

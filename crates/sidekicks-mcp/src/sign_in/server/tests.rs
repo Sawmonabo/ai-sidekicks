@@ -104,10 +104,6 @@ pub(crate) async fn test_sources(drivers: Vec<Arc<dyn ProviderDriver>>) -> TestS
     }
 }
 
-fn server_name(name: &str) -> McpServerName {
-    McpServerName::new(name.to_owned()).expect("a server name")
-}
-
 /// The first provider's `user` binding of the server `docs`.
 pub(crate) fn docs_binding() -> McpServerBindingRef {
     McpServerBindingRef::User {
@@ -134,20 +130,6 @@ pub(crate) fn remote_declaration(binding: &McpServerBindingRef, url: &str) -> Mc
             tool_timeout_sec: None,
         },
     )
-}
-
-fn declaration(binding: &McpServerBindingRef, config: McpServerConfigView) -> McpServerDeclaration {
-    McpServerDeclaration {
-        binding: binding.clone(),
-        config,
-        superseded_in: Vec::new(),
-        disabled_in: Vec::new(),
-        is_read_only: false,
-        sign_in_settings: None,
-        is_switch_kept_by_daemon: true,
-        tool_defaults: McpServerToolDefaults::with_approval_mode(McpApprovalMode::Auto),
-        organization_managed: None,
-    }
 }
 
 /// A driver whose every server read declares `declarations`.
@@ -185,10 +167,6 @@ pub(crate) fn entry_reading(address: McpServerAddressReading) -> McpSignInEntryR
         callback: None,
         owner_client_secret: None,
     }
-}
-
-fn declared(address: &str) -> McpServerAddressReading {
-    McpServerAddressReading::Declared(McpServerAddress::new(address).expect("a server address"))
 }
 
 // The address read the driver receives and the target both carry the `Every project` rows
@@ -261,4 +239,26 @@ async fn a_target_read_carries_its_bindings_environment_rows(
     assert_eq!(address_read.project_rows, expected_project_rows);
     assert_eq!(read.target.every_project_rows, every_project_rows);
     assert_eq!(read.target.project_rows, expected_project_rows);
+}
+
+fn declared(address: &str) -> McpServerAddressReading {
+    McpServerAddressReading::Declared(McpServerAddress::new(address).expect("a server address"))
+}
+
+fn declaration(binding: &McpServerBindingRef, config: McpServerConfigView) -> McpServerDeclaration {
+    McpServerDeclaration {
+        binding: binding.clone(),
+        config,
+        superseded_in: Vec::new(),
+        disabled_in: Vec::new(),
+        is_read_only: false,
+        sign_in_settings: None,
+        is_switch_kept_by_daemon: true,
+        tool_defaults: McpServerToolDefaults::with_approval_mode(McpApprovalMode::Auto),
+        organization_managed: None,
+    }
+}
+
+fn server_name(name: &str) -> McpServerName {
+    McpServerName::new(name.to_owned()).expect("a server name")
 }

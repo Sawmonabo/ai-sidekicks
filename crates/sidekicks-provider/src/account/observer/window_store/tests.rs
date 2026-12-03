@@ -27,6 +27,18 @@ pub(crate) struct Reading {
     pub(crate) windows: Vec<ProviderQuotaWindow>,
 }
 
+/// One stored window as [`rows`] answers it: its limit, length and label, then its share used,
+/// reset, read time and source.
+pub(crate) type StoredRow = (
+    String,
+    Option<i64>,
+    Option<String>,
+    f64,
+    Option<String>,
+    String,
+    String,
+);
+
 /// A database holding the account [`ACCOUNT`], whose windows the readings fill.
 pub(crate) fn log_with_account() -> SessionTestLog {
     let log = SessionTestLog::new(schema_parts());
@@ -109,18 +121,6 @@ fn rebuild(log: &SessionTestLog, envelopes: &[UnsequencedEventEnvelope]) {
     }
     run_write_statements(&log.writer, &statements);
 }
-
-/// One stored window as [`rows`] answers it: its limit, length and label, then its share used,
-/// reset, read time and source.
-pub(crate) type StoredRow = (
-    String,
-    Option<i64>,
-    Option<String>,
-    f64,
-    Option<String>,
-    String,
-    String,
-);
 
 /// Every stored window, by its limit and length.
 pub(crate) fn rows(log: &SessionTestLog) -> Vec<StoredRow> {

@@ -99,45 +99,6 @@ pub(crate) struct CodexUnechoedSteers {
     pub(crate) next_place: usize,
 }
 
-impl CodexUnechoedSteers {
-    /// Registers `message_id` at the turn's next place.
-    pub(crate) fn register(&mut self, message_id: QueueItemId) {
-        self.steers.push((self.next_place, message_id));
-        self.next_place += 1;
-    }
-
-    /// Takes back `message_id`, which Codex did not take: it holds no prompt, so every later
-    /// steer moves down one place.
-    pub(crate) fn withdraw(&mut self, message_id: QueueItemId) {
-        let Some(at) = self.steers.iter().position(|(_, held)| *held == message_id) else {
-            return;
-        };
-        let (place, _) = self.steers.remove(at);
-        for (later, _) in &mut self.steers {
-            if *later > place {
-                *later -= 1;
-            }
-        }
-        self.next_place -= 1;
-    }
-
-    /// Takes `message_id` out once Codex echoed it, the rest keeping their places; `false` when
-    /// it is not held.
-    pub(crate) fn take_echoed(&mut self, message_id: QueueItemId) -> bool {
-        let held = self.steers.len();
-        self.steers.retain(|(_, unechoed)| *unechoed != message_id);
-        self.steers.len() < held
-    }
-
-    /// The unechoed steers' messages, in send order.
-    pub(crate) fn message_ids(&self) -> Vec<QueueItemId> {
-        self.steers
-            .iter()
-            .map(|(_, message_id)| *message_id)
-            .collect()
-    }
-}
-
 /// Everything the driver keeps for one live Codex session. The session's task holds it and every
 /// change to it is made there, in the order the session's frames and calls arrive.
 pub(crate) struct CodexSessionRecord {
@@ -280,6 +241,17 @@ pub(crate) struct CodexEstablishedConversation {
     pub(crate) on_mcp_server_status: Option<McpServerStatusProducer>,
     /// The established spawn's hold on the daemon's tool servers.
     pub(crate) daemon_tool_servers: Option<CodexDaemonToolServers>,
+}
+
+/// A continue that waits on a pause's interrupt: its resume's params, and the reply its resume
+/// waits on, answered `Ok` once the continue's turn started and with a refusal when the pause's
+/// turn ended with no turn to start, so the queue admits the messages only once they were sent.
+pub(crate) struct CodexWaitingContinue {
+    /// The continue.
+    pub(crate) params: ResumeRunParams,
+    /// Answered when the continue's place resolves; dropped with the record, which its resume
+    /// reads as the conversation let go.
+    pub(crate) started: oneshot::Sender<Result<(), DriverError>>,
 }
 
 /// The interrupted turns a session can keep were all taken, so one more interrupt is refused.
@@ -467,6 +439,45 @@ impl CodexSessionRecord {
     }
 }
 
+impl CodexUnechoedSteers {
+    /// Registers `message_id` at the turn's next place.
+    pub(crate) fn register(&mut self, message_id: QueueItemId) {
+        self.steers.push((self.next_place, message_id));
+        self.next_place += 1;
+    }
+
+    /// Takes back `message_id`, which Codex did not take: it holds no prompt, so every later
+    /// steer moves down one place.
+    pub(crate) fn withdraw(&mut self, message_id: QueueItemId) {
+        let Some(at) = self.steers.iter().position(|(_, held)| *held == message_id) else {
+            return;
+        };
+        let (place, _) = self.steers.remove(at);
+        for (later, _) in &mut self.steers {
+            if *later > place {
+                *later -= 1;
+            }
+        }
+        self.next_place -= 1;
+    }
+
+    /// Takes `message_id` out once Codex echoed it, the rest keeping their places; `false` when
+    /// it is not held.
+    pub(crate) fn take_echoed(&mut self, message_id: QueueItemId) -> bool {
+        let held = self.steers.len();
+        self.steers.retain(|(_, unechoed)| *unechoed != message_id);
+        self.steers.len() < held
+    }
+
+    /// The unechoed steers' messages, in send order.
+    pub(crate) fn message_ids(&self) -> Vec<QueueItemId> {
+        self.steers
+            .iter()
+            .map(|(_, message_id)| *message_id)
+            .collect()
+    }
+}
+
 impl Drop for CodexSessionRecord {
     // A record let go, or dropped with its task, takes its leg with it.
     fn drop(&mut self) {
@@ -479,15 +490,4 @@ fn find_run(turns: &[(String, RunId)], turn_id: &str) -> Option<RunId> {
         .iter()
         .find(|(kept, _)| kept == turn_id)
         .map(|(_, run_id)| *run_id)
-}
-
-/// A continue that waits on a pause's interrupt: its resume's params, and the reply its resume
-/// waits on, answered `Ok` once the continue's turn started and with a refusal when the pause's
-/// turn ended with no turn to start, so the queue admits the messages only once they were sent.
-pub(crate) struct CodexWaitingContinue {
-    /// The continue.
-    pub(crate) params: ResumeRunParams,
-    /// Answered when the continue's place resolves; dropped with the record, which its resume
-    /// reads as the conversation let go.
-    pub(crate) started: oneshot::Sender<Result<(), DriverError>>,
 }

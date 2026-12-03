@@ -9,6 +9,16 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(super) struct LoopPasses(BTreeMap<usize, u64>);
 
+/// What a step or round descends from.
+#[derive(Clone, Default)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
+pub(super) struct StepLineage {
+    /// The wins, by index, that overtook it or a step it descends from.
+    pub(super) overtaken_by: BTreeSet<usize>,
+    /// The pass of each loop it belongs to.
+    pub(super) passes: LoopPasses,
+}
+
 impl LoopPasses {
     /// Whether the two are on the same pass of every loop both belong to.
     #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
@@ -32,16 +42,6 @@ impl LoopPasses {
     pub(super) fn leave(&mut self, loop_place: usize) {
         self.0.remove(&loop_place);
     }
-}
-
-/// What a step or round descends from.
-#[derive(Clone, Default)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
-pub(super) struct StepLineage {
-    /// The wins, by index, that overtook it or a step it descends from.
-    pub(super) overtaken_by: BTreeSet<usize>,
-    /// The pass of each loop it belongs to.
-    pub(super) passes: LoopPasses,
 }
 
 impl StepLineage {

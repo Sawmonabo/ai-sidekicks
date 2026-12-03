@@ -47,37 +47,6 @@ struct Fixture {
     _data_folder: TempDir,
 }
 
-async fn fixture(drivers: Vec<MockProviderDriver>) -> Fixture {
-    let database = TestDatabase::new(schema_parts());
-    let data_folder = tempfile::tempdir().expect("the test makes a data folder");
-    let (accounts, _writer) = open_test_registry(&database, data_folder.path()).await;
-    let session_id = test_session_id();
-    insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
-    let drivers = drivers
-        .into_iter()
-        .map(|mut driver| {
-            driver.expect_request_pricer().returning(|| None);
-            Arc::new(driver) as Arc<dyn ProviderDriver>
-        })
-        .collect();
-    let sources = DriverMethodSources {
-        pool: Arc::new(DatabaseReadPool::new(
-            database.path(),
-            DRIVER_METHODS_STATEMENT_CAPACITY,
-        )),
-        providers: Arc::new(registry_of_first_providers(drivers)),
-        read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
-        price_list: Arc::new(PortRegistration::new("price list")),
-        accounts: Arc::new(accounts),
-    };
-    Fixture {
-        database,
-        sources,
-        session_id,
-        _data_folder: data_folder,
-    }
-}
-
 #[tokio::test]
 async fn only_the_sessions_own_provider_reads_its_account_and_model() {
     let reads: Arc<Mutex<Vec<(usize, ListModelsParams)>>> = Arc::default();
@@ -237,6 +206,37 @@ async fn every_binding_is_admitted_before_any_command_list_is_read() {
         panic!("the second binding is refused, got {listed:?}");
     };
     assert_eq!(refusal.code, RefusalCode::ProviderCapabilityUnsupported);
+}
+
+async fn fixture(drivers: Vec<MockProviderDriver>) -> Fixture {
+    let database = TestDatabase::new(schema_parts());
+    let data_folder = tempfile::tempdir().expect("the test makes a data folder");
+    let (accounts, _writer) = open_test_registry(&database, data_folder.path()).await;
+    let session_id = test_session_id();
+    insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
+    let drivers = drivers
+        .into_iter()
+        .map(|mut driver| {
+            driver.expect_request_pricer().returning(|| None);
+            Arc::new(driver) as Arc<dyn ProviderDriver>
+        })
+        .collect();
+    let sources = DriverMethodSources {
+        pool: Arc::new(DatabaseReadPool::new(
+            database.path(),
+            DRIVER_METHODS_STATEMENT_CAPACITY,
+        )),
+        providers: Arc::new(registry_of_first_providers(drivers)),
+        read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
+        price_list: Arc::new(PortRegistration::new("price list")),
+        accounts: Arc::new(accounts),
+    };
+    Fixture {
+        database,
+        sources,
+        session_id,
+        _data_folder: data_folder,
+    }
 }
 
 // Writes a live run of `agent_id`, queued for it, bound to the table's provider at `index`.

@@ -192,40 +192,6 @@ impl Fixture {
     }
 }
 
-fn listener() -> (
-    WorkingTreeChangeListener,
-    mpsc::UnboundedReceiver<WorkingTreeChange>,
-) {
-    let (sender, changes) = mpsc::unbounded_channel();
-    let listener: WorkingTreeChangeListener = Arc::new(move |change| {
-        sender.send(change).expect("the test reads every change");
-    });
-    (listener, changes)
-}
-
-async fn next_change(
-    changes: &mut mpsc::UnboundedReceiver<WorkingTreeChange>,
-) -> WorkingTreeChange {
-    timeout(WAIT, changes.recv())
-        .await
-        .unwrap_or_else(|_elapsed| panic!("waited {WAIT:?} for a change that never came"))
-        .expect("the listener is held")
-}
-
-async fn assert_quiet(changes: &mut mpsc::UnboundedReceiver<WorkingTreeChange>) {
-    assert!(
-        timeout(QUIET, changes.recv()).await.is_err(),
-        "no change is sent"
-    );
-}
-
-fn written(paths: impl IntoIterator<Item = PathBuf>) -> Event {
-    paths.into_iter().fold(
-        Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))),
-        Event::add_path,
-    )
-}
-
 // Kills a watch per hold, and a release that ignores the count or never ends the watch.
 #[tokio::test]
 async fn holds_on_one_folder_share_one_watch_until_the_last_release() {
@@ -305,22 +271,6 @@ async fn a_burst_raises_once_and_an_ignored_write_raises_nothing() {
     assert_quiet(&mut changes).await;
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "it stands in for the machine's ceiling read, which can fail"
-)]
-fn ceiling_of_six() -> io::Result<Option<u64>> {
-    Ok(Some(6))
-}
-
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "it stands in for the machine's ceiling read, which can fail"
-)]
-fn ceiling_of_five() -> io::Result<Option<u64>> {
-    Ok(Some(5))
-}
-
 // The tree keeps two folders, its root and `src`, and its git folder four more, itself, `refs`,
 // `refs/heads` and `refs/tags`: six. Kills the count ignored or compared with `>=`, the ref folders
 // left out of it, a first tick that raises, and a reading that leaves the modified time out.
@@ -367,4 +317,54 @@ async fn a_folder_past_the_watch_limit_is_checked_on_the_slow_tick(
         next_change(&mut changes).await.mode,
         WorkingTreeChangeMode::SlowTick
     );
+}
+
+fn listener() -> (
+    WorkingTreeChangeListener,
+    mpsc::UnboundedReceiver<WorkingTreeChange>,
+) {
+    let (sender, changes) = mpsc::unbounded_channel();
+    let listener: WorkingTreeChangeListener = Arc::new(move |change| {
+        sender.send(change).expect("the test reads every change");
+    });
+    (listener, changes)
+}
+
+async fn next_change(
+    changes: &mut mpsc::UnboundedReceiver<WorkingTreeChange>,
+) -> WorkingTreeChange {
+    timeout(WAIT, changes.recv())
+        .await
+        .unwrap_or_else(|_elapsed| panic!("waited {WAIT:?} for a change that never came"))
+        .expect("the listener is held")
+}
+
+async fn assert_quiet(changes: &mut mpsc::UnboundedReceiver<WorkingTreeChange>) {
+    assert!(
+        timeout(QUIET, changes.recv()).await.is_err(),
+        "no change is sent"
+    );
+}
+
+fn written(paths: impl IntoIterator<Item = PathBuf>) -> Event {
+    paths.into_iter().fold(
+        Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))),
+        Event::add_path,
+    )
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "it stands in for the machine's ceiling read, which can fail"
+)]
+fn ceiling_of_six() -> io::Result<Option<u64>> {
+    Ok(Some(6))
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "it stands in for the machine's ceiling read, which can fail"
+)]
+fn ceiling_of_five() -> io::Result<Option<u64>> {
+    Ok(Some(5))
 }

@@ -29,15 +29,6 @@ use crate::delivery::HeldLeadContinuation;
 use crate::error::QueueError;
 use crate::provider_session::held_run_continue::ContinuedWords;
 
-impl HeldLeadContinuation for Weak<RunQueue> {
-    // The helper's continue is an answer's: a failed one moves it back to `paused`.
-    fn continue_held_lead(&self, session_id: SessionId, helper_run_id: RunId) {
-        if let Some(queue) = self.upgrade() {
-            queue.continue_after_answer(session_id, helper_run_id, RunStateEntry::Paused);
-        }
-    }
-}
-
 // The lead a person's continue moved to `running` that a failed continue was to carry: read before
 // the resume, `None` with none, or unread where that read failed.
 enum HeldLead {
@@ -256,6 +247,15 @@ impl RunQueue {
                 );
                 false
             }
+        }
+    }
+}
+
+impl HeldLeadContinuation for Weak<RunQueue> {
+    // The helper's continue is an answer's: a failed one moves it back to `paused`.
+    fn continue_held_lead(&self, session_id: SessionId, helper_run_id: RunId) {
+        if let Some(queue) = self.upgrade() {
+            queue.continue_after_answer(session_id, helper_run_id, RunStateEntry::Paused);
         }
     }
 }
