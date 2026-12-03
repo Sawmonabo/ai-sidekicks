@@ -12,6 +12,7 @@ import { isRefusal } from "#renderer/lib/refusal/contract.js";
 import { windowTripwires } from "#renderer/lib/tripwires/registry.js";
 import { ReadFailurePersistenceAdapter } from "#test/helpers/read-failure-persistence-adapter.js";
 import { MemoryPersistenceAdapter } from "./memory-adapter.js";
+import { PERSISTENCE_REFUSAL_ORIGIN } from "./refusals.js";
 import { UiStateStore } from "./ui-state-store.js";
 
 // Tripwires throw in development; here they are recorded, because these cases assert the
@@ -25,81 +26,60 @@ afterEach(() => {
   windowTripwires.reset();
 });
 
-describe("the write chokepoint refuses what the durable store may not hold", () => {
-  it("refuses prose inside an ADMITTED class, so the class is not the only guard", async () => {
-    const store = new UiStateStore({
-      adapter: new MemoryPersistenceAdapter(),
-      clock: new ManualClock(1_000),
-    });
-
-    const result = await store.write("session-1", "selection", "selection", {
-      note: "Rerun the migration against staging and tell me what the row counts look like.",
-    });
-
-    expect(result.outcome).toBe("refused");
-    if (result.outcome === "refused") {
-      expect(result.refusal.code).toBe("value-not-identifier-shaped");
-    }
-    expect(windowTripwires.firingCount("persistence-value-class")).toBe(1);
-    await store.close();
+it("refuses and redacts authored content at the durable write boundary", async () => {
+  const store = new UiStateStore({
+    adapter: new MemoryPersistenceAdapter(),
+    clock: new ManualClock(1_000),
   });
+  const partition = "session-1";
+  const key = "Rerun the migration and tell me what the row counts look like";
+  const path = "/Users/someone/repos/service/notes.md";
+  const prose = "note to self: fix this later";
 
-  it("refuses a key built from prose, writes nothing, and fires the tripwire", async () => {
-    // Nothing in the value is wrong, so a chokepoint validating only the value would have
-    // written the sentence.
-    const store = new UiStateStore({
-      adapter: new MemoryPersistenceAdapter(),
-      clock: new ManualClock(1_000),
-    });
-    const proseKey = "Rerun the migration and tell me what the row counts look like";
-
-    const result = await store.write("session-1", proseKey, "expansion", ["run-01"]);
-
+  for (const [badPartition, badKey, word, rejected] of [
+    [partition, key, "record key", key],
+    [path, "expansion", "record partition", path],
+  ] as const) {
+    const result = await store.write(badPartition, badKey, "expansion", ["run-01"]);
     expect(result.outcome).toBe("refused");
     if (result.outcome === "refused") {
-      expect(result.refusal.code).toBe("address-not-identifier-shaped");
       expect(isRefusal(result.refusal)).toBe(true);
+      expect(result.refusal).toMatchObject({
+        origin: PERSISTENCE_REFUSAL_ORIGIN,
+        code: "address-not-identifier-shaped",
+      });
+      expect(result.refusal.detail).toContain(word);
+      expect(result.refusal.detail).toContain(String(rejected.length));
+      expect(result.refusal.detail).not.toContain(rejected);
     }
-    expect(windowTripwires.firingCount("persistence-value-class")).toBe(1);
-    // The site a tripwire reports must not carry the prose the store refused.
-    expect(windowTripwires.reports().at(-1)?.site).not.toContain(proseKey);
+    expect(windowTripwires.reports().at(-1)?.site).not.toContain(rejected);
+  }
 
-    expect(await store.read("session-1", proseKey)).toBeUndefined();
-    expect(await store.readPartition("session-1")).toStrictEqual([]);
-    const health = await store.health();
-    expect(health.refusalCounts["address-not-identifier-shaped"]).toBe(1);
-    await store.close();
+  expect(await store.write(partition, "selection", "selection", { note: prose })).toMatchObject({
+    outcome: "refused",
+    refusal: { code: "value-not-identifier-shaped" },
   });
-
-  it("refuses a path-shaped partition, which the value grammar would have admitted", async () => {
-    const store = new UiStateStore({
-      adapter: new MemoryPersistenceAdapter(),
-      clock: new ManualClock(1_000),
-    });
-    const path = "/Users/someone/repos/service/notes.md";
-
-    const result = await store.write(path, "expansion", "expansion", ["run-01"]);
-
-    expect(result.outcome).toBe("refused");
-    if (result.outcome === "refused") {
-      expect(result.refusal.code).toBe("address-not-identifier-shaped");
-    }
-    expect(await store.readPartition(path)).toStrictEqual([]);
-    await store.close();
+  expect(await store.write(partition, "scroll", "scroll-position", { [prose]: 12 })).toMatchObject({
+    outcome: "refused",
+    refusal: { code: "value-not-identifier-shaped" },
   });
+  expect(windowTripwires.firingCount("persistence-value-class")).toBe(4);
+  expect(JSON.stringify(windowTripwires.reports())).not.toContain(prose);
+  expect(await store.readPartition(partition)).toStrictEqual([]);
+  expect(await store.readPartition(path)).toStrictEqual([]);
+  expect((await store.health()).refusalCounts["address-not-identifier-shaped"]).toBe(2);
 
-  it("refuses prose smuggled through an object KEY", async () => {
-    const store = new UiStateStore({ adapter: new MemoryPersistenceAdapter() });
-
-    const result = await store.write("session-1", "scroll", "scroll-position", {
-      "note to self: fix this later": 12,
-    });
-
-    expect(result.outcome).toBe("refused");
-    if (result.outcome === "refused") {
-      expect(result.refusal.code).toBe("value-not-identifier-shaped");
-    }
+  expect(await store.write(partition, "expansion", "expansion", ["run-01"])).toEqual({
+    outcome: "written",
   });
+  expect(await store.write(partition, "selection", "selection", { note: "run-01" })).toEqual({
+    outcome: "written",
+  });
+  expect(await store.write(partition, "scroll", "scroll-position", { "run-01": 12 })).toEqual({
+    outcome: "written",
+  });
+  expect(await store.readPartition(partition)).toHaveLength(3);
+  await store.close();
 });
 
 describe("a read that failed is not a record that was never written", () => {

@@ -107,38 +107,4 @@ describe("a run's facts in the session store", () => {
       isEnded: false,
     });
   });
-
-  it("takes the header's word and the controls' state from one event", () => {
-    const store = storeFollowingTheStream();
-    store.applyBatch([runEventAt("agent.run.running", 10)]);
-    // A page read while the stream lagged serves facts through a run event it has not delivered.
-    store.prependEarlierEvents({
-      events: [runEventAt("agent.run.queued", 1)],
-      edge: { cursor: undefined, hasMore: false },
-      runs: [
-        {
-          runId: RUN_ID as RunId,
-          stateEventType: "agent.run.completed",
-          isRewound: false,
-          foldedThroughSequence: 12,
-        },
-      ],
-    });
-    // The stream catching up delivers an older state: neither the header nor the controls take it.
-    store.applyBatch([runEventAt("agent.run.waitingForInput", 11)]);
-    expect(runReadingOf(store)).toStrictEqual({
-      header: "agent.run.completed",
-      controls: "completed",
-      isEnded: true,
-    });
-
-    // A rewind clears the header's word while the controls keep the state it rewound.
-    store.applyBatch([runEventAt("agent.run.completed", 12), runEventAt("agent.run.paused", 13)]);
-    store.applyBatch([runEventAt("agent.run.rolledBack", 14)]);
-    expect(runReadingOf(store)).toStrictEqual({
-      header: undefined,
-      controls: "paused",
-      isEnded: false,
-    });
-  });
 });

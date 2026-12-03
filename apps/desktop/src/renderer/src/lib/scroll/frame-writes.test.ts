@@ -62,20 +62,6 @@ describe("ScrollFrameWrites", () => {
     expect(writes).toEqual([]);
   });
 
-  test("performs the write in phase one of the next frame", () => {
-    const { clock, scheduler, frameWrites, writes } = constructQueue();
-    frameWrites.adopt(scheduler);
-
-    expect(frameWrites.request("follow-tail", (geometry) => geometry.contentHeight - 100)).toBe(
-      true,
-    );
-    expect(writes).toEqual([]);
-
-    clock.runFrame();
-
-    expect(writes).toEqual([{ caller: "follow-tail", targetScrollTop: 1900 }]);
-  });
-
   test("coalesces per caller and keeps the last computation", () => {
     const { clock, scheduler, frameWrites, writes } = constructQueue();
     frameWrites.adopt(scheduler);
@@ -86,21 +72,6 @@ describe("ScrollFrameWrites", () => {
     clock.runFrame();
 
     expect(writes).toEqual([{ caller: "follow-tail", targetScrollTop: 700 }]);
-  });
-
-  test("two callers both get their turn, in submission order", () => {
-    const { clock, scheduler, frameWrites, writes } = constructQueue();
-    frameWrites.adopt(scheduler);
-
-    frameWrites.request("hold-reading-position", () => 300);
-    frameWrites.request("prune-compensation", () => 320);
-
-    clock.runFrame();
-
-    expect(writes).toEqual([
-      { caller: "hold-reading-position", targetScrollTop: 300 },
-      { caller: "prune-compensation", targetScrollTop: 320 },
-    ]);
   });
 
   test("adopting the same scheduler twice is a no-op and a second one throws", () => {

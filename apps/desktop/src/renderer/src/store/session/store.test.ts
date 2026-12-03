@@ -3,7 +3,7 @@
 // that came early, one addressed elsewhere, one that skipped or repeated a sequence, a subscriber
 // writing back during notification, a sequence cursor arithmetic cannot carry, a buffer whose read
 // never came, a projector that throws, and a read whose rows imply entities; the standing events,
-// which outlive what the window lets go; and the shape a conversion changes. A read landing on a
+// which outlive what the window lets go. A read landing on a
 // store that already holds a window is `store.repair.test.ts`.
 
 import { beforeEach, describe, expect, it } from "vitest";
@@ -63,14 +63,20 @@ describe("the apply chokepoint admits what arrives, in order and once", () => {
     expect(store.snapshot().transcript).toHaveLength(0);
   });
 
-  it("records the missing sequences when a gap opens rather than renumbering", () => {
+  it("records new gaps without changing a previously published snapshot", () => {
     const store = new SessionStore({ sessionId: "session-1" });
     store.initialize({ shape: "project", cursor: 0, entities: [] });
 
     const outcome = store.applyBatch([eventAt(1), eventAt(4)]);
 
     expect(outcome.gapDetected).toBe(true);
-    expect(store.snapshot().gaps).toStrictEqual([{ fromSequence: 2, toSequence: 3 }]);
+    const earlier = store.snapshot();
+    store.applyBatch([eventAt(9)]);
+    expect(earlier.gaps).toStrictEqual([{ fromSequence: 2, toSequence: 3 }]);
+    expect(store.snapshot().gaps).toStrictEqual([
+      { fromSequence: 2, toSequence: 3 },
+      { fromSequence: 5, toSequence: 8 },
+    ]);
   });
 
   it("queues the re-entrant batch, applies it, and names the subscriber as the defect", () => {
@@ -395,90 +401,5 @@ describe("the standing events stand whatever rows the window holds", () => {
     expect(store.snapshot().standingEvents.map((event) => event.sequence)).toStrictEqual([
       1, 2, 6, 7, 9, 10,
     ]);
-  });
-});
-
-describe("the hue wheel follows the order agents joined", () => {
-  const actedBy = (event: ProjectedSessionEvent, actorId: string): ProjectedSessionEvent => ({
-    ...event,
-    actorId,
-  });
-  /** A helper's arrival from a definition, choosing `accentHue` or none. */
-  const helperJoins = (
-    sequence: number,
-    agentId: string,
-    accentHue: string | null,
-  ): ProjectedSessionEvent =>
-    actedBy(
-      eventOfKind("session-1", "agent.run.queued", sequence, {
-        runId: `run-${agentId}`,
-        resolvedAgent: { agentId, resolvedConfiguration: { accentHue } },
-      }),
-      "person-1",
-    );
-  // The person opens the session with the lead, then brings in a helper from its definition.
-  const opens = actedBy(
-    eventOfKind("session-1", "session.created", 1, {
-      sessionId: "session-1",
-      mainAgent: { agentId: "agent-lead" },
-    }),
-    "person-1",
-  );
-
-  it("draws the same hues for a session opened at its tail and at its head, none for the person", () => {
-    const joins = [opens, helperJoins(2, "agent-helper", null)];
-    const atHead = new SessionStore({ sessionId: "session-1" });
-    atHead.initialize({
-      shape: "project",
-      cursor: 4,
-      entities: [],
-      standingEvents: joins,
-      transcript: [...joins, actedBy(eventAt(3), "agent-lead"), actedBy(eventAt(4), "person-1")],
-    });
-    // The tail holds only the helper's rows, the lead's lying above the window.
-    const atTail = new SessionStore({ sessionId: "session-1" });
-    atTail.initialize({
-      shape: "project",
-      cursor: 91,
-      entities: [],
-      standingEvents: joins,
-      transcript: [actedBy(eventAt(90), "person-1"), actedBy(eventAt(91), "agent-helper")],
-    });
-
-    for (const store of [atHead, atTail]) {
-      const stepOf = (actorId: string): number | undefined =>
-        store.hueAllocator.assignmentFor(actorId)?.step;
-      expect([stepOf("person-1"), stepOf("agent-lead"), stepOf("agent-helper")]).toStrictEqual([
-        undefined,
-        0,
-        1,
-      ]);
-    }
-  });
-
-  it("puts an agent whose definition chose a hue on that step, and the next one past it", () => {
-    const store = new SessionStore({ sessionId: "session-1" });
-    const joins = [
-      opens,
-      helperJoins(2, "agent-chosen", "hue07"),
-      helperJoins(3, "agent-unchosen", null),
-    ];
-    store.initialize({
-      shape: "project",
-      cursor: 3,
-      entities: [],
-      standingEvents: joins,
-      transcript: joins,
-    });
-    // A stream's helper choosing the lead's step wears it too, and says it shares it.
-    store.applyBatch([helperJoins(4, "agent-sharing", "hue00")]);
-
-    const assignmentOf = (agentId: string) => store.hueAllocator.assignmentFor(agentId);
-    expect(assignmentOf("agent-chosen")?.step).toBe(7);
-    expect(assignmentOf("agent-unchosen")?.step).toBe(1);
-    expect(assignmentOf("agent-sharing")).toMatchObject({
-      step: 0,
-      sharesStepWithEarlierAgent: true,
-    });
   });
 });

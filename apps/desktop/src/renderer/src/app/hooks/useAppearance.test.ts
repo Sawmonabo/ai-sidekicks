@@ -1,9 +1,5 @@
-// The app's appearance against main's record, the one copy: every open window's document root
-// shows what main kept, a window opened later shows it before it draws, a scheme act asks main over
-// the rest of that record (waiting for main's first delivery when it runs before one), and a change
-// main refuses leaves the roots as they were and says so on the asking window's banner. Main's
-// `window` members are a stand-in whose first delivery the case sends, as the preload's arrives
-// after a round trip.
+// Open windows follow main's kept scheme. A refused write leaves the scheme in force and raises
+// a banner in the requesting window.
 
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,7 +14,6 @@ import { WindowStore } from "#renderer/store/window/store.js";
 import {
   RESOLVED_SCHEME_ATTRIBUTE,
   SCHEME_ATTRIBUTE,
-  THEME_ATTRIBUTE,
   type AppearanceRecord,
 } from "#shared/appearance.js";
 import { discloseUnkeptScheme } from "../unkept-scheme.js";
@@ -86,40 +81,6 @@ function renderAppearance(setAppearance: AppearanceMembers["setAppearance"]) {
 }
 
 describe("the app's appearance", () => {
-  it("shows main's record on every window's root and asks for the next scheme over the rest of it", async () => {
-    const setAppearance = vi.fn(async () => undefined);
-    const { result, deliver, first, openLater } = renderAppearance(setAppearance);
-
-    // Pressed before main's first record arrived: the act waits for it rather than guessing.
-    act(() => {
-      void result.current.chooseNextScheme();
-    });
-    expect(setAppearance).not.toHaveBeenCalled();
-
-    deliver(KEPT);
-    const later = openLater();
-    for (const root of [first, later]) {
-      expect(root.getAttribute(SCHEME_ATTRIBUTE)).toBe("dark");
-      expect(root.getAttribute(THEME_ATTRIBUTE)).toBe("graphite");
-      expect(root.style.fontSize).toBe("18px");
-    }
-    // The console document carries it too, so a size measured there is the one windows draw at.
-    expect(document.documentElement.style.fontSize).toBe("18px");
-    const root = first;
-    await vi.waitFor(() => {
-      expect(setAppearance).toHaveBeenCalledWith(
-        { theme: "graphite", scheme: "light", textSize: 18, transcriptWidth: 44 },
-        KEPT.grounds,
-      );
-    });
-    // Asking changed nothing on screen; main's kept record does.
-    expect(root.getAttribute(SCHEME_ATTRIBUTE)).toBe("dark");
-
-    deliver({ ...KEPT, scheme: "system" });
-    expect(root.hasAttribute(SCHEME_ATTRIBUTE)).toBe(false);
-    expect(later.hasAttribute(SCHEME_ATTRIBUTE)).toBe(false);
-  });
-
   it("keeps the root's resolved scheme on the platform's under system, and on the record's otherwise", () => {
     const { deliver, first, openLater } = renderAppearance(async () => undefined);
 

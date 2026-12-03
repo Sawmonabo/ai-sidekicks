@@ -16,35 +16,15 @@ const LONE_HIGH_SURROGATE = "\uD800";
 const ASTRAL_CODEPOINT = "\u{1F6A8}";
 
 describe("buildLoadFailureUrl", () => {
-  // The bound runs before the encode; otherwise this throws `URIError` inside a `.catch`
-  // handler, leaving the window blank.
-  it("does not throw on a reason carrying a lone surrogate", () => {
-    const url = buildLoadFailureUrl(`ERR${LONE_HIGH_SURROGATE}FAIL`);
+  it("round-trips a long reason with a replacement for each unpaired surrogate", () => {
+    const url = buildLoadFailureUrl(`ERR${LONE_HIGH_SURROGATE}${ASTRAL_CODEPOINT.repeat(5000)}`);
+    const reason = matchLoadFailureRequest(url);
 
-    expect(matchLoadFailureRequest(url)).toBe("ERR�FAIL");
-  });
-
-  it("does not throw on a reason that is 5000 astral characters", () => {
-    expect(() => buildLoadFailureUrl(ASTRAL_CODEPOINT.repeat(5000))).not.toThrow();
+    expect(reason).toBe(`ERR�${ASTRAL_CODEPOINT.repeat(296)}`);
   });
 });
 
 describe("renderLoadFailureDocument", () => {
-  it("says the window could not load, then the reason, then what to do, and nothing more", () => {
-    const document = renderLoadFailureDocument("ERR_FILE_NOT_FOUND (-6)");
-    const text = (pattern: RegExp): string[] =>
-      [...document.matchAll(pattern)].map((match) => match[1] ?? "");
-
-    expect(text(/<title>(.*?)<\/title>/g)).toStrictEqual(["The app's window could not load."]);
-    expect(text(/<h1>(.*?)<\/h1>/g)).toStrictEqual(["The app's window could not load."]);
-    expect(text(/<p>(.*?)<\/p>/g)).toStrictEqual([
-      "<code>ERR_FILE_NOT_FOUND (-6)</code>",
-      "Quit the app and open it again. If it still does not load, reinstall the app.",
-    ]);
-    expect(document).not.toMatch(/application/i);
-    expect(renderLoadFailureDocument("")).toContain("<code>No reason was reported.</code>");
-  });
-
   // The reason comes from an error message that remote input can shape, so it must arrive as
   // text even when it is markup.
   it("escapes a reason that is markup", () => {

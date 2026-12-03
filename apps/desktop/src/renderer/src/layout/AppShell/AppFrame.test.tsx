@@ -89,6 +89,7 @@ describe("AppFrame — a modal overlay inerts the background and nothing else", 
     // The rail and screen are inert; the palette input is outside and focusable.
     expect(background.querySelector(".meridian-rail")).not.toBeNull();
     expect(background.querySelector(".meridian-frame__screen")).not.toBeNull();
+    expect(background.contains(liveRegionOf(container, "assertive"))).toBe(false);
     const paletteInput = screen.getByRole("combobox", { name: "Search commands" });
     expect(background.contains(paletteInput)).toBe(false);
     paletteInput.focus();
@@ -140,20 +141,6 @@ describe("AppFrame — a failed screen does not survive a route change", () => {
 });
 
 describe("AppFrame — the banner reaches the window's one live announcer", () => {
-  it("keeps the regions outside the wrapper a modal overlay makes inert", () => {
-    const { container } = render(
-      <AppFrame {...frameProps(SESSIONS_ROUTE)} modalOverlayOpen>
-        <CalmScreen />
-      </AppFrame>,
-      { wrapper: liveBridgeWrapper() },
-    );
-
-    // A region under `inert` leaves the accessibility tree, silencing a refusal raised in a dialog.
-    const background = backgroundOf(container);
-    expect(background.hasAttribute("inert")).toBe(true);
-    expect(background.contains(liveRegionOf(container, "assertive"))).toBe(false);
-  });
-
   it("announces a raised banner in the assertive region, and only when it is raised", () => {
     const { container, rerender } = render(
       <AppFrame {...frameProps(SESSIONS_ROUTE)}>

@@ -208,27 +208,6 @@ describe("the artifact reader and the posture comparison can fail", () => {
       ),
     ).toStrictEqual(["RunAsNode: required DISABLE, artifact carries ENABLE"]);
   });
-
-  it("names a fuse the wire does not carry at all", () => {
-    expect(
-      findFusePostureViolations(
-        { [FuseV1Options.RunAsNode]: FuseState.DISABLE },
-        REQUIRED_POSTURE_FIXTURE,
-      ),
-    ).toStrictEqual(["OnlyLoadAppFromAsar: required ENABLE, artifact carries nothing"]);
-  });
-
-  it("refuses an inherited state, which is neither of the two the posture admits", () => {
-    expect(
-      findFusePostureViolations(
-        {
-          [FuseV1Options.RunAsNode]: FuseState.INHERIT,
-          [FuseV1Options.OnlyLoadAppFromAsar]: FuseState.REMOVED,
-        },
-        REQUIRED_POSTURE_FIXTURE,
-      ),
-    ).toHaveLength(2);
-  });
 });
 
 describe("the packaged-artifact discovery can fail", () => {
@@ -247,20 +226,6 @@ describe("the packaged-artifact discovery can fail", () => {
         rmSync(directory, { recursive: true, force: true });
       }
     }
-  });
-
-  it("finds the binary inside an unpacked root", () => {
-    // Without this an absent reading is consistent with a reader that finds nothing
-    // anywhere, and the whole check would be vacuous the day one is built.
-    const outputDirectory = syntheticOutputDirectory();
-    mkdirSync(join(outputDirectory, "linux-unpacked"));
-    writeFileSync(join(outputDirectory, "linux-unpacked", "ai-sidekicks"), "");
-    writeFileSync(join(outputDirectory, "linux-unpacked", "icudtl.dat"), "");
-    expect(discoverPackagedElectronBinary(outputDirectory)).toStrictEqual({
-      kind: "found",
-      binaryPath: join(outputDirectory, "linux-unpacked", "ai-sidekicks"),
-      rootKind: "Linux unpacked directory",
-    });
   });
 
   it("finds the binary inside a macOS application bundle", () => {

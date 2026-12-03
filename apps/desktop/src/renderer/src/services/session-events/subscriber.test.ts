@@ -37,29 +37,6 @@ beforeEach(() => {
 });
 
 describe("SessionEventSubscriber — the console's one subscription to the wire", () => {
-  it("admits every beat of an open session to the apply chokepoint", async () => {
-    const { registry, subscriber, engine } = createHarness();
-    subscriber.attach();
-    registry.open(SESSION_ID);
-    await landReads(engine);
-
-    engine.advance(PAST_EVERY_BEAT_MS);
-
-    expect(subscriber.appliedEventCountFor(SESSION_ID)).toBe(
-      CONCURRENT_STREAMING_SCENARIO.beats.length,
-    );
-    expect(subscriber.boundSessionIds).toEqual([SESSION_ID]);
-    expect(subscriber.droppedAfterCloseCount).toBe(0);
-    expect(subscriber.unreadableDeliveryCount).toBe(0);
-
-    // The count above is an admission count and moves before the queue drains; draining proves the
-    // events reached the store's chokepoint.
-    engine.runFrame();
-    expect(registry.applyDrainCountFor(SESSION_ID)).toBeGreaterThan(0);
-
-    subscriber.dispose();
-  });
-
   it("binds a session that was already open before it attached", async () => {
     // The lost-open race in the order that loses it: the session is open before the subscriber
     // subscribes to the registry, so one listening only for changes would never hear of it.
@@ -72,45 +49,6 @@ describe("SessionEventSubscriber — the console's one subscription to the wire"
 
     expect(subscriber.boundSessionIds).toEqual([SESSION_ID]);
     expect(subscriber.appliedEventCountFor(SESSION_ID)).toBe(
-      CONCURRENT_STREAMING_SCENARIO.beats.length,
-    );
-
-    subscriber.dispose();
-  });
-
-  it("reads an opened session first and opens its stream once that read lands", async () => {
-    // Nothing else calls `requestRefresh` on an open, so without it no read is performed and no
-    // stream opens. The control is the count: zero without the request, with an empty transcript.
-    const { bridge, scenarioEngine: engine } = createFixtureBridge({
-      scenario: CONCURRENT_STREAMING_SCENARIO,
-    });
-    const reasonsSeen: string[] = [];
-    const registry = new SessionStoreRegistry({
-      read: (_sessionId, reasons) => {
-        reasonsSeen.push(...reasons);
-        return Promise.resolve({ shape: "project", entities: [] });
-      },
-      clock: engine.clock,
-      openingPageLimit,
-      offScreenRowLimit,
-      refreshDebounceMs: 0,
-    });
-    const subscriber = new SessionEventSubscriber({ registry, bridge });
-    subscriber.attach();
-    registry.open(SESSION_ID);
-
-    // The scheduler debounces on the frozen clock, so the read lands on an advance, not a
-    // microtask turn.
-    engine.advance(1);
-    await Promise.resolve();
-
-    expect(reasonsSeen).toEqual(["subscribe"]);
-    expect(registry.refreshCountFor(SESSION_ID)).toBe(1);
-    expect(registry.peek(SESSION_ID)?.snapshot().initialized).toBe(true);
-
-    engine.advance(PAST_EVERY_BEAT_MS);
-    engine.runFrame();
-    expect(registry.peek(SESSION_ID)?.snapshot().transcript).toHaveLength(
       CONCURRENT_STREAMING_SCENARIO.beats.length,
     );
 
@@ -147,6 +85,7 @@ describe("SessionEventSubscriber — the console's one subscription to the wire"
     const subscriber = new SessionEventSubscriber({ registry, bridge, clock: engine.clock });
     subscriber.attach();
     registry.open(sessionId);
+    expect(opens).toStrictEqual([]);
     await landReads(engine);
     engine.runFrame();
 

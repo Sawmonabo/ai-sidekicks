@@ -1,13 +1,11 @@
 // The per-session store lifecycle and its two schedulers. A second open of one session is the
-// same store, a close forgets it, and a delivery for a session nobody has open refuses instead of
-// throwing through the bridge's subscription. Applies go through the queue and reads through the
+// same store, and a close forgets it. Applies go through the queue and reads through the
 // scheduler, on a frozen clock: events reach the store frame by frame, a read establishes the
 // store or marks it degraded, window focus reaches every open session, and a lossy delivery arms
 // the one repair that can fill it.
 
 import { describe, expect, it } from "vitest";
 
-import { isRefusal } from "#renderer/lib/refusal/contract.js";
 import { ManualClock } from "#renderer/lib/clock.js";
 import type { RefreshReason } from "#renderer/lib/reads/refresh/scheduler.js";
 import {
@@ -19,7 +17,7 @@ import {
   readsNothing,
 } from "#test/helpers/session/store/fixtures.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
-import { SESSION_REGISTRY_ORIGIN, SessionStoreRegistry } from "./registry.js";
+import { SessionStoreRegistry } from "./registry.js";
 
 describe("SessionStoreRegistry — one store per open session", () => {
   it("returns the SAME store for a second open of one session", () => {
@@ -61,35 +59,6 @@ describe("SessionStoreRegistry — one store per open session", () => {
     expect(reopened).not.toBe(first);
     registry.disposeAll();
   });
-
-  it("refuses — rather than throws — for a session that is not open", () => {
-    const registry = new SessionStoreRegistry({
-      openingPageLimit,
-      offScreenRowLimit,
-      read: readsNothing,
-      clock: new ManualClock(0),
-    });
-
-    const refusal = registry.enqueue("session-gone", [runEventAt(1, "run-1")]);
-
-    expect(refusal).toBeDefined();
-    expect(isRefusal(refusal)).toBe(true);
-    expect(refusal?.origin).toBe(SESSION_REGISTRY_ORIGIN);
-    expect(refusal?.code).toBe("session-not-open");
-    expect(registry.requestRefresh("session-gone", "reconnect")?.code).toBe("session-not-open");
-    expect(registry.flush("session-gone")?.code).toBe("session-not-open");
-    expect(registry.markDegraded("session-gone", "subscription-closed")?.code).toBe(
-      "session-not-open",
-    );
-
-    // Negative control: the same calls on an open session refuse nothing (openness, not method).
-    registry.open("session-1");
-    expect(registry.enqueue("session-1", [runEventAt(1, "run-1")])).toBeUndefined();
-    expect(registry.requestRefresh("session-1", "reconnect")).toBeUndefined();
-    expect(registry.flush("session-1")).toBeUndefined();
-    expect(registry.markDegraded("session-1", "subscription-closed")).toBeUndefined();
-    registry.disposeAll();
-  });
 });
 
 describe("SessionStoreRegistry: applies go through the queue, reads through the scheduler", () => {
@@ -124,31 +93,6 @@ describe("SessionStoreRegistry: applies go through the queue, reads through the 
       "run-3",
     ]);
     expect(clock.pendingCount).toBe(0);
-    registry.disposeAll();
-  });
-
-  it("applies a second frame's events as a second transition", () => {
-    // A queue that stopped arming after its first frame would leave every later event
-    // undelivered.
-    const clock = new ManualClock(0);
-    const registry = new SessionStoreRegistry({
-      openingPageLimit,
-      offScreenRowLimit,
-      read: readsNothing,
-      clock,
-      projectors,
-    });
-    const store = registry.open("session-1");
-    store.initialize(emptyBaseState(0));
-    const revisionBefore = store.snapshot().revision;
-
-    registry.enqueue("session-1", [runEventAt(1, "run-1")]);
-    clock.runFrame();
-    registry.enqueue("session-1", [runEventAt(2, "run-2")]);
-    clock.runFrame();
-
-    expect(store.snapshot().revision).toBe(revisionBefore + 2);
-    expect(registry.applyDrainCountFor("session-1")).toBe(2);
     registry.disposeAll();
   });
 

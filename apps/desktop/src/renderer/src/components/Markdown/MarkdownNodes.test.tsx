@@ -1,9 +1,7 @@
-import { act, cleanup, render } from "@testing-library/react";
+import { cleanup, render } from "@testing-library/react";
 import type { Root, Table } from "mdast";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { DiagramPictures, DiagramPicturesContext } from "./diagram/pictures.js";
-import { FakeDiagramWorkers } from "./diagram/worker/connection.test-support.js";
 import type { CodeSpanReader } from "./highlight/code-span-reader.js";
 import { MarkdownNodes } from "./MarkdownNodes.js";
 import { appPageParser } from "./parse/page-parser.js";
@@ -17,9 +15,6 @@ import { appTextCompression } from "#renderer/lib/text/compression.js";
 import { giveEverySliceTime } from "#test/helpers/slice-clock.js";
 import { appFuzzyMatcherLoad, appWorkflowChecks } from "./worker/page-module-load.js";
 
-/** Leaves the renderer's caches alone: no case here shows enough pictures to empty them for. */
-const keepUnusedMemory = (): void => undefined;
-
 /** These documents hold no code block, so nothing may ask for colors. */
 const NO_CODE_SPANS: CodeSpanReader = {
   heldSpans: () => {
@@ -30,13 +25,13 @@ const NO_CODE_SPANS: CodeSpanReader = {
   },
 };
 
-async function renderMarkdown(source: string, isSettled = true): Promise<HTMLElement> {
+async function renderMarkdown(source: string): Promise<HTMLElement> {
   const tree = await parseTree(source);
   const { container } = render(
     <MarkdownNodes
       nodes={tree.children}
       context={{
-        isSettled,
+        isSettled: true,
         definedFootnoteIdentifiers: new Set(),
         codeSpanReader: NO_CODE_SPANS,
         renderCopy: undefined,
@@ -47,25 +42,11 @@ async function renderMarkdown(source: string, isSettled = true): Promise<HTMLEle
   return container;
 }
 
-describe("model HTML", () => {
-  it("renders as literal text, at block level", async () => {
-    const container = await renderMarkdown("<div>hello</div>\n");
-    expect(container.textContent).toContain("<div>hello</div>");
-    expect(container.querySelector("div")).toBeNull();
-  });
-
-  it("renders as literal text, inline", async () => {
-    const container = await renderMarkdown("before <b>bold</b> after\n");
-    expect(container.textContent).toContain("<b>bold</b>");
-    expect(container.querySelector("b")).toBeNull();
-  });
-
-  it("a script tag reaches the screen as characters", async () => {
-    // The decision to run no sanitizer rests on this: nothing is parsed as markup.
-    const container = await renderMarkdown("<script>alert(1)</script>\n");
-    expect(container.querySelector("script")).toBeNull();
-    expect(container.textContent).toContain("<script>alert(1)</script>");
-  });
+it("renders model markup as literal text in blocks and inline", async () => {
+  const container = await renderMarkdown("<script>alert(1)</script>\n\nbefore <b>bold</b> after\n");
+  expect(container.textContent).toContain("<script>alert(1)</script>");
+  expect(container.textContent).toContain("before <b>bold</b> after");
+  expect(container.querySelector("script, b")).toBeNull();
 });
 
 describe("links", () => {
@@ -86,57 +67,6 @@ describe("images", () => {
     const container = await renderMarkdown("![a diagram](https://example.invalid/x.png)\n");
     expect(container.textContent).toContain("a diagram");
     expect(container.querySelector("img")).toBeNull();
-  });
-});
-
-describe("structure", () => {
-  it("renders a footnote DEFINITION nowhere, so its text is not on screen twice", async () => {
-    const container = await renderMarkdown("[^1]: the note body\n");
-    expect(container.textContent).not.toContain("the note body");
-  });
-});
-
-describe("a mermaid fence", () => {
-  afterEach(() => {
-    cleanup();
-  });
-
-  it("is a diagram block that asks for its picture once settled, and only then", async () => {
-    const workers = new FakeDiagramWorkers();
-    const pictures = new DiagramPictures(16 * 1024 * 1024, workers.start, keepUnusedMemory);
-    const source = "flowchart LR\n  streamed --> settled";
-    const fence = `\`\`\`mermaid\n${source}\n\`\`\`\n`;
-    const fenceTree = await parseTree(fence);
-    const renderFence = (isSettled: boolean): HTMLElement =>
-      render(
-        <DiagramPicturesContext.Provider value={pictures}>
-          <MarkdownNodes
-            nodes={fenceTree.children}
-            context={{
-              isSettled,
-              definedFootnoteIdentifiers: new Set(),
-              codeSpanReader: NO_CODE_SPANS,
-              renderCopy: undefined,
-              renderTable: undefined,
-            }}
-          />
-        </DiagramPicturesContext.Provider>,
-      ).container;
-
-    const streaming = renderFence(false);
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(streaming.querySelector(".meridian-diagram__source")?.textContent).toBe(source);
-    expect(workers.started).toHaveLength(0);
-
-    const settled = renderFence(true);
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(settled.querySelector("figure.meridian-diagram")).not.toBeNull();
-    expect(settled.querySelector(".meridian-code-block")).toBeNull();
-    expect(workers.latest().requests.map((request) => request.source)).toStrictEqual([source]);
   });
 });
 

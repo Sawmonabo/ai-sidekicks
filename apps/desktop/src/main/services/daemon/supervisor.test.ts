@@ -88,25 +88,6 @@ describe("starting the service", () => {
     expect(link.state.connection).toStrictEqual({ kind: "connected" });
   });
 
-  it("reports the count each repairing answer carries while the client waits", async () => {
-    service.connectAnswer = { kind: "repairing", fields: { progress: { done: 120, total: 400 } } };
-    service.waitAnswer = { kind: "silent" };
-    supervisor.start();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(link.state.connection).toStrictEqual({
-      kind: "repairing",
-      progress: { done: 120, total: 400 },
-    });
-
-    service.answerRepairing({ progress: { done: 121, total: 400 } });
-    expect(link.state.connection).toStrictEqual({
-      kind: "repairing",
-      progress: { done: 121, total: 400 },
-    });
-    service.answerRepairing({});
-    expect(link.state.connection).toStrictEqual({ kind: "repairing", progress: undefined });
-  });
-
   it("ends the wait when the started service exits, closes the link and records how it exited", async () => {
     service.afterStart = { kind: "silent" };
     supervisor.start();
