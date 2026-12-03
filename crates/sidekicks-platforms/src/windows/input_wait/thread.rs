@@ -2,7 +2,7 @@
 
 use std::io::{self, ErrorKind};
 use std::os::windows::io::{
-    AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle,
+    AsHandle as _, AsRawHandle, BorrowedHandle, FromRawHandle as _, OwnedHandle,
 };
 use std::ptr;
 use std::sync::Arc;
