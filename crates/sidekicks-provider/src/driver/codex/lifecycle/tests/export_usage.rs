@@ -5,8 +5,10 @@
 //! for what no export carried while the export is stopped, each pass on from the last and on past
 //! the export's return.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use serde_json::{Value, json};
@@ -119,14 +121,14 @@ impl ExportingSession {
             .append(true)
             .open(path)
             .expect("the rollout file opens");
-        std::io::Write::write_all(&mut file, (lines.join("\n") + "\n").as_bytes())
+        file.write_all((lines.join("\n") + "\n").as_bytes())
             .expect("the lines are written");
     }
 
-    // Writes `lines` as the rollout file of `thread_id` in today's day folder, by this system's
-    // clock as Codex names its folders, under the service's home; answers its path.
-    pub(super) fn write_rollout(&self, thread_id: &str, lines: &[String]) -> PathBuf {
-        let today = jiff::Timestamp::now()
+    // Writes the rollout under the service home in the local day folder of its first line.
+    fn write_rollout(&self, thread_id: &str, at_ms: u64, lines: &[String]) -> PathBuf {
+        let day = jiff::Timestamp::from_millisecond(i64::try_from(at_ms).expect("a test stamp"))
+            .expect("the test's stamp is a time")
             .to_zoned(jiff::tz::TimeZone::system())
             .date();
         let folder = self
@@ -136,12 +138,17 @@ impl ExportingSession {
             .home()
             .codex_home
             .join("sessions")
-            .join(format!("{:04}", today.year()))
-            .join(format!("{:02}", today.month()))
-            .join(format!("{:02}", today.day()));
+            .join(format!("{:04}", day.year()))
+            .join(format!("{:02}", day.month()))
+            .join(format!("{:02}", day.day()));
         std::fs::create_dir_all(&folder).expect("the day folder is made");
         let path = folder.join(format!("rollout-2026-11-09T10-00-00-{thread_id}.jsonl"));
-        std::fs::write(&path, lines.join("\n") + "\n").expect("the rollout file is written");
+        let mut file = std::fs::File::create(&path).expect("the rollout file is made");
+        file.write_all((lines.join("\n") + "\n").as_bytes())
+            .expect("the lines are written");
+        // The filesystem's clock can put a fresh file just before the launch's registration.
+        file.set_modified(UNIX_EPOCH + Duration::from_millis(at_ms))
+            .expect("the rollout has its recorded time");
         path
     }
 
@@ -257,7 +264,7 @@ async fn a_late_export_s_response_read_first_from_the_file_counts_once() {
     let at_ms = read_unix_time_ms();
     let mut lines = first_turn_rollout(at_ms);
     lines.push(rollout_record(at_ms, TEST_TURN, "response-late", 7, 1));
-    session.write_rollout(TEST_THREAD, &lines);
+    session.write_rollout(TEST_THREAD, at_ms, &lines);
     session.state(&counts(1_000, 500));
     answer_region_read(&mut session.live.scripted).await;
     session.complete_turn();
@@ -310,7 +317,7 @@ fn turn_event(at_ms: u64, kind: &str, turn_id: &str) -> String {
 async fn a_lost_response_written_after_the_export_returns_counts_once_from_the_file() {
     let mut session = ExportingSession::start(&[TEST_TURN]).await;
     let at_ms = read_unix_time_ms();
-    let rollout = session.write_rollout(TEST_THREAD, &first_turn_rollout(at_ms));
+    let rollout = session.write_rollout(TEST_THREAD, at_ms, &first_turn_rollout(at_ms));
     session.state(&counts(1_000, 500));
     answer_region_read(&mut session.live.scripted).await;
     session.complete_turn();
