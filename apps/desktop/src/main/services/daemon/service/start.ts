@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 
 import type { ServiceProgram } from "./program.js";
 
-/** Launch environment switch for a service whose automatic lifecycle belongs to the caller. */
+/** Test launch switch that leaves the service lifecycle with the harness. */
 export const EXTERNALLY_MANAGED_SERVICE_ENV = "SIDEKICKS_SERVICE_EXTERNALLY_MANAGED";
 
 /**

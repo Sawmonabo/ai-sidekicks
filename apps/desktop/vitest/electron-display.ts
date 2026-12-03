@@ -195,10 +195,26 @@ class X11Session {
   ): DisplayProcess {
     const child = new DisplayProcess(
       command,
-      spawn(command, args, {
-        env,
-        stdio: ["ignore", "pipe", "pipe", readinessFd ?? "ignore"],
-      }),
+      spawn(
+        "setpriv",
+        [
+          "--no-new-privs",
+          "--pdeathsig",
+          "KILL",
+          "/bin/sh",
+          "-c",
+          // Check after setpriv arms the signal in case the coordinator already died.
+          '[ "$PPID" = "$1" ] || exit 1; shift; exec "$@"',
+          command,
+          String(process.pid),
+          command,
+          ...args,
+        ],
+        {
+          env,
+          stdio: ["ignore", "pipe", "pipe", readinessFd ?? "ignore"],
+        },
+      ),
     );
     this.#children.push(child);
     return child;
@@ -224,6 +240,11 @@ class DisplayProcess {
       this.#error = error;
     });
     this.#exit = new Promise((resolve) => {
+      child.once("exit", () => {
+        // A startup helper may still hold its parent's output pipes.
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      });
       child.once("close", () => {
         this.#closed = true;
         resolve();
@@ -288,7 +309,7 @@ class DisplayProcess {
   #failure(message: string): Error {
     return new Error(
       `The private Electron test display failed: ${this.command} ${message}. ` +
-        "Install Xvfb and xauth. The e2e and endurance projects also require Openbox." +
+        "Install Xvfb, xauth and util-linux. The e2e and endurance projects also require Openbox." +
         (this.#output.trim() === "" ? "" : `\n${this.#output.trim()}`),
       { cause: this.#error },
     );
