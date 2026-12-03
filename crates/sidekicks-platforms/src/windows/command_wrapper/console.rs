@@ -77,6 +77,9 @@ pub(crate) fn run_command_console(
     let writes = Arc::new(OutputWrites::new()?);
     let tracked_writes = Arc::clone(&writes);
     let (mut console, input, output) = PseudoConsole::open(size)?;
+    // Closing ConPTY input sends CTRL_CLOSE_EVENT, even when only the outer input reached EOF.
+    let inner_input = Arc::new(input);
+    let relay_input = Arc::clone(&inner_input);
 
     // The output pipe is serviced even while CreateProcess and ClosePseudoConsole are working.
     let on_activity = Arc::new(on_activity);
@@ -93,12 +96,13 @@ pub(crate) fn run_command_console(
         &mut console,
         || {
             CopyThread::spawn("command input", move |stop| {
-                copy_input(input, stop, on_activity.as_ref())
+                copy_input(&relay_input, stop, on_activity.as_ref())
             })
         },
         &mut output,
     );
     let drained = drain_and_close(console, output.thread);
+    drop(inner_input);
     let restored_output = output_mode.map_or(Ok(()), ConsoleMode::restore);
     let restored_input = input_mode.map_or(Ok(()), RawStandardInput::leave);
     let (status, _exited_process) = result?;
@@ -272,12 +276,12 @@ impl OutputWrites {
 }
 
 fn copy_input(
-    mut destination: PipeWriter,
+    mut destination: &PipeWriter,
     stop: &AtomicBool,
     on_activity: &impl Fn(),
 ) -> io::Result<()> {
     let result = if let Some((handle, _)) = console_mode(STD_INPUT_HANDLE)? {
-        input::copy_console_input(handle, &mut destination, stop, on_activity)
+        input::copy_console_input(handle, destination, stop, on_activity)
     } else {
         let mut source = io::stdin().lock();
         copy_until_end(&mut source, stop, |piece| {

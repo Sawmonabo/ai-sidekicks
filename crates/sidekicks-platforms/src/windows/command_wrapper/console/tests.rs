@@ -198,12 +198,15 @@ fn the_requested_shell_runs_a_script_in_the_command_directory() {
     let output = stand_in("the_wrapper_launching_the_requested_shell")
         .env("SIDEKICKS_TEST_CONSOLE_CWD", directory.path())
         .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
         .output()
         .expect("run the wrapper with redirected streams");
     assert!(
         output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
+        "wrapper status {}\nstdout {}\nstderr {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
     );
 }
 

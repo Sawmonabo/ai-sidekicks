@@ -15,7 +15,7 @@ const READ_UNITS: usize = 1024;
 /// Copies an outer console read, retaining a surrogate pair split between two reads.
 pub(super) fn copy_console_input(
     handle: RawHandle,
-    destination: &mut PipeWriter,
+    mut destination: &PipeWriter,
     stop: &AtomicBool,
     on_activity: &impl Fn(),
 ) -> io::Result<()> {
