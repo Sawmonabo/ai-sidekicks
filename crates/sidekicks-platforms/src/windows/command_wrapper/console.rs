@@ -1,8 +1,10 @@
 //! The nested Windows console and its byte relay to the executor's terminal.
 
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind, PipeReader, PipeWriter};
-use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle, RawHandle};
+use std::io::{self, ErrorKind, PipeReader, PipeWriter, Write as _};
+use std::os::windows::io::{
+    AsHandle as _, AsRawHandle as _, FromRawHandle as _, OwnedHandle, RawHandle,
+};
 use std::os::windows::process::ExitStatusExt as _;
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +15,7 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::event::WindowSize;
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_INVALID_HANDLE, ERROR_NO_DATA, ERROR_NOT_FOUND,
-    ERROR_OPERATION_ABORTED, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_OPERATION_ABORTED, FALSE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{
     CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, COORD, ClosePseudoConsole, CreatePseudoConsole,
@@ -25,7 +27,7 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
-    INFINITE, ResumeThread, WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, INFINITE, ResumeThread, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::w;
 
@@ -71,12 +73,15 @@ pub(crate) fn run_command_console(
         0,
         ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN,
     )?;
+    let writes = Arc::new(OutputWrites::new()?);
+    let tracked_writes = Arc::clone(&writes);
     let (mut console, input, output) = PseudoConsole::open(size)?;
 
     // The output pipe is serviced even while CreateProcess and ClosePseudoConsole are working.
-    let mut output = CopyThread::spawn("command output", move |stop| {
-        copy_output(output, stop, on_output)
+    let thread = CopyThread::spawn("command output", move |stop| {
+        copy_output(output, stop, &tracked_writes, on_output)
     })?;
+    let mut output = OutputCopy { thread, writes };
     let result = relay(
         command,
         argument_zero,
@@ -86,7 +91,7 @@ pub(crate) fn run_command_console(
         input,
         &mut output,
     );
-    let drained = drain_and_close(console, output);
+    let drained = drain_and_close(console, output.thread);
     let restored_output = output_mode.map_or(Ok(()), ConsoleMode::restore);
     let restored_input = input_mode.map_or(Ok(()), RawStandardInput::leave);
     let (status, _exited_process) = result?;
@@ -103,7 +108,7 @@ fn relay(
     report_exit: impl FnOnce(ExitStatus) -> io::Result<()>,
     console: &mut PseudoConsole,
     input: PipeWriter,
-    output: &mut CopyThread,
+    output: &mut OutputCopy,
 ) -> io::Result<(ExitStatus, OwnedHandle)> {
     let launch::ConsoleCommand {
         process,
@@ -121,12 +126,21 @@ fn relay(
 
     let result = (|| {
         let releases_on_last_client = console.finish_attachment()?;
-        wait_for_relay(Some(process.as_raw_handle()), &mut input, output)?;
+        wait_for_relay(
+            RelayEnd::Process(process.as_raw_handle()),
+            &mut input,
+            &mut output.thread,
+        )?;
         let status = ExitStatus::from_raw(read_exit_code(process.as_handle())?);
         report_exit(status)?;
         // A console descendant can keep using its input and output after the initial command exits.
         if releases_on_last_client && job_has_active_processes(job.as_handle())? {
-            wait_for_relay(None, &mut input, output)?;
+            output.writes.observe();
+            wait_for_relay(
+                RelayEnd::Output(&output.writes),
+                &mut input,
+                &mut output.thread,
+            )?;
         }
         // A natural exit keeps detached descendants, still in the executor's job.
         set_job_limits(job.as_handle(), 0)?;
@@ -139,11 +153,20 @@ fn relay(
     Ok((status, process))
 }
 
+enum RelayEnd<'a> {
+    Process(RawHandle),
+    Output(&'a OutputWrites),
+}
+
 fn wait_for_relay(
-    process: Option<RawHandle>,
+    end: RelayEnd<'_>,
     input: &mut CopyThread,
     output: &mut CopyThread,
 ) -> io::Result<()> {
+    let (process, writes) = match end {
+        RelayEnd::Process(process) => (Some(process), None),
+        RelayEnd::Output(writes) => (None, Some(writes)),
+    };
     loop {
         if process.is_none() && output.thread.is_none() {
             return Ok(());
@@ -153,18 +176,36 @@ fn wait_for_relay(
         // The process comes first, so simultaneous exit and I/O completion handles exit first.
         let input_handle = input.thread.as_ref().map(|thread| thread.as_raw_handle());
         let output_handle = output.thread.as_ref().map(|thread| thread.as_raw_handle());
-        for handle in [process, input_handle, output_handle].into_iter().flatten() {
+        let progress = writes.map(|writes| writes.changed.as_raw_handle());
+        for handle in [process, input_handle, output_handle, progress]
+            .into_iter()
+            .flatten()
+        {
             handles[count] = handle;
             count += 1;
         }
         let count = u32::try_from(count).expect("at most three handles are waited on");
+        let timeout = if writes.is_some_and(OutputWrites::is_writing) {
+            duration_ms(OUTPUT_DRAIN)
+        } else {
+            INFINITE
+        };
         // SAFETY: the count matches the initialized part of the array, and all handles remain open.
-        let index = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE) };
+        let index = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout) };
         if index == WAIT_FAILED {
             return Err(io::Error::last_os_error());
         }
+        if index == WAIT_TIMEOUT {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "the command's outer console stopped accepting output",
+            ));
+        }
         if process.is_some() && index == WAIT_OBJECT_0 {
             return Ok(());
+        }
+        if progress.is_some() && index == WAIT_OBJECT_0 + count - 1 {
+            continue;
         }
         let first_copy = WAIT_OBJECT_0 + u32::from(process.is_some());
         let finished = if input_handle.is_some() && index == first_copy {
@@ -176,12 +217,59 @@ fn wait_for_relay(
     }
 }
 
+struct OutputCopy {
+    thread: CopyThread,
+    writes: Arc<OutputWrites>,
+}
+
+struct OutputWrites {
+    changed: OwnedHandle,
+    writing: AtomicBool,
+    observing: AtomicBool,
+}
+
+impl OutputWrites {
+    fn new() -> io::Result<Self> {
+        // SAFETY: the event is unnamed, private, auto-reset, and initially clear.
+        let event = unsafe { CreateEventW(std::ptr::null(), FALSE, FALSE, std::ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            // SAFETY: CreateEventW returned a new handle owned here alone.
+            changed: unsafe { OwnedHandle::from_raw_handle(event) },
+            writing: AtomicBool::new(false),
+            observing: AtomicBool::new(false),
+        })
+    }
+
+    fn observe(&self) {
+        self.observing.store(true, Ordering::SeqCst);
+    }
+
+    fn is_writing(&self) -> bool {
+        self.writing.load(Ordering::SeqCst)
+    }
+
+    fn set_writing(&self, writing: bool) -> io::Result<()> {
+        // Either the relay sees the state on entering the wait or this write wakes it.
+        self.writing.store(writing, Ordering::SeqCst);
+        // SAFETY: this event belongs to the copier and its waiting relay.
+        if self.observing.load(Ordering::SeqCst)
+            && unsafe { SetEvent(self.changed.as_raw_handle()) } == FALSE
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 fn copy_input(mut destination: PipeWriter, stop: &AtomicBool) -> io::Result<()> {
     let result = if let Some((handle, _)) = console_mode(STD_INPUT_HANDLE)? {
         input::copy_console_input(handle, &mut destination, stop)
     } else {
         let mut source = io::stdin().lock();
-        copy_until_end(&mut source, &mut destination, stop, |_| {})
+        copy_until_end(&mut source, stop, |piece| destination.write_all(piece))
     };
     match result {
         Err(error) if is_closed_pipe(&error) || is_canceled(&error, stop) => Ok(()),
@@ -192,18 +280,26 @@ fn copy_input(mut destination: PipeWriter, stop: &AtomicBool) -> io::Result<()> 
 fn copy_output(
     mut source: PipeReader,
     stop: &AtomicBool,
+    writes: &OutputWrites,
     mut on_output: impl FnMut(&[u8]),
 ) -> io::Result<()> {
-    copy_until_end(&mut source, &mut io::stdout().lock(), stop, |piece| {
+    let mut destination = io::stdout().lock();
+    copy_until_end(&mut source, stop, |piece| {
+        writes.set_writing(true)?;
+        let forwarded = destination
+            .write_all(piece)
+            .and_then(|()| destination.flush());
+        writes.set_writing(false)?;
+        forwarded?;
         on_output(piece);
+        Ok(())
     })
 }
 
 fn copy_until_end(
     source: &mut impl io::Read,
-    destination: &mut impl io::Write,
     stop: &AtomicBool,
-    mut copied: impl FnMut(&[u8]),
+    mut copy: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut buffer = [0; COPY_BYTES];
     while !stop.load(Ordering::Acquire) {
@@ -213,18 +309,13 @@ fn copy_until_end(
             Err(error) if is_closed_pipe(&error) || is_canceled(&error, stop) => return Ok(()),
             Err(error) => return Err(error),
         };
-        let piece = &buffer[..count];
-        if let Err(error) = destination
-            .write_all(piece)
-            .and_then(|()| destination.flush())
-        {
+        if let Err(error) = copy(&buffer[..count]) {
             return if is_canceled(&error, stop) {
                 Ok(())
             } else {
                 Err(error)
             };
         }
-        copied(piece);
     }
     Ok(())
 }
